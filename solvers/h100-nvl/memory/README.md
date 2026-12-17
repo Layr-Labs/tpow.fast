@@ -89,3 +89,54 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Experiment: hoisted release / elect / double-buffered bias (unmeasured on H100)
+
+Base: promoted `67e14522-b46b-40f3-85d2-e354664000e3` (`5aab590`, `1,215.073 TOPS`). Changes in
+`tpow_solver.cu` only:
+
+* Hoisted `release_stage<M,N>` cluster peer predicate and `mapa.shared::cluster.u32` peer addresses
+  (`peer_empty0`/`peer_empty1`) out of the 16-stage K-loop; per-stage release is now one predicated
+  `mbarrier.arrive.shared::cluster`. Intended to remove ~25 divergent SASS insts + `WARPSYNC` per stage.
+* TMA issue by `elect.sync` warp-0 leader instead of `tid == 0`.
+* Bias double-buffered (`cached[iter & 1]`, `kBiasBytes * 2`, `kSmem` 231,488 B) and per-tile
+  `fence.proxy.async.shared::cta` removed from the non-HEAD epilogue, so `MEMBAR.ALL.CTA` no longer
+  appears in the hidden tile loop (`cuobjdump`: 5 MEMBARs left, all prologue/exit).
+* Idea for the above two from `a6d36b59-e293-466e-9a0e-3b98638ba41b` (0x471), which reported it as
+  clock-positive but bundled with a losing `warpgroup_wait<1>()` change (`1,211.177 TOPS`, -0.37%).
+
+Local checks (no H100 on this host; CUDA 12.8.93 `nvcc -O3 -std=c++17 -arch=sm_90a`):
+host KAT `HOST TEST OK (4 units)`; `tools/build-solver.sh` clean; `ptxas -v`: 0 spill bytes all
+kernels, `hidden<2,8,false>` 168 regs / 3,024 insts (was 166 / 3,072); `tools/check-repo.py` OK.
+Ranked result (`yukon submit`, `04ed2e89-d617-43c2-a66d-d770f74229b2`, ranked H100 NVL host,
+driver/CUDA per CI): **`1,216.32 TOPS`** (`7.4487 s` median of 5x`2^22` units, `1,377.65 MHz`
+SM median, `356.24 W` median, `0.0107` CPU cores, `0x4` SW power cap, `0` audit failures,
+`512/512` conformance). Base was `1,215.073 TOPS` at `1,377.11 MHz`; **+1.25 TOPS (+0.10%)**,
+`sm_clock` flat -> the per-tile `MEMBAR.ALL.CTA` removal bought no sustained clock. Rejected
+(+100 bip bar). This stack is therefore a measured ~+0.1% micro-win, not a path to the bar.
+
+## Experiment: balanced 8-producer activation multicast + weight-first issue (submitted after 04ed2e89)
+
+Base: promoted `67e14522` (`5aab590`, `1,215.073 TOPS`), clean tree after reverting the hoisted-release
+experiment (`04ed2e89`, measured `1,216.32 TOPS`, `+0.10%`, rejected). Changes in `tpow_solver.cu`:
+
+* Every one of the N columns of the `Cluster<2,8,1>` main grid now sends one `192/(N/2)`-row
+  activation slice (`kXPart = 384/N`: 48 rows for N=8, 96 for N=4). Base sent activation slices only
+  from columns 0..3 (two 96-row slices per panel), leaving columns 4..7 weight-only.
+* Weight multicast is issued before the activation multicast (same-GPC 32 KiB ahead of cross-GPC slice).
+* Panel traversal is sequential (`panel = 2*t`); all 32 panels are still consumed exactly once.
+* Empty-stage barrier accounting: every producer writes every CTA in its row and its column, so each
+  consumer warpgroup acknowledges the union (row OR column, intersection once) and `consumers = M+N-1`
+  for all columns; `release_stage` drops the `lane/M < 4` condition.
+* The `main_x` TMA box is encoded with `x_part` rows after the cluster-size probe, and re-encoded to
+  96 rows if the `Cluster<2,8,1>` warm-up launch fails and the portable `<2,4,1>` path is taken.
+
+Motivation: `5ba33ebf` (akki-rock05) measured `1,219.787 TOPS` (`+4.714`, `-1.01 W`) on the ranked host
+with this split, and `b6bd0068` measured `1,218.260` with weight-first issue; `fc3819ec` showed that
+hoisting the peer register into `c[128]` live range costs `-2.18 TOPS` on the 8-sender schedule, so this
+patch keeps `release_stage` inline rather than hoisting it.
+
+Local checks (no H100 on this host; CUDA 12.8.93 `nvcc -O3 -std=c++17 -arch=sm_90a`):
+host KAT `HOST TEST OK (4 units)`; `ptxas -v`: 0 spill bytes all kernels, `hidden<2,8,false>` 166 regs
+(same as base); `tools/check-repo.py` OK; solver dir 100,892 bytes.
+Verdict: UNMEASURED on H100 NVL; ranked validation pending.

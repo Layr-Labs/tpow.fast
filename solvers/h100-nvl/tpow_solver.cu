@@ -211,7 +211,8 @@ template<int M, int N>
 __device__ __forceinline__ void release_stage(unsigned bar) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
-    if (lane < M * N && ((lane / M < 4 && lane % M == rank % M) || lane / M == rank / M)) {
+    // Each consumer warpgroup acknowledges the union of its row and column (intersection once).
+    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
         unsigned peer;
         asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(lane));
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
@@ -386,12 +387,14 @@ hidden(const __grid_constant__ CUtensorMap x,
     static_assert(M == 2 && (N == 1 || N == 4 || N == 8));
     constexpr int kTiles = N == 1 ? kSideTiles : kMainTiles;
     constexpr int kFirstRow = N == 1 ? kMainRows : 0;
-    constexpr int kXPart = 96;
+    constexpr int kXPart = 384 / N;   // rows per activation slice: 48 (N=8), 96 (N=4), 192 (N=1)
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const int tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    int consumers = blockIdx.x / M % N < 4 ? M + N - 1 : M;
+    // Every producer sends activations to its whole row and weights to its whole column, so each
+    // consumer warpgroup releases the union of its row and column (intersection once): M+N-1 peers.
+    const int consumers = M + N - 1;
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -426,21 +429,26 @@ hidden(const __grid_constant__ CUtensorMap x,
                              :: "r"(unsigned(__cvta_generic_to_shared(cached))),
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
             }
-            int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
+            int panel = 2 * t;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
+            const uint32_t w_dst = dst + r * kPanelBytes + 192 * 128;
+            const int w_row = (panel + r) * 4096 + col;
+            const unsigned w_mask = ((1u << M) - 1) << (M * c);
             if constexpr (N == 1) {
                 load_activation(dst, &x, 0, panel * kRows + row, bar);
                 load_activation(dst + kPanelBytes, &x, 0, (panel + 1) * kRows + row, bar);
+                multicast(w_dst, &w, 0, w_row, bar, w_mask, true);
             } else {
+                // Every column sends one 192/(N/2)-row activation slice; columns 0..N/2-1 feed
+                // panel 0 and columns N/2..N-1 feed panel 1. Weight multicast is issued first so
+                // the same-GPC 32 KiB transfer queues ahead of the cross-GPC activation slice.
+                constexpr int kHalf = N / 2;
                 constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
-                if (c < 4) {
-                    int half = c / 2, offset = c % 2 * kXPart;
-                    multicast(dst + half * kPanelBytes + offset * 128, &x, 0,
-                              (panel + half) * kRows + row + offset, bar, rowMask << r, false);
-                }
+                int half = c / kHalf, offset = c % kHalf * kXPart;
+                multicast(w_dst, &w, 0, w_row, bar, w_mask, true);
+                multicast(dst + half * kPanelBytes + offset * 128, &x, 0,
+                          (panel + half) * kRows + row + offset, bar, rowMask << r, false);
             }
-            multicast(dst + r * kPanelBytes + 192 * 128, &w, 0,
-                      (panel + r) * 4096 + col, bar, ((1u << M) - 1) << (M * c), true);
         }
     };
     issue(blockIdx.x, 0);
@@ -846,9 +854,12 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     (void)cudaGetLastError();
 #endif
 
-    for (int i = 0; i < 2; ++i) {
-        if (make_map(&S.main_x[i], S.act[i], kRows * 32, 96, 128)) return -1;
-        if (make_map(&S.side_x[i], S.act[i], kRows * 32, 192, 128)) return -1;
+    {
+        const unsigned x_part = S.use_cluster16 ? 48u : 96u;   // matches kXPart = 384/N
+        for (int i = 0; i < 2; ++i) {
+            if (make_map(&S.main_x[i], S.act[i], kRows * 32, x_part, 128)) return -1;
+            if (make_map(&S.side_x[i], S.act[i], kRows * 32, 192, 128)) return -1;
+        }
     }
     for (int i = 0; i < 4; ++i) {
         if (make_map(&S.wmap[i], S.layers[i + 1].w, 4096 * 32, 256, 128)) return -1;
@@ -872,6 +883,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         if (!S.use_cluster16) return -1;
         (void)cudaGetLastError();
         S.use_cluster16 = false;
+        for (int i = 0; i < 2; ++i) {
+            if (make_map(&S.main_x[i], S.act[i], kRows * 32, 96, 128)) return -1;
+        }
         if (compute_batch(sw, dmid, 0, 0, kBatchUnits, false) != 0) return -1;
         CK(cudaStreamSynchronize(S.stream));
     }
