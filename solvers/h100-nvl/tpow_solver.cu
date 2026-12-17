@@ -224,6 +224,14 @@ hidden(const __grid_constant__ CUtensorMap x,
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const int tid = threadIdx.x;
+    // Descriptor addresses are expressed in 16-byte units. The upper word
+    // and leading stride are common to both operands and all pipeline slots.
+    constexpr uint64_t layout = (1ull << 62) | (64ull << 32);
+    static_assert(kSmem + 1024 < (1u << 18));
+    const unsigned wg = __shfl_sync(0xffffffff, tid / 128, 0);
+    const unsigned common = (base >> 4) | (1u << 16);
+    const unsigned descX = common + wg * (64 * 128 / 16);
+    const unsigned descW = common + (192 * 128 / 16);
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
     int consumers = blockIdx.x / M % N < 4 ? M + N - 1 : M;
     if (tid == 0) {
@@ -282,11 +290,9 @@ hidden(const __grid_constant__ CUtensorMap x,
         uint32_t c[128];
         #pragma unroll
         for (auto& v : c) v = kOffset;
-        const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
-        #pragma unroll 4
+        #pragma unroll 2
         for (int t = 0; t < 16; ++t) {
             int s = t % kStages;
-            unsigned addr = base + s * kStageBytes;
             issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
             wait_stage(ready + 8 * s, (t / kStages) & 1);
             #pragma unroll
@@ -294,11 +300,11 @@ hidden(const __grid_constant__ CUtensorMap x,
             cute::warpgroup_arrive();
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                unsigned slab = addr + i * kPanelBytes;
+                const unsigned delta = s * (kStageBytes / 16) + i * (kPanelBytes / 16);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    mma(descriptor(slab + wg * 64 * 128 + j * 32),
-                        descriptor(slab + 192 * 128 + j * 32), c, true,
+                    mma(layout | (descX + delta + j * 2),
+                        layout | (descW + delta + j * 2), c, true,
                         std::make_index_sequence<128>{});
                 }
             }
