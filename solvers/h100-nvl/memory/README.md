@@ -84,6 +84,16 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Cross-batch stream pipelining (PRG fill + embed of batch `b+1` on a second stream under batch `b`'s hidden chain): `1,045.046` at 1M vs `1,057.559` serial. On a 132-SM device a persistent full-device GEMM already occupies every SM, so "overlapped" front-end work only time-slices against it and adds scheduling/energy overhead; at the `400 W` cap there is no spare power budget for concurrency either.
 * `KernelTmaWarpSpecializedPingpong` (`64x256x128`) on hidden `4096x4096` layers under `400 W` (`963.0 TOPS`, `2.488 T/W`, `1,018 MHz` vs `1,054.8 TOPS`, `2.703 T/W`, `1,234 MHz` for `128x256x128` Cooperative): halving M-tile height from `128` to `64` doubles `X_l` TMA/SMEM read energy per MAC, throttling SM clocks by `-216 MHz` under the `400 W` cap.
 
+## 2026-12-17 main-grid column-half L2 pairing (on `67e14522`, 1215.073 TOPS)
+
+No H100 and no `nvcc` on this machine (macOS arm64). Not a ranked measurement. Exhaustive enumeration of the new schedule shows every main tile (`14,336`) and every side tile (`2,560`) is issued once.
+
+`hidden<2,8>` / portable `hidden<2,4>` previously gave columns 0–7 and 8–15 of the same 384-row group to two clusters in the same iteration, both with `L2::evict_first`. Each group is `384 * 4096 = 768 KiB` of X (`~5.25 MiB` across the seven resident clusters), which fits beside the `16 MiB` weight matrix. The main grid now walks every column half of one row-group on the **same** cluster before the next row-group (`2` passes for N=8, `4` for N=4). Passes other than the last use `L2::evict_normal`; the last uses `L2::evict_first`. Weights stay `L2::evict_last`. The side `hidden<2,1>` grid is still grid-stride + `evict_first`.
+
+Unchanged from `67e14522`: fused L4 `wgmma` RS head, W5 prefetch, multicast embed, per-grid graphs, `kOffset`, cluster shape, and the head-barrier phase (`iter` is still the per-block tile counter). MMA shape and dynamic smem are unchanged, so the register budget is unchanged.
+
+Hypothesis: the second column-half's X TMA hits L2 instead of HBM, which is the operand-energy lever called out as still open after head fusion. A public SXM hidden-only ablation of this schedule (akki-rock05 `a053bef5`, Exp 17 arm 1m) was `+52` bips and about `-16 W` versus the unfused frontier. That result was **not** remeasured on this fused NVL kernel. Promotion needs `≥ 1227.22` TOPS. Their later V5 stack (pairing + L2 persist + an older fusion) scored `1195.796` on NVL and is not what this diff is.
+
 ## Checks
 
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.

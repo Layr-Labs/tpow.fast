@@ -1,5 +1,6 @@
 // TPoW-v1 Hopper sm_90a solver:
 // - Custom pure-PTX 3-WG 192x256x256 Cluster<2,8,1> + Cluster<2,1,1> persistent WGMMA (with runtime portable Cluster<2,4,1> fallback)
+// - Main-grid column-half pairing: same cluster finishes every column half of a row-group before the next, so the later halves reload X from L2
 // - kOffset accumulator bias trick (suppresses high-bit switching power) + 64-col permute + zero-SMEM STG.E.128.CS epilogue
 // - Precomputed 11-round PrgMidstate & 10-round DigestMidstate + async aux-stream weight PRG overlap
 // - BlockingSync (<= 0.02 CPU cores) + CUDA 12.x/13.x versioned driver entry point (cuTensorMapEncodeTiled v12000)
@@ -197,10 +198,14 @@ __global__ void __launch_bounds__(128) embed(const int8_t* __restrict__ x, const
     epilogue(c, row, col, bias + col, y);
 }
 
+// x_keep marks every column-half of a row-group except the last as L2 evict_normal,
+// so the next half (same cluster, immediately after) reloads X from L2. The last
+// half is evict_first so that X does not pin over the 16 MiB weight matrix.
 __device__ __forceinline__ void multicast(unsigned dst, const CUtensorMap* map, int k, int row,
-                                          unsigned bar, uint16_t mask, bool weight) {
+                                          unsigned bar, uint16_t mask, bool weight, bool x_keep) {
     uint64_t policy;
     if (weight) asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    else if (x_keep) asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(policy));
     else asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                  "[%0], [%1, {%2, %3}], [%4], %5, %6;"
@@ -407,14 +412,36 @@ hidden(const __grid_constant__ CUtensorMap x,
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
 
-    auto issue = [&](int tile, int t) {
+    // Main grid only: each cluster walks every column half of one row-group
+    // before the next row-group. A 384-row group is 768 KiB of X; seven resident
+    // clusters keep ~5 MiB hot in L2 for the following half. Side grid (N=1)
+    // keeps the original grid-stride and evict_first streaming.
+    constexpr int kCluster = M * N;
+    constexpr int kTilesPerRg = 16 * M;
+    constexpr int kPasses = kTilesPerRg / kCluster;
+    constexpr int kClusters = (N == 1 ? kSideBlocks : kMainBlocks) / kCluster;
+    constexpr int kRowGroups = kTiles / kTilesPerRg;
+    const int cluster_id = blockIdx.x / kCluster;
+    const int local = blockIdx.x % kCluster;
+    auto tile_at = [&](int n) -> int {
+        if constexpr (N == 1) return blockIdx.x + n * gridDim.x;
+        int rg = cluster_id + (n / kPasses) * kClusters;
+        if (rg >= kRowGroups) return kTiles;
+        return rg * kTilesPerRg + (n % kPasses) * kCluster + local;
+    };
+    auto x_keep = [&](int n) -> bool {
+        if constexpr (N == 1) return false;
+        return (n % kPasses) + 1 < kPasses;
+    };
+
+    auto issue = [&](int tile, int t, bool first_fill, bool keep_x) {
         if (tid == 0 && tile < kTiles) {
             const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
             const int col = (tile / M) % 16 * 256;
             int s = t % kStages;
             unsigned dst = base + s * kStageBytes;
             unsigned bar = ready + 8 * s;
-            if (tile != blockIdx.x || t >= kStages) {
+            if (!first_fill || t >= kStages) {
                 wait_stage(empty + 8 * s, 1 ^ ((t / kStages) & 1));
             }
             const bool fetch_bias = t == kStages;
@@ -436,17 +463,19 @@ hidden(const __grid_constant__ CUtensorMap x,
                 if (c < 4) {
                     int half = c / 2, offset = c % 2 * kXPart;
                     multicast(dst + half * kPanelBytes + offset * 128, &x, 0,
-                              (panel + half) * kRows + row + offset, bar, rowMask << r, false);
+                              (panel + half) * kRows + row + offset, bar, rowMask << r, false, keep_x);
                 }
             }
             multicast(dst + r * kPanelBytes + 192 * 128, &w, 0,
-                      (panel + r) * 4096 + col, bar, ((1u << M) - 1) << (M * c), true);
+                      (panel + r) * 4096 + col, bar, ((1u << M) - 1) << (M * c), true, false);
         }
     };
-    issue(blockIdx.x, 0);
+    issue(tile_at(0), 0, true, x_keep(0));
 
-    int iter = 0;
-    for (int tile = blockIdx.x; tile < kTiles; tile += gridDim.x, ++iter) {
+    for (int n = 0; n < kTilesPerBlock; ++n) {
+        const int tile = tile_at(n);
+        if (tile >= kTiles) break;
+        const int iter = n;
         const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
         const int col = (tile / M) % 16 * 256;
         uint32_t c[128];
@@ -457,7 +486,10 @@ hidden(const __grid_constant__ CUtensorMap x,
         for (int t = 0; t < 16; ++t) {
             int s = t % kStages;
             unsigned addr = base + s * kStageBytes;
-            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
+            const bool next_k = t + 1 < 16;
+            const int next_t = next_k ? t + 1 : 0;
+            const int next_n = next_k ? n : n + 1;
+            issue(next_k ? tile : tile_at(next_n), next_t, next_n == 0 && next_t < kStages, x_keep(next_n));
             wait_stage(ready + 8 * s, (t / kStages) & 1);
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
