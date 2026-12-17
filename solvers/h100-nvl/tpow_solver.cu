@@ -48,6 +48,12 @@
 #ifndef TPOW_FORCE_PORTABLE_CLUSTER
 #define TPOW_FORCE_PORTABLE_CLUSTER 0
 #endif
+#ifndef TPOW_CLUSTER_POLICY
+#define TPOW_CLUSTER_POLICY 0   // 0: default, 1: Spread, 2: LoadBalancing
+#endif
+#ifndef TPOW_WG_STAGGER
+#define TPOW_WG_STAGGER 1       // 1: wg0 epilogue first, then next tile's wgmma overlaps wg1/2 epilogues
+#endif
 
 #define CK(call)                                                                       \
     do {                                                                               \
@@ -104,6 +110,22 @@ __device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool ad
 #endif
 #else
     (void)a; (void)b; (void)c; (void)add;
+#endif
+}
+
+// Custom wgmma wrapper with a compile-time ScaleOut::One predicate: cute's fma
+// passes scale_D as a runtime operand, emitting a setp.ne.b32 per wgmma.
+template<size_t... I>
+__device__ __forceinline__ void mma_scale_one(uint64_t a, uint64_t b, uint32_t* c, std::index_sequence<I...>) {
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+    asm volatile(
+        "wgmma.mma_async.sync.aligned.m64n256k32.s32.s8.s8 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127},"
+        " %128, %129, 1;\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]), "+r"(c[4]), "+r"(c[5]), "+r"(c[6]), "+r"(c[7]), "+r"(c[8]), "+r"(c[9]), "+r"(c[10]), "+r"(c[11]), "+r"(c[12]), "+r"(c[13]), "+r"(c[14]), "+r"(c[15]), "+r"(c[16]), "+r"(c[17]), "+r"(c[18]), "+r"(c[19]), "+r"(c[20]), "+r"(c[21]), "+r"(c[22]), "+r"(c[23]), "+r"(c[24]), "+r"(c[25]), "+r"(c[26]), "+r"(c[27]), "+r"(c[28]), "+r"(c[29]), "+r"(c[30]), "+r"(c[31]), "+r"(c[32]), "+r"(c[33]), "+r"(c[34]), "+r"(c[35]), "+r"(c[36]), "+r"(c[37]), "+r"(c[38]), "+r"(c[39]), "+r"(c[40]), "+r"(c[41]), "+r"(c[42]), "+r"(c[43]), "+r"(c[44]), "+r"(c[45]), "+r"(c[46]), "+r"(c[47]), "+r"(c[48]), "+r"(c[49]), "+r"(c[50]), "+r"(c[51]), "+r"(c[52]), "+r"(c[53]), "+r"(c[54]), "+r"(c[55]), "+r"(c[56]), "+r"(c[57]), "+r"(c[58]), "+r"(c[59]), "+r"(c[60]), "+r"(c[61]), "+r"(c[62]), "+r"(c[63]), "+r"(c[64]), "+r"(c[65]), "+r"(c[66]), "+r"(c[67]), "+r"(c[68]), "+r"(c[69]), "+r"(c[70]), "+r"(c[71]), "+r"(c[72]), "+r"(c[73]), "+r"(c[74]), "+r"(c[75]), "+r"(c[76]), "+r"(c[77]), "+r"(c[78]), "+r"(c[79]), "+r"(c[80]), "+r"(c[81]), "+r"(c[82]), "+r"(c[83]), "+r"(c[84]), "+r"(c[85]), "+r"(c[86]), "+r"(c[87]), "+r"(c[88]), "+r"(c[89]), "+r"(c[90]), "+r"(c[91]), "+r"(c[92]), "+r"(c[93]), "+r"(c[94]), "+r"(c[95]), "+r"(c[96]), "+r"(c[97]), "+r"(c[98]), "+r"(c[99]), "+r"(c[100]), "+r"(c[101]), "+r"(c[102]), "+r"(c[103]), "+r"(c[104]), "+r"(c[105]), "+r"(c[106]), "+r"(c[107]), "+r"(c[108]), "+r"(c[109]), "+r"(c[110]), "+r"(c[111]), "+r"(c[112]), "+r"(c[113]), "+r"(c[114]), "+r"(c[115]), "+r"(c[116]), "+r"(c[117]), "+r"(c[118]), "+r"(c[119]), "+r"(c[120]), "+r"(c[121]), "+r"(c[122]), "+r"(c[123]), "+r"(c[124]), "+r"(c[125]), "+r"(c[126]), "+r"(c[127])
+        : "l"(a), "l"(b));
+#else
+    (void)a; (void)b; (void)c;
 #endif
 }
 
@@ -517,7 +539,7 @@ hidden(const int8_t* __restrict__ x,
                 unsigned slab = (s * kStageBytes + i * kPanelBytes) / 16;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    mma(high | (ax + slab + j * 2), high | (bw + slab + j * 2), c, true,
+                    mma_scale_one(high | (ax + slab + j * 2), high | (bw + slab + j * 2), c,
                         std::make_index_sequence<128>{});
                 }
             }
@@ -571,6 +593,15 @@ hidden(const int8_t* __restrict__ x,
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
             }
+#if TPOW_WG_STAGGER
+            // Stagger: warpgroup 0 runs its epilogue first, then starts the next
+            // tile's mainloop while warpgroups 1 and 2 finish their epilogues.
+            if (wg == 0) {
+                asm volatile("barrier.arrive 5, 384;" ::: "memory");
+            } else {
+                asm volatile("barrier.sync 5, 384;" ::: "memory");
+            }
+#endif
         }
     }
     if constexpr (HEAD) {
@@ -1021,16 +1052,21 @@ int run_grid(int buf, int g, bool wait_weights) {
         const bool head = j == 3;
         int8_t* y = S.act[1 - (j & 1)];
         uint32_t* part = S.part[buf] + size_t(off) * 512u;
-        cudaLaunchAttribute attr{};
-        attr.id = cudaLaunchAttributeLaunchCompletionEvent;
-        attr.val.launchCompletionEvent.event = S.launched;
+        cudaLaunchAttribute attr[2]{};
+        attr[0].id = cudaLaunchAttributeLaunchCompletionEvent;
+        attr[0].val.launchCompletionEvent.event = S.launched;
+#if TPOW_CLUSTER_POLICY
+        attr[1].id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
+        attr[1].val.clusterSchedulingPolicyPreference = TPOW_CLUSTER_POLICY == 1
+            ? cudaClusterSchedulingPolicySpread : cudaClusterSchedulingPolicyLoadBalancing;
+#endif
         cudaLaunchConfig_t cfg{};
         cfg.gridDim = kMainBlocks;
         cfg.blockDim = 384;
         cfg.dynamicSmemBytes = kSmem;
         cfg.stream = S.stream;
-        cfg.attrs = &attr;
-        cfg.numAttrs = 1;
+        cfg.attrs = attr;
+        cfg.numAttrs = TPOW_CLUSTER_POLICY ? 2 : 1;
         auto mainK = S.use_cluster16 ? (head ? hidden<2, 8, true> : hidden<2, 8, false>)
                                      : (head ? hidden<2, 4, true> : hidden<2, 4, false>);
         CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
@@ -1040,16 +1076,21 @@ int run_grid(int buf, int g, bool wait_weights) {
 #if TPOW_SIDE_TOPO >= 2
         // Admit 1x8 into GPC 7 before 6x(1x2) claims remaining pairs (prevents GPC-7 fragmentation).
         CK(cudaStreamWaitEvent(S.side_mid, S.launched, 0));
-        cudaLaunchAttribute mattr{};
-        mattr.id = cudaLaunchAttributeLaunchCompletionEvent;
-        mattr.val.launchCompletionEvent.event = S.mid_launched;
+        cudaLaunchAttribute mattr[2]{};
+        mattr[0].id = cudaLaunchAttributeLaunchCompletionEvent;
+        mattr[0].val.launchCompletionEvent.event = S.mid_launched;
+#if TPOW_CLUSTER_POLICY
+        mattr[1].id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
+        mattr[1].val.clusterSchedulingPolicyPreference = TPOW_CLUSTER_POLICY == 1
+            ? cudaClusterSchedulingPolicySpread : cudaClusterSchedulingPolicyLoadBalancing;
+#endif
         cudaLaunchConfig_t mcfg{};
         mcfg.gridDim = kMidBlocks;
         mcfg.blockDim = 384;
         mcfg.dynamicSmemBytes = kSmem;
         mcfg.stream = S.side_mid;
-        mcfg.attrs = &mattr;
-        mcfg.numAttrs = 1;
+        mcfg.attrs = mattr;
+        mcfg.numAttrs = TPOW_CLUSTER_POLICY ? 2 : 1;
         auto midK = head ? hidden<kMidM, kMidN, true, true> : hidden<kMidM, kMidN, false, true>;
         CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part));
