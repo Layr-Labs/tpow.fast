@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <utility>
+#include "schedule.cuh"
 
 namespace tpow_embed_v4 {
 
@@ -51,9 +52,7 @@ inline int make_tmap_sw64(CUtensorMap* out_tmap, const void* ptr,
 }
 
 __device__ __forceinline__ void wait_parity(uint32_t bar, uint32_t parity) {
-    asm volatile("{ .reg .pred p;\n"
-                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
-                 "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
+    tpow_schedule::wait_stage(bar, parity);
 }
 __device__ __forceinline__ void tma_load_cta(
     uint32_t dst, const CUtensorMap* map, int32_t c0, int32_t c1, uint32_t bar, uint64_t hint) {
@@ -124,7 +123,10 @@ embed_panel_v4_kernel(
                      :: "r"(bar), "r"(A) : "memory");
         tma_load_cta(base + slot * A, &tmap_x0, 0, x0_row_base + mt * BM, bar, 0x12F0000000000000ULL);
     };
-    if (tid == 0) {
+    unsigned elected;
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
+    const bool producer = tid < 32 && elected;
+    if (producer) {
         #pragma unroll
         for (int j = 0; j < 3; ++j)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(full + j * 8) : "memory");
@@ -140,7 +142,7 @@ embed_panel_v4_kernel(
     wait_parity(weights, 0);
     for (int mt = first, step = 0; mt < M_tiles; mt += stride, ++step) {
         unsigned slot = unsigned(step) & 1;
-        if (tid == 0 && mt + stride < M_tiles) issue(mt + stride, slot ^ 1);
+        if (producer && mt + stride < M_tiles) issue(mt + stride, slot ^ 1);
         wait_parity(full + slot * 8, (unsigned(step) / 2) & 1);
         uint64_t da = desc_sw64(base + slot * A + wg * 4096);
         #pragma unroll 1
@@ -166,9 +168,8 @@ embed_panel_v4_kernel(
             const int r1 = r0 + 8;
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
 
-            // Direct 32-panel layout [32 panels, M_rows, 128 B] with 64-col zero-shuffle permute
-            int8_t* p0_r0 = y_panel + (size_t(nt * 2) * size_t(M_rows) + size_t(r0)) * 128u;
-            int8_t* p1_r0 = p0_r0 + size_t(M_rows) * 128u;
+            int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(nt * 2, r0);
+            int8_t* p1_r0 = p0_r0 + tpow_schedule::kActStride;
 
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
