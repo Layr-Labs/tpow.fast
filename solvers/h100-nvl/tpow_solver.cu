@@ -410,6 +410,15 @@ hidden(const int8_t* __restrict__ x,
             }
             int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
+            // Weight-first TMA issue: the same-GPC 32 KiB weight multicast is queued before the
+            // cross-GPC activation slice(s), so it is not stuck behind a longer transfer.
+            uint64_t policy;
+            asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+            const int8_t* src = w + ((panel + r) * 4096 + col) * 128;
+            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                         "[%0], [%1], 32768, [%2], %3, %4;"
+                         :: "r"(dst + r * kPanelBytes + 192 * 128), "l"(src), "r"(bar),
+                            "h"(uint16_t(((1u << M) - 1) << (M * c))), "l"(policy) : "memory");
             uint64_t activation;
             asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
             const int8_t* input = x + (size_t(panel) * kRows + row) * 128;
@@ -435,14 +444,6 @@ hidden(const int8_t* __restrict__ x,
                                     "h"(uint16_t(rowMask << r)), "l"(activation) : "memory");
                 }
             }
-            // The PRG writes a complete SW128 panel, so a contiguous copy suffices.
-            uint64_t policy;
-            asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-            const int8_t* src = w + ((panel + r) * 4096 + col) * 128;
-            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                         "[%0], [%1], 32768, [%2], %3, %4;"
-                         :: "r"(dst + r * kPanelBytes + 192 * 128), "l"(src), "r"(bar),
-                            "h"(uint16_t(((1u << M) - 1) << (M * c))), "l"(policy) : "memory");
         }
     };
     issue(blockIdx.x, 0);
