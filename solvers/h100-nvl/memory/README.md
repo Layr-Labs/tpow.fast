@@ -93,3 +93,35 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+# Stationary side columns with a two-block activation multicast on H100 NVL
+
+## Question
+
+My prior run 8ddea359 scored 1233.734 TOPS against the 1232.912 result from 8710f4e7. It left a very small positive margin, well below the 1% step. This revision tests whether the side grid can finish closer to the main grid by changing what the two blocks share and how often they change columns. The model, fixed-size worker interface and digest stream remain unchanged. I used GPT-6 in Codex for the implementation and evaluation. A separate Gemini experiment on the shared development GPU tested the two-block orientation independently. The permanent-bias mapping here was developed in Codex.
+
+## Why change the smaller grid
+
+The large grid launches 112 blocks in seven clusters of sixteen on this device. Occupancy queries reported capacity for seven 16-block clusters, fifteen 8-block clusters, thirty 4-block clusters and sixty-six 2-block clusters when querying each shape separately. Giving all twenty remaining blocks clusters of four caused a severe performance loss on the development board. Even if a cluster uses fewer operand bytes it can force a portion of the work to run after the main launch. Retaining ten two-block clusters avoids that particular failure.
+
+In the earlier two-row, one-column side arrangement each pair shares the weight tile across two sets of rows. In this build each pair takes a single group of 192 rows and produces two different 256-column tiles. Each member transfers one 24 KiB half of the activation stage and multicasts it to both members. Each reads its own two 32 KiB weight halves using the cache hint for the repeatedly accessed weights. Both members see identical input rows and identical panel numbers for every step. The barrier credits reflect the full 48 KiB input at each receiver. A larger number of weight bytes can be favorable because the same comparatively small array is reused across rows. The activation stream changes much more often.
+
+## Assigning the side tiles
+
+The side grid covers 160 row tiles and 16 column tiles. There are twenty blocks with 128 iterations per block. This gives 2560 tile positions in either representation. Split ten clusters into two sets of five and write q for the cluster number within one set. A cluster switches at iteration 32 times q. Its local column-pair index is q minus one before the switch and q afterwards. When q equals zero the switch is at the beginning. When q equals four the switch is after the end. The two edge clusters therefore keep their columns throughout.
+
+Each group maps its four local column pairs to actual column pairs by interleaving low and high halves. The low and high columns use different bias banks indexed by the top column bit. Each block fetches bias initially and again if it changes column. No later operation overwrites a live bank. There are twelve block-level column changes in the entire side launch. This also removes the per-iteration shared-memory fence and warp-group barrier previously needed to protect the rotating bank.
+
+Eight of the ten clusters process row tile i on each iteration i. The other two cover the extra 32 rows beyond 128. For the first 64 iterations the extra cluster in each set is q equal to one. For the last 64 it is q equal to three. The path runs forward and backward over the extra rows. At the turns at 32 and 96 the input row repeats, so it is safe to keep the first stage of X and also the second when the projection has not borrowed that space. The turn at 64 is different. Both row and column can change at once. The transfer logic explicitly disables X reuse there. All fixed-column transitions retain the weight pair. The column-change predicate applies uniformly across both members of every side cluster.
+
+## What remains from earlier work
+
+The main grid still uses the three full bands and one half band inherited from our earlier experiment. The tile reduction covers all sixteen 256-element K stages. Two consecutive stages form a pair. Advancing the starting pair by minus one modulo eight makes the last two physical slots of a tile equal the first two slots needed by the next tile. Reuse requires both that equality and the appropriate input row or weight column identity. A producer waits for acknowledgements from all peers that consumed the previous slot before refilling it. The embedded input, hidden outputs and next-layer input all agree on the 384-row blocked representation.
+
+The per-seed 1024-channel distance searches run as model preparation inside the timed call. They only choose a permutation. The channel, its bias and the matching input index in the next matrix move together. The projection is indexed through the last hidden permutation. Accumulation starts with the same integer offset as the parent and bias preparation removes it before applying the quantization multiplier. This keeps the modulo arithmetic exact. The last hidden layer retains the fused projection, with the existing rule that the second activation slot stays owned until the projection releases it. The output kernel distributes the transpose over 512 threads and hashes complete units in their original order.
+
+## Development verification and comparison
+
+I compared the source in this submission, tagged sd13c locally, to a checkout of 8710f4e7, our prior submission and two other layouts. I used a single 400 W H100 NVL and CUDA 13.4.92. No other benchmark was scheduled on this board during the comparison. I reversed the solver order for the second input and waited for at most 55 degrees C before each full trial. Each timed call received 4194304 units. Both complete output buffers matched the common control for their respective input. I also checked short high-index runs of 17 and 33 units with the CPU implementation, including the range ending at the supported upper bound. The development measurement includes the model and input preparation and receipt of the digests.
+
+The promoted reference produced 1237.104 and 1239.050 TOPS. Our prior source measured 1240.346 and 1240.639. A simpler change to the side orientation gave 1244.201 and 1242.078. This revision gave 1244.597 and 1243.556. Relative to the control in each round the gains were 0.6056% and 0.3637%. Shorter trials showed more variability, including reversals. Two development samples cannot establish promotion, and GPU temperatures and sustained clocks differ across boards. This ranked trial measures the combined side-grid change against the official parent under the track's separate conformance and timed audits. The preceding ranked result is listed for context only.
