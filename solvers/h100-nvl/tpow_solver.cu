@@ -10,6 +10,7 @@
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
 #include <cute/arch/mma_sm90_gmma.hpp>
+#include <cutlass/arch/reg_reconfig.h>
 
 #include <cstdio>
 #include <utility>
@@ -117,11 +118,26 @@ __device__ __forceinline__ uint64_t descriptor(unsigned start) {
 }
 
 template<size_t... I>
-__device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+__device__ __forceinline__ void mma_embed(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
     using namespace cute::SM90::GMMA;
     auto scale = add ? ScaleOut::One : ScaleOut::Zero;
     if constexpr (sizeof...(I) == 128) MMA_64x256x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+    else MMA_64x32x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+#else
+    (void)a; (void)b; (void)c; (void)add;
+#endif
+}
+
+template<size_t... I>
+__device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+    using namespace cute::SM90::GMMA;
+    auto scale = add ? ScaleOut::One : ScaleOut::Zero;
+    if constexpr (sizeof...(I) == 128) {
+        mma(a, b, c, add, std::make_index_sequence<64>{});
+        mma(a, b + 1024, c + 64, add, std::make_index_sequence<64>{});
+    } else if constexpr (sizeof...(I) == 64) MMA_64x128x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
     else MMA_64x32x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
 #else
     (void)a; (void)b; (void)c; (void)add;
@@ -188,8 +204,8 @@ __global__ void __launch_bounds__(128) embed(const int8_t* __restrict__ x, const
     uint64_t b = a + 4096 / 16;
     uint32_t c[128] = {};
     cute::warpgroup_arrive();
-    mma(a, b, c, false, std::make_index_sequence<128>{});
-    mma(a + 2, b + 2, c, true, std::make_index_sequence<128>{});
+    mma_embed(a, b, c, false, std::make_index_sequence<128>{});
+    mma_embed(a + 2, b + 2, c, true, std::make_index_sequence<128>{});
     cute::warpgroup_commit_batch();
     cute::warpgroup_wait<0>();
     #pragma unroll
@@ -377,7 +393,7 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
 // Supports N=8 (16-CTA cluster, 112 main blocks), N=4 (portable 8-CTA cluster fallback, 112 main blocks),
 // and N=1 (2-CTA cluster, 20 side blocks).
 template<int M, int N, bool HEAD = false>
-__global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
+__global__ void __launch_bounds__(512) __cluster_dims__(M * N, 1, 1)
 hidden(const __grid_constant__ CUtensorMap x,
        const __grid_constant__ CUtensorMap w,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y,
@@ -408,7 +424,7 @@ hidden(const __grid_constant__ CUtensorMap x,
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
 
     auto issue = [&](int tile, int t) {
-        if (tid == 0 && tile < kTiles) {
+        if (tid == 384) {
             const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
             const int col = (tile / M) % 16 * 256;
             int s = t % kStages;
@@ -443,76 +459,86 @@ hidden(const __grid_constant__ CUtensorMap x,
                       (panel + r) * 4096 + col, bar, ((1u << M) - 1) << (M * c), true);
         }
     };
-    issue(blockIdx.x, 0);
+    int warp_group_idx = __shfl_sync(0xffffffff,tid / 128,0);
+    if (warp_group_idx == 3) {
+        cutlass::arch::warpgroup_reg_dealloc<32>();
+        if (tid == 384) {
+            for (int tile = blockIdx.x; tile < kTiles; tile += gridDim.x) {
+                #pragma unroll 2
+                for (int t = 0; t < 16; ++t) issue(tile, t);
+            }
+        }
+    } else {
+        cutlass::arch::warpgroup_reg_alloc<160>();
 
-    int iter = 0;
-    for (int tile = blockIdx.x; tile < kTiles; tile += gridDim.x, ++iter) {
-        const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
-        const int col = (tile / M) % 16 * 256;
-        uint32_t c[128];
-        #pragma unroll
-        for (auto& v : c) v = kOffset;
-        const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
-        #pragma unroll 4
-        for (int t = 0; t < 16; ++t) {
-            int s = t % kStages;
-            unsigned addr = base + s * kStageBytes;
-            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
-            wait_stage(ready + 8 * s, (t / kStages) & 1);
+        int iter = 0;
+        for (int tile = blockIdx.x; tile < kTiles; tile += gridDim.x, ++iter) {
+            const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
+            const int col = (tile / M) % 16 * 256;
+            uint32_t c[128];
             #pragma unroll
-            for (auto& v : c) cute::warpgroup_fence_operand(v);
-            cute::warpgroup_arrive();
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                unsigned slab = addr + i * kPanelBytes;
+            for (auto& v : c) v = kOffset;
+            const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
+            #pragma unroll 2
+            for (int t = 0; t < 16; ++t) {
+                int s = t % kStages;
+                unsigned addr = base + s * kStageBytes;
+                wait_stage(ready + 8 * s, (t / kStages) & 1);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    mma(descriptor(slab + wg * 64 * 128 + j * 32),
-                        descriptor(slab + 192 * 128 + j * 32), c, true,
-                        std::make_index_sequence<128>{});
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                cute::warpgroup_arrive();
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    unsigned slab = addr + i * kPanelBytes;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        mma(descriptor(slab + wg * 64 * 128 + j * 32),
+                            descriptor(slab + 192 * 128 + j * 32), c, true,
+                            std::make_index_sequence<128>{});
+                    }
                 }
+                cute::warpgroup_commit_batch();
+                cute::warpgroup_wait<0>();
+                #pragma unroll
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
+                if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(empty + 8 * s);
+    #if TPOW_HEAD_WGMMA
+                if (HEAD && t == 15) asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
+                if (HEAD && t == 15 && tid % 128 == 0) {
+                    const unsigned hb = base + kHeadBarOffset + 8 * wg;
+                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;" :: "r"(hb) : "memory");
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], 8192, [%2];"
+                                 :: "r"(base + kStageBytes + kPanelBytes + wg * 8192),
+                                    "l"(reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192), "r"(hb)
+                                 : "memory");
+                }
+    #endif
+    #if TPOW_W5_PREFETCH
+                if (HEAD && t == 12) {
+                    const char* pf = reinterpret_cast<const char*>(w5p + size_t(col / 32) * 128) + (tid % 64) * 128;
+                    if (tid < 64) asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
+                }
+    #endif
             }
-            cute::warpgroup_commit_batch();
-            cute::warpgroup_wait<0>();
-            #pragma unroll
-            for (auto& v : c) cute::warpgroup_fence_operand(v);
-            // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
-            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(empty + 8 * s);
-#if TPOW_HEAD_WGMMA
-            if (HEAD && t == 15) asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
-            if (HEAD && t == 15 && tid % 128 == 0) {
-                const unsigned hb = base + kHeadBarOffset + 8 * wg;
-                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;" :: "r"(hb) : "memory");
-                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], 8192, [%2];"
-                             :: "r"(base + kStageBytes + kPanelBytes + wg * 8192),
-                                "l"(reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192), "r"(hb)
-                             : "memory");
+            if constexpr (HEAD) {
+    #if TPOW_HEAD_WGMMA
+                head_epilogue_wg(c, row, col, cached, part, base + kStageBytes,
+                                 base + kHeadBarOffset + 8 * wg, iter & 1, wg);
+    #else
+                head_epilogue(c, row, col, cached, w5p, part, base + kStageBytes);
+    #endif
+                asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
+                if (!TPOW_HEAD_RED) release_stage<M, N>(empty + 8);
+            } else {
+                epilogue(c, row, col, cached, y);
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
             }
-#endif
-#if TPOW_W5_PREFETCH
-            if (HEAD && t == 12) {
-                const char* pf = reinterpret_cast<const char*>(w5p + size_t(col / 32) * 128) + (tid % 64) * 128;
-                if (tid < 64) asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
-            }
-#endif
         }
         if constexpr (HEAD) {
-#if TPOW_HEAD_WGMMA
-            head_epilogue_wg(c, row, col, cached, part, base + kStageBytes,
-                             base + kHeadBarOffset + 8 * wg, iter & 1, wg);
-#else
-            head_epilogue(c, row, col, cached, w5p, part, base + kStageBytes);
-#endif
-            asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
-            if (!TPOW_HEAD_RED) release_stage<M, N>(empty + 8);
-        } else {
-            epilogue(c, row, col, cached, y);
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
+            if ((tid & 31) == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
         }
-    }
-    if constexpr (HEAD) {
-        if ((tid & 31) == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
     }
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
 }
@@ -705,7 +731,7 @@ int run_grid(int g, bool wait_weights) {
         attr.val.launchCompletionEvent.event = S.launched;
         cudaLaunchConfig_t cfg{};
         cfg.gridDim = kMainBlocks;
-        cfg.blockDim = 384;
+        cfg.blockDim = 512;
         cfg.dynamicSmemBytes = kSmem;
         cfg.stream = S.stream;
         cfg.attrs = &attr;
@@ -716,7 +742,7 @@ int run_grid(int g, bool wait_weights) {
                               (const uint2*)S.w5p, part));
         CK(cudaStreamWaitEvent(S.side, S.launched, 0));
         auto sideK = head ? hidden<2, 1, true> : hidden<2, 1, false>;
-        sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
+        sideK<<<kSideBlocks, 512, kSmem, S.side>>>(
             S.side_x[j & 1], S.wmap[j], S.layers[j + 1].b, y, S.w5p, part);
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
@@ -830,7 +856,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         cudaFuncSetAttribute(hidden<2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
         cudaLaunchConfig_t probe_cfg{};
         probe_cfg.gridDim = kMainBlocks;
-        probe_cfg.blockDim = 384;
+        probe_cfg.blockDim = 512;
         probe_cfg.dynamicSmemBytes = kSmem;
         cudaLaunchAttribute probe_attr{};
         probe_attr.id = cudaLaunchAttributeClusterDimension;
