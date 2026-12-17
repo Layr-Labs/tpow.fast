@@ -1,10 +1,14 @@
-// TPoW-v1 building blocks usable on both host and device (EDITABLE).
+// TPoW-v1 building blocks usable on both host and device (EDITABLE — V7 lab).
 //
-// Everything here mirrors SPEC.md and the Rust reference (src/spec.rs,
-// src/prg.rs, src/model.rs). tools/cuda-host-test checks these functions on
-// the CPU against tests/vectors/*.json, so they can be validated without a GPU.
+// Optimized bit-exact primitives mirroring SPEC.md:
+//   * Hardware PTX intrinsics on CUDA (lop3.b32, __funnelshift_r, __byte_perm)
+//   * Precomputed 11-round PRG midstate + invariant schedule words w[16], w[17]
+//   * Precomputed 10-round Digest midstate + unrolled word-aligned 512B unit_digest
+//     (eliminates byte-by-byte absorption and local-memory buffer spills)
+//   * 100% compatible with tools/cuda-host-test/host_test.cu on host CPU.
 #pragma once
 #include <stdint.h>
+#include <string.h>
 
 #if defined(__CUDACC__)
 #define TPOW_HD __host__ __device__ __forceinline__
@@ -42,16 +46,82 @@ TPOW_HD int8_t q(int32_t c, uint32_t b) {
      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,    \
      0xc67178f2u}
 
+#if defined(__CUDACC__)
+__constant__ uint32_t k_sha256_dev[64] = TPOW_SHA256_K;
+#endif
+static constexpr uint32_t k_sha256_host[64] = TPOW_SHA256_K;
+
 TPOW_HD uint32_t sha_k(int i) {
-    constexpr uint32_t K[64] = TPOW_SHA256_K;
-    return K[i];
+#if defined(__CUDA_ARCH__)
+    return k_sha256_dev[i];
+#else
+    return k_sha256_host[i];
+#endif
 }
 
-TPOW_HD uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+TPOW_HD uint32_t rotr(uint32_t x, int n) {
+#if defined(__CUDA_ARCH__)
+    return __funnelshift_r(x, x, n);
+#else
+    return (x >> n) | (x << (32 - n));
+#endif
+}
+
+TPOW_HD uint32_t bswap32(uint32_t x) {
+#if defined(__CUDA_ARCH__)
+    return __byte_perm(x, 0, 0x0123);
+#else
+    return (x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24);
+#endif
+}
+
+TPOW_HD uint32_t sha_ch(uint32_t e, uint32_t f, uint32_t g) {
+#if defined(__CUDA_ARCH__)
+    uint32_t r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xCA;" : "=r"(r) : "r"(e), "r"(f), "r"(g));
+    return r;
+#else
+    return (e & f) ^ (~e & g);
+#endif
+}
+
+TPOW_HD uint32_t sha_mj(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(__CUDA_ARCH__)
+    uint32_t r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xE8;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+#else
+    return (a & b) ^ (a & c) ^ (b & c);
+#endif
+}
+
+TPOW_HD uint32_t sha_xor3(uint32_t x, uint32_t y, uint32_t z) {
+#if defined(__CUDA_ARCH__)
+    uint32_t r;
+    asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(r) : "r"(x), "r"(y), "r"(z));
+    return r;
+#else
+    return x ^ y ^ z;
+#endif
+}
+
+TPOW_HD uint32_t sha_S0(uint32_t a) { return sha_xor3(rotr(a, 2), rotr(a, 13), rotr(a, 22)); }
+TPOW_HD uint32_t sha_S1(uint32_t e) { return sha_xor3(rotr(e, 6), rotr(e, 11), rotr(e, 25)); }
+TPOW_HD uint32_t sha_s0(uint32_t x) { return sha_xor3(rotr(x, 7), rotr(x, 18), x >> 3); }
+TPOW_HD uint32_t sha_s1(uint32_t x) { return sha_xor3(rotr(x, 17), rotr(x, 19), x >> 10); }
 
 TPOW_HD void sha256_iv(uint32_t st[8]) {
     st[0] = 0x6a09e667u; st[1] = 0xbb67ae85u; st[2] = 0x3c6ef372u; st[3] = 0xa54ff53au;
     st[4] = 0x510e527fu; st[5] = 0x9b05688cu; st[6] = 0x1f83d9abu; st[7] = 0x5be0cd19u;
+}
+
+TPOW_HD void sha256_round(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d,
+                          uint32_t& e, uint32_t& f, uint32_t& g, uint32_t& h,
+                          uint32_t ki, uint32_t wi) {
+    uint32_t t1 = h + sha_S1(e) + sha_ch(e, f, g) + ki + wi;
+    uint32_t t2 = sha_S0(a) + sha_mj(a, b, c);
+    h = g; g = f; f = e; e = d + t1;
+    d = c; c = b; b = a; a = t1 + t2;
 }
 
 // One SHA-256 compression on 16 big-endian message words.
@@ -61,30 +131,25 @@ TPOW_UNROLL
     for (int i = 0; i < 16; ++i) w[i] = msg[i];
     uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
 TPOW_UNROLL
-    for (int i = 0; i < 64; ++i) {
-        uint32_t wi;
-        if (i < 16) {
-            wi = w[i];
-        } else {
-            uint32_t w15 = w[(i - 15) & 15], w2 = w[(i - 2) & 15];
-            uint32_t s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3);
-            uint32_t s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >> 10);
-            wi = w[i & 15] + s0 + w[(i - 7) & 15] + s1;
-            w[i & 15] = wi;
-        }
-        uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
-        uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + mj;
-        h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    for (int i = 0; i < 16; ++i) {
+        sha256_round(a, b, c, d, e, f, g, h, sha_k(i), w[i]);
+    }
+TPOW_UNROLL
+    for (int i = 16; i < 64; ++i) {
+        uint32_t wi = w[i & 15] + sha_s0(w[(i - 15) & 15]) + w[(i - 7) & 15] + sha_s1(w[(i - 2) & 15]);
+        w[i & 15] = wi;
+        sha256_round(a, b, c, d, e, f, g, h, sha_k(i), wi);
     }
     st[0] += a; st[1] += b; st[2] += c; st[3] += d; st[4] += e; st[5] += f; st[6] += g; st[7] += h;
 }
 
-TPOW_HD uint32_t bswap32(uint32_t x) {
-    return (x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24);
+TPOW_HD uint32_t load_be32(const uint8_t* p) {
+#if defined(__CUDA_ARCH__)
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        return bswap32(*reinterpret_cast<const uint32_t*>(p));
+    }
+#endif
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
 }
 
 // Seed as 8 big-endian words (word i = bytes 4i..4i+3 read big-endian).
@@ -92,56 +157,41 @@ struct SeedWords { uint32_t w[8]; };
 
 inline SeedWords seed_words(const uint8_t seed[32]) {
     SeedWords s;
-    for (int i = 0; i < 8; ++i)
-        s.w[i] = (uint32_t(seed[4 * i]) << 24) | (uint32_t(seed[4 * i + 1]) << 16) |
-                 (uint32_t(seed[4 * i + 2]) << 8) | uint32_t(seed[4 * i + 3]);
+    for (int i = 0; i < 8; ++i) s.w[i] = load_be32(seed + 4 * i);
     return s;
 }
 
-// Precomputed 11-round SHA-256 midstate for PRG blocks:
-// m[0..10] = "tpow/v1P" || seed || le32(stream) are invariant across all ctr values,
-// as are expanded schedule words w[16] and w[17].
+// Precomputed 11-round SHA-256 midstate for PRG(seed, stream, ctr), plus invariant w[16], w[17].
 struct PrgMidstate {
-    uint32_t w[11];
-    uint32_t w16;
-    uint32_t w17;
-    uint32_t act[8];
+    uint32_t st[8];     // (a..h) immediately after round 10
+    uint32_t w[11];     // m[0..10]
+    uint32_t w16;       // w[0] + s0(w[1]) + w[9] + s1(0)
+    uint32_t w17;       // w[1] + s0(w[2]) + w[10] + s1(52*8)
 };
 
 TPOW_HD PrgMidstate make_prg_midstate(const SeedWords& s, uint32_t stream) {
     PrgMidstate mid;
     mid.w[0] = 0x74706f77u;  // "tpow"
     mid.w[1] = 0x2f763150u;  // "/v1P"
+TPOW_UNROLL
     for (int i = 0; i < 8; ++i) mid.w[2 + i] = s.w[i];
     mid.w[10] = bswap32(stream);
+    mid.w16 = mid.w[0] + sha_s0(mid.w[1]) + mid.w[9];
+    mid.w17 = mid.w[1] + sha_s0(mid.w[2]) + mid.w[10] + sha_s1(52u * 8u);
 
-    uint32_t w1 = mid.w[1];
-    uint32_t s0_1 = rotr(w1, 7) ^ rotr(w1, 18) ^ (w1 >> 3);
-    mid.w16 = mid.w[0] + s0_1 + mid.w[9];  // w[14] == 0 -> s1(w[14]) == 0
-
-    uint32_t w2 = mid.w[2];
-    uint32_t s0_2 = rotr(w2, 7) ^ rotr(w2, 18) ^ (w2 >> 3);
-    uint32_t w15 = 52u * 8u;
-    uint32_t s1_15 = rotr(w15, 17) ^ rotr(w15, 19) ^ (w15 >> 10);
-    mid.w17 = mid.w[1] + s0_2 + mid.w[10] + s1_15;
-
-    uint32_t a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u, d = 0xa54ff53au;
-    uint32_t e = 0x510e527fu, f = 0x9b05688cu, g = 0x1f83d9abu, h = 0x5be0cd19u;
+    uint32_t iv[8];
+    sha256_iv(iv);
+    uint32_t a = iv[0], b = iv[1], c = iv[2], d = iv[3], e = iv[4], f = iv[5], g = iv[6], h = iv[7];
+TPOW_UNROLL
     for (int i = 0; i < 11; ++i) {
-        uint32_t wi = mid.w[i];
-        uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
-        uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + mj;
-        h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        sha256_round(a, b, c, d, e, f, g, h, sha_k(i), mid.w[i]);
     }
-    mid.act[0] = a; mid.act[1] = b; mid.act[2] = c; mid.act[3] = d;
-    mid.act[4] = e; mid.act[5] = f; mid.act[6] = g; mid.act[7] = h;
+    mid.st[0] = a; mid.st[1] = b; mid.st[2] = c; mid.st[3] = d;
+    mid.st[4] = e; mid.st[5] = f; mid.st[6] = g; mid.st[7] = h;
     return mid;
 }
 
+// Fast PRG block resuming directly at round 11 from PrgMidstate.
 TPOW_HD void prg_block_mid(const PrgMidstate& mid, uint64_t ctr, uint32_t out[8]) {
     uint32_t w[16];
 TPOW_UNROLL
@@ -152,53 +202,125 @@ TPOW_UNROLL
     w[14] = 0u;
     w[15] = 52u * 8u;
 
-    uint32_t a = mid.act[0], b = mid.act[1], c = mid.act[2], d = mid.act[3];
-    uint32_t e = mid.act[4], f = mid.act[5], g = mid.act[6], h = mid.act[7];
+    uint32_t a = mid.st[0], b = mid.st[1], c = mid.st[2], d = mid.st[3];
+    uint32_t e = mid.st[4], f = mid.st[5], g = mid.st[6], h = mid.st[7];
 TPOW_UNROLL
-    for (int i = 11; i < 64; ++i) {
-        uint32_t wi;
-        if (i < 16) {
-            wi = w[i];
-        } else if (i == 16) {
-            wi = mid.w16;
-            w[0] = wi;
-        } else if (i == 17) {
-            wi = mid.w17;
-            w[1] = wi;
-        } else {
-            uint32_t w15 = w[(i - 15) & 15], w2 = w[(i - 2) & 15];
-            uint32_t s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3);
-            uint32_t s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >> 10);
-            wi = w[i & 15] + s0 + w[(i - 7) & 15] + s1;
-            w[i & 15] = wi;
-        }
-        uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
-        uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + mj;
-        h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    for (int i = 11; i < 16; ++i) {
+        sha256_round(a, b, c, d, e, f, g, h, sha_k(i), w[i]);
     }
-    out[0] = 0x6a09e667u + a; out[1] = 0xbb67ae85u + b;
-    out[2] = 0x3c6ef372u + c; out[3] = 0xa54ff53au + d;
-    out[4] = 0x510e527fu + e; out[5] = 0x9b05688cu + f;
-    out[6] = 0x1f83d9abu + g; out[7] = 0x5be0cd19u + h;
+    w[0] = mid.w16;
+    sha256_round(a, b, c, d, e, f, g, h, sha_k(16), w[0]);
+    w[1] = mid.w17;
+    sha256_round(a, b, c, d, e, f, g, h, sha_k(17), w[1]);
+TPOW_UNROLL
+    for (int i = 18; i < 64; ++i) {
+        uint32_t wi = w[i & 15] + sha_s0(w[(i - 15) & 15]) + w[(i - 7) & 15] + sha_s1(w[(i - 2) & 15]);
+        w[i & 15] = wi;
+        sha256_round(a, b, c, d, e, f, g, h, sha_k(i), wi);
+    }
+    out[0] = 0x6a09e667u + a; out[1] = 0xbb67ae85u + b; out[2] = 0x3c6ef372u + c; out[3] = 0xa54ff53au + d;
+    out[4] = 0x510e527fu + e; out[5] = 0x9b05688cu + f; out[6] = 0x1f83d9abu + g; out[7] = 0x5be0cd19u + h;
 }
 
 // PRG block = SHA-256("tpow/v1P" || seed || le32(stream) || le64(ctr)), single compression.
-// Output as 8 state words; byte j of the block is byte (j&3) of word j>>2, big-endian.
 TPOW_HD void prg_block(const SeedWords& s, uint32_t stream, uint64_t ctr, uint32_t out[8]) {
     PrgMidstate mid = make_prg_midstate(s, stream);
     prg_block_mid(mid, ctr, out);
 }
 
-// Byte-oriented streaming SHA-256 (used for unit digests).
+// Precomputed 10-round SHA-256 midstate for Block 0 of unit_digest("tpow/v1D" || seed || ...).
+struct DigestMidstate {
+    uint32_t st[8];     // (a..h) immediately after round 9
+    uint32_t w[10];     // m[0..9] = "tpow/v1D" || seed
+};
+
+TPOW_HD DigestMidstate make_digest_midstate(const SeedWords& s) {
+    DigestMidstate mid;
+    mid.w[0] = 0x74706f77u;  // "tpow"
+    mid.w[1] = 0x2f763144u;  // "/v1D"
+TPOW_UNROLL
+    for (int i = 0; i < 8; ++i) mid.w[2 + i] = s.w[i];
+    uint32_t iv[8];
+    sha256_iv(iv);
+    uint32_t a = iv[0], b = iv[1], c = iv[2], d = iv[3], e = iv[4], f = iv[5], g = iv[6], h = iv[7];
+TPOW_UNROLL
+    for (int i = 0; i < 10; ++i) {
+        sha256_round(a, b, c, d, e, f, g, h, sha_k(i), mid.w[i]);
+    }
+    mid.st[0] = a; mid.st[1] = b; mid.st[2] = c; mid.st[3] = d;
+    mid.st[4] = e; mid.st[5] = f; mid.st[6] = g; mid.st[7] = h;
+    return mid;
+}
+
+// Fast register-resident 9-block SHA-256 for tpow-v1 unit digest (y_bytes == 512, total 560 bytes).
+TPOW_HD void unit_digest_512_mid(const DigestMidstate& mid, uint64_t unit, const uint8_t* y, uint8_t out[16]) {
+    uint32_t st[8];
+    // Block 0: resume from round 10
+    {
+        uint32_t w[16];
+TPOW_UNROLL
+        for (int i = 0; i < 10; ++i) w[i] = mid.w[i];
+        w[10] = bswap32(static_cast<uint32_t>(unit));
+        w[11] = bswap32(static_cast<uint32_t>(unit >> 32));
+        w[12] = load_be32(y + 0);
+        w[13] = load_be32(y + 4);
+        w[14] = load_be32(y + 8);
+        w[15] = load_be32(y + 12);
+
+        uint32_t a = mid.st[0], b = mid.st[1], c = mid.st[2], d = mid.st[3];
+        uint32_t e = mid.st[4], f = mid.st[5], g = mid.st[6], h = mid.st[7];
+TPOW_UNROLL
+        for (int i = 10; i < 16; ++i) {
+            sha256_round(a, b, c, d, e, f, g, h, sha_k(i), w[i]);
+        }
+TPOW_UNROLL
+        for (int i = 16; i < 64; ++i) {
+            uint32_t wi = w[i & 15] + sha_s0(w[(i - 15) & 15]) + w[(i - 7) & 15] + sha_s1(w[(i - 2) & 15]);
+            w[i & 15] = wi;
+            sha256_round(a, b, c, d, e, f, g, h, sha_k(i), wi);
+        }
+        st[0] = 0x6a09e667u + a; st[1] = 0xbb67ae85u + b; st[2] = 0x3c6ef372u + c; st[3] = 0xa54ff53au + d;
+        st[4] = 0x510e527fu + e; st[5] = 0x9b05688cu + f; st[6] = 0x1f83d9abu + g; st[7] = 0x5be0cd19u + h;
+    }
+
+    // Blocks 1..7: y[16..463] (7 full 64-byte blocks)
+    for (int blk = 0; blk < 7; ++blk) {
+        uint32_t m[16];
+        const uint8_t* p = y + 16 + blk * 64;
+TPOW_UNROLL
+        for (int j = 0; j < 16; ++j) m[j] = load_be32(p + 4 * j);
+        sha256_compress(st, m);
+    }
+
+    // Block 8: y[464..511] (48 bytes) + padding + bit length (560 * 8 = 4480)
+    {
+        uint32_t m[16];
+        const uint8_t* p = y + 464;
+TPOW_UNROLL
+        for (int j = 0; j < 12; ++j) m[j] = load_be32(p + 4 * j);
+        m[12] = 0x80000000u;
+        m[13] = 0u;
+        m[14] = 0u;
+        m[15] = 560u * 8u;
+        sha256_compress(st, m);
+    }
+
+    // Emit first 16 bytes (st[0..3] in big-endian byte order)
+TPOW_UNROLL
+    for (int i = 0; i < 4; ++i) {
+        out[4 * i + 0] = uint8_t(st[i] >> 24);
+        out[4 * i + 1] = uint8_t(st[i] >> 16);
+        out[4 * i + 2] = uint8_t(st[i] >> 8);
+        out[4 * i + 3] = uint8_t(st[i]);
+    }
+}
+
+// Byte-oriented streaming SHA-256 (general fallback for non-512B test shapes).
 struct Sha256 {
     uint32_t st[8];
     uint32_t buf[16];
-    uint32_t nbuf;   // bytes in buf
-    uint64_t total;  // bytes absorbed
+    uint32_t nbuf;
+    uint64_t total;
 
     TPOW_HD void init() { sha256_iv(st); nbuf = 0; total = 0; }
 
@@ -225,117 +347,14 @@ struct Sha256 {
     }
 };
 
-// Precomputed 10-round SHA-256 midstate for Block 0 of unit_digest_512:
-// m[0..9] = "tpow/v1D" || seed are invariant across all units for a given seed.
-struct DigestMidstate {
-    uint32_t w[10];
-    uint32_t act[8];
-};
-
-TPOW_HD DigestMidstate make_digest_midstate(const SeedWords& sw) {
-    DigestMidstate mid;
-    mid.w[0] = 0x74706f77u;  // "tpow"
-    mid.w[1] = 0x2f763144u;  // "/v1D"
-    for (int i = 0; i < 8; ++i) mid.w[2 + i] = sw.w[i];
-
-    uint32_t a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u, d = 0xa54ff53au;
-    uint32_t e = 0x510e527fu, f = 0x9b05688cu, g = 0x1f83d9abu, h = 0x5be0cd19u;
-    for (int i = 0; i < 10; ++i) {
-        uint32_t wi = mid.w[i];
-        uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
-        uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + mj;
-        h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    }
-    mid.act[0] = a; mid.act[1] = b; mid.act[2] = c; mid.act[3] = d;
-    mid.act[4] = e; mid.act[5] = f; mid.act[6] = g; mid.act[7] = h;
-    return mid;
-}
-
-TPOW_HD void unit_digest_512_mid(const DigestMidstate& mid, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
-    uint32_t st[8];
-    {
-        uint32_t w[16];
-TPOW_UNROLL
-        for (int i = 0; i < 10; ++i) w[i] = mid.w[i];
-        w[10] = bswap32(static_cast<uint32_t>(unit));
-        w[11] = bswap32(static_cast<uint32_t>(unit >> 32));
-        w[12] = bswap32(y32[0]);
-        w[13] = bswap32(y32[1]);
-        w[14] = bswap32(y32[2]);
-        w[15] = bswap32(y32[3]);
-
-        uint32_t a = mid.act[0], b = mid.act[1], c = mid.act[2], d = mid.act[3];
-        uint32_t e = mid.act[4], f = mid.act[5], g = mid.act[6], h = mid.act[7];
-TPOW_UNROLL
-        for (int i = 10; i < 64; ++i) {
-            uint32_t wi;
-            if (i < 16) {
-                wi = w[i];
-            } else {
-                uint32_t w15 = w[(i - 15) & 15], w2 = w[(i - 2) & 15];
-                uint32_t s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3);
-                uint32_t s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >> 10);
-                wi = w[i & 15] + s0 + w[(i - 7) & 15] + s1;
-                w[i & 15] = wi;
-            }
-            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            uint32_t ch = (e & f) ^ (~e & g);
-            uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
-            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
-            uint32_t t2 = S0 + mj;
-            h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-        }
-        st[0] = 0x6a09e667u + a; st[1] = 0xbb67ae85u + b;
-        st[2] = 0x3c6ef372u + c; st[3] = 0xa54ff53au + d;
-        st[4] = 0x510e527fu + e; st[5] = 0x9b05688cu + f;
-        st[6] = 0x1f83d9abu + g; st[7] = 0x5be0cd19u + h;
-    }
-
-    uint32_t m[16];
-    for (int blk = 0; blk < 7; ++blk) {
-        const uint32_t* p = y32 + 4 + blk * 16;
-TPOW_UNROLL
-        for (int i = 0; i < 16; ++i) m[i] = bswap32(p[i]);
-        sha256_compress(st, m);
-    }
-
-    const uint32_t* tail = y32 + 116;
-TPOW_UNROLL
-    for (int i = 0; i < 12; ++i) m[i] = bswap32(tail[i]);
-    m[12] = 0x80000000u;
-    m[13] = 0u;
-    m[14] = 0u;
-    m[15] = 560u * 8u;
-    sha256_compress(st, m);
-
-    for (int i = 0; i < 4; ++i) {
-        out[4 * i]     = uint8_t(st[i] >> 24);
-        out[4 * i + 1] = uint8_t(st[i] >> 16);
-        out[4 * i + 2] = uint8_t(st[i] >> 8);
-        out[4 * i + 3] = uint8_t(st[i]);
-    }
-}
-
-// Fast word-aligned SHA-256 unit digest for standard tpow-v1 (y_bytes == 512, 4-byte aligned).
-// Message = "tpow/v1D"(8) || seed(32) || le64(unit)(8) || y(512) = 560 bytes -> exactly 9 blocks.
-TPOW_HD void unit_digest_512(const SeedWords& sw, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
-    DigestMidstate mid = make_digest_midstate(sw);
-    unit_digest_512_mid(mid, unit, y32, out);
-}
-
 // D_u = SHA-256("tpow/v1D" || seed || le64(u) || y_rows)[0..16]
-TPOW_HD void unit_digest(const uint8_t seed[32], uint64_t unit, const int8_t* y, uint32_t y_bytes, uint8_t out[16]) {
-    if (y_bytes == 512u && (reinterpret_cast<uintptr_t>(y) & 3u) == 0u) {
+TPOW_HD void unit_digest(const uint8_t seed[32], uint64_t unit, const int8_t* y, uint32_t y_bytes,
+                         uint8_t out[16]) {
+    if (y_bytes == 512u) {
         SeedWords sw;
-        for (int i = 0; i < 8; ++i)
-            sw.w[i] = (uint32_t(seed[4 * i]) << 24) | (uint32_t(seed[4 * i + 1]) << 16) |
-                      (uint32_t(seed[4 * i + 2]) << 8) | uint32_t(seed[4 * i + 3]);
-        unit_digest_512(sw, unit, reinterpret_cast<const uint32_t*>(y), out);
+        for (int i = 0; i < 8; ++i) sw.w[i] = load_be32(seed + 4 * i);
+        DigestMidstate mid = make_digest_midstate(sw);
+        unit_digest_512_mid(mid, unit, reinterpret_cast<const uint8_t*>(y), out);
         return;
     }
     Sha256 h;
@@ -350,13 +369,6 @@ TPOW_HD void unit_digest(const uint8_t seed[32], uint64_t unit, const int8_t* y,
     for (int i = 0; i < 16; ++i) out[i] = full[i];
 }
 
-// cuBLASLt arguments for one layer, in column-major BLAS terms.
-// Row-major activations X (rows x in) and row-major weights W (out x in, W[j][k]):
-// we want row-major C (rows x out) = X * W^T, i.e. column-major C^T (out x rows)
-// = op(A) * op(B) with A = W viewed column-major (in x out, lda=in), opA = T,
-//                     B = X viewed column-major (in x rows, ldb=in), opB = N,
-//                     C column-major (out x rows, ldc=out).
-// This is the "TN" form that INT8 IMMA requires.
 struct GemmArgs {
     int m, n, k, lda, ldb, ldc;
     bool transa, transb;
