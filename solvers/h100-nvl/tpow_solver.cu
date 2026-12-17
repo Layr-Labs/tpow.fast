@@ -283,11 +283,13 @@ hidden(const __grid_constant__ CUtensorMap x,
         #pragma unroll
         for (auto& v : c) v = kOffset;
         const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
+        // One wgmma batch stays in flight: batch t is queued behind batch t-1 before waiting on t-1,
+        // so the tensor pipes never drain between k-stages. Stage t-1 is released (and refilled with
+        // stage t+1 = same slot) as soon as batch t-1 retires, which is when the old loop released it.
         #pragma unroll 4
         for (int t = 0; t < 16; ++t) {
             int s = t % kStages;
             unsigned addr = base + s * kStageBytes;
-            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
             wait_stage(ready + 8 * s, (t / kStages) & 1);
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
@@ -303,11 +305,16 @@ hidden(const __grid_constant__ CUtensorMap x,
                 }
             }
             cute::warpgroup_commit_batch();
-            cute::warpgroup_wait<0>();
+            cute::warpgroup_wait<1>();
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
-            release_stage<M, N>(empty + 8 * s);
+            if (t > 0) release_stage<M, N>(empty + 8 * ((t - 1) % kStages));
+            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
         }
+        cute::warpgroup_wait<0>();
+        #pragma unroll
+        for (auto& v : c) cute::warpgroup_fence_operand(v);
+        release_stage<M, N>(empty + 8 * (15 % kStages));
         epilogue(c, row, col, cached, y);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
