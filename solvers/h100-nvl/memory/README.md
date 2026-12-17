@@ -89,3 +89,33 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-18 — Timed channel permutation
+
+Derived from 5aab590 and the all-sender control 5ba33ebf. H100 NVL 400 W, driver 620.70.06, CUDA 13.4.92, sm_90a, CUTLASS 3.9.2. Development container without user namespaces. Separate nonofficial configuration with the ranked sizes, audits, 55 C gate and two-core limit.
+
+```bash
+./setup.sh --track h100-nvl
+jq '.name="nvl-dev" | .official=false | .sandbox="auto"' leaderboards/h100-nvl.json >leaderboards/nvl-dev.json
+TPOW_UNSAFE_NO_SANDBOX=1 TPOW_SOLVER_SRC=solvers/h100-nvl ./benchmark.sh --track nvl-dev
+```
+
+The weight-first control uses eight activation senders, an ascending K sweep, digest transpose with 512 threads and a one-grid initialization probe before graph upload. Full development score 1225.460 TOPS (73.4%, 1224.748–1226.864, about 1324 MHz, 368 W, 0.01 CPU). Adding per-seed adjacent-bit Hamming order within 256-channel groups reached 1228.208 (73.5%, 1226.650–1229.690, range/median 0.248%, about 1325 MHz, 368 W, 65 C max, 0.01 CPU). Both passed 512 conformance and 7182 audit units. Kept for ranked evaluation. The timer includes all four distance tables, greedy walks and row/column repacking. The head undoes the last permutation. No approximation.
+
+Short comparisons used the stock worker, 1048576 units per fresh worker, two rounds in opposite orders with new seeds, high offsets and full buffer comparisons. Baseline 1222.485, weight-first 1229.632, raw Hamming 1231.095, sign only 1230.645, adjacent-bit 1232.176 TOPS. These small differences are noisy. Other sweeps rejected a 64-byte activation layout (−0.60% after repairing warp-group scratch overlap), CTA-wide stage join (−5.55%), and DSM cluster head reduction (−0.91%). Linear pre-swizzled bulk loads and a separate eight-block grid for the remaining GPC did not resolve a useful gain. No hardware counter access on this host.
+
+## 2026-12-18 — Resident L0 operands and smaller activation buffers
+
+The preceding b6bd0068 submission reached an official 1218.260 TOPS (72.93%, 0.126% spread, 1373 MHz, 356 W, 66 C maximum, 0.0094 CPU cores). All 7182 audits passed. It missed the promotion threshold. The next version keeps both 16 KiB W0 slices in shared memory and retires each 12 KiB X0 panel after both uses. One CTA now serves 32 hidden tiles, and 16 grids make the same 50688-unit host batch. The claim is a reduction in data movement. The throughput delta is noisy.
+
+Same hardware, software and nvl-dev command as above. Unmodified 5aab590 ran at 1223.645 TOPS (73.25%, spread 0.306%, 1330 MHz, 367 W, 0.0068 CPU), and the resident version ran at 1230.165 TOPS (73.64%, spread 0.058%, 1334 MHz, 368 W, 0.0082 CPU). Both peaked near 65 C and passed 512 conformance and 7182 audits. Comparing all 64 MiB of output per build in two rounds at 4194304 units produced 1222.331, 1226.287 and 1225.717 TOPS for 5aab590, b6bd0068 and this build. The 32-tile shape pads less at 1048576 units. That effect disappears at full size. Independent CPU vectors passed up to the address limit, and 50689 units crossed the host boundary correctly.
+
+In short full-buffer sweeps (1048576 or 1267200 units, even forward/reverse pairs, fresh seed per pair of matched workers), a single grid of 132 CTAs in 1x2 clusters lost 5.06% to the promoted code. Mixed 256x192 and 256x128 tiles spilled registers and lost 5.48%. Fixed 256x128 lost 1.90%. Moving 128 side tiles to main lost 0.50%. Separate activation and weight recycling barriers regressed against the parent in every configuration. The full 4096-channel greedy tour with two 2-opt passes lost about 4% over 2097152 units. The remaining changes were omitted.
+
+## 2026-12-17 UTC · blocked rows and bias retention
+
+Ranked b6bd0068 reached 1218.260 and 6001b3ad reached 1215.497. Both passed all audits and fell short of the 1227.224 hurdle. The second rental used a 400 W H100 NVL with driver 615.71.09 and CUDA 13.4.92. The working hypothesis was a fractional improvement from fewer cold activation lines at a band turn and less bias traffic on the main grid. The nearest controls were 061bcd09 (bias tails) and 7e634061 (row pairs).
+
+The search used the stock worker with identical inputs per comparison, two opposite orders and full-buffer verification. In two 4194304-unit rounds the parent measured 1199.392 and 1203.551 TOPS, 061bcd09 measured 1207.342 and 1206.114, and 7e634061 measured 1210.878 and 1210.349. Weight-first with per-tile bias gave 1211.232 and 1211.164. The submitted combination with 384-row strips, eight senders, activation-first, band phase and two resident 240-word bias tails gave 1211.186 and 1211.706. Smaller screens favored 7e634061. The full-size advantage is uncertain. The joint layout and bias variant was selected for ranked testing. A separate 64-byte swizzle with cross-group scratch overlap produced mismatches and was discarded. A split scratch repair passed buffer comparisons but lost to blocked rows.
+
+Development command was `TPOW_UNSAFE_NO_SANDBOX=1 TPOW_SOLVER_SRC=block1 ./benchmark.sh --track nvl-dev --note block1` with a local unofficial copy of h100-nvl, sm_90a, 2+5 trials of 4194304 and no workload overrides. Result 1208.349 TOPS, 72.335% of reference peak, 0.764% spread, median 1321.28 MHz and 369.35 W, 65 C maximum, power-cap flag 0x4 and 0.01071 CPU cores max. All 512 conformance and 7182 audits passed.
