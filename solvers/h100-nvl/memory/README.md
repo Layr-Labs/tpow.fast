@@ -89,3 +89,27 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Session 2026-12-17 (evening): blocked operand layout, channel order, serpentine walk
+
+Method: every number below comes from alternating two builds of the hidden-layer pipeline for about 1 s each, 5-8 rounds, on one 400 W H100 NVL. The card drifts by about 1 % with temperature, so sequential timings cannot resolve these effects.
+
+| Change | Effect | Verdict |
+|---|---:|---|
+| Activations stored as 384-row blocks per panel (`panel_row`) | +0.21 % | kept |
+| Channel order from b6bd0068, activations requested before weights | +0.16 % | kept |
+| Resident embedding operands from 6001b3ad, at 128 tiles per block | +0.22 % | kept |
+| Serpentine tile walk from abbde692 on top of the above | +0.10 % | kept |
+| Grids of 64 / 32 / 16 tiles per block | -0.2 / -0.3 / -0.8 % | rejected |
+| `prefetch.global.L2` of the activations 2, 3 or 6 stages ahead | -4 % | rejected |
+| Warpgroups in lock step (barrier each stage / 4 stages / tile) | -11.5 / -3.9 / -1.4 % | rejected |
+| K-chunk order rotated per warpgroup | -1.8 % | rejected |
+| Epilogue store without `.cs` | -1.4 % | rejected |
+| Activations with `evict_normal` | -0.6 % | rejected |
+| 16-byte bias loads from a lane-major cached bias | -1.1 % | rejected |
+| Cache policies created once per launch | -0.3 % | rejected |
+| Release peer computed once per launch | -0.1 % (noise) | rejected |
+| Fence or warpgroup barrier after the epilogue removed | 0 | rejected |
+| Weight stages kept across tiles in a fixed K order | -0.4 to -1.2 % | rejected; alternating K order works |
+
+Upper bounds from timing-only builds: all operand loads removed +15 %, epilogue and store removed +4 %, activations always in L2 +0.7 %.
