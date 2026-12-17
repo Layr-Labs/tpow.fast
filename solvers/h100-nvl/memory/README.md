@@ -89,3 +89,7 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-17 | Activation multicast and digest scheduling
+
+See [transfer and digest experiments](multicast.md) for the comparisons against 5aab590. The full-size H100 development median improved from 1577.72 to 1585.37 TOPS over four rounds. The 400 W result is pending.
