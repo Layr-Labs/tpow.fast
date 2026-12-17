@@ -191,7 +191,16 @@ __device__ __forceinline__ void release_stage(unsigned bar) {
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
+    if constexpr (N == 8) {
+        // Four activation senders serve this cluster row and one weight sender this column.
+        if (lane < 5) {
+            const int r = rank % M, c = rank / M;
+            const int target = lane < 4 ? 4 * lane + 3 * r : 2 * c + ((c & 1) ^ 1);
+            unsigned peer;
+            asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(target));
+            asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
+        }
+    } else if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
         unsigned peer;
         asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(lane));
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
@@ -371,7 +380,11 @@ hidden(const int8_t* __restrict__ x,
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr int consumers = M + N - 1;
+    // Split senders (after RKursatV's f7d0a974): in the 2 x 8 cluster a block sends either activations
+    // to its row or weights to its column, so a stage needs five releases per block instead of nine.
+    const bool sends_x = N != 8 || int(blockIdx.x % M) == int(blockIdx.x / M % 2);
+    const bool sends_w = N != 8 || !sends_x;
+    const int consumers = N != 8 ? M + N - 1 : (sends_x ? N : M);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -421,6 +434,16 @@ hidden(const int8_t* __restrict__ x,
                                  :: "r"(dst + p * kPanelBytes), "l"(input + p * kRows * 128),
                                     "r"(bar), "l"(activation) : "memory");
                 }
+            } else if constexpr (N == 8) {
+                // Every second block of the row sends one 96-row half panel.
+                constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
+                const int slice = c / 2, half = slice / 2, offset = slice % 2 * 96;
+                if (sends_x)
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                 "[%0], [%1], 12288, [%2], %3, %4;"
+                                 :: "r"(dst + half * kPanelBytes + offset * 128),
+                                    "l"(input + (half * kRows + offset) * 128), "r"(bar),
+                                    "h"(uint16_t(rowMask << r)), "l"(activation) : "memory");
             } else {
                 // Each of the eight 48-row slices has one producer. The
                 // portable four-column cluster sends two slices per CTA.
@@ -438,11 +461,21 @@ hidden(const int8_t* __restrict__ x,
             // The PRG writes a complete SW128 panel, so a contiguous copy suffices.
             uint64_t policy;
             asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-            const int8_t* src = w + ((panel + r) * 4096 + col) * 128;
-            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                         "[%0], [%1], 32768, [%2], %3, %4;"
-                         :: "r"(dst + r * kPanelBytes + 192 * 128), "l"(src), "r"(bar),
-                            "h"(uint16_t(((1u << M) - 1) << (M * c))), "l"(policy) : "memory");
+            const uint16_t colMask = uint16_t(((1u << M) - 1) << (M * c));
+            auto send_w = [&](int half) {
+                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                             "[%0], [%1], 32768, [%2], %3, %4;"
+                             :: "r"(dst + half * kPanelBytes + 192 * 128), "l"(w + ((panel + half) * 4096 + col) * 128),
+                                "r"(bar), "h"(colMask), "l"(policy) : "memory");
+            };
+            if constexpr (N == 8) {
+                if (sends_w) {
+                    send_w(0);
+                    send_w(1);
+                }
+            } else {
+                send_w(r);
+            }
         }
     };
     issue(blockIdx.x, 0);
