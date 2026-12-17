@@ -88,7 +88,7 @@ __device__ __forceinline__ uint32_t mapa_cluster(uint32_t addr, uint32_t peer_ra
 }
 __device__ __forceinline__ void wait_parity(uint32_t bar, uint32_t parity) {
     asm volatile("{ .reg .pred p;\n"
-                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 0x989680;\n"
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
 }
 __device__ __forceinline__ void tma_load_cta(
