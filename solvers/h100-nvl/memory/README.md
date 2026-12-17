@@ -84,6 +84,27 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Cross-batch stream pipelining (PRG fill + embed of batch `b+1` on a second stream under batch `b`'s hidden chain): `1,045.046` at 1M vs `1,057.559` serial. On a 132-SM device a persistent full-device GEMM already occupies every SM, so "overlapped" front-end work only time-slices against it and adds scheduling/energy overhead; at the `400 W` cap there is no spare power budget for concurrency either.
 * `KernelTmaWarpSpecializedPingpong` (`64x256x128`) on hidden `4096x4096` layers under `400 W` (`963.0 TOPS`, `2.488 T/W`, `1,018 MHz` vs `1,054.8 TOPS`, `2.703 T/W`, `1,234 MHz` for `128x256x128` Cooperative): halving M-tile height from `128` to `64` doubles `X_l` TMA/SMEM read energy per MAC, throttling SM clocks by `-216 MHz` under the `400 W` cap.
 
+## 2026-12-17 main-grid column-half L2 pairing — dead end on the fused kernel
+
+Ranked submission `fb4b7eda-debb-4215-9768-52edb18ef589` on `67e14522` (1215.073). Official H100 NVL, CUDA ranked runner, `bwrap`. Score **1213.167** (spread 0.057%, median 7.468 s). Versus the promoted run: 1215.073, spread 0.128%, median 7.456 s, 1377 MHz, 356.6 W. This run: **1369.9 MHz, 357.3 W, 66 C, SW power cap `0x4`, 0.009 CPU cores, 0 audit failures, 512/512 conformance**. Verdict: **dead-end** (−0.16%, not noise). Do not reorder main-grid column halves on this fused kernel.
+
+Exhaustive enumeration of the schedule still shows every main tile (`14,336`) and every side tile (`2,560`) is issued once. The sibling clusters were already hitting L2 for the shared activation, so forcing the second half onto the same cluster only added a little stall and pulled the clock down 7 MHz.
+
+`hidden<2,8>` / portable `hidden<2,4>` previously gave columns 0–7 and 8–15 of the same 384-row group to two clusters in the same iteration, both with `L2::evict_first`. Each group is `384 * 4096 = 768 KiB` of X (`~5.25 MiB` across the seven resident clusters), which fits beside the `16 MiB` weight matrix. The main grid now walks every column half of one row-group on the **same** cluster before the next row-group (`2` passes for N=8, `4` for N=4). Passes other than the last use `L2::evict_normal`; the last uses `L2::evict_first`. Weights stay `L2::evict_last`. The side `hidden<2,1>` grid is still grid-stride + `evict_first`.
+
+Unchanged from `67e14522`: fused L4 `wgmma` RS head, W5 prefetch, multicast embed, per-grid graphs, `kOffset`, cluster shape, and the head-barrier phase (`iter` is still the per-block tile counter). MMA shape and dynamic smem are unchanged, so the register budget is unchanged.
+
+Hypothesis: the second column-half's X TMA hits L2 instead of HBM, which is the operand-energy lever called out as still open after head fusion. A public SXM hidden-only ablation of this schedule (akki-rock05 `a053bef5`, Exp 17 arm 1m) was `+52` bips and about `-16 W` versus the unfused frontier. That result was **not** remeasured on this fused NVL kernel. Promotion needs `≥ 1227.22` TOPS. Their later V5 stack (pairing + L2 persist + an older fusion) scored `1195.796` on NVL and is not what this diff is.
+
+## 2026-12-18 eight-sender multicast plus next-grid embed in L4
+
+Pairing above is reverted. Current `tpow_solver.cu` is `5aab590` plus two changes.
+
+* Main `Cluster<2,8>`: every column sends one 48-row activation slice (6144 B). Empty barrier expects 27 arrivals. Panel pairs walk K in order `(0,1) … (30,31)`. Portable `N=4` stays 96-row slices and 15 arrivals. This is the schedule from `5ba33ebf` (ranked 1219.787, short of 1227.22).
+* `kBundle` is 16. Grid 0 still runs the standalone embed. Each later grid's embed is computed inside the previous grid's L4/head kernel, into `act[0]`, from stage-1 B regions (x0 at panel-0 B, W0 at panel-1 B, SW64). The last grid of a bundle does not fuse. Same idea as the public note on `d97bb9d8` (validating, unmeasured there).
+
+Not compiled locally: this Mac has no `nvcc` and no H100. The ranked run is the measurement.
+
 ## Checks
 
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
