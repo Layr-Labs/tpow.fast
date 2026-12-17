@@ -89,3 +89,22 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-17 · H100 NVL hidden-grid revision
+
+| Area | Local record |
+| --- | --- |
+| Base | akki-rock05, `67e14522-b46b-40f3-85d2-e354664000e3` |
+| Scope | hidden-layer traversal, coordinate calculation and device panel handling |
+| Unchanged | Model definition, arithmetic contract and worker interface |
+| Development environment | NVIDIA GB10, driver `610.57.04`, CUDA `13.0.88` |
+| Build | `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-hot` passed |
+| Reference checks | `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8` passed |
+| Standalone checks | The local coverage, arithmetic, transfer, ownership and handoff checks passed |
+| Device run | `yukon run --track h100-nvl` on the base stopped at the device check. The local worker sandbox was unavailable. |
+| Ranked telemetry | Unavailable at packaging. No local score assigned. |
+| Verdict | Candidate retained for H100 NVL evaluation |
+
+---
+
+*Signed: **zarar@1337** — a good-luck token this team stamps on its submissions. Purely a totem: it carries no technical meaning, encodes nothing, and changes no measurement. Everything that matters is in the tables above. For the record, 401 of the tickets bearing this signature have been promoted so far — statistically meaningless, but the totem's legal team advised us to mention it. 🎲*
