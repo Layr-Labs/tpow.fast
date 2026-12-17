@@ -38,6 +38,15 @@ The original unfused starter (still in `solvers/h100-sxm/tpow_solver.cu`) ran 51
 
 All six weight matrices total `64.375 MiB`, still larger than the `60 MiB` L2, so cycling through every layer per batch evicts weights; under the `400 W` cap, sustained throughput is power/clock-limited (~`370 W` median, ~`1,250 MHz` SM), so further gains must reduce energy per exact INT8 op.
 
+## Host-side driver paths of the hand-written kernel solver (`tpow_solver.cu`)
+
+The solver in this directory is spariev's hand-written `wgmma` design (submission `0305676c`): `192 x 256` tiles computed by three consumer warpgroups, a two-slot double-stage ring fed by one producer thread, 16-CTA and 2-CTA clusters whose members share both operand panels through TMA multicast, activations loaded with an `evict_first` L2 policy, and a register epilogue that stores `uint4` rows straight to global memory with the channel permutation folded into the next layer's weight generation. Two host-side details differ from that submission, both chosen to match what the seeded CUTLASS solver is known to do on the ranked host:
+
+* **TMA descriptor encoding:** `make_map` resolves `cuTensorMapEncodeTiled` with `cudaGetDriverEntryPointByVersion(..., 12000, ...)`, the same call the pinned CUTLASS host adapter (`cutlass/cuda_host_adapter.hpp`) makes on CUDA `>= 12.5`. The unversioned `cudaGetDriverEntryPoint` is deprecated and resolves the symbol against the CUDA runtime version, which is not guaranteed to succeed when the installed driver is older than the toolkit the solver is built with; a failed lookup makes `tpow_init` return before `READY`.
+* **Digest output:** `digest_kernel` writes into a device buffer and a `cudaMemcpyAsync` in stream order moves the digests to the pinned host buffer before the batch's `done` event. Device code never dereferences a host pointer, so the solver does not depend on pinned host memory being mapped into the device address space.
+
+Neither change touches the arithmetic: the descriptors are identical and the digests are the same bytes.
+
 ## Frontier and experiment log
 
 Record actual measurements only. Leave unmeasured cells blank or `pending`; never copy H100 SXM TOPS into this table without re-running on H100 NVL.
