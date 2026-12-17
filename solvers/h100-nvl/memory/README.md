@@ -89,3 +89,17 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Experiment log after `3a5fdf6e` (ranked runs, no local GPU)
+
+| Submission | Change vs `3a5fdf6e` | Score (TOPS) | SM clock / power | Verdict |
+|---|---|---:|---|---|
+| `830347ca` (0xChqrles) | 2-stage ring kept, `wgmma.wait_group 1`, load issued after the wgmma | `948.248` | `~1,620 MHz` / `~365 W` | dead end: tensor cores starve |
+| `90d874fc` | 4-stage K=128 ring, load issued two steps ahead before the wgmma, `wait_group 1`, non-blocking producer | `1,186.429` | `1,362.8 MHz` / `363.0 W` | dead end (`-1.0%`): bit-exact, same clock, same duty cycle. The stage hand-over is not where the base loses time; two very different hand-over schemes give the same throughput at the same clock |
+| this directory | 16-CTA clusters reshaped from 2 row tiles x 8 channel tiles to 4 x 4 | pending | | unbuilt, unmeasured at submission |
+
+### Why 4 x 4 (hypothesis, unmeasured)
+
+With a cluster of `M` row tiles x `N` channel tiles, X is read from L2 once per `N` CTAs and W once per `M` CTAs. Per CTA and K=256 stage that is `49,152 / N + 65,536 / M` bytes of L2 reads: `45.1 KiB` for 2 x 4, `38.9 KiB` for 2 x 8, `28.7 KiB` for 4 x 4 (the minimum for 16 CTAs), `32.8 KiB` for 8 x 2. The base author measured 2 x 8 against 2 x 4 on a 400 W H100 NVL: `1,194.2` vs `1,179.9 TOPS` (`+1.2%` for `-6.1 KiB`). If L2-to-SM traffic is what that bought, 4 x 4 (`-10.2 KiB` more) should be worth roughly `+1%` to `+2%`. Unknown: X is now fetched by four clusters instead of two, and with 7 clusters per wave 3 of 7 row groups straddle two waves (1 of 7 before), which may add HBM re-reads of X under its `evict_first` policy.
+
+Code: `hidden<4, 4>` replaces `hidden<2, 8>` on the 16-CTA path. W is loaded by the CTAs with row rank `< 2` (one panel each) and multicast to the 4 CTAs of the column; X is loaded by the 4 CTAs of a row (96 rows of one panel each) and multicast to the row. `empty` expects `3 * (N + M - 1)` arrivals in W loaders and `3 * N` elsewhere. The tile map `row = (tile / (16 M)) * M + tile % M`, `col = (tile / M) % 16` is unchanged and still a bijection for `M = 4` (checked on the host for all four shapes, with the arrival counts).
