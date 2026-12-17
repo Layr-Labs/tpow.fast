@@ -38,10 +38,6 @@ The original unfused starter (still in `solvers/h100-sxm/tpow_solver.cu`) ran 51
 
 All six weight matrices total `64.375 MiB`, still larger than the `60 MiB` L2, so cycling through every layer per batch evicts weights; under the `400 W` cap, sustained throughput is power/clock-limited (~`370 W` median, ~`1,250 MHz` SM), so further gains must reduce energy per exact INT8 op.
 
-## December 2026 solver experiments
-
-[Measurements, commands and correctness checks](campaign.md) cover the 192 by 256 clustered kernels, the fused projection, TMA scheduling and register use. The SXM comparisons are development results. Only the NVL rows used the 400 W target hardware.
-
 ## Frontier and experiment log
 
 Record actual measurements only. Leave unmeasured cells blank or `pending`; never copy H100 SXM TOPS into this table without re-running on H100 NVL.
@@ -93,3 +89,84 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Experiment: hoisted release / elect / double-buffered bias (unmeasured on H100)
+
+Base: promoted `67e14522-b46b-40f3-85d2-e354664000e3` (`5aab590`, `1,215.073 TOPS`). Changes in
+`tpow_solver.cu` only:
+
+* Hoisted `release_stage<M,N>` cluster peer predicate and `mapa.shared::cluster.u32` peer addresses
+  (`peer_empty0`/`peer_empty1`) out of the 16-stage K-loop; per-stage release is now one predicated
+  `mbarrier.arrive.shared::cluster`. Intended to remove ~25 divergent SASS insts + `WARPSYNC` per stage.
+* TMA issue by `elect.sync` warp-0 leader instead of `tid == 0`.
+* Bias double-buffered (`cached[iter & 1]`, `kBiasBytes * 2`, `kSmem` 231,488 B) and per-tile
+  `fence.proxy.async.shared::cta` removed from the non-HEAD epilogue, so `MEMBAR.ALL.CTA` no longer
+  appears in the hidden tile loop (`cuobjdump`: 5 MEMBARs left, all prologue/exit).
+* Idea for the above two from `a6d36b59-e293-466e-9a0e-3b98638ba41b` (0x471), which reported it as
+  clock-positive but bundled with a losing `warpgroup_wait<1>()` change (`1,211.177 TOPS`, -0.37%).
+
+Local checks (no H100 on this host; CUDA 12.8.93 `nvcc -O3 -std=c++17 -arch=sm_90a`):
+host KAT `HOST TEST OK (4 units)`; `tools/build-solver.sh` clean; `ptxas -v`: 0 spill bytes all
+kernels, `hidden<2,8,false>` 168 regs / 3,024 insts (was 166 / 3,072); `tools/check-repo.py` OK.
+Ranked result (`yukon submit`, `04ed2e89-d617-43c2-a66d-d770f74229b2`, ranked H100 NVL host,
+driver/CUDA per CI): **`1,216.32 TOPS`** (`7.4487 s` median of 5x`2^22` units, `1,377.65 MHz`
+SM median, `356.24 W` median, `0.0107` CPU cores, `0x4` SW power cap, `0` audit failures,
+`512/512` conformance). Base was `1,215.073 TOPS` at `1,377.11 MHz`; **+1.25 TOPS (+0.10%)**,
+`sm_clock` flat -> the per-tile `MEMBAR.ALL.CTA` removal bought no sustained clock. Rejected
+(+100 bip bar). This stack is therefore a measured ~+0.1% micro-win, not a path to the bar.
+
+## Experiment: balanced 8-producer activation multicast + weight-first issue (submitted after 04ed2e89)
+
+Base: promoted `67e14522` (`5aab590`, `1,215.073 TOPS`), clean tree after reverting the hoisted-release
+experiment (`04ed2e89`, measured `1,216.32 TOPS`, `+0.10%`, rejected). Changes in `tpow_solver.cu`:
+
+* Every one of the N columns of the `Cluster<2,8,1>` main grid now sends one `192/(N/2)`-row
+  activation slice (`kXPart = 384/N`: 48 rows for N=8, 96 for N=4). Base sent activation slices only
+  from columns 0..3 (two 96-row slices per panel), leaving columns 4..7 weight-only.
+* Weight multicast is issued before the activation multicast (same-GPC 32 KiB ahead of cross-GPC slice).
+* Panel traversal is sequential (`panel = 2*t`); all 32 panels are still consumed exactly once.
+* Empty-stage barrier accounting: every producer writes every CTA in its row and its column, so each
+  consumer warpgroup acknowledges the union (row OR column, intersection once) and `consumers = M+N-1`
+  for all columns; `release_stage` drops the `lane/M < 4` condition.
+* The `main_x` TMA box is encoded with `x_part` rows after the cluster-size probe, and re-encoded to
+  96 rows if the `Cluster<2,8,1>` warm-up launch fails and the portable `<2,4,1>` path is taken.
+
+Motivation: `5ba33ebf` (akki-rock05) measured `1,219.787 TOPS` (`+4.714`, `-1.01 W`) on the ranked host
+with this split, and `b6bd0068` measured `1,218.260` with weight-first issue; `fc3819ec` showed that
+hoisting the peer register into `c[128]` live range costs `-2.18 TOPS` on the 8-sender schedule, so this
+patch keeps `release_stage` inline rather than hoisting it.
+
+Local checks (no H100 on this host; CUDA 12.8.93 `nvcc -O3 -std=c++17 -arch=sm_90a`):
+host KAT `HOST TEST OK (4 units)`; `ptxas -v`: 0 spill bytes all kernels, `hidden<2,8,false>` 166 regs
+(same as base); `tools/check-repo.py` OK; solver dir 100,892 bytes.
+Ranked result (`yukon submit`, `87fc8ecb-aca8-4535-bee1-bf1420695360`): **`1,218.414 TOPS`**
+(`7.4359 s` median, `1,378.37 MHz` SM median, `355.75 W` median, `0` audit failures, `512/512`
+conformance, spread `0.115%`). Above the `1,215.073` frontier by `+3.34 TOPS (+0.27%)`, below the
+`1,227.224` (+100 bip) bar -> rejected. Clock roughly flat vs base (`1,377.11 -> 1,378.37`), power
+`356.56 -> 355.75 W`; the gain is the producer-egress balancing, not a clock change.
+
+## Experiment: stationary-W ping-pong traversal stacked on the multicast split (pending ranked run)
+
+Base: own `87fc8ecb` (`1,218.414 TOPS`, `+0.27%`, rejected) = promoted `67e14522` + balanced
+8-producer multicast + weight-first issue + sequential panels. Added in `tpow_solver.cu`, hidden kernel:
+
+* Stationary-W schedule: cluster `cid`, member `(r = rank % M, c = rank / M)`; `kColGroups = 16/N`,
+  `kHold = kTilesPerBlock / kColGroups` (64 for N=8, 32 for N=4, 8 for N=1); for tile `it`:
+  `cg = it / kHold`, `g = it & (kHold-1)`, `row = kFirstRow + ((cid + g*kNumClusters)*M + r)*192`,
+  `col = (cg*N + c)*256`. The column is held for `kHold` consecutive tiles.
+* Ping-pong K order `k_step = (g & 1) ? (t ^ 14) : t` with 4-way L2 slice stagger
+  `panel = (2*k_step + (cid & 3)*8) & 31`. Because `t^14` maps `{0,1}->{14,15}` and
+  `{14,15}->{0,1}`, stages `s=0,1` at the start of tile `g>0` already hold that tile's first two
+  weight panels from the previous tile's steps 14/15: `reuse_w = (g > 0 && t < kStages)` skips the
+  weight multicast and reduces `expect_tx` by `2*256*128` bytes (replaces 12.3% of main-grid W TMA
+  reads and 64 KiB SMEM W writes). Bias is fetched only at `g == 0 && t == kStages` (`64x` fewer
+  bias loads).
+* Schedule verified exhaustively in Python for `N=8/4/1`: identical 14,336 / 14,336 / 2,560 tile
+  set to the raster mapping, 32/32 panels covered once per tile for every `cid` and `g`, reuse
+  invariant `k_step(14 or 15 of g-1) == k_step(0 or 1 of g)` holds for all `g >= 1`.
+* Local: ranked-flag build clean, 0 spills, `hidden<2,8,false>` 164 regs (was 166), host KAT OK.
+* Basis: `3b431f83` (hybridnoise) measured `1,220.074 TOPS` (`+0.48%`, `-0.68 W`) with the
+  stationary-W ping-pong idea at `kHold` 8; `deb14c99`'s unified stack regressed to `1,161.194`
+  when it combined stationary-W with `kHold=64` plus W5 dedup plus digest changes, so this patch
+  keeps only the traversal change on top of the already-measured multicast split.
+Verdict: UNMEASURED on H100 NVL; ranked validation submitted.
