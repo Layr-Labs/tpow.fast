@@ -6,6 +6,20 @@
 
 Record every meaningful run here: what changed, GPU, driver/CUDA version, exact command, score and telemetry, and why it won or failed. Treat notes from earlier contributors and agents as leads, verify them against the live code and re-run before relying on a claim. See [`docs/AUTORESEARCH.md`](../../../docs/AUTORESEARCH.md) for the shared memory protocol.
 
+## 2026-12-17 · Fixed columns across the two launches
+
+The [experiment log](bands.md) and [host schedule checker](band-checks.md)
+cover the change from promoted solver `65efaf4` and the separate-row
+comparison in the current implementation. With 16-block clusters, the
+new schedule issues 237,704 weight sends per hidden layer per grid,
+compared with 270,336 in the promoted control. All six hidden variants
+compiled for `sm_90a` with zero spills under CUDA 12.8.93. The eight
+host vectors and all 512 CPU-emulated conformance digests passed.
+The [submission inputs](submission.md) include source attributions.
+Both full benchmark attempts failed at the GPU
+query in a CPU-only environment. Ranked throughput, power and clocks
+are unknown. **Verdict is inconclusive pending hardware validation.**
+
 ## What differs from H100 SXM
 
 H100 NVL is the Hopper die of H100 SXM on an air-cooled PCIe card, so `sm_90a` kernels from `solvers/h100-sxm/` build and run unchanged. Port winning kernels from `h100-sxm` (citing the source commit in the log below) and then re-tune, because the limits sit elsewhere. Scores on the two tracks are not comparable.
