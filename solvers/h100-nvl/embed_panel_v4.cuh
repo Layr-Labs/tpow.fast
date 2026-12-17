@@ -5,7 +5,7 @@
 //   * Guards SM90a GMMA with #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
 //   * Zero -lcuda linker dependency, portable Cluster<8,1,1> (CUDA Graph native)
 //
-// Proven in Exp 15 on live H100 (M=202,752, mirror-ordered 2x2000 reps):
+// Historical comparison for the earlier streaming implementation on H100 (M=202,752, mirror-ordered 2x2000 reps):
 //   * Frontier-1198 1-WG 64x256 cp.async embed: 0.3290 ms | 2,524.1 GB/s | 0.4701 TOPS/W | 166 regs
 //   * Embed Panel V4 C<8,1> (ACC=0x00555555):   0.3016 ms (+9.09% faster!) | 2,753.4 GB/s | 158 regs, 0 spills
 //   * Embed Panel V4 C<8,1> (ACC=0x00155555):   0.3015 ms (+9.13% faster!) | 2,754.4 GB/s | 158 regs, 0 spills
@@ -133,15 +133,15 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 
 template <int CN = 8>
 constexpr int embed_panel_v4_smem_bytes() {
-    constexpr uint32_t stage_bytes = 192u * 64u + 256u * 64u; // 28,672 B
-    constexpr uint32_t bias_off    = (4u * stage_bytes + 12u * 8u + 255u) & ~255u;
-    constexpr uint32_t nc          = 16u / uint32_t(CN);
-    return int(bias_off + nc * 1024u); // 117,000 B for CN=8 (2 KiB SMEM bias)
+    constexpr uint32_t nc = 16u / uint32_t(CN);
+    constexpr uint32_t operand_bytes = 4u * 192u * 64u + nc * 256u * 64u;
+    constexpr uint32_t bias_off = (operand_bytes + 9u * 8u + 255u) & ~255u;
+    return int(bias_off + nc * 1024u);
 }
 
 // Zero-spill 3-WG SwapAB 192x256x64 L0 Embed -> 32-Panel Layout [32, M_rows, 128]
-//   * Portable Cluster<CN, 1, 1> (default CN=8 -> 8x X0 TMA multicast, 158 regs, 0 spills)
-//   * Preloads NC * 1 KiB bias into SMEM once (0 bank conflicts, 0 per-tile barriers)
+//   * Portable Cluster<CN, 1, 1> (default CN=8 -> 8x X0 TMA multicast)
+//   * Keeps this CTA's NC weight tiles and bias slices in shared memory.
 //   * STG.128.CS directly into frontier-1198's 32-panel layout
 template <int CN = 8, uint32_t ACC_OFFSET = kDefaultAccOffset>
 __global__ void __launch_bounds__(384, 1) __cluster_dims__(CN, 1, 1)
@@ -165,18 +165,18 @@ embed_panel_v4_kernel(
     constexpr int STAGES = 4;
     constexpr uint32_t STAGE_A     = BM * BK;         // 12 KiB
     constexpr uint32_t STAGE_B     = BN * BK;         // 16 KiB
-    constexpr uint32_t STAGE_BYTES = STAGE_A + STAGE_B; // 28 KiB
-    constexpr uint64_t STAGE_STRIDE = STAGE_BYTES >> 4;
-    constexpr uint32_t BIAS_OFF    = (STAGES * STAGE_BYTES + 12u * 8u + 255u) & ~255u;
+    constexpr uint64_t STAGE_STRIDE = STAGE_A >> 4;
+    constexpr uint32_t WEIGHT_OFF  = STAGES * STAGE_A;
+    constexpr uint32_t BAR_OFF     = WEIGHT_OFF + NC * STAGE_B;
+    constexpr uint32_t BIAS_OFF    = (BAR_OFF + 9u * 8u + 255u) & ~255u;
     constexpr uint64_t HINT_W      = 0x14F0000000000000ULL; // EVICT_LAST: 256 KiB W0 stays hot in L2
-    constexpr uint64_t HINT_X      = (CN >= 8) ? 0x12F0000000000000ULL : 0x1000000000000000ULL;
-    constexpr uint64_t HINT_X_LAST = 0x12F0000000000000ULL;
+    constexpr uint64_t HINT_X      = 0x12F0000000000000ULL;
 
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t smem_base  = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-    const uint32_t full_mbar  = smem_base + STAGES * STAGE_BYTES;
+    const uint32_t full_mbar  = smem_base + BAR_OFF;
     const uint32_t emp_a_mbar = full_mbar + STAGES * 8;
-    const uint32_t emp_b_mbar = emp_a_mbar + STAGES * 8;
+    const uint32_t weight_bar = emp_a_mbar + STAGES * 8;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -195,8 +195,8 @@ embed_panel_v4_kernel(
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(full_mbar + tid * 8) : "memory");
     } else if (tid < 2 * STAGES) {
         asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(emp_a_mbar + (tid - STAGES) * 8), "r"(12 * CN) : "memory");
-    } else if (tid < 3 * STAGES) {
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 12;" :: "r"(emp_b_mbar + (tid - 2 * STAGES) * 8) : "memory");
+    } else if (tid == 2 * STAGES) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(weight_bar) : "memory");
     }
 
     // Preload this CTA's NC * 1 KiB bias slices into SMEM once before barrier
@@ -215,58 +215,59 @@ embed_panel_v4_kernel(
 
     const uint32_t rem_emp_a = (CN > 1) ? mapa_cluster(emp_a_mbar, 0u) : emp_a_mbar;
     const uint64_t da_base = desc_sw64(smem_base + wg * 4096);
-    const uint64_t db_base = desc_sw64(smem_base + STAGE_A);
+    const uint64_t db_base = desc_sw64(smem_base + WEIGHT_OFF);
 
     const int c_id = (CN > 1) ? int(cluster_id_x()) : int(blockIdx.x);
     const int n_clusters = gridDim.x / CN;
-    const int total_ctiles = M_tiles * NC;
-    const int n_iter = (total_ctiles - c_id + n_clusters - 1) / n_clusters;
-    if (n_iter <= 0) {
+    const int n_row_tiles = (M_tiles - c_id + n_clusters - 1) / n_clusters;
+    const int n_tiles = n_row_tiles * NC;
+    if (n_tiles <= 0) {
         if constexpr (CN > 1) {
             asm volatile("barrier.cluster.arrive.relaxed.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory");
         }
         return;
     }
 
-    auto decode = [&](int it, int& mt, int& nt) __attribute__((always_inline)) {
-        int idx = c_id + it * n_clusters;
-        mt = idx / NC;
-        nt = (idx - mt * NC) * CN + int(c_n);
-    };
-
-    auto issue = [&](int step, int m_row, int n_col, bool last_n) __attribute__((always_inline)) {
+    auto issue = [&](int step) __attribute__((always_inline)) {
+        const int m_row = (c_id + step * n_clusters) * BM;
         uint32_t s = uint32_t(step) & 3u;
-        uint32_t dst_a = smem_base + s * STAGE_BYTES;
-        uint32_t dst_b = dst_a + STAGE_A;
+        uint32_t dst_a = smem_base + s * STAGE_A;
         uint32_t fmbar = full_mbar + s * 8;
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fmbar), "r"(STAGE_BYTES) : "memory");
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fmbar), "n"(STAGE_A) : "memory");
         if (is_a_leader) {
             if (step >= STAGES) wait_parity(emp_a_mbar + s * 8, ((uint32_t(step) >> 2) & 1u) ^ 1u);
-            if constexpr (CN > 1) tma_load_mcast(dst_a, &tmap_x0, 0, x0_row_base + m_row, fmbar, mask_a, last_n ? HINT_X_LAST : HINT_X);
-            else                  tma_load_cta(dst_a, &tmap_x0, 0, x0_row_base + m_row, fmbar, last_n ? HINT_X_LAST : HINT_X);
+            if constexpr (CN > 1) tma_load_mcast(dst_a, &tmap_x0, 0, x0_row_base + m_row, fmbar, mask_a, HINT_X);
+            else                  tma_load_cta(dst_a, &tmap_x0, 0, x0_row_base + m_row, fmbar, HINT_X);
         }
-        if (step >= STAGES) wait_parity(emp_b_mbar + s * 8, ((uint32_t(step) >> 2) & 1u) ^ 1u);
-        tma_load_cta(dst_b, &tmap_w0, 0, n_col, fmbar, HINT_W);
     };
 
     if (is_tma_warp && elect_one_sync()) {
-        for (int p = 0; p < 3 && p < n_iter; ++p) {
-            int mt, nt; decode(p, mt, nt);
-            issue(p, mt * BM, nt * BN, nt >= N_TILES - CN);
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                     :: "r"(weight_bar), "n"(NC * STAGE_B) : "memory");
+        #pragma unroll
+        for (int nc = 0; nc < NC; ++nc) {
+            tma_load_cta(smem_base + WEIGHT_OFF + nc * STAGE_B,
+                         &tmap_w0, 0, (nc * CN + int(c_n)) * BN, weight_bar, HINT_W);
+        }
+        for (int p = 0; p < 3 && p < n_row_tiles; ++p) {
+            issue(p);
         }
     }
+    wait_parity(weight_bar, 0);
 
-    for (int it = 0; it < n_iter; ++it) {
-        uint32_t s = uint32_t(it) & 3u;
-        wait_parity(full_mbar + s * 8, (uint32_t(it) >> 2) & 1u);
-
-        if (it + 3 < n_iter && is_tma_warp && elect_one_sync()) {
-            int nmt, nnt; decode(it + 3, nmt, nnt);
-            issue(it + 3, nmt * BM, nnt * BN, nnt >= N_TILES - CN);
+    for (int it = 0; it < n_tiles; ++it) {
+        const int row_step = it / NC;
+        const int col_chunk = it % NC;
+        const uint32_t s = uint32_t(row_step) & 3u;
+        if (col_chunk == 0) {
+            wait_parity(full_mbar + s * 8, (uint32_t(row_step) >> 2) & 1u);
+            if (row_step + 3 < n_row_tiles && is_tma_warp && elect_one_sync()) {
+                issue(row_step + 3);
+            }
         }
 
         uint64_t da = da_base + uint64_t(s) * STAGE_STRIDE;
-        uint64_t db = db_base + uint64_t(s) * STAGE_STRIDE;
+        uint64_t db = db_base + uint64_t(col_chunk) * (STAGE_B >> 4);
         uint32_t c[128];
         if constexpr (ACC_OFFSET != 0u) {
             #pragma unroll
@@ -282,17 +283,16 @@ embed_panel_v4_kernel(
         #pragma unroll
         for (auto& v : c) cute::warpgroup_fence_operand(v);
 
-        if (elect_one_sync()) {
+        if (col_chunk == NC - 1 && elect_one_sync()) {
             if constexpr (CN > 1) asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_emp_a + s * 8) : "memory");
             else                  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"     :: "r"(emp_a_mbar + s * 8) : "memory");
-            asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(emp_b_mbar + s * 8) : "memory");
         }
 
-        // Decode after wgmma to keep live register pressure at 158-162 regs (0 spills!)
-        int mt, nt; decode(it, mt, nt);
+        const int mt = c_id + row_step * n_clusters;
+        const int nt = col_chunk * CN + int(c_n);
         const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
         const int r1 = r0 + 8;
-        const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
+        const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + col_chunk * 256;
 
         // Direct 32-panel layout [32 panels, M_rows, 128 B] with 64-col zero-shuffle permute
         int8_t* p0_r0 = y_panel + (size_t(nt * 2) * size_t(M_rows) + size_t(r0)) * 128u + t * 16;
@@ -344,7 +344,7 @@ struct CachedEmbedPanelV4Op {
     int M_rows = 0;
     int n_clusters = 0;
 
-    // total_x0_rows = kBundle * M_rows (e.g. 4 * 202,752) so ONE tensor map covers all bundle slices!
+    // total_x0_rows = kBundle * M_rows (e.g. 16 * 50,688) so ONE tensor map covers all bundle slices!
     int init(int M_rows_per_grid, int total_x0_rows,
              const int8_t* x0_ptr, const int8_t* w0_ptr,
              const uint32_t* b0_adj_ptr, int8_t* y_panel_ptr, int sm_count) {
