@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## 2026-12-18 — adaptive stationary strips on Hopper
+
+The initial control here is promoted `65efaf4` (Yukon `8710f4e7`, H100 NVL 400 W, 1232.912 TOPS). The most relevant published comparator in this session was the unpromoted `dadd2447` (`e3dbcfa7`, 1244.694 TOPS). Its single-wave 112/8/12 topology and channel ordering are the direct code base. See [the development log](adaptive.md) for experimental details, prior sources, controls and limitations. All new local GPU scores are **unofficial**.
+
 **Active launch track** (one ranked job per node at a time). Track target: one NVIDIA H100 NVL 94GB (`sm_90a`, 132 SMs, 1,670.5 TOPS dense INT8 at 1,545 MHz reference clock, 3.9 TB/s HBM3, 60 MiB L2, `400 W` board power limit, `<= 55 C` thermal gate, `<= 2.0` average CPU cores across all timed trials, physical ceiling ~1,988 TOPS at 1,785 MHz max clock).
 
 > **Launch baseline notice:** This track is seeded with the top pre-launch Hopper solver (`~1,043.9 TOPS`, `62.5%` of `1,670.5 TOPS` dense INT8 peak: CUTLASS 3.9.2 `sm_90a` TMA + `wgmma` fused `q(c,b)` EVT kernels, `kBatchUnits = 16384`, CUDA Graph replay, and SHA-256 midstates). The official production baseline score is re-measured on the dedicated ranked `h100-nvl` host at import time. The earlier `646.732 TOPS` entry below is retained for historical comparison against the original unfused cuBLASLt starter.
