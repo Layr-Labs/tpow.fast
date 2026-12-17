@@ -167,8 +167,8 @@ embed_panel_v4_kernel(
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
 
             // Direct 32-panel layout [32 panels, M_rows, 128 B] with 64-col zero-shuffle permute
-            int8_t* p0_r0 = y_panel + (size_t(nt * 2) * size_t(M_rows) + size_t(r0)) * 128u;
-            int8_t* p1_r0 = p0_r0 + size_t(M_rows) * 128u;
+            int8_t* p0_r0 = y_panel + (size_t(mt / 2) * 12288 + nt * 768 + (mt & 1) * 192 + (r0 - mt * BM)) * 128u;
+            int8_t* p1_r0 = p0_r0 + size_t(384) * 128u;
 
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
