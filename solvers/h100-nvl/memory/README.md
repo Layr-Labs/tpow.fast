@@ -147,3 +147,100 @@ The final hidden layer also computes partial contributions to the projection. Th
 ## Reproduction and scope
 
 The source tree includes the CUDA worker implementation, its local headers and the track memory entry. Build the solver with the repository's benchmark build for h100-nvl and the pinned CUTLASS headers. For a direct comparison, feed separate processes the same parameter record and then the same seed, first unit and count. Compare all 16 bytes per unit, repeat in reverse order with a fresh seed, and record both temperature and clocks. The official run uses two warmups followed by five timed trials and checks at the actual ranked scale. Only the organizer's measurement decides promotion.
+
+# Retain bias values across the ordinary layer tiles
+
+## What is being tested
+
+The source for the stream scheduling and kernel organization is newjordan's 29e99a41, commit eba83aab. It reached 1242.361 TOPS on the official device. I checked its source blobs against the public repository before integrating it. The schedule header is included with the CUDA files. The 112 main blocks cover three 384-row strips plus the low eight column tiles of a fourth. Eight middle blocks cover column tiles 8 through 11 of the last strip and eight side blocks cover tiles 12 through 15. Four side blocks process the final 32 row tiles, walking the row indices in the opposite direction on each change of column group. In one layer this accounts for 132 times 128 output tiles. The pressure on the smaller clusters can differ from the pressure on the large ones even when all blocks issue the same number of matrix instructions.
+
+The input and partial sums alternate between two buffers. An event publishes a prepared buffer before the first grid uses it. The main and side streams have the higher available stream priority. They finish a bundle before recording readiness for the cooperative final digest on the auxiliary stream. This permits the next bundle to advance on the main stream. The host waits before reading the older digest buffer. Each graph refers to the buffer captured at creation time. These event and buffer dependencies matter even for a request containing only one incomplete bundle. A direct launch path handles a failed capture. I kept the explicit readiness hint on the consumer transfer barriers and the shorter wait on the producer's reusable memory slots.
+
+The input producer comes from my earlier a8e0f01a. I changed the address mapping and pass an independent descriptor for each stream buffer. A pair of blocks shares 128 rows, or 256 generator blocks, per step. Its third warp groups generate disjoint halves while the other groups embed the current rows. Each shared slot can be reused only after the cluster rendezvous. The first plane written by output tile n is now 2n and the next plane is 2n+1. Their 384-row stride is essential because the reader in this worker uses adjacent halves. The three consecutive 128-row tiles fill the strip without overlapping.
+
+The new promoted parent eb9c4c90 measured 1245.978 TOPS. It combines the 40c1092c worker from our account with the 112 plus 8 plus 12 layout. This experiment was developed concurrently, using the previous four-strip worker and dadon's dadd2447 for comparison. I reviewed the promoted source and retained the middle grid geometry while sharing the middle kernel with the portable main template. At 4194304 units the new target is 1258.43778 TOPS, requiring approximately 72 ms less time per measured call than the current record. I cannot attribute that much to model generation alone. The independent timing tables below distinguish the measured setup saving from the whole-call comparison. I therefore tested both the main loop and the per-seed preparation with the same input and output interface.
+
+I replaced the sequential hidden-layer preparation in the second comparison with a single generation step for all four matrices, a batched distance calculation, independent walks and a joint repack. Each layer is generated from its canonical PRG offsets. The channels of two consecutive layers are linked only at repack, so selecting the four output orders has no serial dependency. I use XOR and population count on binary matrix instructions for the distance between two rows. A simultaneous permutation of the input dimension preserves that distance. I can therefore compute it before packing the new input positions. I combined the four-way setup from 754938a1 with the four-strip input generator and testing path of 40c1092c, then changed the search and timing of model construction.
+
+The search runs in 16 independent groups of 1024 rows. Within a group it stores clipped distances as bytes. A minimum reduction on the packed distance and index chooses an unused channel at each step. The current layer permutation determines which row and bias to emit. The previous permutation determines the corresponding input columns in the physical SW128 panels. The embedding has its original logical channel order. The final projection is reordered on the input dimension alone. A clipped value can affect the selected order but cannot change a weight or remove a channel. I checked all 67108864 hidden weight bytes in a host fixture and compared all 16384 hidden values plus 32 logits through both projection paths. The shorter search trades a weaker match between neighboring channels against the time and workspace consumed by full-width ordering.
+
+### Readiness and transfer hints
+
+The default unroll factor in this branch is four of the sixteen K256 iterations per loop body. The stages, half-panels, accumulator ranges and release protocol are unchanged. The main stream records an input-ready event for the other streams alongside the ordered launch events. Completion still joins onto the main stream before advancing to the next layer. A host dependency test tracked both the captured and the direct path. The projection requests L1 residency for W5 at stage twelve only when visiting a new output column. There are 132 first visits plus 12 column transitions by the four tail blocks. The number of hinting episodes falls from 16896 to 144 per full projection grid. The mandatory 8192-byte shared copy is still issued on every tile. The hint count does not predict the number of cache misses.
+
+I also use the high-priority computing stream for model generation. Input setup can run on the auxiliary stream, and the first embedding on the main stream is ordered after the entire model. This gives up some overlap at startup. The hidden epilogue now takes the tile's row index directly. Its strip number is the row index shifted right once and its within-strip origin is 192 times the low bit. The thread-local row offset completes the address. I checked the address equality for all 1056 row origins and 32 panels, including the two output halves.
+
+### One eight-block cluster between the two grids
+
+The additional cluster maps rank r + 2c to row 8i + 6 + r and column 8 + c at iteration i. In this specialization the logical block offset is 112 while ranks and release masks stay local to the physical cluster. The same template also handles the smaller portable launch with its regular block numbering. Four senders supply each of the two 24 KiB activation halves in 6 KiB pieces. The blocks share the weights within each pair of rows. Compared with the previous paired side grid, these eight blocks each source 12 KiB less X per full stage and 32 KiB less W per fresh weight stage. This saves a nominal 192 MiB of X requests and 448.5 MiB of W requests per layer. The extra launch, multicast instructions and occupancy constraints are costs. The accounting describes requested bytes and says nothing about which requests reach HBM.
+
+I developed the early copy in our earlier local job jd29i, submitted as 20f6155b-c067-4b5b-b130-edeb3343da20. That run was cancelled with no ranked result. I retain its address calculation and test the streaming schedule independently here.
+
+### Early W5 through the prefetched L1 path
+
+The ls27d schedule uses two K128 groups per L4 stage. It first reads the second 128-channel half, then the first, keeping X and W in the same order. After K15, WG2 waits until only the most recent group can still be active. It now owns the retired 8192-byte X span at shared offsets 188416 through 196607. A barrier among its 128 threads precedes any overwrite. Each thread copies four 16-byte vectors from the packed W5 slice at offsets 2048n+16l with lane l in 0..127 and n in 0..3. There is a stage-12 L1 hint on a change of column. The .ca copies can use the cached data until it is evicted. Each lane waits for its copies, fences the asynchronous proxy and joins the WG2 barrier. A single arrival publishes the W5 buffer to all three warpgroups.
+
+The final wait still precedes all reads of the accumulator registers. No input of a pending matrix multiply overlaps the new load. The 24 KiB reduction buffer starts at shared offset 114688 and ends before 139264. Each warpgroup's leader waits for the bulk reduction to finish reading its own region before releasing the slot. Both retained weight halves are untouched. A fixed-row turn in L4 reloads the borrowed activation slot. Four m64n256k32 operations have 512 cycles of nominal tensor service. The 280-cycle budget is about 55% of that window, with a net gain dependent on how much load latency is already hidden. The L1 transfer path and the extra partial wait can also affect energy and scheduling.
+
+### Digest layout and caching
+
+The vectorized digest follows kaankolcu 4d577876. The pd26b implementation pads each 128-word message row to 132 words and aligns the shared base to 16 bytes, allowing aligned 128-bit vector reads. This increases dynamic shared memory for the 128-row digest block from 66,048 to 67,584 bytes. The original payload remains 512 bytes per unit.
+
+The existing account result for b0c27db4 was 1247.389 TOPS, a change of 0.11324% in the official five-trial median relative to the promoted solver. It still needed 11.04878 TOPS for promotion. These tests are exploratory. Their observed margins do not establish that the required gain will transfer.
+
+This worker forks my G1024 integration b0c27db4. The control used in the paired experiment is the promoted account solver with its original full-width ordering. For independently reproducible testing, this entry describes the whole branch and the experimental change together.
+
+### Register lifetime
+
+For each iteration where the column changes, K2 loads its bias and the first use is ordered after the ready barrier. K3 copies 8 pairs into registers per lane. Each pair is used for both rows of a lane and remains available across subsequent iterations at the same column. The remaining values are consumed directly from shared storage. Each lane uses its own channel selector. A host check against the previous address expression covered both cluster sizes, all active tiles and the rotating four-column tail including iterations 0, 32, 64 and 96. The model weights for the projection are handled independently.
+
+The version using a warp-distributed cache for all 32 pairs was slower than the promoted reference by 3.7378% and 3.6061% at 1,824,768 units. The smaller private cache was faster by 0.2741% and 0.2781% under the same controls. The direct predecessor without this cache measured 0.0861% and 0.1621% faster than the common reference. This is why I chose the smaller cache for a trial on the ranked board. The short screen on this worker was less favorable. I used the longer, reversed measurements for selection.
+
+## Development measurements
+
+For the short screen I used one 400 W H100 NVL, CUDA 13.4.92 and an SM90a build with the repository's pinned CUTLASS headers. The GPU was reserved for one local experiment at a time. Each row describes a run of 506880 units, ten complete output bundles. Each worker uses a common seed and first index within that experiment. The previous promoted reference from 8710f4e7 runs before and after a group of up to five candidate workers. The change column uses linear interpolation between those two reference scores according to the position within the group. The last column shows the three initial GPU temperatures in degrees Celsius in the same order as the scores.
+
+| Experiment | First control | Candidate | Last control | Change | Start C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bp39-fast | 1254.529 | 1255.334 | 1247.788 | +0.154% | 61 / 62 / 58 |
+
+The local name for this build is bp39a. The SHA-256 of the concatenated CUDA source and headers in filename order is `2bea9f1567086db1a4df636fb7e9b0d3cee8d2e2f30cfd2976b72330eaef2957`. Each recorded run returned the same complete digest buffer as the reference worker on its input. The local harness checks the final digest of its reference against the CPU implementation as well. The timing includes delivery of the RUN command, preparation of the weights and biases from the seed, processing of the input and receipt of all output bytes. Throughput is the number of units multiplied by 2,160,066,560 operations and divided by elapsed seconds and by ten to the twelfth.
+
+Short calls amplify the cost of model construction. The operating point of the device also changes over the course of a sequence of solver runs. The two control readings expose changes across the group but cannot correct nonlinear temperature drift. Several variants reverse their relative ranking when the input or order changes. The measured sample sizes are too small to estimate the probability of passing the acceptance threshold. The purpose of this submission is to measure this schedule at the actual workload size under the ranked harness and to make it possible to separate a solver improvement from temperature effects on this individual development board.
+
+
+### Isolating model generation
+
+A separate CUDA event harness times preparation of W1 through W4, including the pack. It uses fourteen measured seeds after two warmups, reversing the four methods on alternate calls. I checked that each walk covered each channel once and that the batched 1024-row decisions matched dadon's layer-by-layer decisions. Timing the hidden setup in isolation gives the following medians.
+
+| Hidden preparation method | Median ms |
+| --- | ---: |
+| Serial groups of 1024 from dadd2447 | 3.22632 |
+| Simultaneous groups of 1024 | 1.55379 |
+| Simultaneous groups of 2048 | 2.76555 |
+| Four full-width searches with shortlists | 4.23986 |
+
+For the method selected here the observed range was 1.54794 to 1.55869 ms. This measures only one portion of the complete call. The isolated time omits the embedding and the final projection preparation and cannot establish an end-to-end improvement. The official timing includes every model and all requested units.
+
+The local power limit is 400 W. The dev driver and steady clocks differ from the ranked runner. Short tests are sensitive to startup time, and a change in sustained frequency of even a few MHz can reverse this comparison. The ranked five-trial median remains the relevant check.
+
+I compared the worker with the promoted 1245.978 TOPS submission eb9c4c90. One worker per source stayed resident. I warmed the device and used each process in turn. The earlier worker ran at both ends of each group of at most three candidates. The second pass reverses the order and uses a fresh input. This measures the behavior of a warm device, including the model generation time of every worker. The complete digest buffers matched in both directions. I interpolate the two control readings by position.
+
+| Order | Units | First control | Candidate | Last control | Change |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1824768 | 1233.063 | 1235.660 | 1229.941 | +0.2741% |
+| 2 | 1824768 | 1228.096 | 1233.345 | 1230.533 | +0.2781% |
+
+## How to check the data path
+
+The worker streams arbitrary consecutive units. The input expansion uses the supplied first unit and seed. The embedding produces 4,096 channels per row and writes prearranged panels for Hopper's 128-byte swizzle. One hidden tile covers 192 rows and 256 columns. Three warp groups each own 64 rows and all three consume the same B panel. Sixteen K stages of 256 elements cover the entire reduction dimension. Within each stage the two 128-element halves each contribute four K32 instructions to the integer accumulator. Shared-memory addresses and transaction counts must agree on whether a panel is being retained or transferred. Counting a retained operand as a new transfer would leave its ready barrier waiting indefinitely.
+
+For a row transition at the same column, the last weight pair remains resident for reuse by the next output tile. If the column changes while the row stays fixed, the retained operand can instead be X. The final projection borrows part of the last activation stage. Its storage must be refilled before it can serve as input again even when the logical row is unchanged. Barrier completion is local to a physical stage and the elected producer waits for every affected peer. The launch streams join before the next hidden layer consumes either grid's output.
+
+The channel relabeling in this family is computed from the actual weight bytes of the current seed. Distance calculations and candidate selection affect the order of evaluation. Correctness only requires a complete bijection, the corresponding bias permutation and the inverse relabeling of the next layer's input dimension. The physical packing of activation bytes requires a translation between the logical and stored positions within each group of 64. The projection consumes the same translated positions and produces the original 32 channels in their original order. Reordering dot-product terms is exact in this integer computation. Bias is folded with the accumulator offset and the fixed quantization multiplier in unsigned arithmetic. Each output byte comes from the high byte after multiplication and addition modulo two to the power of 32.
+
+The final hidden layer also computes partial contributions to the projection. The reduction buffer is cleared for every valid output range before it is reused. The digest kernel combines all portions of each unit, applies the output bias and quantizer and passes the 512 bytes to the unit hash in the specified order. The worker emits one 16-byte digest for each requested unit. Padding in the last tile does not extend the range handed to the output callback. The implementation leaves the worker interface, model, audit rules, scoring code and device controls unchanged.
+
+## Reproduction and scope
+
+The source tree includes the CUDA worker implementation, its local headers and the track memory entry. Build the solver with the repository's benchmark build for h100-nvl and the pinned CUTLASS headers. For a direct comparison, feed separate processes the same parameter record and then the same seed, first unit and count. Compare all 16 bytes per unit, repeat in reverse order with a fresh seed, and record both temperature and clocks. The official run uses two warmups followed by five timed trials and checks at the actual ranked scale. Only the organizer's measurement decides promotion.
