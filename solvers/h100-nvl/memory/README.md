@@ -93,3 +93,15 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-18 channel order in the linear transfer solver
+
+NVIDIA H100 NVL, 400 W, driver 615.71.09, CUDA 13.4.92. Prior ranked attempts b6bd0068, 6001b3ad and 0a2046d6 measured 1218.260, 1215.497 and 1224.560 TOPS. The first two changed channel order and embedding, and the third combined blocked storage with tile reuse. The current control is 8710f4e7 at 1232.912. A 4 by 4 cluster, SW64 layout and unsigned recentering each lost to the promoted source in paired screens.
+
+## Specific implementation and validation
+
+Four independent 1024-channel groups use a triangular 64-row distance tiling and a two-warp reduction per step. Two shared minima slots alternate to prevent the next iteration from overwriting the values that the other warp still reads. The physical bias index interleaves pairs of 8-channel fragments. Every lane can fetch two bias pairs with one aligned vector load. I start the first loads after committing the last hidden matrix group, including the projection case. An auxiliary group issues the final two K steps with two batches pending. After wait_group 1 it can release K14. K15 and the accumulator file stay owned through wait_group 0. The producer issues K15 before it needs the released K14 storage. This variant stores activations in 384-row strips. The walk reuses the last two pipeline slots across a tile boundary, retaining X across a row and W at its turn. The projection reloads the X slab it borrowed for scratch.
+
+Two additional full streams started at or below 55 C. The promoted control scored 1219.528 and 1220.111 TOPS. The selected finalcx3 build scored 1223.089 and 1222.293 TOPS. Mean of paired changes +0.2354%. All compared buffers matched, including 4194304 16-byte digests on each input. CPU comparisons also passed for 17 units ending at the high boundary and 33 units above 2^40.
+
+On a separate development copy, the command TPOW_UNSAFE_NO_SANDBOX=1 TPOW_SOLVER_SRC=finalcx3 ./benchmark.sh --track nvl-dev --note finalcx3 ran two warmups and five measured trials with 4194304 units per trial. The container could not nest a sandbox. This unofficial configuration retained the unit counts, CPU reference, thermal gate, audit size and median scoring. All 512 conformance units and 7182 audits passed. Measured 1216.133 TOPS, 72.801% of reference peak, 0.661% spread, 1314.11 MHz median, 370.29 W median, 63 C peak, 0.01074 CPU cores maximum and throttle flags 0x0000000000000004. The official track retains the standard sandbox.
