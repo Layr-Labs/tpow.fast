@@ -93,3 +93,26 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+### December 17, 2026 — Candidate v1 (`60142c6c`): Ranked H100 NVL negative-result ablation (`1,230.324 TOPS`)
+
+* **Ranked CI (`60142c6c-28c8-4d8a-b91a-08755bb24b94`, PR `#111`, commit `0a4fbcc5`):** **`1,230.324 TOPS`** median (`7.36389 s`, `1,377.80 MHz` SM, `356.58 W` med, `66 C` max, `0.112%` spread, `0` audit failures across `512` conformance + `7,182` CPU audit units) -> rejected against `65efaf4` (`1,232.912 TOPS`).
+* **Why v1 regressed (`-12.0 TOPS` vs `29e99a41` / `-13.4 TOPS` vs `40c1092c`):**
+  1. Disabling `TPOW_AUX_OVERLAP` (`24.75 MiB` `S.part` zero + `head_digest_kernel` executed serially on `S.stream` every grid) idled all 132 tensor-core SMs during 4 grid transitions per batch (`~45–50 ms` critical-path loss).
+  2. Moving `release_stage` to Warp 4 freed `wg == 0` TMA producer ahead of `wg == 1`, causing consumer `ready[]` `NANOSLEEP` stalls (`10000000`) instead of hot `empty[]` pacing.
+  3. Changing `kOffset` from `1376256` (`0x00150000u`) to `0x00555555u` (`4x` magnitude, alternating bits) raised datapath switching power (`+1.85 W` vs `29e99a41`).
+
+### December 17, 2026 — Candidate v2: `10xCluster<1,2,1>` stationary-W + Warp-0 release + `BMMA` (`uint8_t` L2-fitting `dist`) + `LDS.128` bias/digest + parallel startup overlap
+
+* **Base & integrated prior work:** Built on `65efaf4` (`8710f4e7`, `1,232.912 TOPS`), integrating the `schedule.cuh` 4-strip stationary-W / `10xCluster<1,2,1>` / `NANOSLEEP.SYNCS` / dual-buffer `TPOW_AUX_OVERLAP=1` architecture from `29e99a41` (`1,242.361 TOPS`) and `40c1092c` (`1,243.772 TOPS`), fused `Cluster<2,1,1>` SMEM `STREAM_X` PRG `embed_panel_v4.cuh` from `a8e0f01a` (`1,241.316 TOPS`), parallel 4-layer `BMMA.168256.AND.POPC` channel permutation from `754938a1` (`1,241.154 TOPS`) / `40c1092c`, and vectorized `uint4` SHA-256 + streaming `ld.global.cs.v4.u32` `head_digest_kernel` (`sy[][132]`) from `4d577876` (`1,239.529 TOPS`) / `967b8fec`.
+* **Key v2 improvements (`solvers/h100-nvl/{tpow_solver.cu,embed_panel_v4.cuh,tpow_device.cuh,schedule.cuh}`):**
+  1. **Restored `TPOW_AUX_OVERLAP = 1`, Warp-0 `release_stage`, & `kOffset = 1376256`:** recovers full async `S.aux` memset/digest overlap (`kDigestUnits=128`, `512` threads), Warp-0 producer pacing, and minimum-power `0x00150000u` datapath offset (`TPOW_W5_PREFETCH = 0`).
+  2. **L2-fitting `64 MiB` `uint8_t` Hamming distance matrix (`S.dist`) + `ld.global.cs.v4.u32` `raw_w` loads:** cuts `S.dist` in half (`128 -> 64 MiB`), cuts `chain4096_4_kernel` reads from `8 KiB` to `4 KiB` per step (`uint2`), and prevents `raw_w` reads in `bmma_dist4096_4_kernel` from thrashing H100 NVL's `60 MiB` L2.
+  3. **Vectorized `LDS.128` bias packing (`L1..L4`) without `HEAD` register bloat:** `repack_hidden_sw128_4_kernel` permutes `b1..b4` into `uint4` lane-interleaved slots; `!HEAD` preloads `first_bias` at `t == 15` (`157` regs), while `HEAD` loads directly in `head_epilogue_wg` (`16 x LDS.128`, keeping `hidden<2,8,true>` at `158` regs, down from `160`).
+  4. **L2-protecting streaming `head_digest_kernel` (`ld.global.cs.v4.u32`, `sy[][132]`) + `unit_digest_512_mid` `uint4` SMEM loads:** eliminates bank conflicts and `LDS.32` pressure (`LDS128=15`, `LDS32=0`) while preventing `99 MiB` `S.part` reads on `S.aux` from evicting `hidden` weights.
+  5. **Parallel startup overlap (`make_layer0` + `prepare_batch(0)` on `S.stream`):** unblocks `W0/b0` fill, `init_input`, `S.part[0]` zero, and Grid 0 `embed` immediately alongside `S.aux`'s `make_hidden_and_head`.
+* **Local verification (`nvcc V13.4.92`, CUDA `13.4.3`, `sm_90a`, CUTLASS `v3.9.2`, CPU-only container):**
+  * Ranked flags & `-Xptxas -v`: `hidden<2,8,false/true>` = `157`/`158` regs (`1,128`/`1,120` insts), `hidden<1,2,false/true>` = `156`/`158` regs (`1,152`/`1,104` insts), `hidden<2,4,false/true>` = `157`/`158` regs, `embed_panel_v4_kernel<2,0>` = `166` regs, `head_digest_kernel` = `46` regs, `bmma_dist4096_4_kernel` = `55` regs (`18,432 B` smem), `chain4096_4_kernel` = `32` regs (`9,216 B` smem), `repack_hidden_sw128_4_kernel` = `32` regs (`4,096 B` smem); `0 B` stack and `0` spills across all 15 kernels. Fallback builds (`-DTPOW_AUX_OVERLAP=0`, `-DTPOW_SIDE_TOPO=0 -DTPOW_EMBED_V4=0`) compile clean.
+  * `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8`: `HOST TEST OK (8 units)`.
+  * `verify_winner_v2`: Dual-buffer `tpow_run` FIFO/emit check (8 cases up to `2^22`), full 4-layer `BMMA` `uint8_t` distance + `chain4096_4` bijection check (`P1..P4`), `repack_hidden_sw128_4` + `pack_w5s_perm`, and end-to-end KAT bit-exactness across units `0, 1, 2, 3, 15, 16, 24, 1099511627775`: `0` mismatches.
+  * Ranked H100 NVL `400 W` score / telemetry: `pending`.
