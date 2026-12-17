@@ -89,3 +89,30 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-17 | Activation multicast and digest scheduling
+
+See [transfer and digest experiments](multicast.md) for the comparisons against 5aab590. The full-size H100 development median improved from 1577.72 to 1585.37 TOPS over four rounds. The 400 W result is pending.
+## 2026-12-18: embed fused into the L4/head kernel (on `67e14522`)
+
+Status when written: **unbuilt and unmeasured** (no NVIDIA GPU and no `nvcc` on the authoring machine). The ranked run is the first build and first execution; fill in the row below from its result.
+
+* Hypothesis: `embed_panel_v4.cuh` reports `0.3015 ms` per `202,752`-row grid for the standalone embed kernel. A grid takes about `22.5 ms` at `1,215 TOPS`, so the embed is `~1.3%` of wall time while holding `0.39%` of the ops: it is bound by the `830 MB` HBM store, with the tensor cores mostly idle. The head had the same profile and fusing it was worth `~+1%` (`67e14522`).
+* Change: the `HEAD` instantiation of `hidden<M, N>` also computes, after each tile's head, the embed tile `(row, col)` of the **next** grid and stores it to `act[0]` (free during L4) with the ordinary `epilogue()`. Operands (`x0[192 x 64]`, `W0[256 x 64]`, `SWIZZLE_64B` TMA maps of the standalone embed op) go to the two B regions of the held stage 1. Thread 0 issues the two loads once all three warpgroups are past step 15 (new 3-count `mbarrier`), so the load latency hides behind the head. Two `MMA_64x256x32` per warpgroup, then the register epilogue.
+* Host: `kBundle` 4 -> 16; only grid 0 of a bundle launches the standalone embed (21 of 331 grids per `2^22`-unit trial). Init warm-up runs two grids instead of a full bundle.
+* Exactness: same atoms, same bias (`stream_b(0) * Q_MUL`, zero accumulator start), same epilogue and output layout as the standalone embed.
+
+| Date / commit | Command | Score (TOPS) | Verdict |
+|---|---|---:|---|
+| 2026-12-18 / `d97bb9d8` | ranked CI | 176.887 | **Failed, 7x slow, outputs correct** (0 failures in 7,182 audits). `1,730 MHz`, `369 W`, `51.2 s` per trial. The build log has `C7514` (wgmma serialized) and `C7517` (wait_group injected) for all three `HEAD` instantiations and for nothing else; the base build has neither. The embed reused the mainloop's `c[128]`. Fix (unmeasured): a separate accumulator array in `embed_next_grid()`. Check the CI build log for `C75` after every kernel change. |
+| 2026-12-18 / this tree | ranked CI | pending | pending |
+
+## 2026-12-18: grid size kTilesPerBlock 128 -> 424 (unbuilt, unmeasured)
+
+Status: **unbuilt and unmeasured** (no GPU or `nvcc` on the authoring machine; host-side Python model only).
+
+* Hypothesis: every grid costs 4 layer boundaries (cluster launch, barrier init, first TMA load, main/side tail, event join). 331 grids = 1,324 boundaries per `2^22`-unit trial. At 424 tiles per block a grid is 41,976 units (`99 * T`), so a trial is 100 grids = 400 boundaries. Modelled net change vs T = 128 (waste included): +1.0 ms (a loss), -3.6, -12.9, -31.3 ms at 5, 10, 20, 40 us per boundary (trial ~7.45 s). Only the 40 us case is worth ~0.4%; the +1% target needs roughly 60 us per boundary, so this alone is unlikely to be enough.
+* Why 424: units per grid are `99 * T`, the last grid runs in full, so waste is `ceil(2^22 / (99 T)) * 99 T - 2^22`. The minimum above T = 128 is 3,296 units (0.079%, 5.9 ms) at T = 400, 424, 800, 848. T = 424 has the smaller last bundle and memory footprint of those that still cut boundaries ~3.3x.
+* `kBundle` stays 16: 7 bundles (6 x 671,616 units + 164,608 tail), so the standalone embed runs 7 times at 3.3x the old size (same rows total as 21 old runs, no regression) and the last emit is 2.6 MB.
+* Footprint: act[2] 2 x 2.75 GB, x0 0.69 GB, part 1.38 GB, pinned hdig 2 x 10.7 MB.
+* Verdict: pending ranked run. Revert to 128 if the score does not improve.
