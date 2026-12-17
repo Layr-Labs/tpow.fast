@@ -197,21 +197,35 @@ __global__ void __launch_bounds__(128) embed(const int8_t* __restrict__ x, const
     epilogue(c, row, col, bias + col, y);
 }
 
-__device__ __forceinline__ void multicast(unsigned dst, const CUtensorMap* map, int k, int row,
-                                          unsigned bar, uint16_t mask, bool weight) {
+__device__ __forceinline__ void multicast_x(unsigned dst, const CUtensorMap* map, int row,
+                                            unsigned bar, uint16_t mask) {
     uint64_t policy;
-    if (weight) asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-    else asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                  "[%0], [%1, {%2, %3}], [%4], %5, %6;"
-                 :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar), "h"(mask), "l"(policy) : "memory");
+                 :: "r"(dst), "l"(map), "r"(0), "r"(row), "r"(bar), "h"(mask), "l"(policy) : "memory");
+}
+
+// W is already in the 128-byte swizzle expected by the shared-memory descriptor.
+__device__ __forceinline__ void multicast_w(unsigned dst, const int8_t* src, int bytes,
+                                            unsigned bar, uint16_t mask) {
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                 "[%0], [%1], %2, [%3], %4, %5;"
+                 :: "r"(dst), "l"(src), "r"(bytes), "r"(bar), "h"(mask), "l"(policy) : "memory");
+}
+
+template<int N>
+__device__ __forceinline__ bool sends_x(int rank) {
+    return N != 8 || (rank & 1) == ((rank / 2) & 1);
 }
 
 template<int M, int N>
 __device__ __forceinline__ void release_stage(unsigned bar) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
-    if (lane < M * N && ((lane / M < 4 && lane % M == rank % M) || lane / M == rank / M)) {
+    if (lane < M * N && ((sends_x<N>(lane) && lane % M == rank % M) || lane / M == rank / M)) {
         unsigned peer;
         asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(lane));
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
@@ -222,8 +236,15 @@ __device__ __forceinline__ void release_stage(unsigned bar) {
 constexpr uint32_t kOffset = 1376256;
 static_assert((1u << 26) + kOffset < (1u << 31));
 constexpr int kStages = 2;
-constexpr int kPanelBytes = (192 + 256) * 128;
-constexpr int kStageBytes = kPanelBytes * 2;
+constexpr int kXPanelBytes = 192 * 128;
+constexpr int kWPanelBytes = 256 * 128;
+constexpr int kStageBytes = (kXPanelBytes + kWPanelBytes) * 2;
+// Every pair of ranks in an 8-column cluster loads one 96-row X slice and
+// both W panels. Split W so that the two ranks each issue 38 KiB.
+constexpr int kXPart = 96;
+constexpr int kWSplit = kWPanelBytes - kXPart * 128 / 2;
+static_assert(kXPart * 128 + kWSplit == 2 * kWPanelBytes - kWSplit);
+static_assert(kWSplit % 1024 == 0);
 constexpr int kBiasOffset = kStages * (kStageBytes + 16);
 constexpr int kBiasBytes = 256 * sizeof(uint32_t);
 constexpr int kHeadBarOffset = kBiasOffset + kBiasBytes;   // 3 per-WG mbarriers (W5 slice arrival)
@@ -337,7 +358,7 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     uint32_t h[16];
     #pragma unroll
     for (auto& x : h) x = 0;
-    const unsigned bsm = stage + kPanelBytes + wg * 8192;
+    const unsigned bsm = stage + kXPanelBytes + wg * 8192;
     wait_stage(hbar, parity);
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
@@ -379,19 +400,19 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
 template<int M, int N, bool HEAD = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const __grid_constant__ CUtensorMap x,
-       const __grid_constant__ CUtensorMap w,
+       const int8_t* __restrict__ w,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y,
        const uint2* __restrict__ w5p, uint32_t* __restrict__ part) {
     extern __shared__ __align__(1024) unsigned char storage[];
     static_assert(M == 2 && (N == 1 || N == 4 || N == 8));
     constexpr int kTiles = N == 1 ? kSideTiles : kMainTiles;
     constexpr int kFirstRow = N == 1 ? kMainRows : 0;
-    constexpr int kXPart = 96;
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const int tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    int consumers = blockIdx.x / M % N < 4 ? M + N - 1 : M;
+    const bool active_x = sends_x<N>(blockIdx.x);
+    const int consumers = active_x ? M + N - 1 : M;
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -430,17 +451,21 @@ hidden(const __grid_constant__ CUtensorMap x,
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
             if constexpr (N == 1) {
                 load_activation(dst, &x, 0, panel * kRows + row, bar);
-                load_activation(dst + kPanelBytes, &x, 0, (panel + 1) * kRows + row, bar);
+                load_activation(dst + kXPanelBytes, &x, 0, (panel + 1) * kRows + row, bar);
             } else {
                 constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
-                if (c < 4) {
-                    int half = c / 2, offset = c % 2 * kXPart;
-                    multicast(dst + half * kPanelBytes + offset * 128, &x, 0,
-                              (panel + half) * kRows + row + offset, bar, rowMask << r, false);
+                if (active_x) {
+                    const int slice = N == 8 ? c / 2 : c;
+                    int half = slice / 2, offset = slice % 2 * kXPart;
+                    multicast_x(dst + half * kXPanelBytes + offset * 128, &x,
+                                (panel + half) * kRows + row + offset, bar, rowMask << r);
                 }
             }
-            multicast(dst + r * kPanelBytes + 192 * 128, &w, 0,
-                      (panel + r) * 4096 + col, bar, ((1u << M) - 1) << (M * c), true);
+            const int begin = N == 8 ? (active_x ? 0 : kWSplit) : r * kWPanelBytes;
+            const int count = N == 8 ? (active_x ? kWSplit : 2 * kWPanelBytes - kWSplit) : kWPanelBytes;
+            const int8_t* pair = w + ((col / 256) * 32 + panel) * kWPanelBytes;
+            multicast_w(dst + 2 * kXPanelBytes + begin, pair + begin, count, bar,
+                        ((1u << M) - 1) << (M * c));
         }
     };
     issue(blockIdx.x, 0);
@@ -464,11 +489,12 @@ hidden(const __grid_constant__ CUtensorMap x,
             cute::warpgroup_arrive();
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                unsigned slab = addr + i * kPanelBytes;
+                unsigned a = addr + i * kXPanelBytes;
+                unsigned b = addr + 2 * kXPanelBytes + i * kWPanelBytes;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    mma(descriptor(slab + wg * 64 * 128 + j * 32),
-                        descriptor(slab + 192 * 128 + j * 32), c, true,
+                    mma(descriptor(a + wg * 64 * 128 + j * 32),
+                        descriptor(b + j * 32), c, true,
                         std::make_index_sequence<128>{});
                 }
             }
@@ -484,7 +510,7 @@ hidden(const __grid_constant__ CUtensorMap x,
                 const unsigned hb = base + kHeadBarOffset + 8 * wg;
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;" :: "r"(hb) : "memory");
                 asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], 8192, [%2];"
-                             :: "r"(base + kStageBytes + kPanelBytes + wg * 8192),
+                             :: "r"(base + kStageBytes + kXPanelBytes + wg * 8192),
                                 "l"(reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192), "r"(hb)
                              : "memory");
             }
@@ -604,10 +630,15 @@ prg_fill_kernel(PrgMidstate mid, uint32_t stream, uint64_t first_block,
             packed[4 * i + 2] = __byte_perm(w[i],     w[2 + i], 0x7632);
             packed[4 * i + 3] = __byte_perm(w[4 + i], w[6 + i], 0x7632);
         }
+        // [channel tile][K panel][row within channel tile][SW128 byte].
+        const unsigned n = (blk / 4) % 4096;
+        const unsigned panel = blk / (4096 * 4);
+        const unsigned row = ((n / 256) * 32 + panel) * 256 + (n % 256);
+        auto* vec = reinterpret_cast<uint2*>(out + row * 128);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            uint2 z = make_uint2(packed[2 * i], packed[2 * i + 1]);
-            reinterpret_cast<uint2*>(out + (off & ~uint64_t(63)))[2 * i + (blk & 1)] = z;
+            const int pos = (blk & 2) * 4 + 2 * i + (blk & 1);
+            vec[pos ^ ((n & 7) * 2)] = make_uint2(packed[2 * i], packed[2 * i + 1]);
         }
         return;
     }
@@ -625,7 +656,7 @@ struct LayerDev {
 
 struct State {
     tpow_params_t p{};
-    CUtensorMap main_x[2], side_x[2], wmap[4];
+    CUtensorMap main_x[2], side_x[2];
     cudaStream_t stream = nullptr;
     cudaStream_t side = nullptr;
     cudaStream_t aux = nullptr;
@@ -712,12 +743,12 @@ int run_grid(int g, bool wait_weights) {
         cfg.numAttrs = 1;
         auto mainK = S.use_cluster16 ? (head ? hidden<2, 8, true> : hidden<2, 8, false>)
                                      : (head ? hidden<2, 4, true> : hidden<2, 4, false>);
-        CK(cudaLaunchKernelEx(&cfg, mainK, S.main_x[j & 1], S.wmap[j], S.layers[j + 1].b, y,
+        CK(cudaLaunchKernelEx(&cfg, mainK, S.main_x[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part));
         CK(cudaStreamWaitEvent(S.side, S.launched, 0));
         auto sideK = head ? hidden<2, 1, true> : hidden<2, 1, false>;
         sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
-            S.side_x[j & 1], S.wmap[j], S.layers[j + 1].b, y, S.w5p, part);
+            S.side_x[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part);
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
         CK(cudaStreamWaitEvent(S.stream, S.side_done, 0));
@@ -849,9 +880,6 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     for (int i = 0; i < 2; ++i) {
         if (make_map(&S.main_x[i], S.act[i], kRows * 32, 96, 128)) return -1;
         if (make_map(&S.side_x[i], S.act[i], kRows * 32, 192, 128)) return -1;
-    }
-    for (int i = 0; i < 4; ++i) {
-        if (make_map(&S.wmap[i], S.layers[i + 1].w, 4096 * 32, 256, 128)) return -1;
     }
 
     // Warm up kernels and initialize padding rows with a disposable seed.
