@@ -1,5 +1,5 @@
 // TPoW-v1 Hopper sm_90a solver:
-// - Custom pure-PTX 3-WG 192x256x256 Cluster<2,8,1> + Cluster<2,1,1> persistent WGMMA (with runtime portable Cluster<2,4,1> fallback)
+// - Custom pure-PTX 3-WG 192x256 tile, 4-stage K=128 ring with one wgmma group in flight, Cluster<2,8,1> + Cluster<2,1,1> persistent WGMMA (with runtime portable Cluster<2,4,1> fallback)
 // - kOffset accumulator bias trick (suppresses high-bit switching power) + 64-col permute + zero-SMEM STG.E.128.CS epilogue
 // - Precomputed 11-round PrgMidstate & 10-round DigestMidstate + async aux-stream weight PRG overlap
 // - BlockingSync (<= 0.02 CPU cores) + CUDA 12.x/13.x versioned driver entry point (cuTensorMapEncodeTiled v12000)
@@ -188,11 +188,16 @@ __device__ __forceinline__ void multicast(unsigned dst, const CUtensorMap* map, 
                  :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar), "h"(mask), "l"(policy) : "memory");
 }
 
+// Stage s of CTA (r, c) holds one K=128 panel: X rows from the two X loaders of its row (the CTAs with
+// c < 4 and c / 2 == s % 2, N > 1) and W from the W loader of its column (r == s % 2). A consumer hands
+// the stage back to itself and to every CTA that loaded into it.
 template<int M, int N>
-__device__ __forceinline__ void release_stage(unsigned bar) {
+__device__ __forceinline__ void release_stage(unsigned bar, int s) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
-    if (lane < M * N && ((lane / M < 4 && lane % M == rank % M) || lane / M == rank / M)) {
+    if (lane < M * N && (lane == rank ||
+                         (N > 1 && lane / M < 4 && lane / M / 2 == s % 2 && lane % M == rank % M) ||
+                         (lane / M == rank / M && lane % M == s % M))) {
         unsigned peer;
         asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(lane));
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
@@ -202,9 +207,15 @@ __device__ __forceinline__ void release_stage(unsigned bar) {
 // Offset each partial sum to suppress high-bit toggling power on random INT8 data.
 constexpr uint32_t kOffset = 1376256;
 static_assert((1u << 26) + kOffset < (1u << 31));
-constexpr int kStages = 2;
+// 4-stage ring of K=128 panels (same 229,376 B as the 2 x K=256 ring). Step t waits for its panel,
+// issues the load of step t + 2 (whose stage every consumer released one full step earlier, so the
+// producer thread does not block), queues its 4 wgmma behind step t - 1 (wgmma.wait_group 1) and then
+// releases the stage of step t - 1.
+constexpr int kStages = 4;
+constexpr int kSteps = 32;
 constexpr int kPanelBytes = (192 + 256) * 128;
-constexpr int kStageBytes = kPanelBytes * 2;
+constexpr int kStageBytes = kPanelBytes;
+static_assert(kStages % 2 == 0 && (kSteps / kStages) % 2 == 0);
 constexpr int kBiasOffset = kStages * (kStageBytes + 16);
 constexpr int kBiasBytes = 256 * sizeof(uint32_t);
 constexpr int kSmem = kBiasOffset + kBiasBytes;
@@ -221,14 +232,17 @@ hidden(const __grid_constant__ CUtensorMap x,
     constexpr int kTiles = N == 1 ? kSideTiles : kMainTiles;
     constexpr int kFirstRow = N == 1 ? kMainRows : 0;
     constexpr int kXPart = 96;
+    static_assert(kSmem <= 232448);
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const int tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    int consumers = blockIdx.x / M % N < 4 ? M + N - 1 : M;
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
+            // Releasing CTAs of stage s: self, the row when this CTA loads X, the column mate when it loads W.
+            const int bc = blockIdx.x / M % N;
+            int consumers = ((N > 1 && bc < 4 && bc / 2 == s % 2) ? N : 1) + (blockIdx.x % M == s % M ? 1 : 0);
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(ready + s * 8));
             asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
                          :: "r"(empty + s * 8), "r"(3 * consumers));
@@ -248,7 +262,8 @@ hidden(const __grid_constant__ CUtensorMap x,
             if (tile != blockIdx.x || t >= kStages) {
                 wait_stage(empty + 8 * s, 1 ^ ((t / kStages) & 1));
             }
-            const bool fetch_bias = t == kStages;
+            // Step 2 is issued in step 0 of its own tile, after the previous tile's epilogue read `cached`.
+            const bool fetch_bias = t == 2;
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                          :: "r"(bar), "r"(kStageBytes + (fetch_bias ? kBiasBytes : 0)) : "memory");
             if (fetch_bias) {
@@ -257,24 +272,26 @@ hidden(const __grid_constant__ CUtensorMap x,
                              :: "r"(unsigned(__cvta_generic_to_shared(cached))),
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
             }
-            int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
+            int panel = (t + (tile / (16 * M)) * 8) % 32;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
             if constexpr (N == 1) {
                 load_activation(dst, &x, 0, panel * kRows + row, bar);
-                load_activation(dst + kPanelBytes, &x, 0, (panel + 1) * kRows + row, bar);
             } else {
                 constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
-                if (c < 4) {
-                    int half = c / 2, offset = c % 2 * kXPart;
-                    multicast(dst + half * kPanelBytes + offset * 128, &x, 0,
-                              (panel + half) * kRows + row + offset, bar, rowMask << r, false);
+                if (c < 4 && c / 2 == t % 2) {
+                    int offset = c % 2 * kXPart;
+                    multicast(dst + offset * 128, &x, 0,
+                              panel * kRows + row + offset, bar, rowMask << r, false);
                 }
             }
-            multicast(dst + r * kPanelBytes + 192 * 128, &w, 0,
-                      (panel + r) * 4096 + col, bar, ((1u << M) - 1) << (M * c), true);
+            if (r == t % M) {
+                multicast(dst + 192 * 128, &w, 0,
+                          panel * 4096 + col, bar, ((1u << M) - 1) << (M * c), true);
+            }
         }
     };
-    issue(blockIdx.x, 0);
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) issue(blockIdx.x, t);
 
     for (int tile = blockIdx.x; tile < kTiles; tile += gridDim.x) {
         const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
@@ -283,31 +300,35 @@ hidden(const __grid_constant__ CUtensorMap x,
         #pragma unroll
         for (auto& v : c) v = kOffset;
         const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
+        #pragma unroll
+        for (auto& v : c) cute::warpgroup_fence_operand(v);
         #pragma unroll 4
-        for (int t = 0; t < 16; ++t) {
+        for (int t = 0; t < kSteps; ++t) {
             int s = t % kStages;
-            unsigned addr = base + s * kStageBytes;
-            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
+            unsigned slab = base + s * kStageBytes;
             wait_stage(ready + 8 * s, (t / kStages) & 1);
+            issue(tile + ((t + 2) / kSteps) * gridDim.x, (t + 2) % kSteps);
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             cute::warpgroup_arrive();
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                unsigned slab = addr + i * kPanelBytes;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    mma(descriptor(slab + wg * 64 * 128 + j * 32),
-                        descriptor(slab + 192 * 128 + j * 32), c, true,
-                        std::make_index_sequence<128>{});
-                }
+            for (int j = 0; j < 4; ++j) {
+                mma(descriptor(slab + wg * 64 * 128 + j * 32),
+                    descriptor(slab + 192 * 128 + j * 32), c, true,
+                    std::make_index_sequence<128>{});
             }
             cute::warpgroup_commit_batch();
-            cute::warpgroup_wait<0>();
+            // Step t stays in flight; step t - 1 is complete, so its stage is handed back. It is
+            // reloaded for step t + 3 by the issue at the top of step t + 1.
+            cute::warpgroup_wait<1>();
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
-            release_stage<M, N>(empty + 8 * s);
+            if (t > 0) release_stage<M, N>(empty + 8 * ((t - 1) % kStages), (t - 1) % kStages);
         }
+        cute::warpgroup_wait<0>();
+        #pragma unroll
+        for (auto& v : c) cute::warpgroup_fence_operand(v);
+        release_stage<M, N>(empty + 8 * ((kSteps - 1) % kStages), (kSteps - 1) % kStages);
         epilogue(c, row, col, cached, y);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");

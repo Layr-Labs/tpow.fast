@@ -89,3 +89,13 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Proposal (UNMEASURED, not built): 4-stage K=128 ring, load issued two steps ahead, `wgmma.wait_group 1`
+
+Branch `ring4-wait1`, on top of `3a5fdf6e` (1,198.561 TOPS). Written without an H100 and without `nvcc`: not compiled, not run, not benchmarked. Everything below is a hypothesis; the only checks done are a host-side count of the barrier arrivals per stage for `N = 8, 4, 1`.
+
+* Evidence used. (1) `3a5fdf6e` runs at `1,371 MHz` and `80.8%` of the clock-scaled dense peak; its hidden loop has 16 stage hand-overs per tile, each ending in `wait_group 0`, with the producer thread waiting on a cluster-wide `empty` barrier that its peers release at that same moment. (2) `830347ca` (ranked, `948.248 TOPS`, `1,620 MHz`) kept the 2-stage ring and only switched to `wait_group 1`, which moves the load issue behind the wgmma issue: clock up, throughput down, i.e. the tensor cores starved. (3) `6692d052` (did not start on the ranked host; its notes report `91.95%` tensor-core active time on an H100 SXM) uses a 4-stage K=128 ring, issues the load two steps ahead *before* the wgmma of the current step and uses `wait_group 1`.
+* Change (hidden kernel only; layouts, tensor maps, embed, head, epilogue, digests untouched). Ring of 4 one-panel stages (`4 * 57,344 B`, `kSmem = 230,464 B`). Step `t` of 32: wait `ready[t % 4]`; thread 0 issues the load of step `t + 2`, whose stage was released by every consumer during step `t - 1`, so that wait does not block; 4 `m64n256k32` per warpgroup; commit; `wait_group 1`; release the stage of step `t - 1`. `wait_group 0` and the last release precede the epilogue. The bias rides on step 2, issued after the previous tile's epilogue.
+* Multicast roles for stage `s` in CTA `(r, c)`: X from the two row CTAs with `c < 4 && c / 2 == s % 2` (96 rows each, same 8x reuse and the same one X piece per 256 of K per loader as before); W from the column CTA with `r == s % 2` (2x reuse). `empty[s]` expects `3 * ((isX ? N : 1) + (r == s % 2))` arrivals.
+* Exactness: only the grouping of exact int32 partial sums changes.
+* Check first on hardware: wgmma serialisation warning from `ptxas`, register count (limit 170 at 384 threads), a hang in `tpow_init` (barrier count), and whether 32 hand-overs per tile cost more than the removed blocking.
