@@ -466,10 +466,14 @@ hidden(const int8_t* __restrict__ x,
         const uint32_t ax = low + wg * (64 * 8);
         const uint32_t bw = low + 192 * 8;
         constexpr uint64_t high = (1ull << 62) | (64ull << 32);
-        #pragma unroll 4
-        for (unsigned t = 0; t < 16; ++t) {
-            int s = t % kStages;
-            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
+        #pragma unroll 2
+        for (unsigned pair = 0; pair < 8; ++pair) {
+          #pragma unroll
+          for (unsigned s = 0; s < 2; ++s) {
+            const unsigned t = pair * 2 + s;
+            if (s == 0) {
+                issue(tile, t + 1);
+            }
             wait_stage(ready + 8 * s, (t / kStages) & 1);
             // Give group 2 a head start on the epilogue while group 1 finishes K.
             if (t == 15 && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
@@ -495,11 +499,18 @@ hidden(const int8_t* __restrict__ x,
                                  : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory");
                 }
             }
-            cute::warpgroup_wait<0>();
-            #pragma unroll
-            for (auto& v : c) cute::warpgroup_fence_operand(v);
-            // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
-            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(empty + 8 * s);
+            // Process the two stages as a pair. After the second
+            // commit, the even slot can be refilled while the odd slot
+            // is in flight. Drain the second commit before the next pair.
+            if (s == 1) {
+                cute::warpgroup_wait<1>();
+                release_stage<M, N>(empty);
+                issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
+                cute::warpgroup_wait<0>();
+                #pragma unroll
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(empty + 8);
+            }
 #if TPOW_HEAD_WGMMA
             // WG 2 lends its retired A slab to all three groups until stage release.
             if (HEAD && t == 15 && wg == 2) asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
@@ -518,6 +529,7 @@ hidden(const int8_t* __restrict__ x,
                 if (tid < 64) asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
             }
 #endif
+        }
         }
         if constexpr (HEAD) {
 #if TPOW_HEAD_WGMMA
