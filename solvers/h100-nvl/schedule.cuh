@@ -31,7 +31,7 @@
 #define TPOW_EMBED_CLEAN 1
 #endif
 #ifndef TPOW_X_HINT
-#define TPOW_X_HINT 0
+#define TPOW_X_HINT 1
 #endif
 #ifndef TPOW_K_UNROLL
 #define TPOW_K_UNROLL 2
