@@ -1,6 +1,6 @@
 // TPoW-v1 Hopper sm_90a solver:
 // - Custom pure-PTX 3-WG 192x256x256 Cluster<2,8,1> + Cluster<2,1,1> persistent WGMMA (with runtime portable Cluster<2,4,1> fallback)
-// - kOffset accumulator bias trick (suppresses high-bit switching power) + 64-col permute + zero-SMEM STG.E.128.CS epilogue
+// - Initialize hidden accumulators from exact bias words and requantize the wrapped sums.
 // - Precomputed 11-round PrgMidstate & 10-round DigestMidstate + async aux-stream weight PRG overlap
 // - BlockingSync (<= 0.02 CPU cores) + CUDA 12.x/13.x versioned driver entry point (cuTensorMapEncodeTiled v12000)
 #ifndef NDEBUG
@@ -132,17 +132,25 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
 }
 
+template<bool PREBIASED = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y) {
     int tid = threadIdx.x;
     int r = row + tid / 32 * 16 + (tid & 31) / 4;
     int lane = tid & 3;
+    // col is a multiple of 256 for both embed and hidden. Only the last
+    // two groups advance to the next 128-column panel.
+    static_assert(size_t(kRows) * 4096 < (1ull << 32));
+    unsigned origin = unsigned(col) * kRows + unsigned(r) * 128 + lane * 16;
+    int8_t* first = y + origin;
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         uint32_t v[2][16];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            uint2 b = *reinterpret_cast<const uint2*>(bias + g * 64 + j * 8 + lane * 2);
+            uint2 b = {};
+            if constexpr (!PREBIASED)
+                b = *reinterpret_cast<const uint2*>(bias + g * 64 + j * 8 + lane * 2);
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 int a = g * 32 + j * 4 + i * 2;
@@ -157,9 +165,7 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                  pack_top(p[4], p[5], p[6], p[7]),
                                  pack_top(p[8], p[9], p[10], p[11]),
                                  pack_top(p[12], p[13], p[14], p[15]));
-            int channel = col + g * 64;
-            size_t panel_row = size_t(channel / 128) * size_t(kRows) + size_t(r + 8 * i);
-            int8_t* dst = y + panel_row * 128u + (channel % 128) + lane * 16;
+            int8_t* dst = first + (g / 2) * (kRows * 128) + (g % 2) * 64 + i * 1024;
             asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                          :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
         }
@@ -218,15 +224,10 @@ __device__ __forceinline__ void release_stage(unsigned bar) {
     }
 }
 
-// Offset each partial sum to suppress high-bit toggling power on random INT8 data.
-constexpr uint32_t kOffset = 1376256;
-static_assert((1u << 26) + kOffset < (1u << 31));
 constexpr int kStages = 2;
 constexpr int kPanelBytes = (192 + 256) * 128;
 constexpr int kStageBytes = kPanelBytes * 2;
-constexpr int kBiasOffset = kStages * (kStageBytes + 16);
-constexpr int kBiasBytes = 256 * sizeof(uint32_t);
-constexpr int kHeadBarOffset = kBiasOffset + kBiasBytes;   // 3 per-WG mbarriers (W5 slice arrival)
+constexpr int kHeadBarOffset = kStages * (kStageBytes + 16);   // 3 per-WG mbarriers (W5 slice arrival)
 constexpr int kSmem = kHeadBarOffset + 32;
 
 
@@ -248,11 +249,11 @@ __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, 
 // own already-consumed A rows of the last pipeline stage and adds it into part[unit] with one
 // 2 KiB cp.reduce.async.bulk.add.u32 (exact mod 2^32, order-free). Partial layout per unit:
 // uint4 index n8 * 32 + lane = {(g, 8n8+2t), (g, 8n8+2t+1), (g+8, 8n8+2t), (g+8, 8n8+2t+1)}.
-__device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, const uint32_t* bias,
+__device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col,
                                               const uint2* __restrict__ w5p, uint32_t* __restrict__ part,
                                               unsigned stage) {
     const int tid = threadIdx.x;
-    const int lane = tid & 31, t = lane & 3, warp = tid / 32;
+    const int lane = tid & 31, warp = tid / 32;
     const uint2* wp = w5p + size_t(col / 32) * 128 + lane;
     uint32_t h[16];
     #pragma unroll
@@ -262,11 +263,10 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
         uint32_t v[2][8];
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                v[i][jj * 2] = c[kc * 16 + jj * 4 + i * 2] * tpow::Q_MUL + b.x;
-                v[i][jj * 2 + 1] = c[kc * 16 + jj * 4 + i * 2 + 1] * tpow::Q_MUL + b.y;
+                v[i][jj * 2] = c[kc * 16 + jj * 4 + i * 2] * tpow::Q_MUL;
+                v[i][jj * 2 + 1] = c[kc * 16 + jj * 4 + i * 2 + 1] * tpow::Q_MUL;
             }
         }
         uint32_t a0 = pack_top(v[0][0], v[0][1], v[0][2], v[0][3]);
@@ -311,22 +311,21 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
 
 // wgmma variant: the WG's own consumed panel-1 A rows (8 KiB) hold the tile's pre-swizzled W5
 // slice (two 32x128 B SW128 K-major panels, same virtual-K order as w5p); 8 async RS wgmmas.
-__device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, const uint32_t* bias,
+__device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row,
                                                  uint32_t* __restrict__ part, unsigned stage,
                                                  unsigned hbar, int parity, int wg) {
     const int tid = threadIdx.x;
-    const int lane = tid & 31, t = lane & 3, warp = tid / 32;
+    const int lane = tid & 31, warp = tid / 32;
     uint32_t a[8][4];
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
         uint32_t v[2][8];
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                v[i][jj * 2] = c[kc * 16 + jj * 4 + i * 2] * tpow::Q_MUL + b.x;
-                v[i][jj * 2 + 1] = c[kc * 16 + jj * 4 + i * 2 + 1] * tpow::Q_MUL + b.y;
+                v[i][jj * 2] = c[kc * 16 + jj * 4 + i * 2] * tpow::Q_MUL;
+                v[i][jj * 2 + 1] = c[kc * 16 + jj * 4 + i * 2 + 1] * tpow::Q_MUL;
             }
         }
         a[kc][0] = pack_top(v[0][0], v[0][1], v[0][2], v[0][3]);
@@ -390,7 +389,6 @@ hidden(const __grid_constant__ CUtensorMap x,
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const int tid = threadIdx.x;
-    auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
     int consumers = blockIdx.x / M % N < 4 ? M + N - 1 : M;
     if (tid == 0) {
         #pragma unroll
@@ -417,15 +415,8 @@ hidden(const __grid_constant__ CUtensorMap x,
             if (tile != blockIdx.x || t >= kStages) {
                 wait_stage(empty + 8 * s, 1 ^ ((t / kStages) & 1));
             }
-            const bool fetch_bias = t == kStages;
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                         :: "r"(bar), "r"(kStageBytes + (fetch_bias ? kBiasBytes : 0)) : "memory");
-            if (fetch_bias) {
-                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
-                             "[%0], [%1], %3, [%2];"
-                             :: "r"(unsigned(__cvta_generic_to_shared(cached))),
-                                "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
-            }
+                         :: "r"(bar), "r"(kStageBytes) : "memory");
             int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
             if constexpr (N == 1) {
@@ -450,8 +441,14 @@ hidden(const __grid_constant__ CUtensorMap x,
         const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
         const int col = (tile / M) % 16 * 256;
         uint32_t c[128];
+        // Non-saturating WGMMA wraps modulo 2^32. Each adjacent pair of
+        // model biases is repeated for the two rows in this C fragment.
         #pragma unroll
-        for (auto& v : c) v = kOffset;
+        for (int n = 0; n < 32; ++n) {
+            auto z = __ldg(reinterpret_cast<const uint4*>(bias + 2 * col) + 4 * n + (tid & 3));
+            c[4 * n] = z.x;     c[4 * n + 1] = z.y;
+            c[4 * n + 2] = z.z; c[4 * n + 3] = z.w;
+        }
         const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
         #pragma unroll 4
         for (int t = 0; t < 16; ++t) {
@@ -498,15 +495,15 @@ hidden(const __grid_constant__ CUtensorMap x,
         }
         if constexpr (HEAD) {
 #if TPOW_HEAD_WGMMA
-            head_epilogue_wg(c, row, col, cached, part, base + kStageBytes,
+            head_epilogue_wg(c, row, part, base + kStageBytes,
                              base + kHeadBarOffset + 8 * wg, iter & 1, wg);
 #else
-            head_epilogue(c, row, col, cached, w5p, part, base + kStageBytes);
+            head_epilogue(c, row, col, w5p, part, base + kStageBytes);
 #endif
             asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
             if (!TPOW_HEAD_RED) release_stage<M, N>(empty + 8);
         } else {
-            epilogue(c, row, col, cached, y);
+            epilogue<true>(c, row, col, nullptr, y);
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
         }
@@ -588,12 +585,17 @@ prg_fill_kernel(PrgMidstate mid, uint32_t stream, uint64_t first_block,
     tpow::prg_block_mid(mid, first_block + counter, w);
     #pragma unroll
     for (auto& v : w) v = tpow::bswap32(v);
+    if (stream > tpow::stream_b(0) && stream < tpow::stream_b(5)) {
+        // Paired C fragments for L1-L4. L0 and L5 still use pre-scaled bias.
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            reinterpret_cast<uint4*>(out)[4 * blk + j] =
+                make_uint4(w[2 * j], w[2 * j + 1], w[2 * j], w[2 * j + 1]);
+        return;
+    }
     if (stream >= tpow::stream_b(0) && stream <= tpow::stream_b(5)) {
         #pragma unroll
-        for (auto& v : w) {
-            if (stream > tpow::stream_b(0) && stream < tpow::stream_b(5)) v -= kOffset;
-            v *= tpow::Q_MUL;
-        }
+        for (auto& v : w) v *= tpow::Q_MUL;
     }
     if (stream >= tpow::stream_w(1) && stream <= tpow::stream_w(4)) {
         uint32_t packed[8];
@@ -800,7 +802,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         L.out = l == 0 ? int(p.d) : (l <= int(p.hidden_layers) ? int(p.d) : int(p.h));
         L.in = l == 0 ? int(p.e) : int(p.d);
         CK(cudaMalloc(&L.w, size_t(L.out) * L.in));
-        CK(cudaMalloc(&L.b, size_t(L.out) * 4));
+        CK(cudaMalloc(&L.b, size_t(L.out) * (l >= 1 && l <= 4 ? 8 : 4)));
         CK(cudaEventCreateWithFlags(&S.w_ready[l], cudaEventDisableTiming));
     }
     CK(cudaMalloc(&S.part, size_t(kBatchUnits) * 2048));
