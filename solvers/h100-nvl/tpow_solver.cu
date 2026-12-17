@@ -141,7 +141,7 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
             int channel = col + g * 64;
             size_t panel_row = size_t(channel / 128) * size_t(kRows) + size_t(r + 8 * i);
             int8_t* dst = y + panel_row * 128u + ((channel % 128 + lane * 16) ^ ((r & 7) * 16));
-            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+            asm volatile("st.global.v4.u32 [%0], {%1,%2,%3,%4};"
                          :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
         }
     }
