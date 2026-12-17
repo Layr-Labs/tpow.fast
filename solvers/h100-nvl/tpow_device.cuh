@@ -47,7 +47,13 @@ TPOW_HD uint32_t sha_k(int i) {
     return K[i];
 }
 
-TPOW_HD uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+TPOW_HD uint32_t rotr(uint32_t x, int n) {
+#if defined(__CUDA_ARCH__)
+    return __funnelshift_r(x, x, n);
+#else
+    return (x >> n) | (x << (32 - n));
+#endif
+}
 
 TPOW_HD void sha256_iv(uint32_t st[8]) {
     st[0] = 0x6a09e667u; st[1] = 0xbb67ae85u; st[2] = 0x3c6ef372u; st[3] = 0xa54ff53au;
@@ -84,7 +90,11 @@ TPOW_UNROLL
 }
 
 TPOW_HD uint32_t bswap32(uint32_t x) {
+#if defined(__CUDA_ARCH__)
+    return __byte_perm(x, 0u, 0x0123u);
+#else
     return (x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24);
+#endif
 }
 
 // Seed as 8 big-endian words (word i = bytes 4i..4i+3 read big-endian).
@@ -98,9 +108,7 @@ inline SeedWords seed_words(const uint8_t seed[32]) {
     return s;
 }
 
-// Precomputed 11-round SHA-256 midstate for PRG blocks:
-// m[0..10] = "tpow/v1P" || seed || le32(stream) are invariant across all ctr values,
-// as are expanded schedule words w[16] and w[17].
+// Precomputed 11-round SHA-256 midstate for PRG blocks.
 struct PrgMidstate {
     uint32_t w[11];
     uint32_t w16;
@@ -117,7 +125,7 @@ TPOW_HD PrgMidstate make_prg_midstate(const SeedWords& s, uint32_t stream) {
 
     uint32_t w1 = mid.w[1];
     uint32_t s0_1 = rotr(w1, 7) ^ rotr(w1, 18) ^ (w1 >> 3);
-    mid.w16 = mid.w[0] + s0_1 + mid.w[9];  // w[14] == 0 -> s1(w[14]) == 0
+    mid.w16 = mid.w[0] + s0_1 + mid.w[9];
 
     uint32_t w2 = mid.w[2];
     uint32_t s0_2 = rotr(w2, 7) ^ rotr(w2, 18) ^ (w2 >> 3);
@@ -186,19 +194,17 @@ TPOW_UNROLL
     out[6] = 0x1f83d9abu + g; out[7] = 0x5be0cd19u + h;
 }
 
-// PRG block = SHA-256("tpow/v1P" || seed || le32(stream) || le64(ctr)), single compression.
-// Output as 8 state words; byte j of the block is byte (j&3) of word j>>2, big-endian.
 TPOW_HD void prg_block(const SeedWords& s, uint32_t stream, uint64_t ctr, uint32_t out[8]) {
     PrgMidstate mid = make_prg_midstate(s, stream);
     prg_block_mid(mid, ctr, out);
 }
 
-// Byte-oriented streaming SHA-256 (used for unit digests).
+// Byte-oriented streaming SHA-256 (used for arbitrary unit sizes in host KATs).
 struct Sha256 {
     uint32_t st[8];
     uint32_t buf[16];
-    uint32_t nbuf;   // bytes in buf
-    uint64_t total;  // bytes absorbed
+    uint32_t nbuf;
+    uint64_t total;
 
     TPOW_HD void init() { sha256_iv(st); nbuf = 0; total = 0; }
 
@@ -225,8 +231,6 @@ struct Sha256 {
     }
 };
 
-// Precomputed 10-round SHA-256 midstate for Block 0 of unit_digest_512:
-// m[0..9] = "tpow/v1D" || seed are invariant across all units for a given seed.
 struct DigestMidstate {
     uint32_t w[10];
     uint32_t act[8];
@@ -257,16 +261,30 @@ TPOW_HD DigestMidstate make_digest_midstate(const SeedWords& sw) {
 
 TPOW_HD void unit_digest_512_mid(const DigestMidstate& mid, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
     uint32_t st[8];
+#if defined(__CUDA_ARCH__)
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(y32) & 15u) == 0u;
+#endif
     {
         uint32_t w[16];
 TPOW_UNROLL
         for (int i = 0; i < 10; ++i) w[i] = mid.w[i];
         w[10] = bswap32(static_cast<uint32_t>(unit));
         w[11] = bswap32(static_cast<uint32_t>(unit >> 32));
-        w[12] = bswap32(y32[0]);
-        w[13] = bswap32(y32[1]);
-        w[14] = bswap32(y32[2]);
-        w[15] = bswap32(y32[3]);
+#if defined(__CUDA_ARCH__)
+        if (aligned16) {
+            uint4 v0 = reinterpret_cast<const uint4*>(y32)[0];
+            w[12] = bswap32(v0.x);
+            w[13] = bswap32(v0.y);
+            w[14] = bswap32(v0.z);
+            w[15] = bswap32(v0.w);
+        } else
+#endif
+        {
+            w[12] = bswap32(y32[0]);
+            w[13] = bswap32(y32[1]);
+            w[14] = bswap32(y32[2]);
+            w[15] = bswap32(y32[3]);
+        }
 
         uint32_t a = mid.act[0], b = mid.act[1], c = mid.act[2], d = mid.act[3];
         uint32_t e = mid.act[4], f = mid.act[5], g = mid.act[6], h = mid.act[7];
@@ -299,14 +317,44 @@ TPOW_UNROLL
     uint32_t m[16];
     for (int blk = 0; blk < 7; ++blk) {
         const uint32_t* p = y32 + 4 + blk * 16;
+#if defined(__CUDA_ARCH__)
+        if (aligned16) {
+            const uint4* pv = reinterpret_cast<const uint4*>(p);
 TPOW_UNROLL
-        for (int i = 0; i < 16; ++i) m[i] = bswap32(p[i]);
+            for (int q = 0; q < 4; ++q) {
+                uint4 v = pv[q];
+                m[4 * q + 0] = bswap32(v.x);
+                m[4 * q + 1] = bswap32(v.y);
+                m[4 * q + 2] = bswap32(v.z);
+                m[4 * q + 3] = bswap32(v.w);
+            }
+        } else
+#endif
+        {
+TPOW_UNROLL
+            for (int i = 0; i < 16; ++i) m[i] = bswap32(p[i]);
+        }
         sha256_compress(st, m);
     }
 
     const uint32_t* tail = y32 + 116;
+#if defined(__CUDA_ARCH__)
+    if (aligned16) {
+        const uint4* tv = reinterpret_cast<const uint4*>(tail);
 TPOW_UNROLL
-    for (int i = 0; i < 12; ++i) m[i] = bswap32(tail[i]);
+        for (int q = 0; q < 3; ++q) {
+            uint4 v = tv[q];
+            m[4 * q + 0] = bswap32(v.x);
+            m[4 * q + 1] = bswap32(v.y);
+            m[4 * q + 2] = bswap32(v.z);
+            m[4 * q + 3] = bswap32(v.w);
+        }
+    } else
+#endif
+    {
+TPOW_UNROLL
+        for (int i = 0; i < 12; ++i) m[i] = bswap32(tail[i]);
+    }
     m[12] = 0x80000000u;
     m[13] = 0u;
     m[14] = 0u;
@@ -321,8 +369,6 @@ TPOW_UNROLL
     }
 }
 
-// Fast word-aligned SHA-256 unit digest for standard tpow-v1 (y_bytes == 512, 4-byte aligned).
-// Message = "tpow/v1D"(8) || seed(32) || le64(unit)(8) || y(512) = 560 bytes -> exactly 9 blocks.
 TPOW_HD void unit_digest_512(const SeedWords& sw, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
     DigestMidstate mid = make_digest_midstate(sw);
     unit_digest_512_mid(mid, unit, y32, out);
@@ -350,13 +396,6 @@ TPOW_HD void unit_digest(const uint8_t seed[32], uint64_t unit, const int8_t* y,
     for (int i = 0; i < 16; ++i) out[i] = full[i];
 }
 
-// cuBLASLt arguments for one layer, in column-major BLAS terms.
-// Row-major activations X (rows x in) and row-major weights W (out x in, W[j][k]):
-// we want row-major C (rows x out) = X * W^T, i.e. column-major C^T (out x rows)
-// = op(A) * op(B) with A = W viewed column-major (in x out, lda=in), opA = T,
-//                     B = X viewed column-major (in x rows, ldb=in), opB = N,
-//                     C column-major (out x rows, ldc=out).
-// This is the "TN" form that INT8 IMMA requires.
 struct GemmArgs {
     int m, n, k, lda, ldb, ldc;
     bool transa, transb;
