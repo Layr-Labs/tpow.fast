@@ -78,6 +78,19 @@ static_assert(kMainBlocks % 16 == 0 && kMainBlocks % 8 == 0 && kSideBlocks % 2 =
 // ── TMA & WGMMA helpers ──────────────────────────────────────────────────────
 
 __device__ __forceinline__ void wait_stage(unsigned bar, int parity) {
+    // Consumer waits: suspend the warp instead of spinning on the mbarrier.
+    // The optional suspendTimeHint (CUTLASS's 0x989680 ns) lets the hardware
+    // park the warp until the barrier completes, cutting issue-slot and
+    // power burn while the TMA is in flight under the 400 W cap.
+    const unsigned hint = 0x989680u;
+    asm volatile("{ .reg .pred p;\n"
+                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, %2;\n"
+                 "@!p bra again; }" :: "r"(bar), "r"(parity), "r"(hint) : "memory");
+}
+
+// Producer (warp 0) empty-slot wait: keep the hot 3-operand form so a freed
+// stage wakes the TMA issuer with zero sleep latency.
+__device__ __forceinline__ void wait_stage_producer(unsigned bar, int parity) {
     asm volatile("{ .reg .pred p;\n"
                  "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
@@ -396,7 +409,7 @@ hidden(const int8_t* __restrict__ x,
             unsigned dst = base + s * kStageBytes;
             unsigned bar = ready + 8 * s;
             if (tile != blockIdx.x || t >= kStages) {
-                wait_stage(empty + 8 * s, 1 ^ ((t / kStages) & 1));
+                wait_stage_producer(empty + 8 * s, 1 ^ ((t / kStages) & 1));
             }
             // Each main CTA alternates exactly two column blocks across the grid.
             const bool fetch_bias = t == kStages && (N == 1 || tile < 2 * kMainBlocks);
