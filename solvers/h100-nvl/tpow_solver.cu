@@ -178,24 +178,21 @@ __global__ void __launch_bounds__(128) embed(const int8_t* __restrict__ x, const
     epilogue(c, row, col, bias + col, y);
 }
 
-template<int M, int N>
-__device__ __forceinline__ void release_stage(unsigned bar) {
+__device__ __forceinline__ void release_stage(unsigned slot, unsigned target) {
     int lane = threadIdx.x % 128;
-    int rank = blockIdx.x % (M * N);
     if (lane >= 32) return;
     // A group can finish slot 1 while another still reads slot 0.
     // Count their first warps independently per slot, then signal peers once.
-    const unsigned gate = 6 + ((bar >> 3) & 1);
+    const unsigned gate = 6 + slot;
     if (threadIdx.x >= 128) {
         asm volatile("barrier.arrive %0, 96;" :: "r"(gate) : "memory");
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
-        unsigned peer;
-        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(lane));
-        asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
-    }
+    // Both empty barriers are adjacent in the same peer's shared memory.
+    if (target)
+        asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
+                     :: "r"(target + 8 * slot) : "memory");
 }
 
 // Offset each partial sum to suppress high-bit toggling power on random INT8 data.
@@ -207,6 +204,8 @@ constexpr int kBiasOffset = kStages * (kStageBytes + 16);
 constexpr int kBiasBytes = 256 * sizeof(uint32_t);
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
 constexpr int kSmem = kHeadBarOffset + 32;
+constexpr int kEmptyWOffset = kHeadBarOffset + 8;
+static_assert(kEmptyWOffset + 8 * kStages <= kSmem);
 
 
 __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -368,16 +367,18 @@ hidden(const int8_t* __restrict__ x,
     constexpr int kFirstRow = N == 1 ? kMainRows : 0;
     constexpr int kXPart = 48;
     const unsigned base = __cvta_generic_to_shared(storage);
-    const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
+    const unsigned ready = base + kStages * kStageBytes, emptyX = ready + 8 * kStages;
+    const unsigned emptyW = base + kEmptyWOffset;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr int consumers = M + N - 1;
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(ready + s * 8));
             asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
-                         :: "r"(empty + s * 8), "r"(consumers));
+                         :: "r"(emptyX + s * 8), "r"(N));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
+                         :: "r"(emptyW + s * 8), "r"(M));
         }
         if constexpr (HEAD && TPOW_HEAD_WGMMA)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset));
@@ -386,6 +387,16 @@ hidden(const int8_t* __restrict__ x,
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
 
+    // W and X occupy disjoint parts of each slot. Route the column and
+    // row releases to separate counters, including one self arrival each.
+    unsigned releaseTarget = 0;
+    if (tid < M + N) {
+        unsigned rank = blockIdx.x % (M * N);
+        unsigned peer = tid < M ? rank / M * M + tid : (tid - M) * M + rank % M;
+        unsigned counter = tid < M ? emptyW : emptyX;
+        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                     : "=r"(releaseTarget) : "r"(counter), "r"(peer));
+    }
     unsigned elected;
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
     auto issue = [&](unsigned tile, unsigned t) {
@@ -395,9 +406,10 @@ hidden(const int8_t* __restrict__ x,
             int s = t % kStages;
             unsigned dst = base + s * kStageBytes;
             unsigned bar = ready + 8 * s;
-            if (tile != blockIdx.x || t >= kStages) {
-                wait_stage(empty + 8 * s, 1 ^ ((t / kStages) & 1));
-            }
+            const bool reuse = tile != blockIdx.x || t >= kStages;
+            const unsigned phase = 1 ^ ((t / kStages) & 1);
+            // Start the operand with fewer readers first.
+            if (reuse) wait_stage((N == 1 ? emptyX : emptyW) + 8 * s, phase);
             // Each main CTA alternates exactly two column blocks across the grid.
             const bool fetch_bias = t == kStages && (N == 1 || tile < 2 * kMainBlocks);
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
@@ -410,6 +422,20 @@ hidden(const int8_t* __restrict__ x,
             }
             int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
+            auto send_weight = [&] {
+                // The PRG writes a complete SW128 panel, so a contiguous copy suffices.
+                uint64_t policy;
+                asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+                const int8_t* src = w + ((panel + r) * 4096 + col) * 128;
+                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                             "[%0], [%1], 32768, [%2], %3, %4;"
+                             :: "r"(dst + r * kPanelBytes + 192 * 128), "l"(src), "r"(bar),
+                                "h"(uint16_t(((1u << M) - 1) << (M * c))), "l"(policy) : "memory");
+            };
+            if constexpr (N != 1) {
+                send_weight();
+                if (reuse) wait_stage(emptyX + 8 * s, phase);
+            }
             uint64_t activation;
             asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
             const int8_t* input = x + (size_t(panel) * kRows + row) * 128;
@@ -435,14 +461,10 @@ hidden(const int8_t* __restrict__ x,
                                     "h"(uint16_t(rowMask << r)), "l"(activation) : "memory");
                 }
             }
-            // The PRG writes a complete SW128 panel, so a contiguous copy suffices.
-            uint64_t policy;
-            asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-            const int8_t* src = w + ((panel + r) * 4096 + col) * 128;
-            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                         "[%0], [%1], 32768, [%2], %3, %4;"
-                         :: "r"(dst + r * kPanelBytes + 192 * 128), "l"(src), "r"(bar),
-                            "h"(uint16_t(((1u << M) - 1) << (M * c))), "l"(policy) : "memory");
+            if constexpr (N == 1) {
+                if (reuse) wait_stage(emptyW + 8 * s, phase);
+                send_weight();
+            }
         }
     };
     issue(blockIdx.x, 0);
@@ -499,7 +521,7 @@ hidden(const int8_t* __restrict__ x,
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
-            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(empty + 8 * s);
+            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage(s, releaseTarget);
 #if TPOW_HEAD_WGMMA
             // WG 2 lends its retired A slab to all three groups until stage release.
             if (HEAD && t == 15 && wg == 2) asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
@@ -528,7 +550,7 @@ hidden(const int8_t* __restrict__ x,
             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
 #endif
             // Only the first warp releases the stage. Its leader waited for the bulk read.
-            if (!TPOW_HEAD_RED) release_stage<M, N>(empty + 8);
+            if (!TPOW_HEAD_RED) release_stage(1, releaseTarget);
         } else {
             epilogue<true>(c, row, col, tile_bias, y, first_bias, next);
             if constexpr (N == 1) {
