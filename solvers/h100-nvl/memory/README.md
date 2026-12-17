@@ -93,3 +93,9 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Channel order and stationary weight column on `8710f4e7` (2026-12-18)
+
+`TPOW_REORDER=1` (channel order of `f0fbf0c3`) and `TPOW_W_GROUP=16` (weight reuse after `3b431f83`) on the kernel of `8710f4e7`.
+Short interleaved trials (2^20 units, 8 rounds, Modal H100 SXM 700 W, outputs identical): both changes together were faster than
+`5ba33ebf` with 16-tile weight reuse in every round, and faster than either change alone. Not run on an NVL before submission.
