@@ -89,3 +89,23 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Experiment: hoisted release / elect / double-buffered bias (unmeasured on H100)
+
+Base: promoted `67e14522-b46b-40f3-85d2-e354664000e3` (`5aab590`, `1,215.073 TOPS`). Changes in
+`tpow_solver.cu` only:
+
+* Hoisted `release_stage<M,N>` cluster peer predicate and `mapa.shared::cluster.u32` peer addresses
+  (`peer_empty0`/`peer_empty1`) out of the 16-stage K-loop; per-stage release is now one predicated
+  `mbarrier.arrive.shared::cluster`. Intended to remove ~25 divergent SASS insts + `WARPSYNC` per stage.
+* TMA issue by `elect.sync` warp-0 leader instead of `tid == 0`.
+* Bias double-buffered (`cached[iter & 1]`, `kBiasBytes * 2`, `kSmem` 231,488 B) and per-tile
+  `fence.proxy.async.shared::cta` removed from the non-HEAD epilogue, so `MEMBAR.ALL.CTA` no longer
+  appears in the hidden tile loop (`cuobjdump`: 5 MEMBARs left, all prologue/exit).
+* Idea for the above two from `a6d36b59-e293-466e-9a0e-3b98638ba41b` (0x471), which reported it as
+  clock-positive but bundled with a losing `warpgroup_wait<1>()` change (`1,211.177 TOPS`, -0.37%).
+
+Local checks (no H100 on this host; CUDA 12.8.93 `nvcc -O3 -std=c++17 -arch=sm_90a`):
+host KAT `HOST TEST OK (4 units)`; `tools/build-solver.sh` clean; `ptxas -v`: 0 spill bytes all
+kernels, `hidden<2,8,false>` 168 regs / 3,024 insts (was 166 / 3,072); `tools/check-repo.py` OK.
+Verdict: UNMEASURED on H100 NVL; submitted for ranked validation only.
