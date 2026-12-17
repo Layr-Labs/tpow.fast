@@ -59,21 +59,28 @@ using tpow::DigestMidstate;
 using tpow::PrgMidstate;
 using tpow::SeedWords;
 
-// Split rows across two concurrent grids on H100 NVL (132 SMs):
-// - Main grid: 112 blocks = 7 x 16-block Cluster<2,8,1> (or portable fallback: 14 x 8-block Cluster<2,4,1>)
-// - Side grid:  20 blocks = 10 x 2-block Cluster<2,1,1>
+// Four 384-row strips per step: 112 main blocks and 16 side blocks keep
+// fixed columns. The last two side pairs walk a separate strip every 8 steps.
 constexpr int kMainBlocks = 112;
 constexpr int kSideBlocks = 20;
 constexpr int kTilesPerBlock = 128;
-constexpr int kMainTiles = kMainBlocks * kTilesPerBlock;
-constexpr int kSideTiles = kSideBlocks * kTilesPerBlock;
-constexpr int kMainRows = kMainTiles / 16 * 192;
-constexpr int kRows = kMainRows + kSideTiles / 16 * 192;
+constexpr int kFixedBlocks = 4 * 32;
+constexpr int kTailBlocks = kMainBlocks + kSideBlocks - kFixedBlocks;
+constexpr int kRows = (kMainBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 // Bundle 4 grids (50,688 units) per host emit/SHA batch.
 constexpr int kBundle = 4;
 constexpr int kBatchUnits = kBundle * (kRows / 16);
-static_assert(kMainTiles % 32 == 0 && kSideTiles % 32 == 0);
-static_assert(kMainBlocks % 16 == 0 && kMainBlocks % 8 == 0 && kSideBlocks % 2 == 0);
+static_assert(kMainBlocks % 16 == 0 && kMainBlocks <= kFixedBlocks);
+static_assert(kTailBlocks == 4 && kTilesPerBlock % 8 == 0);
+
+// Linear tile order: [384-row strip][16 column tiles][2 row ranks].
+template<int N>
+__host__ __device__ constexpr unsigned hidden_tile(unsigned block, unsigned iter) {
+    const unsigned id = (N == 1 ? kMainBlocks : 0) + block;
+    if (N == 1 && id >= kFixedBlocks)
+        return kFixedBlocks * kTilesPerBlock + iter * kTailBlocks + (id - kFixedBlocks);
+    return iter * kFixedBlocks + id;
+}
 
 // ── TMA & WGMMA helpers ──────────────────────────────────────────────────────
 
@@ -205,7 +212,7 @@ constexpr int kPanelBytes = (192 + 256) * 128;
 constexpr int kStageBytes = kPanelBytes * 2;
 constexpr int kBiasOffset = kStages * (kStageBytes + 16);
 constexpr int kBiasBytes = 256 * sizeof(uint32_t);
-constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
+constexpr int kHeadBarOffset = kBiasOffset + kBiasBytes;   // Shared W5 slice arrival
 constexpr int kSmem = kHeadBarOffset + 32;
 
 
@@ -364,8 +371,7 @@ hidden(const int8_t* __restrict__ x,
        const uint2* __restrict__ w5p, uint32_t* __restrict__ part) {
     extern __shared__ __align__(1024) unsigned char storage[];
     static_assert(M == 2 && (N == 1 || N == 4 || N == 8));
-    constexpr int kTiles = N == 1 ? kSideTiles : kMainTiles;
-    constexpr int kFirstRow = N == 1 ? kMainRows : 0;
+    const bool tail = N == 1 && blockIdx.x + kMainBlocks >= kFixedBlocks;
     constexpr int kXPart = 48;
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
@@ -388,30 +394,33 @@ hidden(const int8_t* __restrict__ x,
 
     unsigned elected;
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
-    auto issue = [&](unsigned tile, unsigned t) {
-        if (tid < 32 && elected && tile < kTiles) {
-            const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
+    // Both L2 policies are invariant across the entire persistent tile loop.
+    uint64_t activation, policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    auto issue = [&](unsigned iter, unsigned t) {
+        if (tid < 32 && elected && iter < kTilesPerBlock) {
+            const unsigned tile = hidden_tile<N>(blockIdx.x, iter);
+            const int row = (tile / (16 * M) * M + tile % M) * 192;
             const int col = (tile / M) % 16 * 256;
             int s = t % kStages;
             unsigned dst = base + s * kStageBytes;
             unsigned bar = ready + 8 * s;
-            if (tile != blockIdx.x || t >= kStages) {
+            if (iter != 0 || t >= kStages) {
                 wait_stage(empty + 8 * s, 1 ^ ((t / kStages) & 1));
             }
-            // Each main CTA alternates exactly two column blocks across the grid.
-            const bool fetch_bias = t == kStages && (N == 1 || tile < 2 * kMainBlocks);
+            // Only the last four side CTAs change columns.
+            const bool fetch_bias = t == kStages && (tail || iter == 0);
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                          :: "r"(bar), "r"(kStageBytes + (fetch_bias ? kBiasBytes : 0)) : "memory");
             if (fetch_bias) {
                 asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
                              "[%0], [%1], %3, [%2];"
-                             :: "r"(unsigned(__cvta_generic_to_shared(cached + (N == 1 ? 0 : col / 2048 * 256)))),
+                             :: "r"(unsigned(__cvta_generic_to_shared(cached))),
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
             }
             int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
-            uint64_t activation;
-            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
             const int8_t* input = x + (size_t(panel) * kRows + row) * 128;
             if constexpr (N == 1) {
                 #pragma unroll
@@ -436,8 +445,6 @@ hidden(const int8_t* __restrict__ x,
                 }
             }
             // The PRG writes a complete SW128 panel, so a contiguous copy suffices.
-            uint64_t policy;
-            asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
             const int8_t* src = w + ((panel + r) * 4096 + col) * 128;
             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                          "[%0], [%1], 32768, [%2], %3, %4;"
@@ -445,21 +452,21 @@ hidden(const int8_t* __restrict__ x,
                             "h"(uint16_t(((1u << M) - 1) << (M * c))), "l"(policy) : "memory");
         }
     };
-    issue(blockIdx.x, 0);
+    issue(0, 0);
 
     // Repopulate each group of offset registers as the epilogue consumes it.
     uint32_t next[128];
     #pragma unroll
     for (auto& v : next) v = kOffset;
-    unsigned iter = 0;
-    for (unsigned tile = blockIdx.x; tile < kTiles; tile += gridDim.x, ++iter) {
-        const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
+    for (unsigned iter = 0; iter < kTilesPerBlock; ++iter) {
+        const unsigned tile = hidden_tile<N>(blockIdx.x, iter);
+        const int row = (tile / (16 * M) * M + tile % M) * 192;
         const int col = (tile / M) % 16 * 256;
         uint32_t c[128];
         #pragma unroll
         for (int i = 0; i < 128; ++i) c[i] = HEAD ? kOffset : next[i];
         const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
-        const auto* tile_bias = cached + (N == 1 ? 0 : col / 2048 * 256);
+        const auto* tile_bias = cached;
         uint2 first_bias[4]{};
         // Only the low descriptor word changes. Keep all offsets in 16-byte units.
         const uint32_t low = (base >> 4) + (1u << 16);
@@ -469,7 +476,7 @@ hidden(const int8_t* __restrict__ x,
         #pragma unroll 4
         for (unsigned t = 0; t < 16; ++t) {
             int s = t % kStages;
-            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
+            issue(iter + (t + 1) / 16, (t + 1) % 16);
             wait_stage(ready + 8 * s, (t / kStages) & 1);
             // Give group 2 a head start on the epilogue while group 1 finishes K.
             if (t == 15 && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");

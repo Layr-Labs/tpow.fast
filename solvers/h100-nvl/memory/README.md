@@ -93,3 +93,64 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Experiment (Gaijin-01): weight-first TMA issue on the promoted 8710f4e tree
+
+Base: promoted `8710f4e` (AbdelStark, 1,232.912 TOPS, commit `65efaf4`). One change in
+`tpow_solver.cu` `hidden<M,N,HEAD>::issue`: the 32 KiB weight multicast is issued before the
+activation slice multicast(s) (same-GPC transfer queued ahead of the cross-GPC one). The bias load
+and all addresses/byte counts are unchanged; only instruction order within the elected-producer
+block changes, so exactness is untouched.
+
+Basis: akki-rock05 `b6bd0068` measured weight-first at ~+1.5..2.5 TOPS on the 400 W NVL host on
+the older kernel; the promoted tree issues activations first.
+
+Local checks (CUDA 12.8.93, ranked `sm_90a` flags): build clean, 0 spills, `hidden<2,8,false>`
+157 regs (was 157), host KAT `HOST TEST OK (4 units)`, `check-repo` OK, solver dir 151,814 B.
+Ranked result (`yukon submit`, `be6e723c-5fce-482e-bcd3-a7f10edc37e6`): **`1,229.348 TOPS`**,
+-0.29% vs the 1,232.912 frontier -> rejected. **DEAD END on this kernel.** The weight-first issue
+order measured +1.5..2.5 TOPS on the older (tensor-map) kernel shape, but on the preswizzled linear
+multicast tree it costs ~3.6 TOPS: issuing the 32 KiB weight multicast first delays the activation
+slices that the consumer groups actually wait on (both complete on the same `ready` mbarrier), so
+the mainloop stalls longer. Do not reorder TMA issue ahead of activations on this kernel.
+
+## Arm 4 / round 2 — fixed columns and strip-local tail (base `f95324d`)
+
+Adapt the four-strip idea from `40c1092` without its channel ordering or stream changes.
+Per step 112 main and 16 side CTAs cover four 384-row strips; unlike a long serpentine
+walk, the last four side CTAs finish one extra strip every eight steps. Fixed columns
+allow a single shared bias vector. The aim is tighter temporal X reuse, not fewer X
+requests. Per layer/grid: 2,784 -> 640 bias transfers of 1 KiB. Tile IDs are contiguous
+in two disjoint ranges with strides 128 and 4. Both strides preserve row rank and each
+cluster stays within a strip, so all senders use the receiver's panel and X row or W
+column. Mixed-grid head partials still use the same atomic bulk sum before the join.
+
+Static only (2026-12-17 UTC, nvcc 12.8.93, no H100 or telemetry). With
+`NVCC=/home/sefi/opt/cuda-12.8/bin/nvcc-wrap TPOW_BUILD_SANDBOX=off`:
+`tools/build-solver.sh solvers/h100-nvl sm_90a build/check` passed;
+`tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 4` passed.
+`cuobjdump -sass` / `-elf`: main non-head 1,544 -> 1,448 instructions, 158 -> 163
+registers. PTXAS: no spills. Host enumeration of both cluster choices checked 16,896
+tiles and 270,336 receiver stages each. Inconclusive pending GPU conformance and timing.
+
+## Experiment (swarm r2, arm4/arm7): four fixed-column strips + strip-local side tail — KEEP (best own)
+
+One shared `hidden_tile<N>` map for producer and consumer; 112 main blocks cover three full 384-row
+strips plus columns 0..7 of a fourth per iteration, side blocks 0..15 supply columns 8..15, four
+tail blocks 128..131 cover strips 512..527 alternating row direction. Bias copies per layer
+2,784 -> 640, smem 231,488 -> 230,464 B, `hidden<2,8,false>` 158->163 regs / 1544->1448 insts.
+Host enumeration: 16,896 unique tiles, 270,336 receiver stages, 640 bias loads, coverage/slices/
+peers all pass for N=8/4/1; 0 spills; host KAT OK.
+
+Ranked result (`yukon submit`, `624e528e-624c-41cb-b50c-ea657128c83f`): **`1,235.436 TOPS`**,
++0.20% over the 1,232.912 frontier -> improved but rejected (bar 1,245.24112). Best own submission
+to date. The peer `40c1092` at 1,243.772 stacks channel ordering + double-buffered input events on
+top of this schedule; that is the remaining gap.
+
+## Experiment: remove strip-dependent K-panel stagger (`panel = 2t`) — DEAD END
+
+`panel = (2*t + (tile/(16*M))*8) % 32` -> `panel = (2*t) % 32` on the four-strip tree
+(0 errors, KAT OK, 32/32 panels per tile enumerated). Ranked (`8f3cba46-0cdf-4594-9b9d-efdba5878647`):
+**`1,234.326 TOPS`**, +0.11% over frontier but 1.11 TOPS BELOW the staggered four-strip `624e528e`
+(1,235.436) -> rejected. The per-strip 8-panel offset is mildly beneficial (spreads the 4 concurrent
+clusters' weight panels across L2 banks); do not flatten it.
