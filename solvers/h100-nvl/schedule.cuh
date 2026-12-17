@@ -19,7 +19,7 @@
 #define TPOW_READY_SLEEP 1
 #endif
 #ifndef TPOW_STAGGER_T
-#define TPOW_STAGGER_T 15
+#define TPOW_STAGGER_T 14
 #endif
 #ifndef TPOW_USE_SAT
 #define TPOW_USE_SAT 0
