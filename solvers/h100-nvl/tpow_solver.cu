@@ -78,9 +78,14 @@ static_assert(kMainBlocks % 16 == 0 && kMainBlocks % 8 == 0 && kSideBlocks % 2 =
 // ── TMA & WGMMA helpers ──────────────────────────────────────────────────────
 
 __device__ __forceinline__ void wait_stage(unsigned bar, int parity) {
+    // Suspend the waiting warps instead of spinning on the mbarrier: the
+    // optional suspendTimeHint (CUTLASS's 0x989680 ns) lets the hardware
+    // park the warp until the barrier completes, cutting issue-slot and
+    // power burn while the TMA is in flight under the 400 W cap.
+    const unsigned hint = 0x989680u;
     asm volatile("{ .reg .pred p;\n"
-                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
-                 "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
+                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, %2;\n"
+                 "@!p bra again; }" :: "r"(bar), "r"(parity), "r"(hint) : "memory");
 }
 
 __device__ __forceinline__ uint64_t descriptor(unsigned start) {
