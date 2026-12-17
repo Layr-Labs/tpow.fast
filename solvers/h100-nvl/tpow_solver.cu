@@ -113,6 +113,12 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
     int tid = threadIdx.x;
     int r = row + tid / 32 * 16 + (tid & 31) / 4;
     int lane = tid & 3;
+    // Every tile covers two complete SW128 panels. The low address
+    // swizzle repeats every eight rows, so both row stores use it.
+    const unsigned first = (unsigned(col) / 128 * kRows + unsigned(r)) * 128;
+    const unsigned swizzle = ((unsigned(r) & 7u) ^ unsigned(lane)) * 16;
+    int8_t* low = y + (first + swizzle);
+    int8_t* high = y + (first + (swizzle ^ 64u));
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         uint32_t v[2][16];
@@ -138,9 +144,7 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                  pack_top(p[4], p[5], p[6], p[7]),
                                  pack_top(p[8], p[9], p[10], p[11]),
                                  pack_top(p[12], p[13], p[14], p[15]));
-            int channel = col + g * 64;
-            size_t panel_row = size_t(channel / 128) * size_t(kRows) + size_t(r + 8 * i);
-            int8_t* dst = y + panel_row * 128u + ((channel % 128 + lane * 16) ^ ((r & 7) * 16));
+            int8_t* dst = ((g & 1) ? high : low) + (g / 2) * (kRows * 128) + i * 1024;
             asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                          :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
         }
@@ -389,7 +393,9 @@ hidden(const int8_t* __restrict__ x,
     unsigned elected;
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
     auto issue = [&](unsigned tile, unsigned t) {
-        if (tid < 32 && elected && tile < kTiles) {
+        // Group 0 gathers releases. Group 2 can commit its compute and
+        // start the next fill as soon as all consumers retire that slot.
+        if (tid / 32 == 8 && elected && tile < kTiles) {
             const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
             const int col = (tile / M) % 16 * 256;
             int s = t % kStages;
@@ -469,10 +475,10 @@ hidden(const int8_t* __restrict__ x,
         #pragma unroll 4
         for (unsigned t = 0; t < 16; ++t) {
             int s = t % kStages;
-            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
             wait_stage(ready + 8 * s, (t / kStages) & 1);
-            // Give group 2 a head start on the epilogue while group 1 finishes K.
-            if (t == 15 && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
+            // Let the issuing group go first. Use separate gates per slot:
+            // a slot cannot return until every group has released it.
+            if (wg != 2) asm volatile("barrier.sync %0, 384;" :: "r"(4 + s) : "memory");
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             cute::warpgroup_arrive();
@@ -486,7 +492,8 @@ hidden(const int8_t* __restrict__ x,
                 }
             }
             cute::warpgroup_commit_batch();
-            if (t == 15 && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
+            if (wg == 2) asm volatile("barrier.arrive %0, 384;" :: "r"(4 + s) : "memory");
+            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
             if (!HEAD && t == 15) {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
