@@ -67,8 +67,9 @@ constexpr int kSideTiles = kSideBlocks * kTilesPerBlock;
 constexpr int kMainRows = kMainTiles / 16 * 192;
 constexpr int kRows = kMainRows + kSideTiles / 16 * 192;
 // Bundle 4 grids (50,688 units) per host emit/SHA batch.
+constexpr int kGridUnits = kRows / 16;
 constexpr int kBundle = 4;
-constexpr int kBatchUnits = kBundle * (kRows / 16);
+constexpr int kBatchUnits = kBundle * kGridUnits;
 static_assert(kMainTiles % 32 == 0 && kSideTiles % 32 == 0);
 static_assert(kMainBlocks % 16 == 0 && kMainBlocks % 8 == 0 && kSideBlocks % 2 == 0);
 
@@ -103,12 +104,19 @@ __device__ __forceinline__ void load_tile(unsigned dst, const CUtensorMap* map, 
                  :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar) : "memory");
 }
 
-__device__ __forceinline__ void load_activation(unsigned dst, const CUtensorMap* map, int k, int row, unsigned bar) {
-    uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-                 "[%0], [%1, {%2, %3}], [%4], %5;"
-                 :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar), "l"(policy) : "memory");
+__device__ __forceinline__ void load_activation(unsigned dst, const CUtensorMap* map, int k, int row,
+                                                unsigned bar, bool evict_first) {
+    if (evict_first) {
+        uint64_t policy;
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+        asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+                     "[%0], [%1, {%2, %3}], [%4], %5;"
+                     :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar), "l"(policy) : "memory");
+    } else {
+        asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                     "[%0], [%1, {%2, %3}], [%4];"
+                     :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar) : "memory");
+    }
 }
 
 __device__ __forceinline__ uint64_t descriptor(unsigned start) {
@@ -158,8 +166,8 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                  pack_top(p[8], p[9], p[10], p[11]),
                                  pack_top(p[12], p[13], p[14], p[15]));
             int channel = col + g * 64;
-            size_t panel_row = size_t(channel / 128) * size_t(kRows) + size_t(r + 8 * i);
-            int8_t* dst = y + panel_row * 128u + (channel % 128) + lane * 16;
+            int panel_row = (channel >> 7) * kRows + r + 8 * i;
+            int8_t* dst = y + (panel_row << 7) + (channel & 127) + lane * 16;
             asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                          :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
         }
@@ -199,12 +207,22 @@ __global__ void __launch_bounds__(128) embed(const int8_t* __restrict__ x, const
 
 __device__ __forceinline__ void multicast(unsigned dst, const CUtensorMap* map, int k, int row,
                                           unsigned bar, uint16_t mask, bool weight) {
-    uint64_t policy;
-    if (weight) asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-    else asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                 "[%0], [%1, {%2, %3}], [%4], %5, %6;"
-                 :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar), "h"(mask), "l"(policy) : "memory");
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    if (weight) {
+        uint64_t policy;
+        asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+        asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                     "[%0], [%1, {%2, %3}], [%4], %5, %6;"
+                     :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar), "h"(mask), "l"(policy) : "memory");
+    } else {
+        asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster "
+                     "[%0], [%1, {%2, %3}], [%4], %5;"
+                     :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar), "h"(mask) : "memory");
+    }
+#else
+    (void)dst; (void)map; (void)k; (void)row; (void)bar; (void)mask; (void)weight;
+    __trap();
+#endif
 }
 
 template<int M, int N>
@@ -429,8 +447,9 @@ hidden(const __grid_constant__ CUtensorMap x,
             int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
             if constexpr (N == 1) {
-                load_activation(dst, &x, 0, panel * kRows + row, bar);
-                load_activation(dst + kPanelBytes, &x, 0, (panel + 1) * kRows + row, bar);
+                const bool side_evict = ((tile / M) % 16) >= 14;
+                load_activation(dst, &x, 0, panel * kRows + row, bar, side_evict);
+                load_activation(dst + kPanelBytes, &x, 0, (panel + 1) * kRows + row, bar, side_evict);
             } else {
                 constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
                 if (c < 4) {
@@ -544,8 +563,8 @@ __global__ void __launch_bounds__(256) pack_w5s_kernel(const int8_t* __restrict_
 // Head requant (bias5 * Q_MUL pre-folded) + SHA-256 digest over the reduced L5 partials.
 constexpr int kDigestUnits = 64;
 __global__ void __launch_bounds__(kDigestUnits)
-head_digest_kernel(DigestMidstate mid, uint64_t first_unit, uint32_t units,
-                   const uint32_t* __restrict__ part, const uint32_t* __restrict__ b5,
+head_digest_kernel(DigestMidstate mid, uint64_t first_unit, uint32_t valid_units, uint32_t total_units,
+                   uint32_t* __restrict__ part, const uint32_t* __restrict__ b5,
                    uint8_t* __restrict__ out) {
     __shared__ uint32_t sy[kDigestUnits][129];
     __shared__ uint32_t sb[32];
@@ -553,20 +572,32 @@ head_digest_kernel(DigestMidstate mid, uint64_t first_unit, uint32_t units,
     if (tid < 32) sb[tid] = b5[tid];
     __syncthreads();
     const uint32_t u0 = blockIdx.x * kDigestUnits;
-    const uint32_t cnt = units - u0 < kDigestUnits ? units - u0 : kDigestUnits;
-    const uint4* src = reinterpret_cast<const uint4*>(part) + size_t(u0) * 128u;
+    if (u0 >= total_units) return;
+    const uint32_t cnt_zero = total_units - u0 < kDigestUnits ? total_units - u0 : kDigestUnits;
+    const uint32_t cnt_dig  = (u0 < valid_units) ? (valid_units - u0 < kDigestUnits ? valid_units - u0 : kDigestUnits) : 0u;
+    uint4* src = reinterpret_cast<uint4*>(part) + size_t(u0) * 128u;
+    const uint32_t n_dig_vec = cnt_dig * 128u;
+    const uint32_t n_zero_vec = cnt_zero * 128u;
     #pragma unroll 8
-    for (uint32_t i = tid; i < cnt * 128u; i += kDigestUnits) {
-        uint4 v = src[i];
-        uint32_t u = i >> 7, f = i & 127u, ln = f & 31u;
-        uint32_t colx = (f >> 5) * 8 + (ln & 3) * 2, g = ln >> 2;
-        uint32_t bx = sb[colx], by = sb[colx + 1];
-        uint16_t* y = reinterpret_cast<uint16_t*>(&sy[u][0]);
-        y[(g * 32 + colx) / 2] = uint16_t(__byte_perm(v.x * tpow::Q_MUL + bx, v.y * tpow::Q_MUL + by, 0x0073));
-        y[((g + 8) * 32 + colx) / 2] = uint16_t(__byte_perm(v.z * tpow::Q_MUL + bx, v.w * tpow::Q_MUL + by, 0x0073));
+    for (uint32_t i = tid; i < n_zero_vec; i += kDigestUnits) {
+        uint4* ptr = src + i;
+        if (i < n_dig_vec) {
+            uint4 v;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr) : "memory");
+            asm volatile("st.global.cs.v4.u32 [%0], {0,0,0,0};" :: "l"(ptr) : "memory");
+            uint32_t u = i >> 7, f = i & 127u, ln = f & 31u;
+            uint32_t colx = (f >> 5) * 8 + (ln & 3) * 2, g = ln >> 2;
+            uint32_t bx = sb[colx], by = sb[colx + 1];
+            uint16_t* y = reinterpret_cast<uint16_t*>(&sy[u][0]);
+            y[(g * 32 + colx) / 2] = uint16_t(__byte_perm(v.x * tpow::Q_MUL + bx, v.y * tpow::Q_MUL + by, 0x0073));
+            y[((g + 8) * 32 + colx) / 2] = uint16_t(__byte_perm(v.z * tpow::Q_MUL + bx, v.w * tpow::Q_MUL + by, 0x0073));
+        } else {
+            asm volatile("st.global.cs.v4.u32 [%0], {0,0,0,0};" :: "l"(ptr) : "memory");
+        }
     }
     __syncthreads();
-    if (uint32_t(tid) < cnt) {
+    if (uint32_t(tid) < cnt_dig) {
         uint8_t dig[16];
         tpow::unit_digest_512_mid(mid, first_unit + u0 + tid, &sy[tid][0], dig);
         reinterpret_cast<uint4*>(out)[u0 + tid] = *reinterpret_cast<const uint4*>(dig);
@@ -642,6 +673,7 @@ struct State {
     uint2* w5p = nullptr;       // packed W5 m16n8k32 B fragments (128 KiB)
     int8_t* x0 = nullptr;
     int8_t* act[2] = {nullptr, nullptr};
+    uint8_t* ddig[2] = {nullptr, nullptr};
     uint8_t* hdig[2] = {nullptr, nullptr};
     cudaEvent_t done[2] = {nullptr, nullptr};
 } S;
@@ -678,7 +710,10 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
 
 // One 202,752-row grid: embed, L1..L3, fused L4+L5 head partials into part[g * kGridUnits ...].
 int run_grid(int g, bool wait_weights) {
+    (void)g;
+#if !TPOW_EMBED_V4
     const unsigned off = unsigned(g) * (kRows / 16);
+#endif
     if (wait_weights && g == 0) {
         CK(cudaStreamWaitEvent(S.stream, S.w_ready[0], 0));
     }
@@ -699,7 +734,7 @@ int run_grid(int g, bool wait_weights) {
 
         const bool head = j == 3;
         int8_t* y = S.act[1 - (j & 1)];
-        uint32_t* part = S.part + size_t(off) * 512u;
+        uint32_t* part = S.part;
         cudaLaunchAttribute attr{};
         attr.id = cudaLaunchAttributeLaunchCompletionEvent;
         attr.val.launchCompletionEvent.event = S.launched;
@@ -764,20 +799,24 @@ int compute_batch(const SeedWords& sw, const DigestMidstate& dmid,
     const uint64_t first_row = first_unit * p.m;
     if (prg_fill(sw, tpow::STREAM_X, first_row * (p.e / 32), uint64_t(valid) * p.m * p.e, S.x0, S.stream))
         return -1;
-    CK(cudaMemsetAsync(S.part, 0, size_t(valid) * 2048u, S.stream));
     int g = 0;
-    for (unsigned off = 0; off < valid; off += kRows / 16, ++g) {
+    for (unsigned off = 0; off < valid; off += kGridUnits, ++g) {
+        bool launched_graph = false;
 #if TPOW_GRID_GRAPHS
         if (!wait_weights && S.has_grid_graphs) {
             CK(cudaGraphLaunch(S.grid_graph[g], S.stream));
-            continue;
+            launched_graph = true;
         }
 #endif
-        if (run_grid(g, wait_weights) != 0) return -1;
+        if (!launched_graph) {
+            if (run_grid(g, wait_weights) != 0) return -1;
+        }
+        unsigned grid_valid = (valid - off < kGridUnits) ? (valid - off) : kGridUnits;
+        head_digest_kernel<<<(kGridUnits + kDigestUnits - 1) / kDigestUnits, kDigestUnits, 0, S.stream>>>(
+            dmid, first_unit + off, grid_valid, kGridUnits, S.part, S.layers[5].b, S.ddig[slot] + size_t(off) * 16u);
+        CK(cudaGetLastError());
     }
-    head_digest_kernel<<<(valid + kDigestUnits - 1) / kDigestUnits, kDigestUnits, 0, S.stream>>>(
-        dmid, first_unit, valid, S.part, S.layers[5].b, S.hdig[slot]);
-    CK(cudaGetLastError());
+    CK(cudaMemcpyAsync(S.hdig[slot], S.ddig[slot], size_t(valid) * 16u, cudaMemcpyDeviceToHost, S.stream));
     return 0;
 }
 
@@ -803,12 +842,14 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         CK(cudaMalloc(&L.b, size_t(L.out) * 4));
         CK(cudaEventCreateWithFlags(&S.w_ready[l], cudaEventDisableTiming));
     }
-    CK(cudaMalloc(&S.part, size_t(kBatchUnits) * 2048));
+    CK(cudaMalloc(&S.part, size_t(kGridUnits) * 2048u));
+    CK(cudaMemset(S.part, 0, size_t(kGridUnits) * 2048u));
     CK(cudaMalloc(&S.w5p, size_t(128) * 4 * 32 * sizeof(uint2)));
     CK(cudaMalloc(&S.x0, size_t(kBatchUnits) * 1024));
     CK(cudaMalloc(&S.act[0], size_t(kRows) * p.d));
     CK(cudaMalloc(&S.act[1], size_t(kRows) * p.d));
     for (int i = 0; i < 2; ++i) {
+        CK(cudaMalloc(&S.ddig[i], size_t(kBatchUnits) * 16));
         CK(cudaMallocHost(&S.hdig[i], size_t(kBatchUnits) * 16));
         CK(cudaEventCreateWithFlags(&S.done[i], cudaEventDisableTiming | cudaEventBlockingSync));
     }
@@ -882,6 +923,8 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         (void)cudaGetLastError();
         destroy_grid_graphs();
     }
+    CK(cudaMemsetAsync(S.part, 0, size_t(kGridUnits) * 2048u, S.stream));
+    CK(cudaStreamSynchronize(S.stream));
 #endif
     return 0;
 }
@@ -895,6 +938,7 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     DigestMidstate dmid = tpow::make_digest_midstate(sw);
 
     if (make_model(sw, S.aux, true)) return -1;
+    CK(cudaMemsetAsync(S.part, 0, size_t(kGridUnits) * 2048u, S.stream));
 
     const uint64_t n_batches = (n_units + kBatchUnits - 1) / kBatchUnits;
     for (uint64_t b = 0; b <= n_batches; ++b) {
