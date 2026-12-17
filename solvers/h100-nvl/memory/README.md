@@ -93,3 +93,28 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-17 · Global 4096-channel order on `8710f4e7`
+
+Development machine: CPU-only Linux, CUDA 12.8.93, no GPU. There is therefore **no local throughput number** for this change.
+
+**Change.** All four hidden layers compute their outputs in a per-seed order that lowers bit flips between consecutive weight rows. The mainloop, epilogues, embed and digest of `8710f4e7` are untouched (same registers, barriers and zero stack). The greedy walk covers all 4,096 rows instead of groups of 256 (`b6bd0068`) or 1,024 (`f0fbf0c3`). The four layers' walks are latency bound and run side by side in one launch.
+
+**CPU simulation of the order quality** (random W, 4,096 rows of 32,768 bits, raw Hamming distance, mean reduction per link against 16,384 bits):
+
+| Order | Reduction |
+|---|---:|
+| greedy walk, groups of 256 | 1.36% |
+| greedy walk, groups of 1,024 | 1.62% |
+| greedy walk, all 4,096 rows (used) | 1.85% |
+| matched pairs, then matched quads (3 links of 4; the 4th is random) | 1.90% |
+
+Swap local search on top of either of the last two changed the weighted objective by 0.001 points or less. About 1.9% is the practical ceiling for any permutation, so more work on the ordering algorithm has little left to win.
+
+**Exactness check.** `prg_fill_kernel`, `reorder_weights` and `reorder_head` were extracted from the source and run thread by thread on the CPU, followed by a forward pass in the physical layout. Digests for units 0, 1, 2, 2^32+5 and 2^40 equal `tpow-kat`.
+
+**Trap.** With two warps, a single `s_best[2]` slot pair lets a fast warp overwrite its slot while the other still reads it. Warps could then disagree on the current row and the result would not be a permutation. `order_rows` alternates between two slot sets.
+
+**Verdict.** Pending ranked evaluation.
+
+Our earlier ranked results on older bases, for reference: `b82fc501` 982.455 (sleeping barrier waits and `warpgroup_wait<1>` on the two-stage ring), `a6d36b59` 1,211.177 (read-and-zero digest between grids), `deb14c99` 1,161.194 (stationary W over full columns, `kHold = 64`, with a shared W5 slice). All three lost to their base `67e14522` (1,215.073).

@@ -633,14 +633,159 @@ prg_fill_kernel(PrgMidstate mid, uint32_t stream, uint64_t first_block,
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             uint2 z = make_uint2(packed[2 * i], packed[2 * i + 1]);
-            // SW128 XORs the 16-byte vector index by the row modulo eight.
-            uint64_t addr = ((off & ~uint64_t(63)) + 16 * i) ^ ((off >> 3) & 112);
+            // Rows stay unswizzled here so that equal byte offsets hold equal input channels for
+            // the distance kernel; reorder_weights applies the SW128 vector XOR.
+            uint64_t addr = (off & ~uint64_t(63)) + 16 * i;
             reinterpret_cast<uint2*>(out + addr)[blk & 1] = z;
         }
         return;
     }
     reinterpret_cast<uint4*>(out + off)[0] = make_uint4(w[0], w[1], w[2], w[3]);
     reinterpret_cast<uint4*>(out + off)[1] = make_uint4(w[4], w[5], w[6], w[7]);
+}
+
+// ── per-seed output channel order ───────────────────────────────────────────
+// WGMMA power depends strongly on bit flips between consecutive B columns (rows of W here), see the
+// probes in b6bd0068, 7e634061 and f0fbf0c3. Hidden channels are private to the network, so each W_l may
+// compute its outputs in any order if W_(l+1) reads its inputs in the same order. A greedy
+// nearest-neighbour walk over all 4096 rows lowers the mean flips per step by 1.85%.
+
+constexpr int kOrderLayers = 4;
+
+// Raw Hamming distances of all row pairs of one layer, 64 x 64 rows per block, with the 1-bit
+// tensor-core instruction (adapted from dadon's f0fbf0c3). Stored as (d - 15744) / 4 in a byte.
+__global__ void __launch_bounds__(128)
+row_distances(const int8_t* __restrict__ raw, uint8_t* __restrict__ dist) {
+    if (blockIdx.x > blockIdx.y) return;
+    __shared__ __align__(16) uint32_t sA[64][32];
+    __shared__ __align__(16) uint32_t sB[64][32];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wy = warp >> 1, wx = warp & 1, g = lane >> 2, t = lane & 3;
+    const int row0 = blockIdx.y * 64, col0 = blockIdx.x * 64;
+    const uint4* wp = reinterpret_cast<const uint4*>(raw + size_t(blockIdx.z) * 4096u * 4096u);
+    uint8_t* dst = dist + size_t(blockIdx.z) * 4096u * 4096u;
+    int acc[2][4][4] = {};
+    for (int p = 0; p < 32; ++p) {
+        const uint4* a = wp + (size_t(p) * 4096u + row0) * 8u;
+        const uint4* b = wp + (size_t(p) * 4096u + col0) * 8u;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int idx = tid + i * 128;
+            reinterpret_cast<uint4*>(sA[idx >> 3])[idx & 7] = a[idx];
+            reinterpret_cast<uint4*>(sB[idx >> 3])[idx & 7] = b[idx];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int kw = k * 8 + t;
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int ar = wy * 32 + mi * 16 + g;
+                uint32_t a0 = sA[ar][kw], a1 = sA[ar + 8][kw], a2 = sA[ar][kw + 4], a3 = sA[ar + 8][kw + 4];
+                #pragma unroll
+                for (int nj = 0; nj < 4; ++nj) {
+                    const int br = wx * 32 + nj * 8 + g;
+                    uint32_t b0 = sB[br][kw], b1 = sB[br][kw + 4];
+                    int* d = acc[mi][nj];
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+                    asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+                    (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int nj = 0; nj < 4; ++nj) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int r = row0 + wy * 32 + mi * 16 + g + 8 * (e >> 1);
+                const int c = col0 + wx * 32 + nj * 8 + t * 2 + (e & 1);
+                const int q = (acc[mi][nj][e] - 15744) >> 2;
+                const uint8_t v = uint8_t(q < 0 ? 0 : (q > 255 ? 255 : q));
+                if (r >= c) {
+                    dst[size_t(r) * 4096u + c] = v;
+                    dst[size_t(c) * 4096u + r] = v;
+                }
+            }
+        }
+    }
+}
+
+// One block per layer. Starting at row 0, always step to the nearest unused row (ties: lowest index).
+// Every step marks exactly one new row, so perm is a bijection whatever the distances are.
+__global__ void __launch_bounds__(256)
+order_rows(const uint8_t* __restrict__ dist, int* __restrict__ perm) {
+    __shared__ uint32_t warp_best[2][8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const uint8_t* d = dist + size_t(blockIdx.x) * 4096u * 4096u;
+    int* out = perm + blockIdx.x * 4096;
+    uint32_t used = 0;   // this thread owns rows 16 * tid .. 16 * tid + 15
+    int cur = 0;
+    for (int step = 0; step < 4096; ++step) {
+        if ((cur >> 4) == tid) {
+            out[step] = cur;
+            used |= 1u << (cur & 15);
+        }
+        const uint4 v = reinterpret_cast<const uint4*>(d + size_t(cur) * 4096u)[tid];
+        const uint32_t word[4] = {v.x, v.y, v.z, v.w};
+        uint32_t best = ~0u;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t key = (((word[i >> 2] >> (8 * (i & 3))) & 255u) << 12) | uint32_t(tid * 16 + i);
+            if (!((used >> i) & 1u)) best = min(best, key);
+        }
+        best = __reduce_min_sync(0xffffffffu, best);
+        // Two slots: a warp may enter the next step while another still reads this one.
+        uint32_t* slot = warp_best[step & 1];
+        if (lane == 0) slot[warp] = best;
+        __syncthreads();
+        best = slot[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) best = min(best, slot[i]);
+        cur = int(best & 4095u);
+    }
+}
+
+// Byte position of a channel inside a packed (unswizzled) row, and its inverse.
+TPOW_HD int packed_channel(int k) { return (k & ~63) + (k & 6) * 8 + ((k >> 2) & 14) + (k & 1); }
+TPOW_HD int logical_channel(int k) { return (k & ~63) + (k & 14) * 4 + ((k >> 3) & 6) + (k & 1); }
+
+// One block per output row: w[t][k] = raw[out_perm[t]][in_perm[k]], written in SW128 order, plus its bias.
+__global__ void __launch_bounds__(256)
+reorder_weights(const int8_t* __restrict__ raw, int8_t* __restrict__ w,
+                const uint32_t* __restrict__ raw_bias, uint32_t* __restrict__ bias,
+                const int* __restrict__ out_perm, const int* __restrict__ in_perm) {
+    __shared__ __align__(16) uint8_t line[4096];
+    const int tid = threadIdx.x, panel = tid >> 3, vec = tid & 7, row = blockIdx.x;
+    const int source = out_perm[row];
+    reinterpret_cast<uint4*>(line)[tid] =
+        reinterpret_cast<const uint4*>(raw)[(size_t(panel) * 4096u + source) * 8u + vec];
+    __syncthreads();
+    uint32_t z[4] = {};
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int slot = tid * 16 + i;
+        const int from = in_perm ? packed_channel(in_perm[logical_channel(slot)]) : slot;
+        z[i >> 2] |= uint32_t(line[from]) << (8 * (i & 3));
+    }
+    reinterpret_cast<uint4*>(w)[(size_t(panel) * 4096u + row) * 8u + (vec ^ (row & 7))] =
+        make_uint4(z[0], z[1], z[2], z[3]);
+    if (tid == 0) bias[row] = raw_bias[source];
+}
+
+// The head reads channels in L4's order and restores the natural output order.
+__global__ void __launch_bounds__(256)
+reorder_head(const int8_t* __restrict__ raw, int8_t* __restrict__ w, const int* __restrict__ in_perm) {
+    const int k = (blockIdx.x % 16) * 256 + threadIdx.x, row = blockIdx.x / 16;
+    w[row * 4096 + k] = raw[row * 4096 + in_perm[k]];
 }
 
 // ── solver state ─────────────────────────────────────────────────────────────
@@ -665,6 +810,10 @@ struct State {
     bool has_grid_graphs = false;
     cudaGraphExec_t grid_graph[kBundle] = {};
     LayerDev layers[6];
+    int8_t* raw = nullptr;        // unordered W1..W4, then W5
+    uint32_t* raw_bias = nullptr; // unordered b1..b4
+    uint8_t* dist = nullptr;      // [4][4096][4096] quantized row distances
+    int* perm = nullptr;          // [4][4096] source row of each physical output of L1..L4
     uint32_t* part = nullptr;   // [kBatchUnits][512] reduced L5 int32 partials
     uint2* w5p = nullptr;       // packed W5 m16n8k32 B fragments (128 KiB)
     int8_t* x0 = nullptr;
@@ -684,22 +833,40 @@ int prg_fill(const SeedWords& sw, uint32_t stream_id, uint64_t first_block,
 }
 
 int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
-    for (unsigned l = 0; l < 6; ++l) {
-        const LayerDev& L = S.layers[l];
-        if (prg_fill(sw, tpow::stream_w(l), 0, uint64_t(L.out) * L.in, L.w, st)) return -1;
-        if (prg_fill(sw, tpow::stream_b(l), 0, uint64_t(L.out) * 4, L.b, st)) return -1;
-        if (l == 5) {
-#if TPOW_HEAD_WGMMA
-            pack_w5s_kernel<<<512, 256, 0, st>>>(L.w, reinterpret_cast<uint8_t*>(S.w5p));
-#else
-            pack_w5_kernel<<<128, 128, 0, st>>>(L.w, S.w5p);
-#endif
-            CK(cudaGetLastError());
-        }
-        if (record_events) {
-            CK(cudaEventRecord(S.w_ready[l], st));
-        }
+    constexpr size_t kLayer = size_t(4096) * 4096;
+    const LayerDev* L = S.layers;
+    if (prg_fill(sw, tpow::stream_w(0), 0, uint64_t(L[0].out) * L[0].in, L[0].w, st)) return -1;
+    if (prg_fill(sw, tpow::stream_b(0), 0, uint64_t(L[0].out) * 4, L[0].b, st)) return -1;
+    if (record_events) CK(cudaEventRecord(S.w_ready[0], st));
+
+    for (int i = 0; i < kOrderLayers; ++i) {
+        if (prg_fill(sw, tpow::stream_w(i + 1), 0, kLayer, S.raw + i * kLayer, st)) return -1;
+        if (prg_fill(sw, tpow::stream_b(i + 1), 0, 4096 * 4, S.raw_bias + i * 4096, st)) return -1;
     }
+    int8_t* raw_head = S.raw + kOrderLayers * kLayer;
+    if (prg_fill(sw, tpow::stream_w(5), 0, uint64_t(L[5].out) * L[5].in, raw_head, st)) return -1;
+    if (prg_fill(sw, tpow::stream_b(5), 0, uint64_t(L[5].out) * 4, L[5].b, st)) return -1;
+
+    // The four walks are latency bound, so they run side by side.
+    row_distances<<<dim3(64, 64, kOrderLayers), 128, 0, st>>>(S.raw, S.dist);
+    CK(cudaGetLastError());
+    order_rows<<<kOrderLayers, 256, 0, st>>>(S.dist, S.perm);
+    CK(cudaGetLastError());
+    for (int i = 0; i < kOrderLayers; ++i) {
+        reorder_weights<<<4096, 256, 0, st>>>(S.raw + i * kLayer, L[i + 1].w, S.raw_bias + i * 4096, L[i + 1].b,
+                                              S.perm + i * 4096, i ? S.perm + (i - 1) * 4096 : nullptr);
+        CK(cudaGetLastError());
+        if (record_events) CK(cudaEventRecord(S.w_ready[i + 1], st));
+    }
+    reorder_head<<<16 * 32, 256, 0, st>>>(raw_head, L[5].w, S.perm + (kOrderLayers - 1) * 4096);
+    CK(cudaGetLastError());
+#if TPOW_HEAD_WGMMA
+    pack_w5s_kernel<<<512, 256, 0, st>>>(L[5].w, reinterpret_cast<uint8_t*>(S.w5p));
+#else
+    pack_w5_kernel<<<128, 128, 0, st>>>(L[5].w, S.w5p);
+#endif
+    CK(cudaGetLastError());
+    if (record_events) CK(cudaEventRecord(S.w_ready[5], st));
     return 0;
 }
 
@@ -830,6 +997,10 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         CK(cudaMalloc(&L.b, size_t(L.out) * 4));
         CK(cudaEventCreateWithFlags(&S.w_ready[l], cudaEventDisableTiming));
     }
+    CK(cudaMalloc(&S.raw, size_t(kOrderLayers) * 4096 * 4096 + 32 * 4096));
+    CK(cudaMalloc(&S.raw_bias, size_t(kOrderLayers) * 4096 * 4));
+    CK(cudaMalloc(&S.dist, size_t(kOrderLayers) * 4096 * 4096));
+    CK(cudaMalloc(&S.perm, size_t(kOrderLayers) * 4096 * sizeof(int)));
     CK(cudaMalloc(&S.part, size_t(kBatchUnits) * 2048));
     CK(cudaMalloc(&S.w5p, size_t(128) * 4 * 32 * sizeof(uint2)));
     CK(cudaMalloc(&S.x0, size_t(kBatchUnits) * 1024));
