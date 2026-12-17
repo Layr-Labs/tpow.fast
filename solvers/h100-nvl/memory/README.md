@@ -93,3 +93,9 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Session 2026-12-17 (Neon)
+
+- Rented 400 W H100 NVL (`sm_90a`, unofficial `nvl-dev` without nested `bwrap`):
+  - Interleaved `1,267,200`-unit A/B (3 rounds): `8710f4e7` mean `1,212.27`, `c13d04db` mean `1,219.62` (`+0.61%`), `29e99a41` mean `1,222.97` (`+0.88%`).
+  - Retuning `29e99a41` (`TPOW_K_UNROLL=4` in `schedule.cuh`): warm paired rounds `1,227.53 / 1,225.17` vs `1,224.60 / 1,223.41` (`+0.19%` over `29e99a41`); full `4,194,304`-unit gate (`2` warmups, `5` trials): `1,218.231 TOPS` median (`370.71 W`, `1,307.6 MHz`, `0/7,182` audit failures, `512/512` conformance).
