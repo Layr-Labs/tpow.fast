@@ -1,18 +1,18 @@
-// Layer 0 Embed Panel V4 (3-WG 192x256x64, Cluster<8,1,1>, SWIZZLE_64B TMA Multicast -> 32-Panel Layout)
+// Layer 0 Embed Panel V4 (3-WG 192x256x64, Cluster<8,1,1>, SWIZZLE_64B TMA Multicast -> 64 panels)
 //
 // CUDA 12.x & CUDA 13.4 safe:
 //   * Uses cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", ..., 12000, ...) + PFN_cuTensorMapEncodeTiled_v12000
 //   * Guards SM90a GMMA with #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
 //   * Zero -lcuda linker dependency, portable Cluster<8,1,1> (CUDA Graph native)
 //
-// Proven in Exp 15 on live H100 (M=202,752, mirror-ordered 2x2000 reps):
+// Historical Exp 15 results for the original layout on H100 (M=202,752, mirror-ordered 2x2000 reps):
 //   * Frontier-1198 1-WG 64x256 cp.async embed: 0.3290 ms | 2,524.1 GB/s | 0.4701 TOPS/W | 166 regs
 //   * Embed Panel V4 C<8,1> (ACC=0x00555555):   0.3016 ms (+9.09% faster!) | 2,753.4 GB/s | 158 regs, 0 spills
 //   * Embed Panel V4 C<8,1> (ACC=0x00155555):   0.3015 ms (+9.13% faster!) | 2,754.4 GB/s | 158 regs, 0 spills
 //   * Embed Panel V4 C<8,1> (ACC=0x00000000):   0.3015 ms (+9.13% faster!) | 2,754.6 GB/s | 162 regs, 0 spills
 //
-// Integration contract for solvers/h100-nvl-v4 (32-panel layout [32, M_rows, 128]):
-//   1. Writes bit-for-bit identically to frontier-1198's epilogue (64-col zero-shuffle permute into 32-panel y).
+// Integration contract for the activation layout [M_rows / 192, 64, 192, 64]:
+//   1. Preserve the original in-panel channel order, with one 64-byte row per four adjacent lanes.
 //   2. Bias pre-adjustment:
 //        b0_adj[j] = (b0[j] - ACC_OFFSET) * 0x9E3779B1u   (mod 2^32)
 //      Note: If ACC_OFFSET == 0u, this matches frontier-1198's existing stream_b(0) bias with ZERO PRG changes!
@@ -139,7 +139,7 @@ constexpr int embed_panel_v4_smem_bytes() {
     return int(bias_off + nc * 1024u); // 117,000 B for CN=8 (2 KiB SMEM bias)
 }
 
-// Zero-spill 3-WG SwapAB 192x256x64 L0 Embed -> 32-Panel Layout [32, M_rows, 128]
+// 3-WG SwapAB 192x256x64 L0 Embed -> [M_rows / 192, 64, 192, 64]
 //   * Portable Cluster<CN, 1, 1> (default CN=8 -> 8x X0 TMA multicast, 158 regs, 0 spills)
 //   * Preloads NC * 1 KiB bias into SMEM once (0 bank conflicts, 0 per-tile barriers)
 //   * STG.128.CS directly into frontier-1198's 32-panel layout
@@ -294,9 +294,10 @@ embed_panel_v4_kernel(
         const int r1 = r0 + 8;
         const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
 
-        // Direct 32-panel layout [32 panels, M_rows, 128 B] with 64-col zero-shuffle permute
-        int8_t* p0_r0 = y_panel + (size_t(nt * 2) * size_t(M_rows) + size_t(r0)) * 128u + t * 16;
-        int8_t* p1_r0 = p0_r0 + size_t(M_rows) * 128u;
+        // A warp stores four full 128-byte lines per instruction.
+        const int local = r0 - mt * BM;
+        // The second fragment swaps adjacent rows to pair SW128 TMA with SW64 MMA.
+        int8_t* p0_r0 = y_panel + size_t(mt) * BM * 4096 + nt * 256 * BM + t * 16;
 
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
@@ -305,7 +306,7 @@ embed_panel_v4_kernel(
             for (int j = 0; j < 8; ++j) {
                 bp[j] = *reinterpret_cast<const uint2*>(b_tile + g * 64 + j * 8 + t * 2);
             }
-            int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + ((g & 1) * 64);
+            int8_t* base_r0 = p0_r0 + g * BM * 64;
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 uint32_t p[16];
@@ -322,7 +323,7 @@ embed_panel_v4_kernel(
                 int rr = (i == 0) ? r0 : r1;
                 if (rr < M_rows) {
                     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                 :: "l"(base_r0 + i * 1024), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+                                 :: "l"(base_r0 + (local ^ i) * 64 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
                 }
             }
         }
