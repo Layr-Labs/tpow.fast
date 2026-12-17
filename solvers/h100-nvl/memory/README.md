@@ -89,3 +89,15 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Development Iteration: `g4-tpow-schedule` (L2-Resident Grid Schedule & Fractional Persistence)
+
+* Tested on an unlocked Runpod H100 SXM 80GB (`700 W` dev pod, `sm_90a`, CUDA 13.2, `TPOW_UNSAFE_NO_SANDBOX=1`) as a power-efficiency proxy for the `400 W` H100 NVL target:
+  * `1M` units (`1048576`, `1` warm-up + `2` measured, `66` audits/trial + `512` conformance): **`1644.829 TOPS`** at **`505.59 W`** (`3.2533 TOPS/W`, **`+2.10% TOPS/W`**, `-11.34 W` vs `5aab590` `1647.025 TOPS` at `516.93 W` / `3.1862 TOPS/W`), `0` mismatches.
+  * `4M` units (`4194304`, `1` warm-up + `2` measured, interleaved `base-1` / candidate / `base-2`, `130` audits/trial + `512` conformance): **`1637.366 TOPS`** (`0.00%` spread) at **`637.22 W`** (`2.5695 TOPS/W`, **`+0.97% TOPS/W`**, `-6.45 W` vs `5aab590` mean `1638.135 TOPS` at `643.68 W` / `2.5450 TOPS/W`), `0.011` CPU cores, `0` mismatches, `0` `ptxas C7514` warnings, `LOCAL:0` spills.
+* Changes vs `5aab590`:
+  * 1-grid L2-resident `S.part` (`24.75 MiB < 60 MiB` L2) zeroed right before `j == 3` (`HEAD`) + per-grid `head_digest_kernel` (`kDigestUnits=32`, `ld.global.cs.v4.u32`).
+  * 1-grid `S.x0` (`12.375 MiB`), single `cudaGraphExec_t`, and removal of intermediate `S.side_done` host/stream syncs (`j = 0..2`) while preserving `S.launched[j]` ordering.
+  * L2 cache policy rebalance: fractional `evict_last` (`0.35`) on `W_1..W_4` and `EVICT_NORMAL` (`0x1000000000000000ULL` / no `evict_first`) on non-final `X` reads across `embed_panel_v4.cuh` and `hidden`.
+  * Removed redundant non-HEAD `fence.proxy.async.shared::cta` + `bar.sync` and guarded `#if TPOW_W5_PREFETCH && !TPOW_HEAD_WGMMA`; set `fetch_bias = (t == 4)`.
+

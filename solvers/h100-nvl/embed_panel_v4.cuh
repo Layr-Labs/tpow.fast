@@ -169,8 +169,8 @@ embed_panel_v4_kernel(
     constexpr uint64_t STAGE_STRIDE = STAGE_BYTES >> 4;
     constexpr uint32_t BIAS_OFF    = (STAGES * STAGE_BYTES + 12u * 8u + 255u) & ~255u;
     constexpr uint64_t HINT_W      = 0x14F0000000000000ULL; // EVICT_LAST: 256 KiB W0 stays hot in L2
-    constexpr uint64_t HINT_X      = (CN >= 8) ? 0x12F0000000000000ULL : 0x1000000000000000ULL;
-    constexpr uint64_t HINT_X_LAST = 0x12F0000000000000ULL;
+    constexpr uint64_t HINT_X      = 0x1000000000000000ULL; // EVICT_NORMAL on first N-half; keep 12.375 MiB x0 hot for second cluster
+    constexpr uint64_t HINT_X_LAST = 0x12F0000000000000ULL; // EVICT_FIRST on final N-half
 
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t smem_base  = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
