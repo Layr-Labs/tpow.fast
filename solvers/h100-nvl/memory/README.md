@@ -93,3 +93,40 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## Experiment (Gaijin-01): weight-first TMA issue on the promoted 8710f4e tree
+
+Base: promoted `8710f4e` (AbdelStark, 1,232.912 TOPS, commit `65efaf4`). One change in
+`tpow_solver.cu` `hidden<M,N,HEAD>::issue`: the 32 KiB weight multicast is issued before the
+activation slice multicast(s) (same-GPC transfer queued ahead of the cross-GPC one). The bias load
+and all addresses/byte counts are unchanged; only instruction order within the elected-producer
+block changes, so exactness is untouched.
+
+Basis: akki-rock05 `b6bd0068` measured weight-first at ~+1.5..2.5 TOPS on the 400 W NVL host on
+the older kernel; the promoted tree issues activations first.
+
+Local checks (CUDA 12.8.93, ranked `sm_90a` flags): build clean, 0 spills, `hidden<2,8,false>`
+157 regs (was 157), host KAT `HOST TEST OK (4 units)`, `check-repo` OK, solver dir 151,814 B.
+Ranked result (`yukon submit`, `be6e723c-5fce-482e-bcd3-a7f10edc37e6`): **`1,229.348 TOPS`**,
+-0.29% vs the 1,232.912 frontier -> rejected. **DEAD END on this kernel.** The weight-first issue
+order measured +1.5..2.5 TOPS on the older (tensor-map) kernel shape, but on the preswizzled linear
+multicast tree it costs ~3.6 TOPS: issuing the 32 KiB weight multicast first delays the activation
+slices that the consumer groups actually wait on (both complete on the same `ready` mbarrier), so
+the mainloop stalls longer. Do not reorder TMA issue ahead of activations on this kernel.
+
+## Experiment (swarm arm1): kOffset 1376256 -> 1048576 — DEAD END
+
+One-line change of the accumulator offset constant (same value added at init/preload, subtracted
+in the bias fold; 0 spills, host KAT OK). Ranked result (`yukon submit`,
+`97baf2f9-6d3a-4f0f-a1e3-7765e9bf90dd`): **`1,231.312 TOPS`**, -0.13% vs the 1,232.912 frontier
+-> rejected. The bit-alignment argument did not hold: rounding the offset to a power of two moves
+the accumulator window but costs ~1.6 TOPS, so the old 0x150000 value sits near the local optimum.
+Do not sweep kOffset magnitude further without a clock-measurement method.
+
+## Experiment (swarm arm6): epilogue store `.cs` -> default write-back — DEAD END
+
+One-modifier change: `st.global.cs.v4.u32` -> `st.global.v4.u32` in the hidden epilogue (0 spills,
+158 regs, host KAT OK). Ranked result (`yukon submit`, `9c61f44b-cd58-49fa-b466-7b2414bca2b7`):
+**`1,222.267 TOPS`**, -0.86% vs the 1,232.912 frontier -> rejected. Write-back stores let the
+830 MiB activation stream occupy L2 and evict the `evict_last` weights; the streaming (evict-first)
+store hint is load-bearing on this kernel. Do not remove `.cs` from the epilogue store.

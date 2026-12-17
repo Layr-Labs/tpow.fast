@@ -656,6 +656,7 @@ struct State {
     cudaStream_t stream = nullptr;
     cudaStream_t side = nullptr;
     cudaStream_t aux = nullptr;
+    int least_prio = 0, greatest_prio = 0;
     cudaEvent_t input_ready = nullptr, side_done = nullptr, launched = nullptr;
     cudaEvent_t w_ready[6] = {};
     bool use_cluster16 = false;
@@ -817,9 +818,10 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     (void)cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
     (void)cudaGetLastError();
     CK(cudaSetDevice(0));
-    CK(cudaStreamCreateWithFlags(&S.stream, cudaStreamNonBlocking));
-    CK(cudaStreamCreateWithFlags(&S.side, cudaStreamNonBlocking));
-    CK(cudaStreamCreateWithFlags(&S.aux, cudaStreamNonBlocking));
+    CK(cudaDeviceGetStreamPriorityRange(&S.least_prio, &S.greatest_prio));
+    CK(cudaStreamCreateWithPriority(&S.stream, cudaStreamNonBlocking, S.greatest_prio));
+    CK(cudaStreamCreateWithPriority(&S.side, cudaStreamNonBlocking, S.greatest_prio));
+    CK(cudaStreamCreateWithPriority(&S.aux, cudaStreamNonBlocking, S.least_prio));
 
     const int nl = int(p.hidden_layers) + 2;
     for (int l = 0; l < nl; ++l) {
