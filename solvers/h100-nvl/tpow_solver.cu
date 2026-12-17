@@ -66,8 +66,9 @@ constexpr int kMainTiles = kMainBlocks * kTilesPerBlock;
 constexpr int kSideTiles = kSideBlocks * kTilesPerBlock;
 constexpr int kMainRows = kMainTiles / 16 * 192;
 constexpr int kRows = kMainRows + kSideTiles / 16 * 192;
-// Bundle 4 grids (50,688 units) per host emit/SHA batch.
-constexpr int kBundle = 4;
+// Bundle 16 grids (202,752 units) per host emit/SHA batch; only the first grid of a bundle needs the
+// standalone embed kernel, the other 15 get their embed from the previous grid's fused L4 kernel.
+constexpr int kBundle = 16;
 constexpr int kBatchUnits = kBundle * (kRows / 16);
 static_assert(kMainTiles % 32 == 0 && kSideTiles % 32 == 0);
 static_assert(kMainBlocks % 16 == 0 && kMainBlocks % 8 == 0 && kSideBlocks % 2 == 0);
@@ -227,7 +228,17 @@ constexpr int kStageBytes = kPanelBytes * 2;
 constexpr int kBiasOffset = kStages * (kStageBytes + 16);
 constexpr int kBiasBytes = 256 * sizeof(uint32_t);
 constexpr int kHeadBarOffset = kBiasOffset + kBiasBytes;   // 3 per-WG mbarriers (W5 slice arrival)
-constexpr int kSmem = kHeadBarOffset + 32;
+constexpr int kSmem = kHeadBarOffset + 48;                 // + s15 (all WGs past step 15) + embed-operand barrier
+// Fused next-grid embed (HEAD kernel only): operands live in the two B regions of the held stage 1.
+constexpr int kEmbedXOffset = kStageBytes + 192 * 128;                 // 192 x 64 x0 rows, SW64
+constexpr int kEmbedWOffset = kStageBytes + kPanelBytes + 192 * 128;   // 256 x 64 W0 rows, SW64
+constexpr int kEmbedBytes = 192 * 64 + 256 * 64;
+static_assert(kSmem <= 232448 && kEmbedXOffset % 512 == 0 && kEmbedWOffset % 512 == 0);
+
+__device__ __forceinline__ uint64_t descriptor64(unsigned start) {
+    // K-major, 64 B swizzle (K = 64 rows), eight rows between core matrices.
+    return (2ull << 62) | (32ull << 32) | (1ull << 16) | (start >> 4);
+}
 
 
 __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -381,7 +392,10 @@ __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const __grid_constant__ CUtensorMap x,
        const __grid_constant__ CUtensorMap w,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y,
-       const uint2* __restrict__ w5p, uint32_t* __restrict__ part) {
+       const uint2* __restrict__ w5p, uint32_t* __restrict__ part,
+       const __grid_constant__ CUtensorMap ex,
+       const __grid_constant__ CUtensorMap ew,
+       const uint32_t* __restrict__ eb, int erow) {
     extern __shared__ __align__(1024) unsigned char storage[];
     static_assert(M == 2 && (N == 1 || N == 4 || N == 8));
     constexpr int kTiles = N == 1 ? kSideTiles : kMainTiles;
@@ -402,6 +416,8 @@ hidden(const __grid_constant__ CUtensorMap x,
         #pragma unroll
         for (int i = 0; i < 3; ++i)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset + 8 * i));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 3;" :: "r"(base + kHeadBarOffset + 24));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset + 32));
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -488,6 +504,21 @@ hidden(const __grid_constant__ CUtensorMap x,
                                 "l"(reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192), "r"(hb)
                              : "memory");
             }
+            // Fused embed of the next grid's tile (row, col): once all three WGs are past step 15 the
+            // B regions of stage 1 are dead, so thread 0 loads x0[192 x 64] and W0[256 x 64] there
+            // while the head runs.
+            if (HEAD && t == 15 && erow >= 0) {
+                const unsigned s15 = base + kHeadBarOffset + 24, ebar = base + kHeadBarOffset + 32;
+                if (tid % 128 == 0)
+                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(s15) : "memory");
+                if (tid == 0) {
+                    wait_stage(s15, iter & 1);
+                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                                 :: "r"(ebar), "r"(kEmbedBytes) : "memory");
+                    load_tile(base + kEmbedXOffset, &ex, 0, erow + row, ebar);
+                    load_tile(base + kEmbedWOffset, &ew, 0, col, ebar);
+                }
+            }
 #endif
 #if TPOW_W5_PREFETCH
             if (HEAD && t == 12) {
@@ -502,6 +533,24 @@ hidden(const __grid_constant__ CUtensorMap x,
                              base + kHeadBarOffset + 8 * wg, iter & 1, wg);
 #else
             head_epilogue(c, row, col, cached, w5p, part, base + kStageBytes);
+#endif
+#if TPOW_HEAD_WGMMA
+            if (erow >= 0) {
+                wait_stage(base + kHeadBarOffset + 32, iter & 1);
+                #pragma unroll
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                cute::warpgroup_arrive();
+                const uint64_t ea = descriptor64(base + kEmbedXOffset + wg * 64 * 64);
+                const uint64_t ebd = descriptor64(base + kEmbedWOffset);
+                mma(ea, ebd, c, false, std::make_index_sequence<128>{});
+                mma(ea + 2, ebd + 2, c, true, std::make_index_sequence<128>{});
+                cute::warpgroup_commit_batch();
+                cute::warpgroup_wait<0>();
+                #pragma unroll
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                epilogue(c, row, col, eb + col, y);
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            }
 #endif
             asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
             if (!TPOW_HEAD_RED) release_stage<M, N>(empty + 8);
@@ -683,7 +732,8 @@ int run_grid(int g, bool wait_weights) {
         CK(cudaStreamWaitEvent(S.stream, S.w_ready[0], 0));
     }
 #if TPOW_EMBED_V4
-    if (S.embed_op.run(S.stream, g * kRows) != 0) return -1;
+    // Grids 1..kBundle-1 were embedded by the previous grid's fused L4 kernel.
+    if (g == 0 && S.embed_op.run(S.stream, 0) != 0) return -1;
 #else
     embed<<<kRows / 64 * 16, 128, 0, S.stream>>>(
         S.x0 + size_t(off) * 1024u, S.layers[0].w, S.layers[0].b, S.act[0]);
@@ -712,12 +762,15 @@ int run_grid(int g, bool wait_weights) {
         cfg.numAttrs = 1;
         auto mainK = S.use_cluster16 ? (head ? hidden<2, 8, true> : hidden<2, 8, false>)
                                      : (head ? hidden<2, 4, true> : hidden<2, 4, false>);
+        const int erow = head && g + 1 < kBundle ? (g + 1) * kRows : -1;
         CK(cudaLaunchKernelEx(&cfg, mainK, S.main_x[j & 1], S.wmap[j], S.layers[j + 1].b, y,
-                              (const uint2*)S.w5p, part));
+                              (const uint2*)S.w5p, part, S.embed_op.tmap_x0, S.embed_op.tmap_w0,
+                              (const uint32_t*)S.layers[0].b, erow));
         CK(cudaStreamWaitEvent(S.side, S.launched, 0));
         auto sideK = head ? hidden<2, 1, true> : hidden<2, 1, false>;
         sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
-            S.side_x[j & 1], S.wmap[j], S.layers[j + 1].b, y, S.w5p, part);
+            S.side_x[j & 1], S.wmap[j], S.layers[j + 1].b, y, S.w5p, part,
+            S.embed_op.tmap_x0, S.embed_op.tmap_w0, S.layers[0].b, erow);
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
         CK(cudaStreamWaitEvent(S.stream, S.side_done, 0));
@@ -868,11 +921,11 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     SeedWords sw = tpow::seed_words(warm);
     DigestMidstate dmid = tpow::make_digest_midstate(sw);
     if (make_model(sw, S.stream, false)) return -1;
-    if (compute_batch(sw, dmid, 0, 0, kBatchUnits, false) != 0 || cudaStreamSynchronize(S.stream) != cudaSuccess) {
+    if (compute_batch(sw, dmid, 0, 0, 2 * (kRows / 16), false) != 0 || cudaStreamSynchronize(S.stream) != cudaSuccess) {
         if (!S.use_cluster16) return -1;
         (void)cudaGetLastError();
         S.use_cluster16 = false;
-        if (compute_batch(sw, dmid, 0, 0, kBatchUnits, false) != 0) return -1;
+        if (compute_batch(sw, dmid, 0, 0, 2 * (kRows / 16), false) != 0) return -1;
         CK(cudaStreamSynchronize(S.stream));
     }
 #if TPOW_GRID_GRAPHS

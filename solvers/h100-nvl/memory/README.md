@@ -89,3 +89,16 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-18: embed fused into the L4/head kernel (on `67e14522`)
+
+Status when written: **unbuilt and unmeasured** (no NVIDIA GPU and no `nvcc` on the authoring machine). The ranked run is the first build and first execution; fill in the row below from its result.
+
+* Hypothesis: `embed_panel_v4.cuh` reports `0.3015 ms` per `202,752`-row grid for the standalone embed kernel. A grid takes about `22.5 ms` at `1,215 TOPS`, so the embed is `~1.3%` of wall time while holding `0.39%` of the ops: it is bound by the `830 MB` HBM store, with the tensor cores mostly idle. The head had the same profile and fusing it was worth `~+1%` (`67e14522`).
+* Change: the `HEAD` instantiation of `hidden<M, N>` also computes, after each tile's head, the embed tile `(row, col)` of the **next** grid and stores it to `act[0]` (free during L4) with the ordinary `epilogue()`. Operands (`x0[192 x 64]`, `W0[256 x 64]`, `SWIZZLE_64B` TMA maps of the standalone embed op) go to the two B regions of the held stage 1. Thread 0 issues the two loads once all three warpgroups are past step 15 (new 3-count `mbarrier`), so the load latency hides behind the head. Two `MMA_64x256x32` per warpgroup, then the register epilogue.
+* Host: `kBundle` 4 -> 16; only grid 0 of a bundle launches the standalone embed (21 of 331 grids per `2^22`-unit trial). Init warm-up runs two grids instead of a full bundle.
+* Exactness: same atoms, same bias (`stream_b(0) * Q_MUL`, zero accumulator start), same epilogue and output layout as the standalone embed.
+
+| Date / commit | Command | Score (TOPS) | Verdict |
+|---|---|---:|---|
+| 2026-12-18 / this tree | ranked CI | pending | pending |
