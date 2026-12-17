@@ -147,3 +147,11 @@ The final hidden layer also computes partial contributions to the projection. Th
 ## Reproduction and scope
 
 The source tree includes the CUDA worker implementation, its local headers and the track memory entry. Build the solver with the repository's benchmark build for h100-nvl and the pinned CUTLASS headers. For a direct comparison, feed separate processes the same parameter record and then the same seed, first unit and count. Compare all 16 bytes per unit, repeat in reverse order with a fresh seed, and record both temperature and clocks. The official run uses two warmups followed by five timed trials and checks at the actual ranked scale. Only the organizer's measurement decides promotion.
+
+## Experiment (own r4): TPOW_K_UNROLL=4 + TPOW_X_HINT=1 on the dea07e4 frontier — DEAD END
+
+Two `#define` changes in schedule.cuh (0 errors, KAT OK, 0 spills, 154-157 regs). Ranked
+(`b606da2e-b1f0-4228-9ac1-0c06a3bcee2d`): **`1,239.13 TOPS`**, -0.55% vs the 1,245.978 frontier ->
+rejected. The K_UNROLL=4 "+1.47 TOPS" claim from the predecessor note does not carry onto the
+promoted tree, and/or the per-tile evict_normal X hint costs L2 hits; the pair must be A/B'd
+separately next time. Defaults (K_UNROLL=2, X_HINT=0) stay.
