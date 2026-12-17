@@ -207,15 +207,33 @@ __device__ __forceinline__ void multicast(unsigned dst, const CUtensorMap* map, 
                  :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar), "h"(mask), "l"(policy) : "memory");
 }
 
-template<int M, int N>
-__device__ __forceinline__ void release_stage(unsigned bar) {
-    int lane = threadIdx.x % 128;
-    int rank = blockIdx.x % (M * N);
-    if (lane < M * N && ((lane / M < 4 && lane % M == rank % M) || lane / M == rank / M)) {
-        unsigned peer;
-        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(lane));
-        asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
+// Release path adapted from public submission 5d7f98b (pr/39, zarar@1337): hoist the per-launch
+// peer address and recipient predicate out of the K loop. The recipient set is the 5ba33eb one:
+// lane j signals peer j iff j has our parity (X sender) or shares our column (weight sender).
+struct Release {
+    unsigned peer;
+    unsigned send;
+
+    __device__ __forceinline__ void arrive(int stage) const {
+        asm volatile("{ .reg .pred p; setp.ne.u32 p, %0, 0; "
+                     "@p mbarrier.arrive.shared::cluster.b64 _, [%1]; }"
+                     :: "r"(send), "r"(peer + 8 * stage) : "memory");
     }
+};
+
+template<int M, int N>
+__device__ __forceinline__ Release make_release(unsigned empty) {
+    static_assert(M == 2 && (N == 8 || N == 4 || N == 1));
+    constexpr unsigned kCta = M * N;
+    const unsigned lane = threadIdx.x % 128;
+    const unsigned rank = blockIdx.x % kCta;
+    // Same-parity lanes: 0x5555 (N=8), 0x55 (N=4), 0x1 (N=1; subset of the column bits).
+    const unsigned x = (((1u << kCta) - 1) / 3u) << (rank & 1);
+    const unsigned w = 3u << (rank & ~1u);
+    Release r;
+    r.send = unsigned(lane < kCta) & ((x | w) >> (lane & 15));
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r.peer) : "r"(empty), "r"(lane % kCta));
+    return r;
 }
 
 // Offset each partial sum to suppress high-bit toggling power on random INT8 data.
@@ -386,12 +404,14 @@ hidden(const __grid_constant__ CUtensorMap x,
     static_assert(M == 2 && (N == 1 || N == 4 || N == 8));
     constexpr int kTiles = N == 1 ? kSideTiles : kMainTiles;
     constexpr int kFirstRow = N == 1 ? kMainRows : 0;
-    constexpr int kXPart = 96;
+    // Each row of the main cluster divides two 192-row activation
+    // panels among N senders. The side grid loads its panels locally.
+    constexpr int kXPart = N == 8 ? 48 : 96;
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const int tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    int consumers = blockIdx.x / M % N < 4 ? M + N - 1 : M;
+    constexpr int consumers = M + N - 1;
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -406,6 +426,7 @@ hidden(const __grid_constant__ CUtensorMap x,
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+    const auto release = make_release<M, N>(empty);
 
     auto issue = [&](int tile, int t) {
         if (tid == 0 && tile < kTiles) {
@@ -426,18 +447,17 @@ hidden(const __grid_constant__ CUtensorMap x,
                              :: "r"(unsigned(__cvta_generic_to_shared(cached))),
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
             }
-            int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
+            const int panel = 2 * t;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
             if constexpr (N == 1) {
                 load_activation(dst, &x, 0, panel * kRows + row, bar);
                 load_activation(dst + kPanelBytes, &x, 0, (panel + 1) * kRows + row, bar);
             } else {
                 constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
-                if (c < 4) {
-                    int half = c / 2, offset = c % 2 * kXPart;
-                    multicast(dst + half * kPanelBytes + offset * 128, &x, 0,
-                              (panel + half) * kRows + row + offset, bar, rowMask << r, false);
-                }
+                const int half = c / (N / 2);
+                const int offset = c % (N / 2) * kXPart;
+                multicast(dst + half * kPanelBytes + offset * 128, &x, 0,
+                          (panel + half) * kRows + row + offset, bar, rowMask << r, false);
             }
             multicast(dst + r * kPanelBytes + 192 * 128, &w, 0,
                       (panel + r) * 4096 + col, bar, ((1u << M) - 1) << (M * c), true);
@@ -477,7 +497,7 @@ hidden(const __grid_constant__ CUtensorMap x,
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
-            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(empty + 8 * s);
+            if (!HEAD || TPOW_HEAD_RED || t != 15) release.arrive(s);
 #if TPOW_HEAD_WGMMA
             if (HEAD && t == 15) asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
             if (HEAD && t == 15 && tid % 128 == 0) {
@@ -504,7 +524,7 @@ hidden(const __grid_constant__ CUtensorMap x,
             head_epilogue(c, row, col, cached, w5p, part, base + kStageBytes);
 #endif
             asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
-            if (!TPOW_HEAD_RED) release_stage<M, N>(empty + 8);
+            if (!TPOW_HEAD_RED) release.arrive(1);
         } else {
             epilogue(c, row, col, cached, y);
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -542,8 +562,10 @@ __global__ void __launch_bounds__(256) pack_w5s_kernel(const int8_t* __restrict_
 }
 
 // Head requant (bias5 * Q_MUL pre-folded) + SHA-256 digest over the reduced L5 partials.
-constexpr int kDigestUnits = 64;
-__global__ void __launch_bounds__(kDigestUnits)
+// The block cooperates on the transpose. Its first warp hashes the tile.
+constexpr int kDigestUnits = 32;
+constexpr int kDigestThreads = 512;
+__global__ void __launch_bounds__(kDigestThreads)
 head_digest_kernel(DigestMidstate mid, uint64_t first_unit, uint32_t units,
                    const uint32_t* __restrict__ part, const uint32_t* __restrict__ b5,
                    uint8_t* __restrict__ out) {
@@ -556,7 +578,7 @@ head_digest_kernel(DigestMidstate mid, uint64_t first_unit, uint32_t units,
     const uint32_t cnt = units - u0 < kDigestUnits ? units - u0 : kDigestUnits;
     const uint4* src = reinterpret_cast<const uint4*>(part) + size_t(u0) * 128u;
     #pragma unroll 8
-    for (uint32_t i = tid; i < cnt * 128u; i += kDigestUnits) {
+    for (uint32_t i = tid; i < cnt * 128u; i += kDigestThreads) {
         uint4 v = src[i];
         uint32_t u = i >> 7, f = i & 127u, ln = f & 31u;
         uint32_t colx = (f >> 5) * 8 + (ln & 3) * 2, g = ln >> 2;
@@ -775,7 +797,7 @@ int compute_batch(const SeedWords& sw, const DigestMidstate& dmid,
 #endif
         if (run_grid(g, wait_weights) != 0) return -1;
     }
-    head_digest_kernel<<<(valid + kDigestUnits - 1) / kDigestUnits, kDigestUnits, 0, S.stream>>>(
+    head_digest_kernel<<<(valid + kDigestUnits - 1) / kDigestUnits, kDigestThreads, 0, S.stream>>>(
         dmid, first_unit, valid, S.part, S.layers[5].b, S.hdig[slot]);
     CK(cudaGetLastError());
     return 0;
@@ -847,7 +869,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
 
     for (int i = 0; i < 2; ++i) {
-        if (make_map(&S.main_x[i], S.act[i], kRows * 32, 96, 128)) return -1;
+        if (make_map(&S.main_x[i], S.act[i], kRows * 32, S.use_cluster16 ? 48 : 96, 128)) return -1;
         if (make_map(&S.side_x[i], S.act[i], kRows * 32, 192, 128)) return -1;
     }
     for (int i = 0; i < 4; ++i) {

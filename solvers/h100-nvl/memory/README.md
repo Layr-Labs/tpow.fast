@@ -89,3 +89,13 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-17 | Activation multicast and digest scheduling
+
+See [transfer and digest experiments](multicast.md) for the comparisons against 5aab590. The full-size H100 development median improved from 1577.72 to 1585.37 TOPS over four rounds. The 400 W result is pending.
+
+## 2026-12-18: hoisted stage release on 5ba33eb
+
+* Change: the peer address (`mapa`) and recipient test of the empty-barrier release are computed once per kernel (`make_release`) instead of at every K step. Idea from public submission `5d7f98b`; its recipient mask covers 8 CTAs, so it was rederived for the 16-CTA cluster (`((1 << M*N) - 1) / 3`).
+* Checked: arrivals per barrier are 27 / 15 / 6 for N = 8 / 4 / 1 and equal the init counts (host script). Compiles with the ranked `nvcc` build, no `C75` message, 0 bytes spilled.
+* Not run on a GPU before ranking. Expected 0 to +0.15%. Verdict: pending ranked run.
