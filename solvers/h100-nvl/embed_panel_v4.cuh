@@ -112,19 +112,33 @@ embed_panel_v4_kernel(
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     const uint32_t full = base + BAR, weights = full + 16;
-    const int tid = threadIdx.x, wg = tid / 128, warp_in_wg = tid / 32 % 4;
-    const int gid = tid % 32 / 4, t = tid % 4;
-    auto* cached = reinterpret_cast<uint32_t*>(smem + BIAS_OFF);
-    for (int j = tid; j < NC * BN; j += 384) {
-        cached[j] = b0_adj[(j / BN * CN + col) * BN + j % BN];
+    const int tid = threadIdx.x, wg = tid >> 7, warp_in_wg = (tid >> 5) & 3;
+    const int gid = (tid & 31) >> 2, t = tid & 3;
+
+    // Vectorized uint4 bias load into SMEM (512 vectors = 8 KiB across 384 threads).
+    uint4* cached4 = reinterpret_cast<uint4*>(smem + BIAS_OFF);
+    const uint4* b0_4 = reinterpret_cast<const uint4*>(b0_adj);
+    for (int j = tid; j < NC * (BN / 4); j += 384) {
+        int p = j >> 6, q = j & 63;
+        cached4[j] = b0_4[(p * CN + col) * 64 + q];
     }
+
+    // Elect a single issuer in warp 0 once so all TMA loads share one ELECT (10 -> 1).
+    unsigned elected = 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
+#else
+    elected = (tid & 31) == 0;
+#endif
+    const bool is_issuer = (tid < 32) && (elected != 0u);
+
     auto issue = [&](int mt, unsigned slot) {
         unsigned bar = full + slot * 8;
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                      :: "r"(bar), "r"(A) : "memory");
         tma_load_cta(base + slot * A, &tmap_x0, 0, x0_row_base + mt * BM, bar, 0x12F0000000000000ULL);
     };
-    if (tid == 0) {
+    if (is_issuer) {
         #pragma unroll
         for (int j = 0; j < 3; ++j)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(full + j * 8) : "memory");
@@ -138,68 +152,81 @@ embed_panel_v4_kernel(
     }
     __syncthreads();
     wait_parity(weights, 0);
+
+    const int row_in_tile = wg * 64 + warp_in_wg * 16 + gid;
+    const int sw_g0 = (t ^ (row_in_tile & 7)) * 16;
+    const int sw_g1 = ((4 + t) ^ (row_in_tile & 7)) * 16;
+    constexpr size_t panel_stride = size_t(384) * 128u;
+
     for (int mt = first, step = 0; mt < M_tiles; mt += stride, ++step) {
         unsigned slot = unsigned(step) & 1;
-        if (tid == 0 && mt + stride < M_tiles) issue(mt + stride, slot ^ 1);
+        if (is_issuer && mt + stride < M_tiles) issue(mt + stride, slot ^ 1);
         wait_parity(full + slot * 8, (unsigned(step) / 2) & 1);
-        uint64_t da = desc_sw64(base + slot * A + wg * 4096);
+        const uint64_t da = desc_sw64(base + slot * A + wg * 4096);
+        const int r0 = mt * BM + row_in_tile;
+        const bool in_bounds = (r0 + 8 < M_rows);
         #pragma unroll 1
         for (int p = 0; p < NC; ++p) {
-            uint64_t db = desc_sw64(base + 2 * A + p * B);
-            int nt = p * CN + col;
+            const uint64_t db = desc_sw64(base + 2 * A + p * B);
+            const int nt = p * CN + col;
             uint32_t c[128]{};
             if constexpr (ACC_OFFSET != 0u) {
                 #pragma unroll
                 for (auto& v : c) v = ACC_OFFSET;
             }
+            const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + p * 256;
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             cute::warpgroup_arrive();
             mma_64x256x32(da + 0, db + 0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
             mma_64x256x32(da + 2, db + 2, c, true,             std::make_index_sequence<128>{});
             cute::warpgroup_commit_batch();
+            // Overlap g=0 bias loads from SMEM with WGMMA execution.
+            uint2 bp0[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                bp0[j] = *reinterpret_cast<const uint2*>(b_tile + j * 8 + t * 2);
+            }
             cute::warpgroup_wait<0>();
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
 
-            const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
-            const int r1 = r0 + 8;
-            const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
-
-            // Direct 32-panel layout [32 panels, M_rows, 128 B] with 64-col zero-shuffle permute
-            int8_t* p0_r0 = y_panel + (size_t(nt * 2) * size_t(M_rows) + size_t(r0)) * 128u;
-            int8_t* p1_r0 = p0_r0 + size_t(M_rows) * 128u;
+            int8_t* p0_r0 = y_panel + (size_t(mt >> 1) * 12288u + size_t(nt) * 768u + size_t((mt & 1) * 192 + row_in_tile)) * 128u;
+            int8_t* p1_r0 = p0_r0 + panel_stride;
 
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 uint2 bp[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    bp[j] = *reinterpret_cast<const uint2*>(b_tile + g * 64 + j * 8 + t * 2);
+                if (g == 0) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) bp[j] = bp0[j];
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        bp[j] = *reinterpret_cast<const uint2*>(b_tile + g * 64 + j * 8 + t * 2);
+                    }
                 }
-                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + ((((g & 1) * 4 + t) ^ (r0 & 7)) * 16);
+                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + ((g & 1) ? sw_g1 : sw_g0);
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
-                    uint32_t p[16];
+                    uint32_t p32[16];
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         int a = g * 32 + j * 4 + i * 2;
-                        p[j * 2]     = c[a]     * kQMul + bp[j].x;
-                        p[j * 2 + 1] = c[a + 1] * kQMul + bp[j].y;
+                        p32[j * 2]     = c[a]     * kQMul + bp[j].x;
+                        p32[j * 2 + 1] = c[a + 1] * kQMul + bp[j].y;
                     }
-                    uint32_t o0 = pack_top(p[0],  p[1],  p[2],  p[3]);
-                    uint32_t o1 = pack_top(p[4],  p[5],  p[6],  p[7]);
-                    uint32_t o2 = pack_top(p[8],  p[9],  p[10], p[11]);
-                    uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
-                    int rr = (i == 0) ? r0 : r1;
-                    if (rr < M_rows) {
+                    uint32_t o0 = pack_top(p32[0],  p32[1],  p32[2],  p32[3]);
+                    uint32_t o1 = pack_top(p32[4],  p32[5],  p32[6],  p32[7]);
+                    uint32_t o2 = pack_top(p32[8],  p32[9],  p32[10], p32[11]);
+                    uint32_t o3 = pack_top(p32[12], p32[13], p32[14], p32[15]);
+                    if (in_bounds || (r0 + i * 8 < M_rows)) {
                         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                                      :: "l"(base_r0 + i * 1024), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
                     }
                 }
             }
         }
-        // Every reader retired both K groups before the old slot can be reused.
         __syncthreads();
     }
 }
@@ -215,7 +242,6 @@ struct CachedEmbedPanelV4Op {
     int M_rows = 0;
     int n_pairs = 0;
 
-    // The X0 tensor map covers all kBundle slices.
     int init(int M_rows_per_grid, int total_x0_rows,
              const int8_t* x0_ptr, const int8_t* w0_ptr,
              const uint32_t* b0_adj_ptr, int8_t* y_panel_ptr, int sm_count) {
