@@ -388,28 +388,56 @@ hidden(const int8_t* __restrict__ x,
 
     unsigned elected;
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
-    auto issue = [&](unsigned tile, unsigned t) {
-        if (tid < 32 && elected && tile < kTiles) {
-            const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
-            const int col = (tile / M) % 16 * 256;
+    // Band traversal (after 0a2046d6): consecutive blocks form bands over 16 (main) or 8 (side)
+    // output-column tiles; the main grid has three full bands plus a half-width tail band.
+    // Full main bands keep one W column for the whole layer (W retained across tiles),
+    // side/tail bands alternate columns within a row pair (X retained across tiles).
+    static_assert(kMainBlocks == 112 && kSideBlocks == 20 && kTilesPerBlock % 16 == 0 && kStages == 2);
+    constexpr int wide = N == 1 ? 8 : 16;
+    constexpr int narrow = N == 1 ? 2 : 8;
+    constexpr int full = N == 1 ? 1 : 3;
+    constexpr int ka = 16 / wide, kb = 16 / narrow;
+    const int band = blockIdx.x / (M * wide);
+    const bool tailband = band == full;
+    auto coords = [&](int i) {
+        const int pair = tailband ? full * (kTilesPerBlock / ka) + i / kb : i / ka * full + band;
+        const int u = (i % ka) ^ ((i / ka & 1) ? ka - 1 : 0);
+        const int v = (i % kb) ^ ((i / kb & 1) ? kb - 1 : 0);
+        const int column = tailband ? narrow * v + blockIdx.x / M % narrow
+                                    : wide * u + blockIdx.x / M % wide;
+        return make_int2(kFirstRow + (M * pair + blockIdx.x % M) * 192, column * 256);
+    };
+    auto same_x = [&](int i) { return tailband ? i % kb != 0 : i % ka != 0; };
+    auto issue = [&](int i, unsigned t, int2 xy, bool sameX) {
+        if (tid < 32 && elected && i < kTilesPerBlock) {
+            const int row = xy.x;
+            const int col = xy.y;
             int s = t % kStages;
             unsigned dst = base + s * kStageBytes;
             unsigned bar = ready + 8 * s;
-            if (tile != blockIdx.x || t >= kStages) {
+            if (i != 0 || t >= kStages) {
                 wait_stage(empty + 8 * s, 1 ^ ((t / kStages) & 1));
             }
-            // Each main CTA alternates exactly two column blocks across the grid.
-            const bool fetch_bias = t == kStages && (N == 1 || tile < 2 * kMainBlocks);
+            // Stage pairs run in reverse on odd tiles, so the two slots left by tile i-1 hold
+            // exactly tile i's first pair: keep whichever operand is shared (not in the fused head,
+            // which borrows slot memory).
+            const bool reuse = !HEAD && i != 0 && t < kStages;
+            const bool keepX = reuse && sameX;
+            const bool keepW = reuse && !sameX;
+            const int bytes = (keepX ? 0 : 192 * 256) + (keepW ? 0 : 256 * 256);
+            // A main CTA uses at most two column blocks (fixed, or alternating in the tail band).
+            const bool fetch_bias = t == kStages && (N == 1 || i < 2);
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                         :: "r"(bar), "r"(kStageBytes + (fetch_bias ? kBiasBytes : 0)) : "memory");
+                         :: "r"(bar), "r"(bytes + (fetch_bias ? kBiasBytes : 0)) : "memory");
             if (fetch_bias) {
                 asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
                              "[%0], [%1], %3, [%2];"
                              :: "r"(unsigned(__cvta_generic_to_shared(cached + (N == 1 ? 0 : col / 2048 * 256)))),
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
             }
-            int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
+            int panel = (2 * (t ^ ((i & 1) ? 14 : 0)) + band * 8) % 32;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
+            if (!keepX) {
             uint64_t activation;
             asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
             const int8_t* input = x + (size_t(panel) * kRows + row) * 128;
@@ -435,7 +463,9 @@ hidden(const int8_t* __restrict__ x,
                                     "h"(uint16_t(rowMask << r)), "l"(activation) : "memory");
                 }
             }
+            }
             // The PRG writes a complete SW128 panel, so a contiguous copy suffices.
+            if (!keepW) {
             uint64_t policy;
             asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
             const int8_t* src = w + ((panel + r) * 4096 + col) * 128;
@@ -443,18 +473,21 @@ hidden(const int8_t* __restrict__ x,
                          "[%0], [%1], 32768, [%2], %3, %4;"
                          :: "r"(dst + r * kPanelBytes + 192 * 128), "l"(src), "r"(bar),
                             "h"(uint16_t(((1u << M) - 1) << (M * c))), "l"(policy) : "memory");
+            }
         }
     };
-    issue(blockIdx.x, 0);
+    issue(0, 0, coords(0), false);
 
     // Repopulate each group of offset registers as the epilogue consumes it.
     uint32_t next[128];
     #pragma unroll
     for (auto& v : next) v = kOffset;
     unsigned iter = 0;
-    for (unsigned tile = blockIdx.x; tile < kTiles; tile += gridDim.x, ++iter) {
-        const int row = kFirstRow + (tile / (16 * M) * M + tile % M) * 192;
-        const int col = (tile / M) % 16 * 256;
+    for (int ti = 0; ti < kTilesPerBlock; ++ti, ++iter) {
+        const int2 xy = coords(ti), nxy = coords(ti + 1);
+        const bool sameX = same_x(ti), nextX = same_x(ti + 1);
+        const int row = xy.x;
+        const int col = xy.y;
         uint32_t c[128];
         #pragma unroll
         for (int i = 0; i < 128; ++i) c[i] = HEAD ? kOffset : next[i];
@@ -469,7 +502,7 @@ hidden(const int8_t* __restrict__ x,
         #pragma unroll 4
         for (unsigned t = 0; t < 16; ++t) {
             int s = t % kStages;
-            issue(tile + ((t + 1) / 16) * gridDim.x, (t + 1) % 16);
+            issue(ti + (t + 1) / 16, (t + 1) % 16, t == 15 ? nxy : xy, t == 15 ? nextX : sameX);
             wait_stage(ready + 8 * s, (t / kStages) & 1);
             // Give group 2 a head start on the epilogue while group 1 finishes K.
             if (t == 15 && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
