@@ -6,6 +6,37 @@
 
 Record every meaningful run here: what changed, GPU, driver/CUDA version, exact command, score and telemetry, and why it won or failed. Treat notes from earlier contributors and agents as leads, verify them against the live code and re-run before relying on a claim. See [`docs/AUTORESEARCH.md`](../../../docs/AUTORESEARCH.md) for the shared memory protocol.
 
+## 2026-12-17 · Fixed columns, `Cluster<1,2,1>` side multicast, and parallel 4-layer model prep
+
+The [experiment log](bands.md), [ordering/sender notes](ordering-and-senders.md), and
+[host schedule checker](band-checks.md) document changes over promoted solver `65efaf4` (`8710f4e7`, `1,232.912 TOPS`):
+
+* **Official ranked run `18db5df6` (`1,236.729 TOPS` median, `1,238.827 TOPS` peak, `1,384.57 MHz` SM, `354.57 W` med):**
+  Four cross-launch fixed-column `384`-row strips (`112` `Cluster<2,8,1>` + `20` `Cluster<2,1,1>`) with `384`-row blocked `SW128` activations and sequential per-layer `BMMA` `4096`-channel ordering improved `+3.817 TOPS` (`+5.915 TOPS` peak) and `+8.41 MHz` (`-1.07 W`) over `8710f4e7`, passing `512/512` conformance and `7,182/7,182` CPU audits (`0` failures), 69 bips shy of the `+100` bip promotion bar (`1,245.241 TOPS`). Trial spread rose to `0.647%` (`7.3133 s .. 7.3609 s`) because `S.aux`'s sequential `chain4096` walks overlapped `Grid 0` and preempted side-grid SMs, while the `Cluster<2,1,1>` side grid transferred unmulticasted `48 KiB` `X`/stage and serialized warpgroups at `if (tail)` epilogue barriers.
+* **Next revision (`pending` hardware validation):**
+  1. Re-orients the 20-block side grid from `Cluster<2,1,1>` to **`Cluster<1,2,1>`** (`2`-way `24 KiB` `X` multicast across adjacent `256`-column tiles on the same `192`-row half of strip `3`, cutting total grid `X` source transfers from `3,320,832 KiB` to `2,359,008 KiB` = `-939.3 MiB`/layer, or `2,162,400 KiB` under `112 + 8 + 12`), and replaces the horizontal `4`-CTA tail with a **`4 x 32` vertical stationary-`W` serpentine** (`124/127` `reuse_w` + `3/127` turn `reuse_x`, `8` bias fetches vs `452`, zero epilogue `if (tail)` barriers).
+  2. Batches `W_1..W_4` `row_popc4` + `bmma_dist4096_4` + `chain4096_4` (`4` concurrent SMs) + `repack_hidden_sw128_4` into parallel 4-layer launches completed before `Grid 0` (`S.model_ready`), eliminating `S.aux` SM preemption on `Grid 0` and enabling `cudaGraphLaunch` across all 4 grids of Batch 0.
+  3. Restores `prefetch.global.L2` of `W_5` at `t = 12` in `HEAD` and uses `elect.sync` single-thread TMA issue in `embed_panel_v4.cuh` (`ELECT` count `10 -> 1`, `688 -> 624` SASS instructions). All 14 kernels compile for `sm_90a` with `0` bytes stack frame and `0` register spills.
+
+### 2026-12-17 · Compare the two side multicast layouts at startup
+
+The [vertical tail experiment](bands.md#comparing-multicast-on-a-vertical-tail)
+keeps the X-sharing revision above as the default. After selecting a
+launch split, initialization can compare 2 × 1 weight sharing on the
+same vertical traversal. At 112 + 20 this saves 163.06 MiB of X + W
+source payload per regular layer in the host enumeration. It requires
+three wins in four alternating pairs, over 1% less total elapsed time
+and matching digests for every dummy batch. The previous u1 result
+in [campaign.md](campaign.md) is a reason to require timed evidence
+before adding the third stream.
+
+**Inconclusive on hardware.** On CPU-only Linux with CUDA 12.8.93, all
+16 kernels compiled for `sm_90a` with no stack or spills. All 24 host
+schedule cases, the KAT, eight host test units and both 512-digest CPU
+emulations passed. No GPU telemetry or TOPS are available for this
+version. See the [commands](bands.md#reproduction-and-limits),
+[checker](band-checks.md) and [submission inputs](submission.md).
+
 ## What differs from H100 SXM
 
 H100 NVL is the Hopper die of H100 SXM on an air-cooled PCIe card, so `sm_90a` kernels from `solvers/h100-sxm/` build and run unchanged. Port winning kernels from `h100-sxm` (citing the source commit in the log below) and then re-tune, because the limits sit elsewhere. Scores on the two tracks are not comparable.
@@ -67,6 +98,13 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 | 2026-12-15 / iter 11 (exp) | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | `./benchmark.sh --track h100-nvl --units 4194304 --warmup 1 --trials 2 --audit 128` (dev override) | `1,042.784` (4M) | `62.4%` | trials `1,047.29` / `1,038.32` (heat drift) | `1,235-1,260 MHz` SM / `366-371 W` med / `52-63 C` | Doubled the macro-batch to `kBatchUnits=16384` (262,144 rows): halves the per-layer weight re-reads from HBM and the persistent-scheduler wave quantization (128 vs 64 waves). `+0.25%` vs the 8,192-unit 4M result (`1,040.224`), with the first measured trial at `1,047.29` before the die heats up. | kept if b32k does not improve |
 | 2026-12-15 / iter 11 (exp) | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | `./benchmark.sh --track h100-nvl --units 1048576 --warmup 1 --trials 2 --audit 128` (dev override) | `1,045.046` (1M) | `62.6%` | `0.08%` | `1,460 MHz` SM / `291 W` med / `51 C` | Cross-batch software pipeline: batch `b+1`'s PRG fill + embed GEMM on `aux_stream` while batch `b`'s hidden chain runs on the main stream; parity-duplicated `CachedOp`s, 4 activation buffers, private CUTLASS workspace per concurrent op. Audits clean, but **1.2% slower** than the serial embed-retile base (`1,057.56` at 1M): the aux-stream kernels steal SMs from the full-device persistent hidden GEMM, and the 400 W board cap leaves no idle headroom to absorb the extra work in parallel. | reverted |
 | 2026-12-16 / launch seed | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | Official CI (`2^22` units, 2+5 trials) | `1,043.886` (`1,043.586` re-run) | `62.49%` | `0.03%` run-to-run | `~1,250 MHz` SM / `~370 W` med / `<= 0.03` CPU cores | Seeded prod baseline: embed retile `128x256x64` Coop (`128x128` epilogue), hidden `128x256x128` Coop (`128x64` epilogue), `kBatchUnits = 16384`, fused weight PRG + bias fold, `cudaGraphExec_t` replay, SHA-256 midstates. `512/512` conformance + `7,182/7,182` audits (`0` failures) | launch baseline |
+| 2026-12-17 / `bff28c9` | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | Official CI (`3a5fdf6e-913d-414b-83b9-f4b765bb224d`) | `1,198.561` | `71.75%` | `0.474%` | `1,371.3 MHz` SM / `358.8 W` med, `65 C` max / `0.012` CPU cores | Promoted frontier: pure-PTX 3-WG `192x256x256` `Cluster<2,8,1>` (`112` blocks) + `Cluster<2,1,1>` (`20` blocks) persistent WGMMA, `kOffset = 1,376,256`, `64`-col permute + `STG.E.128.CS`, `50,688`-unit 4-grid bundle | promoted |
+| 2026-12-17 / `5aab590` | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | Official CI (`67e14522-b46b-40f3-85d2-e354664000e3`) | `1,215.073` | `72.74%` | `0.128%` | `1,377.1 MHz` SM / `356.6 W` med, `66 C` max / `0.009` CPU cores | Promoted frontier: register-fused `L4->L5` `MMA_64x32x32_S32S8S8_RS_TN` + `cp.reduce.async.bulk.add.u32` head, `embed_panel_v4` TMA multicast `L0`, per-grid CUDA graphs | promoted |
+| 2026-12-17 / exp | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | Official CI (`b82fc501`, `a6d36b59`, `deb14c99`) | `982.455` / `1,211.177` / `1,161.194` | `58.81%` / `72.50%` / `69.51%` | `0.21-0.28%` | `1,535.2` / `1,358.1` / `1,296.1 MHz`; `359.2` / `358.0` / `366.9 W` | `NANOSLEEP` + 2-stage `wait<1>` (`982.455`), per-grid `head_digest_zero` (`1,211.177`), and isolated `64`-tile `W` column holds breaking `16`-col L2 `X` co-scheduling (`1,161.194`, `+10.3 W` HBM3 power). Kept only verified `SHF`/`PRMT`/`LDS.128` SHA-256 + `256`-thread `sy[32][132]` digest staging | reverted |
+| 2026-12-17 / `65efaf4` | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | Official CI (`8710f4e7-a9a4-4850-8a7b-2f1fe8145653`) | `1,232.912` | `73.80%` | `0.146%` | `1,376.2 MHz` SM / `355.6 W` med, `66 C` max / `0.010` CPU cores | Promoted frontier (`t5` in `campaign.md`): single elected producer, preswizzled linear `SW128` `cp.async.bulk` multicast, 1-warp per-slot release gate, `wg 2` epilogue overlap, shared `8 KiB` `W5` + single `8 KiB` bulk reduction, 132-SM 8-panel-resident `embed_panel_v4` | promoted |
+| 2026-12-17 / exp | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | Official CI (`633d1343`, `30f587f4`) | `1,232.016` / `1,228.499` | `73.75%` / `73.54%` | `0.237%` / `0.163%` | `1,374.3` / `1,367.9 MHz`; `354.9` / `357.1 W` | Isolated unpipelined `4096`-channel ordering (`633d1343`, `-0.7 W` power offset by unpipelined startup latency) and split `X`/`W` cluster senders (`30f587f4`, `-8.2 MHz` clock from uneven L2 load); see `ordering-and-senders.md` | reverted |
+| 2026-12-17 / `c4eb937` | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | Official CI (`18db5df6-ab24-4481-b138-a7b427fb3b2e`) | `1,236.729` (max `1,238.827`) | `74.03%` | `0.647%` | `1,384.6 MHz` SM / `354.6 W` med, `65 C` max / `0.010` CPU cores | Cross-launch 4-strip fixed-column stationary-`W` (`128` fixed CTAs + `4` tail CTAs, `-32,632` `W` sends/layer), `384`-row blocked `SW128` activations, `BMMA.168256.AND.POPC` `4096`-channel + 4-tuple swap ordering (`+3.82 TOPS`, `+8.4 MHz`, `-1.1 W` vs `8710f4e7`; `512/512` conformance, `7,182/7,182` audits, `0` failures; 69 bips shy of `+1%` bar due to `S.aux` `Grid 0` preemption & `Cluster<2,1,1>` side tail) | unpromoted |
+| 2026-12-17 / cand 5 | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | Official CI (`pending`) | `pending` | `pending` | `pending` | `pending` | `Cluster<1,2,1>` side `2`-way `X` multicast (`-939 MiB` `X`/layer) + `4x32` stationary-`W` serpentine tail (`0` tail epilogue barriers, `8` bias loads vs `452`) + untimed `112+8+12` split tuner + parallel 4-layer `make_model` (`0` `Grid 0` SM preemption, Batch 0 `cudaGraphLaunch`) + `W5` `prefetch.global.L2` + `embed` `elect.sync` (`0` stack/spills across all 14 kernels) | pending |
 
 ## Known dead ends
 
