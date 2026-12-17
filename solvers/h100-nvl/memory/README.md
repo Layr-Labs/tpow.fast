@@ -89,3 +89,17 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-18 — Timed channel permutation
+
+Derived from 5aab590 and the all-sender control 5ba33ebf. H100 NVL 400 W, driver 620.70.06, CUDA 13.4.92, sm_90a, CUTLASS 3.9.2. Development container without user namespaces. Separate nonofficial configuration with the ranked sizes, audits, 55 C gate and two-core limit.
+
+```bash
+./setup.sh --track h100-nvl
+jq '.name="nvl-dev" | .official=false | .sandbox="auto"' leaderboards/h100-nvl.json >leaderboards/nvl-dev.json
+TPOW_UNSAFE_NO_SANDBOX=1 TPOW_SOLVER_SRC=solvers/h100-nvl ./benchmark.sh --track nvl-dev
+```
+
+The weight-first control uses eight activation senders, an ascending K sweep, digest transpose with 512 threads and a one-grid initialization probe before graph upload. Full development score 1225.460 TOPS (73.4%, 1224.748–1226.864, about 1324 MHz, 368 W, 0.01 CPU). Adding per-seed adjacent-bit Hamming order within 256-channel groups reached 1228.208 (73.5%, 1226.650–1229.690, range/median 0.248%, about 1325 MHz, 368 W, 65 C max, 0.01 CPU). Both passed 512 conformance and 7182 audit units. Kept for ranked evaluation. The timer includes all four distance tables, greedy walks and row/column repacking. The head undoes the last permutation. No approximation.
+
+Short comparisons used the stock worker, 1048576 units per fresh worker, two rounds in opposite orders with new seeds, high offsets and full buffer comparisons. Baseline 1222.485, weight-first 1229.632, raw Hamming 1231.095, sign only 1230.645, adjacent-bit 1232.176 TOPS. These small differences are noisy. Other sweeps rejected a 64-byte activation layout (−0.60% after repairing warp-group scratch overlap), CTA-wide stage join (−5.55%), and DSM cluster head reduction (−0.91%). Linear pre-swizzled bulk loads and a separate eight-block grid for the remaining GPC did not resolve a useful gain. No hardware counter access on this host.
