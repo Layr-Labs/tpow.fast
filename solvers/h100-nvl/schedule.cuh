@@ -4,7 +4,7 @@
 // 2: one 1x8 mid cluster and six 1x2 pairs.
 // 3: one 2x4 mid cluster (X shared along its rows, W along its columns) and six 1x2 pairs.
 #ifndef TPOW_SIDE_TOPO
-#define TPOW_SIDE_TOPO 3
+#define TPOW_SIDE_TOPO 2
 #endif
 #ifndef TPOW_STATIONARY_W
 #define TPOW_STATIONARY_W 1
