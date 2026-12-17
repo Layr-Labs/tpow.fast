@@ -1,5 +1,5 @@
 // TPoW-v1 Hopper sm_90a solver:
-// - Custom pure-PTX 3-WG 192x256x256 Cluster<2,8,1> + Cluster<2,1,1> persistent WGMMA (with runtime portable Cluster<2,4,1> fallback)
+// - Custom pure-PTX 3-WG 192x256x256 Cluster<4,4,1> + Cluster<2,1,1> persistent WGMMA (portable Cluster<2,4,1> fallback)
 // - kOffset accumulator bias trick (suppresses high-bit switching power) + 64-col permute + zero-SMEM STG.E.128.CS epilogue
 // - Precomputed 11-round PrgMidstate & 10-round DigestMidstate + async aux-stream weight PRG overlap
 // - BlockingSync (<= 0.02 CPU cores) + CUDA 12.x/13.x versioned driver entry point (cuTensorMapEncodeTiled v12000)
@@ -38,8 +38,10 @@ using tpow::PrgMidstate;
 using tpow::SeedWords;
 
 // Split rows across two concurrent grids on H100 NVL (132 SMs):
-// - Main grid: 112 blocks = 7 x 16-block Cluster<2,8,1> (or portable fallback: 14 x 8-block Cluster<2,4,1>)
+// - Main grid: 112 blocks = 7 x 16-block clusters (or 14 portable 8-block clusters)
 // - Side grid:  20 blocks = 10 x 2-block Cluster<2,1,1>
+constexpr int kMainM = 4;  // 2 selects the original 2 x 8 control.
+constexpr int kMainN = 16 / kMainM;
 constexpr int kMainBlocks = 112;
 constexpr int kSideBlocks = 20;
 constexpr int kTilesPerBlock = 128;
@@ -50,7 +52,7 @@ constexpr int kRows = kMainRows + kSideTiles / 16 * 192;
 // Bundle 4 grids (50,688 units) per host emit/SHA batch.
 constexpr int kBundle = 4;
 constexpr int kBatchUnits = kBundle * (kRows / 16);
-static_assert(kMainTiles % 32 == 0 && kSideTiles % 32 == 0);
+static_assert((kMainM == 2 || kMainM == 4) && kMainTiles % (16 * kMainM) == 0 && kSideTiles % 32 == 0);
 static_assert(kMainBlocks % 16 == 0 && kMainBlocks % 8 == 0 && kSideBlocks % 2 == 0);
 
 // ── TMA & WGMMA helpers ──────────────────────────────────────────────────────
@@ -192,7 +194,17 @@ template<int M, int N>
 __device__ __forceinline__ void release_stage(unsigned bar) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
-    if (lane < M * N && ((lane / M < 4 && lane % M == rank % M) || lane / M == rank / M)) {
+    if constexpr (M == 4) {
+        // Notify the two producers on this row and the two on this column.
+        if (lane < 4) {
+            const unsigned r = rank % 4, c = rank / 4;
+            const unsigned src = lane < 2 ? r + 4 * ((r & 2) + lane)
+                                          : 4 * c + ((c & 2) ^ 2) + (lane - 2);
+            unsigned peer;
+            asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(src));
+            asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
+        }
+    } else if (lane < M * N && ((lane / M < 4 && lane % M == rank % M) || lane / M == rank / M)) {
         unsigned peer;
         asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(lane));
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
@@ -209,15 +221,14 @@ constexpr int kBiasOffset = kStages * (kStageBytes + 16);
 constexpr int kBiasBytes = 256 * sizeof(uint32_t);
 constexpr int kSmem = kBiasOffset + kBiasBytes;
 
-// Supports N=8 (16-CTA cluster, 112 main blocks), N=4 (portable 8-CTA cluster fallback, 112 main blocks),
-// and N=1 (2-CTA cluster, 20 side blocks).
+// The 16-CTA, 8-CTA fallback and 2-CTA side paths share the compute pipeline.
 template<int M, int N>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const __grid_constant__ CUtensorMap x,
        const __grid_constant__ CUtensorMap w,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y) {
     extern __shared__ __align__(1024) unsigned char storage[];
-    static_assert(M == 2 && (N == 1 || N == 4 || N == 8));
+    static_assert((M == 4 && N == 4) || (M == 2 && (N == 1 || N == 4 || N == 8)));
     constexpr int kTiles = N == 1 ? kSideTiles : kMainTiles;
     constexpr int kFirstRow = N == 1 ? kMainRows : 0;
     constexpr int kXPart = 96;
@@ -225,7 +236,7 @@ hidden(const __grid_constant__ CUtensorMap x,
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const int tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    int consumers = blockIdx.x / M % N < 4 ? M + N - 1 : M;
+    const int consumers = M == 4 ? 4 : (blockIdx.x / M % N < 4 ? M + N - 1 : M);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -259,7 +270,19 @@ hidden(const __grid_constant__ CUtensorMap x,
             }
             int panel = (2 * t + (tile / (16 * M)) * 8) % 32;
             const int r = blockIdx.x % M, c = blockIdx.x / M % N;
-            if constexpr (N == 1) {
+            if constexpr (M == 4) {
+                // Each rank publishes one panel half to four CTAs. A receiver
+                // gets two full-height activations and two full-width weights.
+                if (((r ^ c) & 2) == 0) {
+                    const int half = c & 1;
+                    multicast(dst + half * kPanelBytes, &x, 0,
+                              (panel + half) * kRows + row, bar, 0x1111u << r, false);
+                } else {
+                    const int half = r & 1;
+                    multicast(dst + half * kPanelBytes + 192 * 128, &w, 0,
+                              (panel + half) * 4096 + col, bar, 0xfu << (4 * c), true);
+                }
+            } else if constexpr (N == 1) {
                 load_activation(dst, &x, 0, panel * kRows + row, bar);
                 load_activation(dst + kPanelBytes, &x, 0, (panel + 1) * kRows + row, bar);
             } else {
@@ -270,8 +293,10 @@ hidden(const __grid_constant__ CUtensorMap x,
                               (panel + half) * kRows + row + offset, bar, rowMask << r, false);
                 }
             }
-            multicast(dst + r * kPanelBytes + 192 * 128, &w, 0,
-                      (panel + r) * 4096 + col, bar, ((1u << M) - 1) << (M * c), true);
+            if constexpr (M == 2) {
+                multicast(dst + r * kPanelBytes + 192 * 128, &w, 0,
+                          (panel + r) * 4096 + col, bar, ((1u << M) - 1) << (M * c), true);
+            }
         }
     };
     issue(blockIdx.x, 0);
@@ -521,7 +546,9 @@ int compute_batch(const SeedWords& sw, const DigestMidstate& dmid,
             cfg.attrs = &attr;
             cfg.numAttrs = 1;
             if (S.use_cluster16) {
-                CK(cudaLaunchKernelEx(&cfg, hidden<2, 8>, S.main_x[j & 1], S.wmap[j],
+                // The side map already describes full 192-row activation panels.
+                const auto& map = kMainM == 4 ? S.side_x[j & 1] : S.main_x[j & 1];
+                CK(cudaLaunchKernelEx(&cfg, hidden<kMainM, kMainN>, map, S.wmap[j],
                                       S.layers[j + 1].b, S.act[1 - (j & 1)]));
             } else {
                 CK(cudaLaunchKernelEx(&cfg, hidden<2, 4>, S.main_x[j & 1], S.wmap[j],
@@ -589,8 +616,8 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     // Probe non-portable 16-CTA cluster support; cleanly fall back to portable 8-CTA Cluster<2,4,1> if rejected.
     S.use_cluster16 = false;
 #if !TPOW_FORCE_PORTABLE_CLUSTER
-    if (cudaFuncSetAttribute(hidden<2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
+    if (cudaFuncSetAttribute(hidden<kMainM, kMainN>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<kMainM, kMainN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
         cudaLaunchConfig_t probe_cfg{};
         probe_cfg.gridDim = kMainBlocks;
         probe_cfg.blockDim = 384;
@@ -601,7 +628,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         probe_cfg.attrs = &probe_attr;
         probe_cfg.numAttrs = 1;
         int num_clusters = 0;
-        if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<2, 8>, &probe_cfg) == cudaSuccess &&
+        if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<kMainM, kMainN>, &probe_cfg) == cudaSuccess &&
             num_clusters >= 7) {
             S.use_cluster16 = true;
         }
@@ -620,7 +647,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     if (make_map(&S.head_w, S.layers[5].w, 32, 32)) return -1;
 
     // Warm up kernels and initialize padding rows with a disposable seed.
-    // If Cluster<2,8,1> fails at launch time, fall back seamlessly to portable Cluster<2,4,1>.
+    // If the 16-CTA configuration fails at launch, fall back to portable Cluster<2,4,1>.
     uint8_t warm[32] = {0};
     SeedWords sw = tpow::seed_words(warm);
     DigestMidstate dmid = tpow::make_digest_midstate(sw);
