@@ -207,15 +207,31 @@ __device__ __forceinline__ void multicast(unsigned dst, const CUtensorMap* map, 
                  :: "r"(dst), "l"(map), "r"(k), "r"(row), "r"(bar), "h"(mask), "l"(policy) : "memory");
 }
 
-template<int M, int N>
-__device__ __forceinline__ void release_stage(unsigned bar) {
-    int lane = threadIdx.x % 128;
-    int rank = blockIdx.x % (M * N);
-    if (lane < M * N && ((lane / M < 4 && lane % M == rank % M) || lane / M == rank / M)) {
-        unsigned peer;
-        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer) : "r"(bar), "r"(lane));
-        asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
+// A CTA has fixed peers for both empty barriers for its entire lifetime.
+// Compute the remote address and each lane's release role once per launch.
+struct Release {
+    unsigned peer;
+    unsigned send;
+
+    __device__ __forceinline__ void arrive(int stage) const {
+        asm volatile("{ .reg .pred p; setp.ne.u32 p, %0, 0; "
+                     "@p mbarrier.arrive.shared::cluster.b64 _, [%1]; }"
+                     :: "r"(send), "r"(peer + 8 * stage) : "memory");
     }
+};
+
+template<int M, int N>
+__device__ __forceinline__ Release make_release(unsigned empty) {
+    static_assert(M == 2 && (N == 8 || N == 4 || N == 1));
+    const unsigned lane = threadIdx.x % 128;
+    const unsigned rank = blockIdx.x % (M * N);
+    const unsigned x = N == 1 ? 0 : (0x55u << (rank & 1));
+    const unsigned w = 3u << (rank & ~1u);
+    Release result;
+    result.send = unsigned(lane < M * N) & ((x | w) >> (lane & 15));
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                 : "=r"(result.peer) : "r"(empty), "r"(lane % (M * N)));
+    return result;
 }
 
 // Offset each partial sum to suppress high-bit toggling power on random INT8 data.
@@ -406,6 +422,7 @@ hidden(const __grid_constant__ CUtensorMap x,
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+    const auto release = make_release<M, N>(empty);
 
     auto issue = [&](int tile, int t) {
         if (tid == 0 && tile < kTiles) {
@@ -477,7 +494,7 @@ hidden(const __grid_constant__ CUtensorMap x,
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
-            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(empty + 8 * s);
+            if (!HEAD || TPOW_HEAD_RED || t != 15) release.arrive(s);
 #if TPOW_HEAD_WGMMA
             if (HEAD && t == 15) asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
             if (HEAD && t == 15 && tid % 128 == 0) {
@@ -504,7 +521,7 @@ hidden(const __grid_constant__ CUtensorMap x,
             head_epilogue(c, row, col, cached, w5p, part, base + kStageBytes);
 #endif
             asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
-            if (!TPOW_HEAD_RED) release_stage<M, N>(empty + 8);
+            if (!TPOW_HEAD_RED) release.arrive(1);
         } else {
             epilogue(c, row, col, cached, y);
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
