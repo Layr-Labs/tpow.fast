@@ -89,3 +89,21 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 * Run `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` to check `__host__ __device__` helpers against KATs inside bubblewrap without a GPU.
 * Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl` to verify ranked `sm_90a` compilation.
 * Exact algorithmic speedups are allowed and welcome. Document them here.
+
+## 2026-12-17 · Shot 3: `t^14` SMEM Stage-Pair Reuse + 1-bit BMMA 1024-Channel Raw-Hamming Permutation + 132-SM Pinned-W0 Embed + Low-Reg Epilogue
+
+* **Base:** `5aab590` (`1,215.073 TOPS` on ranked H100 NVL).
+* **Changes (all exact, 0 register spills across all kernels on CUDA 12.8 & CUDA 13.0):**
+  1. **Band-striped serpentine schedule with `t ^ ((i & 1) ? 14 : 0)` K-stage-pair SMEM reuse** (`keepW` on `99.2%` of tiles for 96/112 main CTAs, skipping 12.5% of `W` TMA loads & SMEM writes; `keepX` on serpentine `sameX` tiles with `!(HEAD && t == 1)`; skips `fetch_bias` & epilogue `fence`/`bar.sync` whenever `!sameX`).
+  2. **1-bit Hopper BMMA (`mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc`) 4×1024-channel raw-Hamming permutation** (`bmma_dist1024_u8` + 4-block vectorized `uint4` `chain1024_u8`, ~0.65 ms/layer) minimizing B-operand bit-toggling power inside `wgmma.m64n256k32` (undone exactly in `W5` head).
+  3. **132-SM zero-cluster W0-pinned L0 embed (`embed_132sm.cuh`):** 4 N-quads × 33 CTAs = 132/132 SMs active (0% load imbalance, 0 cluster barriers, 4×16 KiB `W0` pinned in SMEM once, 4× `X0` reuse in SMEM): `0.2909 ms/grid` (`2,855 GB/s`) vs `0.3301 ms/grid` (`2,516 GB/s`, `+11.9%` faster, `0 / 830,472,192` mismatches).
+  4. **Weight-first 8-sender activation multicast** (`kXPart = 48` for `N=8`, `96` for portable `N=4` fallback), **low-register 4-word `epilogue`** (`160` regs `L1-L3` / `157` regs `L4`, down from `166`), `TPOW_W5_PREFETCH=0`, 512-thread `head_digest_kernel`, and `cudaGraphUpload`.
+* **Live 400 W H100 NVL (`CUDA 12.8.93`, driver `595.91.07`) Mirror-Paired `2^22` Benchmarks (`1 warmup + 4 measured`, `32` audits/trial):**
+  - `5aab590` control: `1,205.21` (`58->65°C`) / `1,196.36` (`69->69°C`) — mirror avg `1,200.79 TOPS`
+  - **Shot 3 (`C2_pr52_noband`):** **`1,213.79` (`65->67°C`) / `1,212.12` (`68->69°C`)** — mirror avg **`1,212.96 TOPS`** (**`+12.17 TOPS` raw mirror-paired / `+15.76 TOPS` (`+131.7 bps`) at matched steady `68–69°C`**).
+* **Verification:**
+  - `101,377`-unit bundle-boundary (`2` trials, `132 + 512` audits): `0` mismatches.
+  - Portable `<2,4>` fallback (`-DTPOW_FORCE_PORTABLE_CLUSTER=1`, `66 + 512` audits): `0` mismatches.
+  - High `first_unit` (`0`, `2^39+777`, `2^40`, `2^40+98765`, `128` units each vs `tpow-cpu-solver`): `100%` bit-exact match.
+  - CUDA 13.0.1 `tools/build-solver.sh solvers/h100-nvl sm_90a`: clean build, `STACK:0 LOCAL:0` across all kernels.
+
