@@ -1,5 +1,297 @@
 # H100 NVL: solver notes
 
+## Immediate initialization on H100 NVL, 2026-12-18 UTC
+
+The official run of 2993d8c5 on harness 821e222c
+ended at startup. The executor now requires
+READY within 30 seconds. Remove the 175-second
+delay, including its constant and two unused
+headers. See [startup.md](startup.md) for the
+failure, change and validation. Older descriptions
+of the idle interval are historical.
+
+## Which warp releases the even stage, 2026-12-18
+
+All 99 variants in [issueorder.md](issueorder.md) and
+[creditwarp.md](creditwarp.md) agreed on four fresh
+inputs per operation in byte comparisons. The full
+projection check covered all partial sums. Keep
+the original instruction order. On the 310 W NVL
+the alternative even-slot release bi2 won nine of
+eleven additional pairs in an isolated ordinary
+product. Check it again before any worker change.
+The submitted worker 2993d8c5 has the original
+release schedule.
+
+## 2026-12-18, middle product schedules
+
+The [equal division](equalpair.md) of 112 blocks
+across two products and the design that
+[switches the whole grid](batchpair.md) agreed
+with both ordinary products on fresh full buffers.
+Neither improved throughput. Even 35 assignments
+of the split design failed to match the reference.
+The previous hybrid was within the standard error
+of zero gain on a longer repeat. Keep the two
+usual launches.
+
+## 2026-12-18, complete first product and CPU tests
+
+The [separate embedding](independent.md) gained
+on brief measurements and lost over 166 consecutive
+launches. In the [full worker test](wholefirst.md),
+the cooperative first product led in all eight
+4,194,304-unit comparisons. Separating it cost 0.446%
+on average. The [signed VNNI helper](signedvector.md)
+passed its independent checks and lost 0.141% when
+tested as part of the worker. Both experiments used
+a 310 W NVL and passed 53 requests against the
+reference, with 192 additional CPU digest comparisons.
+Keep the submission unchanged.
+
+## 2026-12-18, sharing the generation of inputs
+
+The [input exchange](pairedinput.md) between two blocks
+reduced generator calls but increased measured active
+cycles per band. Both longer timing comparisons on
+the eight-producer design were inconclusive. The
+six-producer cases lost. On the same machine the
+[initial CPU comparison](cpuvector.md) found an
+8 by 32 AVX-512 VNNI product reached 0.457 TOPS
+on a single EPYC core. This comparison excludes the
+rest of the worker.
+
+## Ranked result for the earlier worker, 2026-12-18
+
+Yukon `b273646b-cb16-4063-ae5a-c772bfc048f3` used the buffered
+first product in [launch.md](launch.md). Its [H100 NVL
+benchmark](https://github.com/Layr-Labs/tpow.fast/actions/runs/50386399663)
+used the 400 W setting with driver 595.112.07.
+The full ranked contract called for 4,194,304 units per
+trial. It passed 512 conformance cases and all
+7,182 audits. The official median of five trials was
+1264.006 TOPS, 75.666% of peak, with a 0.1217%
+spread. Median time was 7.167670 s. Telemetry
+reported 1402.88 MHz, 354.30 W, 47 °C maximum
+and a maximum of 0.0126 CPU cores. The union of
+the throttle masks was 0x4.
+
+Yukon rejected the result. It was 0.420% below
+the promoted 1,269.331 TOPS. A 1% improvement requires
+1,282.02431 TOPS. The four-row design in
+[validation.md](validation.md) changes all four
+full products relative to that submission. Its own
+development results are separate.
+
+## 2026-12-18, operand layouts and cluster limits
+
+The [swizzle comparisons](wires.md) cover all 27
+input, weight and output width combinations for
+the regular product and all nine for the head.
+All passed fresh byte comparisons. The alternate
+stores reduced the median and the leading read
+formats lost their advantage in paired repeats.
+The [occupancy test](residency.md) found that
+eight was the largest middle cluster tested that
+ran concurrently with all other blocks on this NVL.
+The worker remains unchanged.
+
+## 2026-12-18, generating extra input columns
+
+[Spreading the input work](splitinput.md) among three
+pairs of producers saved cycles compared with the
+original six producers. None of the fifteen versions
+improved on eight producers in the rate comparison.
+Keep eight. [Cycle measurements](frequency.md)
+across short and sustained launches showed little
+change in the gap between the two-row and four-row
+regular products, with different clock rates during
+brief periods after idle.
+
+## 2026-12-18, additional first and middle product comparisons
+
+The [side group](firstside.md) and [cluster order](innerorder.md)
+experiments showed small gains that disappeared on fresh inputs.
+Keep the original order within the two sets of clusters.
+[Precomputing inputs](prefill.md) and all the [four-row](fourpair.md)
+and [hybrid](hybridpair.md) two-product alternatives measured
+below the control. Both groups of additional memory checks passed.
+Leave the worker from [validation.md](validation.md) unchanged.
+
+## 2026-12-18, follow-up on the first transfer
+
+* [Warp synchronization](handoff.md) fixed all five
+  reproductions of the failed six-producer test. The
+  selected worker had no sign of the same register
+  overlap. All 35 layout choices of its first product
+  passed the memory checker and full-output comparison.
+* [Earlier activation credits](credits.md) saved
+  cycles in some probes, with inconclusive timings.
+* [Weight grouping](weightgroups.md) and aligned K
+  phases lost in the repeat. Keep the layout selection
+  from [validation.md](validation.md).
+
+## 2026-12-18 — Projection and first-layer balance
+
+The [projection tests](projection.md) overlapped writing the
+last partial sums with the next hidden product. The reduction
+in cycle count did not improve rates. [Six input producer
+blocks](six.md) reduced the number of main iterations, but
+all timed options trailed the eight-block control. One separate
+test with fixed phases failed on a shared-memory copy. Exclude
+it. Also keep the original division of work between the main
+grid and the [twenty side blocks](balance.md).
+
+## 2026-12-18 — Validation on a second NVL
+
+[Checks on the four-row solver](validation.md) compared
+CUDA 12.8 and 13.4 with the starting worker over 428
+requests per executable. All 12,880,243 units agreed.
+The independent CPU checker matched at all 144 sampled
+positions, including the earlier counterexample.
+
+With the initial delay and automatic AMX selection intact,
+the full local-gpu benchmark passed 512 conformance
+units and 1,032 audits, measuring 1,115.587 TOPS with
+1.3988 CPU cores maximum. Separately, tg12 led in
+seven of eight full-length comparisons against the
+original on this second 310 W NVL. The mean advantage
+was 0.89%, SE 0.27 percentage points. The combined
+evidence supports using this version for ranked testing
+but leaves uncertainty around the 1% promotion rule.
+
+## 2026-12-18 — Transfer order
+
+The [half-panel tests](slices.md) compared twelve
+choices on two separate products. Keep the original
+ordering. All measured improvements on the ordinary
+product were below 0.15% and the projection saw
+no improvement in paired rates.
+
+## 2026-12-18 — Whole-panel sender test
+
+[One panel per block](whole.md) halves the number
+of multicast requests but increases the main cycle
+count on the tested board. Revert that experiment.
+The best ordinary-layer alternative from the previous
+side-group screen lost on the repeat as well.
+Keep the half panels and the original side groups.
+
+## 2026-12-18 — Four-row clusters on all four products
+
+The [complete worker](mixed.md) chooses one of 35 cluster
+assignments on disposable weights. A 4 by 4 group now
+shares each activation and weight panel across four
+blocks. The first product uses four such clusters, two
+original 2 by 8 clusters, and an independent 16-block
+cluster for the producers and remaining readers. All
+40 full requests across five workers agreed byte for
+byte. Compared with fdb2f20, tg12 led on all eight
+inputs, with a mean improvement of 1.05% and SE 0.049
+percentage points on a 310 W NVL. These development
+runs disabled AMX and the initial wait. The [smaller
+block groups](tailgroups.md) give mixed results, with
+no advantage for the final product.
+
+## 2026-12-18 — First layer follow-up
+
+[First-layer experiments](firststrips.md) tested four-row
+clusters on two of the three regular bands in the cooperative
+first product. All 148 variants passed the complete output
+checks. A gain in the first order comparison reversed on the
+fully warm GPU. Repeating the same inputs from 55 °C did
+not settle the question.
+
+## 2026-12-18 — Complete product comparison
+
+The [four-row worker tests](placement.md) keep the
+buffered first layer from b273646b. On a 310 W H100 NVL
+with CUDA 13.4.92, mq16 led fdb2f20 in five of six
+4,194,304-unit comparisons. All bytes matched. Ratios
+of summed throughput gave +1.34% over fdb2f20 and
++0.81% over b273646b. The paired standard errors were
+0.35 and 0.48 percentage points, respectively. Neither
+the CPU suffix nor the initial delay was enabled in
+the paired tests.
+
+## 2026-12-18 — Assigning work to clusters
+
+Advancing a row group early [did not help on a repeat](overlap.md).
+The [paired second and third products](partitions.md) could
+match the regular products for one assignment to clusters,
+but the fastest assignment differed across H100 NVL devices.
+[Four grids at once](bundles.md) reduced the startup cost without
+improving sustained performance in the complete worker.
+A short sweep of vector loads during initialization consistently
+identified a useful assignment on the boards tested.
+
+Applying that assignment to [four-row clusters](panels.md) for
+a single layer was more promising. In 14 rounds on a 310 W NVL,
+the new schedule gained 0.77% for an ordinary layer and 0.79%
+for the last layer including projection. Narrower matrix
+instructions were slower once transfers were included.
+These are isolated kernel results.
+
+## 2026-12-18 — Cooperative first product
+
+The [first product](../first_product.cuh) keeps the first 172,032
+rows of embedding output in a rotating set of eight 384-row slots.
+The other 30,720 rows have an independent input region. This reduces
+the distinct input locations touched in a full grid from 792 MiB to
+132 MiB plus 4 KiB of counters. The allocation remains full sized
+because it is reused for subsequent products. In the regular
+schedule the K starts now advance by 12 panels per band.
+
+The [tests](frontier.md#first-product-results-2026-12-18) include the
+earlier failure to overlap three streams when the cooperative kernel
+and the other layers were in a single graph. Launch the cooperative
+part directly and capture the remaining products. Use separate
+embedding for partial grids, unsupported cluster sizes and layouts.
+
+The final build agreed with fdb2f20b on all bytes over 292 boundary
+requests and 14 full-length comparisons. The mean advantage in
+shorter paired tests did not carry over in full on the hot GPU.
+See [launch.md](launch.md) for the unmodified benchmark and limits.
+
+On a second 310 W NVL with driver 595.112.07 and CUDA 13.4.92,
+the first product and panel rotation led in all twelve full-length
+comparisons with the optional AMX helper disabled on both workers.
+The average gain was 0.39%. The [additional experiments](study.md)
+include measurements of weight capacity, reversed traversal,
+split epilogues and continuous input generation.
+
+## 2026-12-18 — Warm-up and transfer experiments
+
+The [second campaign](frontier.md) measures tile timing, activation
+traffic, channel layouts and the handoff between producer and consumer
+warps. The worker now runs one four-step partial grid on the disposable
+model and replays one independently initialized full grid. The initial
+175-second wait is unchanged. The smaller exercise still checks the
+two kernel specializations and supplies the CPU comparison digests.
+
+An experimental single weight sender produced an intermittent mismatch
+on a 4,194,304-unit input. The [counterexample](frontier.md#rejected-the-one-sender-protocol-on-correctness)
+includes the seed and the independent CPU result. I reverted that
+protocol. With the original senders the worker matched the control on
+292 ranges, two repeats of the failing input and six fresh full-size
+requests. The last six showed no clear sustained speed change.
+
+## 2026-12-18 — Native binary products and smaller final grids
+
+[Measurements and rejected alternatives](dec18.md) cover the changes
+on top of `fdb2f20b`. Native AND with row counts gives the same XOR
+distances. A warp scans a list of promising channels, using a complete
+search on exhaustion or overflow. Small requests generate the hidden
+weights directly. The smallest final grid covers 96 units instead of
+792. On a 310 W H100 NVL, median time for a one-unit request after
+READY fell from 3.247 to 0.749 ms. No significant sustained throughput
+change was resolved. The inherited 175 s initialization delay remains.
+
+Yukon [`313e3305`](dec18.md#official-yukon-result-2026-12-18)
+measured **1,268.338 TOPS** on the ranked 400 W card. All 512
+conformance units and 7,182 audits passed. The result was 0.078%
+below the starting record and did not earn promotion.
+
 **Active launch track** (one ranked job per node at a time). Track target: one NVIDIA H100 NVL 94GB (`sm_90a`, 132 SMs, 1,670.5 TOPS dense INT8 at 1,545 MHz reference clock, 3.9 TB/s HBM3, 60 MiB L2, `400 W` board power limit, `<= 55 C` thermal gate, `<= 2.0` average CPU cores across all timed trials, physical ceiling ~1,988 TOPS at 1,785 MHz max clock).
 
 > **Launch baseline notice:** This track is seeded with the top pre-launch Hopper solver (`~1,043.9 TOPS`, `62.5%` of `1,670.5 TOPS` dense INT8 peak: CUTLASS 3.9.2 `sm_90a` TMA + `wgmma` fused `q(c,b)` EVT kernels, `kBatchUnits = 16384`, CUDA Graph replay, and SHA-256 midstates). The official production baseline score is re-measured on the dedicated ranked `h100-nvl` host at import time. The earlier `646.732 TOPS` entry below is retained for historical comparison against the original unfused cuBLASLt starter.
@@ -250,5 +542,3 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
-
-**Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
