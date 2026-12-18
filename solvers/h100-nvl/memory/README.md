@@ -250,3 +250,37 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 • Vector accumulator reset, direct bias groups and a 32-unit digest
+
+Based on the public fdb2f20 control (7bc77a09). No change to the inherited 175 s startup wait. **All numbers below are off-target diagnostics.** Only the unmodified `bash benchmark.sh --track h100-nvl` on the ranked GPU can score this solver. Before comparison I built the official worker with `tools/build-solver.sh solvers/h100-nvl sm_90a build/stock`. I used Blackwell to execute the changed functions and cross-compile for Hopper.
+
+**Hardware and method.** Colab RTX PRO 6000 Blackwell Server Edition, 600 W, driver 580.82.07, CUDA 13.0.88. The development pipeline starts from the public cuBLASLt solver. It repacks folded biases with identity channel order for canonical GEMMs, forms WGMMA register fragments from the canonical int32 sums, executes the exact edited epilogue and restores ordinary rows. The eight-CTA diagnostic retains the cluster initialization and 32-byte barrier/offset area, omitting the two 112 KiB data stages. The final SUM adapter supplies the original projection fragment order to the exact edited digest. All sampled bytes must match. The benchmark profile leaves the percent-of-peak metric null. The comparison includes adapter costs.
+
+```sh
+bash setup.sh --track local-gpu
+tools/build-solver.sh ../variants/inline sm_90a build/inline
+cuobjdump --dump-resource-usage build/inline
+# Development only, on a VM without bwrap user namespaces. The same command ran on base-c8-probe.
+TPOW_UNSAFE_NO_SANDBOX=1 TPOW_WORKER_LD_LIBRARY_PATH=/usr/lib64-nvidia:/usr/local/cuda/lib64 \
+ target/release/tpow-bench --leaderboard leaderboards/local-gpu.json \
+ --solver "$PWD/build/inline-c8-probe" --out-dir logs/bench-inline-c8
+python3 ../qa.py 4194304 4 1218 build/base-c8-probe build/inline-c8-probe
+```
+
+| Profile | Median TOPS | Spread | SM MHz | W | Max °C | Max CPU cores |
+|---|---:|---:|---:|---:|---:|---:|
+| base-c8 | 443.894 | 0.010% | 2378.1 | 371.0 | 59 | 1.0034 |
+| inline-c8 | 454.828 | 0.023% | 2377.8 | 371.5 | 60 | 1.0040 |
+
+Both local-gpu runs passed 512 conformance units and 1,032 audited outputs with no overrides to the profile or trials. No throttle flags were set. The worker also matched eight public vectors, 11 Rust answers including carry and final-range inputs, 16 independent Python samples over 262144 units and eleven lengths up to 202753 in whole-stream comparisons.
+
+**What changed.** The original reset uses 128 scalar moves per lane. Nonvolatile shared and constant-vector attempts were folded back into copies. Matrix loads did not improve the full-depth warp probe. Volatile shared reads distribute 128 initialized words from a single aligned uint4 in [231472,231488). The packet follows the 8-byte barrier at 231456, behind the existing initialization fence and cluster wait. Bias groups on layers 1–3 pair indices 2t and 8+2t at 4t and 4t+2. Layer 4 keeps the original order. At aligned column origins the constant output offsets are 512, 4096 and kActStride. On sm_90a the full ordinary 2x8 kernel dropped from 1496 to 1272 static instruction slots including setup and padding, 156 to 161 registers, no stack or local storage. The slot count does not measure elapsed cycles.
+
+**Experiments.** `bash ../tensorstep.sh pfq0 pfq4 pfb1 pfb3 final simple` compared 384-thread tiles with warp-level tensor work on the G4. Each validated the repack, activation bytes and next offsets against stock. At full K the no-prefetch grouped form used 10472.74 vs 10487.31 µs in a synthetic 128-block x 128-tile loop. The early two-vector prefetch probe with unclustered adapter regressed about 1.2% on long runs and was discarded. I screened plain and grouped layouts across 15 prefetch counts/controls. The no-prefetch 4-word form and four-prefetch form led. Four fresh 152064-unit streams after eliminating dead prefetch code gave 454.02 vs 444.45 TOPS in the eight-CTA development worker, 453.25 vs 440.49 with two CTAs. Keep the direct loads. Extra registers and repeated shared reads trade against fewer instructions.
+
+**Digest.** `build/stock-digest 50688` and the same invocation for each variant used 50 warm-up launches then nine CUDA event groups of 50. With the same buffer, 256 threads and 32 units gave 45.12 vs 57.69–57.74 µs. Separate pack/hash launches took at least 67.40 µs. Shuffling quantized halfwords lost to ordinary stores. Rotating four 99 MiB buffers, `bash cold.sh stock flux256 d256u32r16 d256u32r4 small flux streambase d384u32r8 pack256 fixedbias` gave 86.38 vs 106.27 µs over seven rounds. The 4x unroll was marginally better cold but lost warm. Keep 8x. On a Tesla T4 (70 W, same driver and CUDA) the early 256/32 form took 646.63 µs vs 1187.90–1193.41 for a reduced 256/64 control because the original 512/128 launch exceeded available shared memory. These are component measurements without trial telemetry. The isolated digest-only development worker was inconclusive on full trials.
+
+The full development profile gave 454.828 vs 443.894 TOPS. Both passed 512 conformance units and 1032 audits. Four further 4194304-unit pairs using `python3 ../qa.py 4194304 4 1218 build/base-c8-probe build/inline-c8-probe` matched all 16777216 outputs. Their median rates were 452.72 and 443.27 TOPS respectively for candidate and control. NVIDIA Memcheck and Synccheck passed. Racecheck stopped on an internal hardware exception with both cluster workers. On a separate unclustered worker it completed with zero hazards for the edited epilogue and digest. The cluster race result remains inconclusive.
+
+The solver draws on the public vector layout of 4d577876 and streaming reads in 967b8fec. I derived paired biases from this checkout's embedding and the reset from its scalar loop. I then compared related public notes 9c090c2b (crediting 0da1bdaa) and a66c7152 (crediting db358ce0). All timings here are my own development comparisons.

@@ -120,28 +120,51 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 // Fold -kOffset into the bias before multiplying by Q_MUL. This keeps most
 // intermediate dot products positive without changing any output bit.
 constexpr uint32_t kOffset = 1376256;
-template<bool Preload = false>
+
+// Broadcast four identical offset words. Volatile prevents the compiler
+// merging all reads into one load followed by 124 register copies.
+__device__ __forceinline__ void reset_four(uint32_t* dst, unsigned addr) {
+    asm volatile("ld.volatile.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3]) : "r"(addr));
+}
+
+template<bool Hidden = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
-                                         const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr) {
+                                         const uint32_t* bias, int8_t* y,
+                                         uint32_t* next = nullptr, unsigned reset = 0) {
     int tid = threadIdx.x;
-    int r = (Preload ? 0 : row) + tid / 32 * 16 + (tid & 31) / 4;
+    int r = (Hidden ? 0 : row) + tid / 32 * 16 + (tid & 31) / 4;
     int lane = tid & 3;
+    // Every hidden tile begins on a 256-column boundary. The second
+    // 64-column plane and second panel use constant displacements.
+    const unsigned panel = unsigned(col) >> 7;
+    const unsigned off = Hidden ? act_offset_tile(panel, row) + (r & ~63) * 128u
+                                 : act_offset(panel, r & ~63);
+    int8_t* first = y + off + wire::xvec<64>(r & 63, lane);
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         uint32_t v[2][16];
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            uint2 b = (Preload && g == 0 && j < 4) ? prefetched[j] :
-                *reinterpret_cast<const uint2*>(bias + g * 64 + j * 8 + lane * 2);
+        for (int j = 0; j < 4; ++j) {
+            uint4 b;
+            if constexpr (Hidden) {
+                b = reinterpret_cast<const uint4*>(bias + g * 64)[j * 4 + lane];
+            } else {
+                const uint32_t* p = bias + g * 64 + j * 16 + lane * 2;
+                b = make_uint4(p[0], p[1], p[8], p[9]);
+            }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                int a = g * 32 + j * 4 + i * 2;
-                v[i][j * 2] = c[a] * tpow::Q_MUL + b.x;
-                v[i][j * 2 + 1] = c[a + 1] * tpow::Q_MUL + b.y;
-                if constexpr (Preload) {
-                    asm volatile("mov.b32 %0, %1;" : "=r"(next[a]) : "n"(kOffset));
-                    asm volatile("mov.b32 %0, %1;" : "=r"(next[a + 1]) : "n"(kOffset));
-                }
+                const int a = g * 32 + j * 8 + i * 2;
+                v[i][j * 4]     = c[a]     * tpow::Q_MUL + b.x;
+                v[i][j * 4 + 1] = c[a + 1] * tpow::Q_MUL + b.y;
+                v[i][j * 4 + 2] = c[a + 4] * tpow::Q_MUL + b.z;
+                v[i][j * 4 + 3] = c[a + 5] * tpow::Q_MUL + b.w;
+            }
+            if constexpr (Hidden) {
+                const int start = g * 32 + j * 8;
+                reset_four(next + start, reset);
+                reset_four(next + start + 4, reset);
             }
         }
         #pragma unroll
@@ -151,9 +174,7 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                  pack_top(p[4], p[5], p[6], p[7]),
                                  pack_top(p[8], p[9], p[10], p[11]),
                                  pack_top(p[12], p[13], p[14], p[15]));
-            int channel = col + g * 64;
-            int8_t* dst = y + (Preload ? act_offset_tile(unsigned(channel)>>7,row)+(r&~63)*128u : act_offset(channel/128,r&~63))
-                + wire::xvec<64>(r&63,(g%2)*4+lane)+i*512;
+            int8_t* dst = first + (g / 2) * kActStride + (g % 2) * 4096 + i * 512;
             asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                          :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
         }
@@ -221,6 +242,7 @@ static_assert((1u << 26) + kOffset < (1u << 31));
 constexpr int kStages = 2;
 constexpr int kBiasOffset = kStages * (kStageBytes + 16);
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
+constexpr int kResetOffset = kHeadBarOffset + 16;  // One aligned uint4 at the end of the slot
 constexpr int kSmem = kHeadBarOffset + 32;
 
 
@@ -395,6 +417,9 @@ hidden(const int8_t* __restrict__ x,
             asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
                          :: "r"(empty + s * 8), "r"(consumers));
         }
+        // The last 16 bytes follow the head barrier in the existing 32-byte slot.
+        *reinterpret_cast<uint4*>(storage + kResetOffset) =
+            make_uint4(kOffset, kOffset, kOffset, kOffset);
         if constexpr (HEAD && TPOW_HEAD_WGMMA)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset));
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -486,10 +511,14 @@ hidden(const int8_t* __restrict__ x,
     };
     issue(0, 0);
 
-    // Repopulate each group of offset registers as the epilogue consumes it.
+    // Ordinary layers refill the next tile while retiring this one.
+    // The fused projection begins each tile with a fresh offset.
     uint32_t next[128];
-    #pragma unroll
-    for (auto& v : next) v = kOffset;
+    if constexpr (!HEAD) {
+        #pragma unroll
+        for (int j = 0; j < 128; j += 4)
+            reset_four(next + j, base + kResetOffset);
+    }
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
     // Only the low descriptor word changes. Keep all offsets in 16-byte units.
     const uint32_t low = (base >> 4) + (1u << 16);
@@ -502,10 +531,15 @@ hidden(const int8_t* __restrict__ x,
         const auto tile = tile_at<M, N>(bid, iter, steps);
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
-        #pragma unroll
-        for (int i = 0; i < 128; ++i) c[i] = HEAD ? kOffset : next[i];
+        if constexpr (HEAD) {
+            #pragma unroll
+            for (int j = 0; j < 128; j += 4)
+                reset_four(c + j, base + kResetOffset);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) c[i] = next[i];
+        }
         const auto* tile_bias = cached + tile.bank * 256;
-        uint2 first_bias[4]{};
 #if TPOW_K_UNROLL == 2
         #pragma unroll 2
 #else
@@ -561,14 +595,6 @@ hidden(const int8_t* __restrict__ x,
                                  :: "r"(base + kHeadBarOffset) : "memory");
             }
 #endif
-            if (!HEAD && t == 15) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
-                    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];"
-                                 : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory");
-                }
-            }
             cute::warpgroup_wait<0>();
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
@@ -592,7 +618,7 @@ hidden(const int8_t* __restrict__ x,
             // Only the first warp releases the stage. Its leader waited for the bulk read.
             if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
         } else {
-            epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
+            epilogue<true>(c, tile.row, col, tile_bias, y, next, base + kResetOffset);
             if constexpr (N == 1) {
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
@@ -755,7 +781,12 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
     const int src_row = P_out[t];
     reinterpret_cast<uint4*>(s_row)[tid] =
         reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u)[tid];
-    if (tid == 0) dst_b[t] = raw_b[src_row];
+    if (tid == 0) {
+        // L1 to L3 consume four biases per lane, two consecutive pairs
+        // eight channels apart. The fused L4 projection still uses pairs.
+        const int packed = (t & ~15) | ((t & 6) << 1) | ((t & 8) >> 2) | (t & 1);
+        dst_b[layer == 3 ? t : packed] = raw_b[src_row];
+    }
     __syncthreads();
 
     const int panel = tid >> 3;        // 0..31
@@ -803,10 +834,10 @@ pack_w5s_perm_kernel(const int8_t* __restrict__ w5, const uint16_t* __restrict__
 }
 
 // Head requant (bias5 * Q_MUL pre-folded) + SHA-256 digest over the reduced L5 partials.
-// Four producers per digest for the coalesced partial reads. Only the
+// Eight producers per digest for the coalesced partial reads. Only the
 // first kDigestUnits threads continue into the serial SHA compression chain.
-constexpr int kDigestThreads = TPOW_AUX_OVERLAP ? 512 : 64;
-constexpr int kDigestUnits = TPOW_AUX_OVERLAP ? 128 : 64;
+constexpr int kDigestThreads = 256;
+constexpr int kDigestUnits = 32;
 // Digest vectorization adapted from 4d577876-d770-4578-81dd-95222ae6c7e1.
 constexpr int kDigestSmem = kDigestUnits * 132 * sizeof(uint32_t);
 __global__ void __launch_bounds__(kDigestThreads)
@@ -814,19 +845,20 @@ head_digest_kernel(DigestMidstate mid, uint64_t first_unit, uint32_t units,
                    const uint32_t* __restrict__ part, const uint32_t* __restrict__ b5,
                    uint8_t* __restrict__ out) {
     extern __shared__ __align__(16) uint32_t sy[][132];
-    __shared__ uint32_t sb[32];
     const int tid = threadIdx.x;
-    if (tid < 32) sb[tid] = b5[tid];
-    __syncthreads();
+    // The 256-thread stride keeps each lane in the same 128-vector fragment position.
+    // Keep the lane's two folded biases for all of its assigned units.
+    const uint32_t f = tid & 127u, ln = f & 31u;
+    const uint32_t colx = (f >> 5) * 8 + (ln & 3) * 2, g = ln >> 2;
+    const uint2 b = reinterpret_cast<const uint2*>(b5)[colx / 2];
+    const uint32_t bx = b.x, by = b.y;
     const uint32_t u0 = blockIdx.x * kDigestUnits;
     const uint32_t cnt = units - u0 < kDigestUnits ? units - u0 : kDigestUnits;
     const uint4* src = reinterpret_cast<const uint4*>(part) + size_t(u0) * 128u;
     #pragma unroll 8
     for (uint32_t i = tid; i < cnt * 128u; i += kDigestThreads) {
-        uint4 v = src[i];
-        uint32_t u = i >> 7, f = i & 127u, ln = f & 31u;
-        uint32_t colx = (f >> 5) * 8 + (ln & 3) * 2, g = ln >> 2;
-        uint32_t bx = sb[colx], by = sb[colx + 1];
+        uint4 v = __ldcs(src + i);
+        uint32_t u = i >> 7;
         uint16_t* y = reinterpret_cast<uint16_t*>(&sy[u][0]);
         y[(g * 32 + colx) / 2] = uint16_t(__byte_perm(v.x * tpow::Q_MUL + bx, v.y * tpow::Q_MUL + by, 0x0073));
         y[((g + 8) * 32 + colx) / 2] = uint16_t(__byte_perm(v.z * tpow::Q_MUL + bx, v.w * tpow::Q_MUL + by, 0x0073));
