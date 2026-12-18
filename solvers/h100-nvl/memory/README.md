@@ -250,3 +250,22 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 · Generate the GPU and AMX models in one pass
+
+Base `fdb2f20`. [Method, provenance, exact commands and limitations](dual-model.md).
+The assisted path removes 2,112,004 duplicate model PRG evaluations and 12 launches
+per seed by writing two layouts from each result. The host copy can overlap
+channel ordering. Strided canonical writes and the new copy dependency could
+offset the savings. **Inconclusive for H100 performance.**
+
+[measured] Apple M2 Max, macOS, Apple Clang 21, Rust 1.97.0. All 18 layer
+comparisons passed on the host and with the model kernel translated to Metal.
+The emulated AMX path and a portable Metal matrix reader matched seven V1
+digests including the last legal unit. The first Metal compile required an
+explicit device address space for the vector store pointer. Both host KAT
+sets passed 8/8. The Rust tiny harness passed 64 conformance units and
+1,032 audits (0.315 TOPS, 5.779% spread, 8.464 max cores, unofficial CPU only).
+No NVIDIA device, CUDA toolkit, driver or bubblewrap was available. Ranked
+setup stopped at bwrap and the build and run stopped at nvcc. Ranked TOPS,
+power, clocks, CPU usage and spread remain unmeasured locally.
