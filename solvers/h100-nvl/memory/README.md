@@ -147,3 +147,72 @@ The final hidden layer also computes partial contributions to the projection. Th
 ## Reproduction and scope
 
 The source tree includes the CUDA worker implementation, its local headers and the track memory entry. Build the solver with the repository's benchmark build for h100-nvl and the pinned CUTLASS headers. For a direct comparison, feed separate processes the same parameter record and then the same seed, first unit and count. Compare all 16 bytes per unit, repeat in reverse order with a fresh seed, and record both temperature and clocks. The official run uses two warmups followed by five timed trials and checks at the actual ranked scale. Only the organizer's measurement decides promotion.
+
+## Experiment (own r4, arms 4/7): constant-trip TMA send loops + hoisted L2 policies — DEAD END
+
+Rewrote the producer slice/weight loops to zero-based fixed trip counts and hoisted the three
+`createpolicy` descriptors out of the per-stage path (main `hidden<2,8,false>` 1152->1112 SASS,
+157->154 regs, 0 spills; host enumeration 1,081,344 stages PASS). Ranked (`aa8c53e8-604a-48df-975a-61daa2d9f778`):
+**`1,243.786 TOPS`**, -0.18% vs the 1,245.978 frontier -> rejected. Producer-side instruction cuts
+do not convert to clock on this power-capped kernel; the frontier's producer is not on the
+critical path. Leave the send loops and policies as in dea07e4.
+
+## Experiment (own r4): TPOW_SIDE_TOPO=2 (1x8 mid) vs promoted 3 (2x4 mid) — DEAD END
+
+One `#define` in schedule.cuh; host enumeration: same 16,896 tiles, 0 duplicates for both
+topologies. Ranked (`abf08460-934d-4628-9635-9e0edc0db20f`): **`1,244.055 TOPS`**, -0.15% vs the
+1,245.978 frontier -> rejected. The 2x4 mid (X shared along rows, W along columns) is the better
+shape; keep TPOW_SIDE_TOPO=3.
+
+## Experiment (own r4): TPOW_STAGGER_T=14 (WG2 epilogue head start one K-step earlier) — DEAD END
+
+One `#define` in schedule.cuh; barrier 4 pair (WG1 sync / WG2 arrive, 256 threads) stays
+once-per-tile for any T in [0,16), 0 errors, KAT OK. Ranked (`0974d2bb-732e-4322-b86f-d7a3bd13bdb3`):
+**`1,235.13 TOPS`**, -0.87% vs the 1,245.978 frontier -> rejected. Moving the stagger earlier
+serializes WG1 behind WG2's commit earlier in the K loop and costs ~10 TOPS; T=15 (the last K
+step) is the tuned point. Do not sweep TPOW_STAGGER_T downward.
+
+## Experiment (own r4): TPOW_K_UNROLL=4 alone — KEEP (improves frontier by +0.08%)
+
+One `#define` in schedule.cuh with TPOW_X_HINT left at 0 (the earlier b606da2e paired both and
+scored 1,239.13; X_HINT=1 was the poison). Ranked (`e9af9471-8013-47e8-8a7b-5b4cdb150f01`):
+**`1,246.972 TOPS`**, +0.08% over the 1,245.978 frontier (improved, rejected: bar is 100 bips).
+The unroll knob is real and positive; keep K_UNROLL=4, X_HINT=0.
+
+## Experiment (own r4): + TPOW_USE_SAT=1 on the K_UNROLL=4 tree — KEEP (1247.167, +0.10%)
+
+`TPOW_USE_SAT 0 -> 1` (saturating wgmma form; exact because `(1<<26)+kOffset < 2^31`) stacked on
+K_UNROLL=4. Ranked (`26262b64-fb07-42a0-9a8f-6d8f387084f4`): **`1,247.167 TOPS`** (+0.10% over the
+1,245.978 frontier, +0.02% over K_UNROLL=4 alone, improved but below the 100 bip bar). Both knobs
+are positive and stack; keep K_UNROLL=4 + USE_SAT=1.
+
+## Experiment (own r4): mbarrier suspend hint 10 ms -> 1 ms — DEAD END
+
+One immediate in schedule.cuh `try_wait.parity` (10,000,000 -> 1,000,000 ns). Ranked
+(`3c266ceb-090a-437a-ae65-29d5ad265e9f`): **`1,241.533 TOPS`**, -0.45% vs the 1,245.978 frontier ->
+rejected. Shorter hint = more frequent re-checks = more spin power on a 400 W card; the 10 ms
+hint is load-bearing. Do not shorten it (a longer hint, e.g. 20 ms, is the untested direction).
+
+## Experiment (own r4): mbarrier suspend hint 10 ms -> 30 ms — DEAD END
+
+Ranked (`416313ce-a4c3-4cba-b1ad-b5e444240bb3`): **`1,241.373 TOPS`**, -0.42% (paired with the
+1 ms result 1,241.533 at -0.45%, so 10 ms is a genuine sweet spot; both directions lose ~5 TOPS).
+Keep 10,000,000 ns. Do not sweep the suspend hint further.
+
+## Experiment (own r4): kBundle 4 -> 8 (101,376 units/batch) — DEAD END
+
+Ranked (`3bd4f974-679e-481e-8608-9e5d86192168`): **`1,246.122 TOPS`**, +0.01% over the frontier but
+0.9 TOPS BELOW the K_UNROLL=4+SAT tree (1,247.167) -> rejected. Halving the per-batch fixed cost
+does not pay; the tail-batch fraction and larger working set cost more. Keep kBundle=4.
+
+## Experiment (own r4): TPOW_W5_PREFETCH=0 (drop the head's L1 prefetch) — DEAD END
+
+Ranked (`1f76a29d-fd01-49ac-a151-cc3a83f0d925`): **`1,241.94 TOPS`**, -0.42% vs the 1,247.167 tree
+-> rejected. The 8 KiB W5 L1 prefetch at t==12 is load-bearing on this schedule; keep
+TPOW_W5_PREFETCH=1.
+
+## Experiment (own r4): TPOW_READY_SLEEP=0 (spin on the consumer barrier, no suspend hint) — DEAD END
+
+Ranked (`a4a83aa7-6bc1-44bf-ab88-a14376bca6bc`): **`1,240.837 TOPS`**, -0.51% -> rejected. Busy-wait
+on 12 warps/CTA burns power the tensor cores do not get at the 400 W cap; the 10 ms suspend path
+is load-bearing. Keep TPOW_READY_SLEEP=1.
