@@ -115,9 +115,22 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
 }
 
-// Fold -kOffset into the bias before multiplying by Q_MUL. This keeps most
-// intermediate dot products positive without changing any output bit.
+// The PRG subtracts kOffset. Repacking adjusts this to each physical column.
 constexpr uint32_t kOffset = 1376256;
+
+// 641 * 6700417 = 2^32 + 1. Split the factor of two between the two
+// source operands on alternate rows. Both output words are the same offset.
+static_assert(641ull * 6700417 == (1ull << 32) + 1);
+static_assert(6700417ull * 303 * 2 < (1ull << 32) && 641ull * 2298 * 2 < (1ull << 32));
+__device__ __forceinline__ void reset_pair(uint32_t* dst, unsigned a) {
+    const unsigned x = 6700417u * (300u + (threadIdx.x & 3u)) * ((a & 2) ? 2u : 1u);
+    const unsigned y = 641u * (2267u + a / 4u) * ((a & 2) ? 1u : 2u);
+    unsigned long long pair;
+    asm volatile("mul.wide.u32 %0, %1, %2;" : "=l"(pair) : "r"(x), "r"(y));
+    dst[a] = uint32_t(pair);
+    dst[a + 1] = uint32_t(pair >> 32);
+}
+
 template<bool Preload = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr) {
@@ -136,10 +149,7 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                 int a = g * 32 + j * 4 + i * 2;
                 v[i][j * 2] = c[a] * tpow::Q_MUL + b.x;
                 v[i][j * 2 + 1] = c[a + 1] * tpow::Q_MUL + b.y;
-                if constexpr (Preload) {
-                    asm volatile("mov.b32 %0, %1;" : "=r"(next[a]) : "n"(kOffset));
-                    asm volatile("mov.b32 %0, %1;" : "=r"(next[a + 1]) : "n"(kOffset));
-                }
+                if constexpr (Preload) reset_pair(next, a);
             }
         }
         #pragma unroll
@@ -215,7 +225,7 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
 }
 
 // Offset each partial sum to suppress high-bit toggling power on random INT8 data.
-static_assert((1u << 26) + kOffset < (1u << 31));
+static_assert((1u << 26) + 2u * 303u * 2298u < (1u << 31));
 constexpr int kStages = 2;
 constexpr int kBiasOffset = kStages * (kStageBytes + 16);
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
@@ -486,8 +496,10 @@ hidden(const int8_t* __restrict__ x,
 
     // Repopulate each group of offset registers as the epilogue consumes it.
     uint32_t next[128];
-    #pragma unroll
-    for (auto& v : next) v = kOffset;
+    if constexpr (!HEAD) {
+        #pragma unroll
+        for (unsigned a = 0; a < 128; a += 2) reset_pair(next, a);
+    }
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
     // Only the low descriptor word changes. Keep all offsets in 16-byte units.
     const uint32_t low = (base >> 4) + (1u << 16);
@@ -500,8 +512,13 @@ hidden(const int8_t* __restrict__ x,
         const auto tile = tile_at<M, N>(bid, iter, steps);
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
-        #pragma unroll
-        for (int i = 0; i < 128; ++i) c[i] = HEAD ? kOffset : next[i];
+        if constexpr (HEAD) {
+            #pragma unroll
+            for (unsigned a = 0; a < 128; a += 2) reset_pair(c, a);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) c[i] = next[i];
+        }
         const auto* tile_bias = cached + tile.bank * 256;
         uint2 first_bias[4]{};
 #if TPOW_K_UNROLL == 2
@@ -753,7 +770,11 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
     const int src_row = P_out[t];
     reinterpret_cast<uint4*>(s_row)[tid] =
         reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u)[tid];
-    if (tid == 0) dst_b[t] = raw_b[src_row];
+    if (tid == 0) {
+        // Register a maps to column 8*(a/4) + 2*lane + (a&1) within the tile.
+        const unsigned offset = 2u * (300u + ((t >> 1) & 3u)) * (2267u + ((t >> 3) & 31u));
+        dst_b[t] = raw_b[src_row] + (kOffset - offset) * tpow::Q_MUL;
+    }
     __syncthreads();
 
     const int panel = tid >> 3;        // 0..31

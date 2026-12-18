@@ -252,3 +252,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore ~2-minute ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 2026-12-18 · Paired accumulator resets on 1a2fc05e
+
+Initialization keeps the organizer's 15-second contract with no idle delay. For each physical L1–L4 output column t, define O = 2 × (300 + ⌊t/2⌋ mod 4) × (2267 + ⌊t/8⌋ mod 32). An unsigned wide product uses 641 × 6700417 = 2³² + 1 to initialize adjacent accumulators with equal words O. The range 1360200–1392588 keeps every partial signed INT8 dot product within int32. Repacking adds (1376256 − O) × Q_MUL to the folded bias modulo 2³² after the output permutation. Both head paths use the same correction.
+
+The design targets fewer reset instructions. Startup duration, throughput and power remain unmeasured for this revision.
