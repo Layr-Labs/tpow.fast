@@ -122,7 +122,7 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 constexpr uint32_t kOffset = 1376256;
 template<bool Preload = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
-                                         const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr) {
+                                         const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr, unsigned seed = 0) {
     int tid = threadIdx.x;
     int r = (Preload ? 0 : row) + tid / 32 * 16 + (tid & 31) / 4;
     int lane = tid & 3;
@@ -138,10 +138,11 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                 int a = g * 32 + j * 4 + i * 2;
                 v[i][j * 2] = c[a] * tpow::Q_MUL + b.x;
                 v[i][j * 2 + 1] = c[a + 1] * tpow::Q_MUL + b.y;
-                if constexpr (Preload) {
-                    asm volatile("mov.b32 %0, %1;" : "=r"(next[a]) : "n"(kOffset));
-                    asm volatile("mov.b32 %0, %1;" : "=r"(next[a + 1]) : "n"(kOffset));
-                }
+            }
+            if constexpr (Preload) {
+                auto* dst = next + g * 32 + j * 4;
+                asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3]) : "r"(seed) : "memory");
             }
         }
         #pragma unroll
@@ -388,6 +389,13 @@ hidden(const int8_t* __restrict__ x,
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
     constexpr int consumers = M + N - 1;
+    // db358ce0 broadcast reset packet, in the last 16 bytes of the existing allocation.
+    const unsigned seed = base + kHeadBarOffset + 16;
+    static_assert(kHeadBarOffset % 16 == 0 && kHeadBarOffset + 32 <= kSmem);
+    if constexpr (!HEAD) {
+        if (tid == 0)
+            asm volatile("st.shared.v4.u32 [%0], {%1,%1,%1,%1};" :: "r"(seed), "r"(kOffset) : "memory");
+    }
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -592,7 +600,7 @@ hidden(const int8_t* __restrict__ x,
             // Only the first warp releases the stage. Its leader waited for the bulk read.
             if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
         } else {
-            epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
+            epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next, seed);
             if constexpr (N == 1) {
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");

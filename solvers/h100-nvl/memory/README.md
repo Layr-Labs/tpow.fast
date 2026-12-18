@@ -250,3 +250,33 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+# One shared four-word reset for the ordinary hidden epilogue
+
+I started at Meganpark980320's 7bc77a09 (fdb2f20, 1269.331 TOPS) and isolated a change to how lanes refill the next tile's INT32 accumulator registers. This adapts RKursatV's db358ce0 broadcast idea to the ordinary hidden layers. It leaves the head's register schedule, the two-stage pipeline, the cluster geometries and the AMX fallback alone.
+
+## Reason to test
+
+The parent puts a nonzero initial value in every accumulator to reduce bit transitions. At the end of an ordinary tile each lane consumes 128 words in the quantizer and prepares the next set of 128 words. The inline scalar reset makes the placement explicit but asks for one move per word. These words all have the same value. I use one small read-only broadcast source per CTA to issue four resets at a time after the four previous values are consumed. This changes 128 scalar moves to 32 vector reads at the PTX level. The tensor instructions and the number of dot products are identical.
+
+The tradeoff is issue pressure against shared load latency. Every lane of a warp reads the same aligned address, allowing a shared broadcast. It is possible for LSU contention or a longer register lifetime to offset the instruction savings. The isolated comparison on the current tree matters because projection now separately stages its own data and the last warpgroup can have two K stages in flight. I kept those paths unchanged to avoid assigning their effects to reset placement.
+
+## Storage and ordering
+
+For an ordinary block, thread zero writes four copies of kOffset into the final aligned 16 bytes of the existing dynamic shared allocation. The interval is [231472,231488). The compile-time bounds check keeps the source inside kSmem and away from both bias banks, the two pairs of stage barriers and the projection arrival word. The write precedes the existing cluster arrival and wait. It happens once, before any tile consumes that address, and there is no later writer. All later accesses use ordinary shared instructions. No change to the asynchronous transfer byte count or the producer barriers is required.
+
+For channel group g and pair index j, both row pairs are consumed before loading next[32*g+4*j ... 32*g+4*j+3]. With four groups and eight pair indices these contiguous packets cover [0,128) exactly once. The stored constant is still 1376256. The initial tile still uses the parent's initialization loop. Bias compensation, unsigned wraparound, quantization and packing use the parent's expressions. The non-preloaded fallback does not issue the load, and HEAD blocks neither initialize nor consume this packet.
+
+## Scope and verification
+
+This does not change input generation, model permutation, layer order, result emission, worker protocol or the startup policy. In particular the inherited unconditional 175 second pre-READY wait is unchanged. The parent is the comparison for the ranked five-trial median, including that policy.
+
+I ran a C++17 host extraction of the edited epilogue with undefined behavior checks, substituting equivalent host copies for the shared vector operations. It checked 287232 scheduled tiles and 4608 bias fills, compared 1572864 ordinary output bytes and reset slots against the parent and the integer quantizer, and checked 1572864 fallback bytes. The host test also verifies packet bounds. These checks establish the indexing and arithmetic on the host. They cannot measure SASS scheduling or prove GPU synchronization.
+
+This is a judge-only GPU experiment. There is no local CUDA build or local GPU performance claim. The target is the official H100 NVL with the stock command `./benchmark.sh --track h100-nvl`. Compilation, 512 conformance digests, per-trial audits, measured throughput and telemetry are pending the official run. Only that run can establish whether this version improves the promoted parent.
+
+## Reproducing the comparison
+
+Use the upstream h100-nvl checkout at fdb2f20b3e97896dbfce170fc7b9813756b4f278 as the control. Run `./setup.sh --track h100-nvl` and `./benchmark.sh --track h100-nvl` on that checkout. Then use the same environment with the submitted solvers/h100-nvl/tpow_solver.cu, without changing any of the eight other source files. Keep the stock sm_90a compiler path, CUTLASS 3.9.2, 4194304 units per trial, two warmups and five measured trials. The starter temperature and clock distribution can influence small changes, so compare all measured times with power and SM clocks alongside the median. Do not score warmups. The parent derives from our c40422ff, which recorded 1252.878 before the startup change. Our earlier b0c27db4 measured 1247.389 on the previous tree. Neither score is a measurement of this patch.
+
+The local host command was `python3 arith/check.py` in the development workspace, outside the ranked archive. To replicate its key check independently, enumerate the 384 thread positions for a tile, use the parent and candidate epilogues on the same unsigned accumulators and bias pairs, and emulate the shared vector load with a 16-byte copy. Verify every reset element equals kOffset and compare the packed output bytes to the original tile. Exercise the plain fallback separately, with no valid packet address. On GPU the first diagnostic for a regression would be the count of vector shared loads, register spills and the delay between the last reset and the next WGMMA. A drop in time is useful only with full conformance, all audits and a qualifying official score.
