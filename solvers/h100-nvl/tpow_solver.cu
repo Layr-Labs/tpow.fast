@@ -31,6 +31,7 @@
 #include "tpow_device.cuh"
 #include "wire_layout.h"
 #include "schedule.cuh"
+#include "window.cuh"
 
 #ifndef TPOW_AUX_OVERLAP
 #define TPOW_AUX_OVERLAP 1
@@ -303,8 +304,8 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
     __syncwarp();
 }
 
-// wgmma variant: the WG's own consumed panel-1 A rows (8 KiB) hold the tile's pre-swizzled W5
-// slice (two 32x128 B SW128 K-major panels, same virtual-K order as w5p); 8 async RS wgmmas.
+// All groups use the projection panel in the retired upper
+// activation rows of group two in the last stage.
 __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, const uint32_t* bias,
                                                  uint32_t* __restrict__ part, unsigned stage,
                                                  unsigned hbar, int parity, int wg) {
@@ -605,6 +606,8 @@ hidden(const int8_t* __restrict__ x,
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
 }
 
+#include "staggered.cuh"
+
 // Pack natural row-major W5[32][4096] into m16n8k32 B fragments matching head_epilogue's A
 // packing: w5p[k32][n8][lane] = {W5[8n8+g][32k32 + {2t, 2t+1, 8+2t, 9+2t}],
 //                                W5[8n8+g][32k32 + 16 + {2t, 2t+1, 8+2t, 9+2t}]}.
@@ -794,11 +797,8 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
 __global__ void __launch_bounds__(256)
 pack_w5s_perm_kernel(const int8_t* __restrict__ w5, const uint16_t* __restrict__ P4, uint8_t* __restrict__ w5s) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;   // 16 * 8192 bytes
-    int tile = idx >> 13, q = (idx >> 12) & 1, phys = idx & 4095;
-    int n = phys >> 7, o = ((((phys >> 4) & 7) ^ (n & 7)) << 4) | (phys & 15);
-    int kc = 4 * q + (o >> 5), vk = o & 31, m = vk & 15, b = m & 3;
-    int lc = (vk & 16) + 8 * (b >> 1) + 2 * (m >> 2) + (b & 1);
-    int k_phys = tile * 256 + kc * 32 + lc;
+    int n = (idx & 4095) >> 7;
+    unsigned k_phys = window::channel(idx);
     w5s[idx] = reinterpret_cast<const uint8_t*>(w5)[size_t(n) * 4096u + P4[k_phys]];
 }
 
@@ -986,10 +986,17 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         cfg.stream = S.stream;
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
-        auto mainK = S.use_cluster16 ? (head ? hidden<Full, 2, 8, true> : hidden<Full, 2, 8, false>)
-                                     : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
-        CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
-                              (const uint2*)S.w5p, part, steps));
+        if constexpr (Full) {
+            auto mainK=S.use_cluster16 ? (head?staggered<8,true>:staggered<8,false>)
+                                       : (head?staggered<4,true>:staggered<4,false>);
+            CK(cudaLaunchKernelEx(&cfg,mainK,S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,
+                                  (const uint2*)S.w5p,part));
+        } else {
+            auto mainK=S.use_cluster16 ? (head?hidden<Full,2,8,true>:hidden<Full,2,8,false>)
+                                       : (head?hidden<Full,2,4,true>:hidden<Full,2,4,false>);
+            CK(cudaLaunchKernelEx(&cfg,mainK,S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,
+                                  (const uint2*)S.w5p,part,steps));
+        }
         // Both branches fork from launch admission, not main completion or
         // each other. The next layer consumes all three grids' outputs.
 #if TPOW_SIDE_TOPO == 2
@@ -1005,17 +1012,29 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         mcfg.stream = S.side_mid;
         mcfg.attrs = &mattr;
         mcfg.numAttrs = 1;
-        auto midK = head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>;
-        CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
-                              (const uint2*)S.w5p, part, steps));
+        if constexpr (Full) {
+            auto midK=head?staggered<4,true>:staggered<4,false>;
+            CK(cudaLaunchKernelEx(&mcfg,midK,S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,
+                                  (const uint2*)S.w5p,part));
+        } else {
+            auto midK=head?hidden<Full,2,4,true>:hidden<Full,2,4,false>;
+            CK(cudaLaunchKernelEx(&mcfg,midK,S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,
+                                  (const uint2*)S.w5p,part,steps));
+        }
         CK(cudaEventRecord(S.mid_done, S.side_mid));
         CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
 #else
         CK(cudaStreamWaitEvent(S.side, S.launched, 0));
 #endif
-        auto sideK = head ? hidden<Full, kSideM, kSideN, true> : hidden<Full, kSideM, kSideN, false>;
-        sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
-            S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps);
+        if constexpr (Full) {
+            auto sideK=head?staggered<1,true>:staggered<1,false>;
+            sideK<<<kSideBlocks,384,kSmem,S.side>>>(
+                S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,(const uint2*)S.w5p,part);
+        } else {
+            auto sideK=head?hidden<Full,kSideM,kSideN,true>:hidden<Full,kSideM,kSideN,false>;
+            sideK<<<kSideBlocks,384,kSmem,S.side>>>(
+                S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,S.w5p,part,steps);
+        }
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
 #if TPOW_SIDE_TOPO == 2
@@ -1251,10 +1270,19 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 
     CK(cudaFuncSetAttribute(hidden<true, 2, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
 
+    CK(cudaFuncSetAttribute(staggered<1,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(staggered<1,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(staggered<4,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(staggered<4,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+
     // Probe non-portable 16-CTA cluster support; cleanly fall back to portable 8-CTA Cluster<2,4,1> if rejected.
     S.use_cluster16 = false;
 #if !TPOW_FORCE_PORTABLE_CLUSTER
-    if (cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+    if (cudaFuncSetAttribute(staggered<8,false>,cudaFuncAttributeNonPortableClusterSizeAllowed,1)==cudaSuccess &&
+        cudaFuncSetAttribute(staggered<8,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem)==cudaSuccess &&
+        cudaFuncSetAttribute(staggered<8,true>,cudaFuncAttributeNonPortableClusterSizeAllowed,1)==cudaSuccess &&
+        cudaFuncSetAttribute(staggered<8,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem)==cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<true, 2, 8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<true, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&

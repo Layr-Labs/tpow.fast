@@ -250,3 +250,29 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 • Issue both retained activation steps ahead of conversion
+
+Baseline 7bc77a09, commit fdb2f20b. Official H100 NVL result for the control was 1269.331 effective INT8 TOPS, 75.985% of reference peak with 0.0676% spread, 1397.8125 MHz and 353.415 W medians, 46 C maximum and 0.01122 or fewer CPU cores. New result inconclusive pending hardware. No local GPU, driver or performance telemetry. CUDA 13.4.92, CUTLASS 3.9.2 and Linux AArch64 for local compilation with a separate x86 AMX build. Commands from the checkout with CUDA on PATH
+
+```sh
+D=solvers/h100-nvl
+nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo -Iworker -I$D -I../third_party/cutlass/include --expt-relaxed-constexpr -Xptxas=-v worker/main.cpp $D/*.cu $D/*.cpp -L$HOME/cuda/lib -o solver
+x86_64-linux-gnu-g++ -std=c++17 -O3 -Iworker -I$D -c $D/amx.cpp -o amx-x86.o
+cuobjdump -sass solver > gpu.sass
+nvcc -std=c++17 -O2 --expt-relaxed-constexpr -arch=sm_90a -DCHECK_CUTE -I../third_party/cutlass/include -x cu $D/checks/check_projection.h -L$HOME/cuda/lib -o test_projection
+./test_projection
+for n in window order projection side; do
+  g++ -std=c++17 -O2 -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ $D/checks/check_$n.h -o $n
+  ./$n
+done
+for v in tpow-v1 tpow-tiny; do TPOW_HOST_CXX=1 tools/run-host-test.sh "$D" "tests/vectors/$v.json" 8; done
+```
+
+The target is the interval between the final retirement on one tile and the second multiply on the next tile. The full-grid kernel preposts the first two stages. At every subsequent row turn it issues K0 at the start of K15, and K1 right after returning K15, before quantization. The first warp of group zero issues both steps. Only X moves on these two posts. A register lookup supplies addresses for all 132 blocks. There is one 8 KiB bulk W5 copy per final tile after the upper group-two slab retires. Return of the odd slot follows each group's final reduction read. This path retains both weight pairs and uses the control's two empty and two ready phases. Group two defers retirement only on K14, in contrast to the control's seven additional deferrals.
+
+Alternatives with shifted integration windows required extra weight traffic. A separate advance route on group two required another release protocol and a second W5 copy. Both remain inconclusive. Simulated latency sweeps encouraged testing the simpler single-issuer path. Moving the post into the conversion after two stores produced 1304 and 1296 instructions for ordinary and final main kernels. The generic immediate post produced 1296 and 1296. Specializing the immediate post to a retained odd step removed the last dynamic weight and bias paths in that request. These are static counts. The faster schedule can only be determined on hardware.
+
+In the submitted version the 2x8, 2x4 and side kernels respectively have 1272, 1280, 1288 static instructions and 156, 156, 161 registers on ordinary layers. The projection kernels have 1272, 1296, 1304 instructions and 154, 154, 155 registers. All six compiled without spills, stack frames or WGMMA serialization warnings. Dependencies on slower neighbors at the early odd reuse, less deep queueing on group two and the cost of four short side traversals may offset any gain.
+
+All four offline tests passed on Linux with address and undefined behavior sanitizers. For the schedule, the host checked 540672 stages, 4030464 activation deliveries, 133824 retained weight slabs, 101376 outputs, 1614086 dependency events, 3823668 edges, 12192 ordering witnesses and all 131072 packed W5 bytes. A separate test compared the projection against the CUTLASS fragment layout. In a local instrumented copy of staggered.cuh, CPU emulation of lane control flow and instruction operands checked 2674016 copies, 6946816 remote arrivals and 25952256 matrix address pairs. All 28 model and 20 implementation mutations were caught. A separate CPU replay of the packed operand maps reproduced the eight public full-size digests. None of this simulates the hardware timing of a cluster barrier or asynchronous copies.
