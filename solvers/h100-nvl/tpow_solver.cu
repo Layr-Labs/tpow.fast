@@ -37,7 +37,7 @@
 #endif
 
 #ifndef TPOW_HEAD_RED
-#define TPOW_HEAD_RED 0       // 1: per-element red.global.add (no smem staging, no deferred release)
+#define TPOW_HEAD_RED 1       // 1: per-element red.global.add (no smem staging, no deferred release)
 #endif
 #ifndef TPOW_W5_PREFETCH
 #define TPOW_W5_PREFETCH 1    // 1: prefetch the tile's 8 KiB W5 fragment slice into L1 during the mainloop
