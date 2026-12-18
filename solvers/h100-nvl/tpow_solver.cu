@@ -204,7 +204,9 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
+    constexpr bool x_unicast = TPOW_X_UNICAST && M == 2;
+    if (lane < M * N && (x_unicast ? (lane / M == rank / M)
+                                   : (lane % M == rank % M || lane / M == rank / M))) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -381,7 +383,7 @@ hidden(const int8_t* __restrict__ x,
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr int consumers = M + N - 1;
+    constexpr int consumers = (TPOW_X_UNICAST && M == 2) ? M : (M + N - 1);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -432,7 +434,7 @@ hidden(const int8_t* __restrict__ x,
                     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
                 }
                 const int8_t* input = x + act_offset_tile(tx.panel, tile.row);
-                if constexpr (N == 1) {
+                if constexpr (N == 1 || (TPOW_X_UNICAST && M == 2)) {
                     #pragma unroll
                     for (int p = 0; p < 2; ++p) {
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
