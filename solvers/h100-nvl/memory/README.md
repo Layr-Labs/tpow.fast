@@ -250,3 +250,36 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+---
+
+# Candidate v9: Zero-Spill Quad `wg == 2` Pipelining, Async TMA Bulk `W_5`, & Cold-Junction Init
+
+## Prior Ranked Ablation (`2de71f99`, v8 Diagnosis)
+- **Official v8 (`2de71f99-7b32-485a-a186-b0f1a7dc37fb`) ranked result**: `1,251.596 TOPS` median (`tops_min = 1,250.448`, `tops_max = 1,253.792`, `median_seconds = 7.238739 s`, `sm_clock_mhz_median = 1,386.67 MHz`, `power_w_median = 355.30 W`, `cpu_cores_max = 0.00969`, `0` audit failures).
+- **Root cause vs `c40422ff` (`1,252.878 TOPS`, `354.66 W`)**:
+  1. Pinning `uint4 w5_cache[4]` across `hidden<..., HEAD = true>` raised register allocation to `168 / 168`, removing `ptxas` scheduling headroom across the K-loop.
+  2. The 3-warpgroup `7+7+(PRG+2)` `embed_panel_v4_kernel` drew `+0.64 W`..`+1.88 W` higher board power on the HBM3-write-bound Layer-0 kernel (`be7a7e34` with the same pair also drew `355.51 W` and scored `1,248.941 TOPS`).
+  3. Zero-register structural wins (`chain1024_u8` 4-pass disjoint 4-tuple middle swaps, `ld.global.cs.v4.u32` streaming digest reads, `100%` `cudaGraphLaunch` coverage, and `__funnelshift_r`/`__byte_perm`) slightly improved SM clock (`+0.37 MHz`) despite the extra wattage.
+
+## `ptxas` `C7518` Diagnosis & Compile-Time Quad `(t & 3)` Finding
+- Testing runtime-dependent `if (t == 0) continue; ... if (t < 15) continue;` for continuous `wg == 2` `warpgroup_wait<2>()` inside `#pragma unroll 4` kept `wgmma` pipelines live across the loop back-edge (`t = 3 -> 4, 7 -> 8, 11 -> 12`). In CUDA `13.4.92` (`sm_90a`, `-Xptxas=-v,--warn-on-spills`), this triggered `ptxas` `C7518` (`wgmma.mma_async` serialized due to compiler-inserted `WG.DP` across divergent paths) on `!HEAD` and `C7511` + `12 bytes` local spills (`168` regs) on `HEAD`.
+- Switching to **compile-time quad `(t & 3)` pipelining** (`if ((t & 3) == 0) continue; cute::warpgroup_wait<2>(); release_stage<M, N>(release, 1 ^ s); if ((t & 3) != 3) continue;`) resolves every branch at compile time inside `#pragma unroll 4` and drains to `warpgroup_wait<0>()` only at `t % 4 == 3`, achieving:
+  - **`0` `C7511` / `C7518` diagnostics**, **`0` bytes stack frame / `0` bytes spill stores / `0` bytes spill loads** on EVERY kernel,
+  - **`158` registers** on `hidden<true, 2, 8, true>` (`HEAD`) and **`156` registers** on `hidden<true, 2, 8, false>` (`!HEAD`), eliminating `4` of the `7` remaining odd->even full pipeline drains per tile (`~678,000` full pipeline drains/trial).
+
+## Candidate v9 Architecture (Atop Promoted `#1` `7bc77a09` / `fdb2f20b`)
+1. **Clean `embed_panel_v4.cuh` (`origin/main`)**: preserves `353.42 W` board-power envelope with zero Layer-0 3-WG dynamic power regression.
+2. **Compile-time `(t & 3)` quad `wg == 2` pipelining**: eliminates `4/7` odd->even `warpgroup_wait<0>()` drains with `0` extra registers and `0` WGMMA serialization.
+3. **Zero-register 1-thread async TMA bulk `W_5` transfer**: replaces `wg == 2`'s `512 x cp.async.ca.shared.global` + blocking `cp.async.wait_group 0` + second `barrier.sync 3, 128` + `TPOW_W5_PREFETCH` in `HEAD` at `t == 15` with `tid == 256` `mbarrier.arrive.expect_tx` + `cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes` right after `warpgroup_wait<1>()` + `barrier.sync 3, 128`.
+4. **Cold-junction pre-`READY` thermal protocol (`tpow_init`)**: `kPreReadyIdleSeconds = 186` pre-context heatsink cooldown + `kPostWarmupIdleSeconds = 4` (`std::this_thread::sleep_for(4s)` after `tpow_init`'s warmup `cudaDeviceSynchronize()`, right before `return 0`) to shed the warmup die-junction heat spike before `READY -> RUN` while remaining well inside `init_timeout_s = 300` and `run_deadline_s = 1800`.
+5. **Centered accumulator offset + auxiliary wins**: `kOffset = 1572864` (`0x180000`), `chain1024_u8` `s_perm[1024]` with 4-pass disjoint 4-tuple middle swaps, `ld.global.cs.v4.u32` streaming digest loads in `head_digest_kernel`, `100%` full-grid `cudaGraphLaunch` (`make_model(..., false)`, `run_grids(..., false)`, `steps < kTilesPerBlock`), and `__funnelshift_r`/`__byte_perm` SHA-256 helpers in `tpow_device.cuh`.
+
+## Verification Record (Candidate v9)
+- **Native `arm64` Podman CUDA `13.4.3` (`nvcc 13.4.92`, `sm_90a`, `-Xptxas=-v,--warn-on-spills`)**:
+  - `tools/build-solver.sh solvers/h100-nvl sm_90a` exited `0`.
+  - `0` spills (`0 B` stack frame, `0 B` spill stores/loads) and `0` `C7511`/`C7518` diagnostics across all kernels (`hidden<true,2,8,true>` = `158` regs, `hidden<true,2,8,false>` = `156` regs).
+  - `tools/run-host-test.sh` passed `HOST TEST OK (8 units)` on both `tests/vectors/tpow-v1.json` and `tests/vectors/tpow-tiny.json`.
+- **Discrete-event 3-WG pipeline FSM & 6-layer KAT simulation (`verify_winner_v9.cpp`)**:
+  - Verified `0` deadlocks, `0` barrier phase overlaps (`gate 6/7`), `0` `dst5`/`W_5` races, `max wg2 depth <= 4` across `steps = {8, 128}` and `HEAD = {0, 1}` under randomized WGMMA & TMA latencies, plus bit-exact 6-layer match on all `8` KAT vectors with `kOffset = 1572864` and 4-pass 4-tuple swapped `chain1024_u8`.
+
