@@ -16,7 +16,7 @@
 #define TPOW_BLOCK384 1
 #endif
 #ifndef TPOW_READY_SLEEP
-#define TPOW_READY_SLEEP 1
+#define TPOW_READY_SLEEP 0
 #endif
 #ifndef TPOW_STAGGER_T
 #define TPOW_STAGGER_T 15
