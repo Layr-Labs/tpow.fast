@@ -1,7 +1,7 @@
 // Two 64-row consumers per CTA. A third warpgroup expands X during the previous tile.
 // Double-buffer the K=64 input rows. The output uses the same permutation
-// and SW128 vector addresses as the hidden layers. ACC_OFFSET must match
-// the input-layer bias adjustment in the solver (currently zero).
+// and SW64 vector addresses as the hidden layers. ACC_OFFSET is zero.
+// The separately scaled bias toggles the high bit for unsigned X.
 #pragma once
 
 #include <cuda.h>
@@ -101,7 +101,7 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset>
+template <int CN, uint32_t ACC_OFFSET, unsigned F>
 __global__ void __launch_bounds__(384, 1) __cluster_dims__(2, 1, 1)
 embed_panel_v4_kernel(
     const EmbedInput* __restrict__ input,
@@ -197,6 +197,7 @@ embed_panel_v4_kernel(
             const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
 
+            row_record::Sum<F> partial;
             // Keep the public parent's adjacent 128-channel panels within each strip.
             int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(nt * 2, r0&~63);
             int8_t* p1_r0 = p0_r0 + tpow_schedule::kActStride;
@@ -224,12 +225,14 @@ embed_panel_v4_kernel(
                     uint32_t o1 = pack_top(p[4],  p[5],  p[6],  p[7]);
                     uint32_t o2 = pack_top(p[8],  p[9],  p[10], p[11]);
                     uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
+                    if constexpr(!mill::ws(F))partial.push(i,o0,o1,o2,o3);
                     {
                         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                                      :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
                     }
                 }
             }
+            if constexpr(!mill::ws(F))partial.publish(y_panel,r0,nt);
         }
         }
         // Consumers finish the old slot and the producer publishes the other.
@@ -258,19 +261,21 @@ struct CachedEmbedPanelV4Op {
         input = reinterpret_cast<const EmbedInput*>(x0_ptr);
         if (detail::make_tmap_sw64(&tmap_w0, w0_ptr, 64, 4096,                    64, 256) != 0) return -1;
 
-        auto kern = embed_panel_v4_kernel<CN, ACC_OFFSET>;
-        if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {
-            return -1;
+        for(auto kern:{embed_panel_v4_kernel<CN,ACC_OFFSET,0>,
+                       embed_panel_v4_kernel<CN,ACC_OFFSET,2>,
+                       embed_panel_v4_kernel<CN,ACC_OFFSET,3>}) {
+            if(cudaFuncSetAttribute(kern,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmemBytes)!=cudaSuccess)
+                return -1;
         }
         n_pairs = sm_count / CN;
         return (n_pairs > 0) ? 0 : -1;
     }
 
-    int run(cudaStream_t stream, int x0_row_base = 0, int active_rows = -1) const {
+    template<unsigned F> int run(cudaStream_t stream, int x0_row_base = 0, int active_rows = -1) const {
         const int mr = (active_rows > 0) ? active_rows : M_rows;
         if (mr % 128) return -1;
         const int mt = mr / 128;
-        embed_panel_v4_kernel<CN, ACC_OFFSET>
+        embed_panel_v4_kernel<CN,ACC_OFFSET,(F<2?0:F)>
             <<<dim3(unsigned(n_pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
                 input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base);
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
