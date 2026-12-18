@@ -74,7 +74,7 @@ constexpr int kSideN = TPOW_SIDE_TOPO == 0 ? 1 : 2;
 constexpr int kMidM = TPOW_SIDE_TOPO == 3 ? 2 : 1;
 constexpr int kMidN = TPOW_SIDE_TOPO == 3 ? 4 : 8;
 // Bundle 4 grids (50,688 units) per host emit/SHA batch.
-constexpr int kBundle = 4;
+constexpr int kBundle = 8;
 constexpr int kBatchUnits = kBundle * (kRows / 16);
 constexpr int kBuffers = TPOW_AUX_OVERLAP ? 2 : 1;
 static_assert(kMainBlocks % 16 == 0 && kMidBlocks % 8 == 0 && kSideBlocks % 2 == 0);

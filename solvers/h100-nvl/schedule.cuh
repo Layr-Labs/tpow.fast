@@ -22,7 +22,7 @@
 #define TPOW_STAGGER_T 15
 #endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 0
+#define TPOW_USE_SAT 1
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
@@ -34,7 +34,7 @@
 #define TPOW_X_HINT 0
 #endif
 #ifndef TPOW_K_UNROLL
-#define TPOW_K_UNROLL 2
+#define TPOW_K_UNROLL 4
 #endif
 
 #ifdef __CUDACC__
