@@ -250,3 +250,25 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+# 2026-12-18 · Candidate v15 (Cooperative L0+L1 Ring, Mode 3 SWAR Booth8 + SpAuc-P4, 2-Batch RS-WGMMA Head, Pure-CPU Zen 4 AVX-512 VNNI)
+
+## Prior ranked negative result (`PR #215`, `575d7db6-1311-48c7-99a6-efb773d362d6`)
+
+- **Official Ranked H100 NVL Result (`rejected`)**: `1,254.059 TOPS` (`7.224523 s` median, `1,422.58 MHz` SM clock, `0` audit failures, `wall = 1,720 s` with `204 s` pre-ready idle).
+- **Root cause**: Switching the hidden layers to `IGMMA.U8.U8.SAT` + `row_sum` lost `-1.20%` vs `#1`'s `S8 x S8` (`1,269.331 TOPS`) because Hopper's Radix-4 Booth multiplier adds a 5th unsigned digit `d_4` that negates CSA savings while `row_sum` adds `~1.0%` cycles. Corroborated independently by `PR #212` (`8cb39266`, `1,257.098 TOPS`). Reverted to exact `S8 x S8`.
+
+## Candidate v15 changes (on `fdb2f20b` `S8 x S8` baseline)
+
+1. **Cooperative L0+L1 12 MiB L2 Ring (`first_product.cuh`, `embed_panel_v4.cuh`, `tpow_solver.cu`)**: Co-locates 8 Layer-0 producer CTAs (`blockIdx.x = 104..111`) inside the 7th 16-CTA cluster alongside 104 Layer-1 consumer CTAs (`feed_first`, `112` cooperative CTAs), streaming activations through `6` main + `2` slow `384`-row slots in L2 while `20` SMs run tail embed + `feed_side` on `S.side`. Dedicated `4 KiB` `S.gates` buffer zeroed once per seed with monotonic `epoch = ++S.feed_epoch` counters (`red.release.gpu.global.add.u32`), eliminating `331` per-grid `cudaMemsetAsync`s. Keeps `SW64` X / `SW32` W (`wire_layout.h` untouched) + `ph12` K-panel rotation and tight `trim_tail` (`grid_steps`/`grid_units`) partial-grid sizing (`schedule.cuh`).
+2. **L2-Resident Mode 3 SWAR Booth8 + `SpAuc-P4` Permutation (`perm_v6.cuh`)**: `18 MiB` aliased inside unused `S.act[1]` (frees `S.dist`), computing `Raw8 + Booth8` distances (`127r`) + top-32 extraction (`36r`) + 3-phase sparse auction (`48r`, `__forceinline__` `extract_and_repair_1024`/`run_auction_1024` for `0` `CALL`s).
+3. **Mainloop, Head & Aux Polish (`tpow_solver.cu`, `tpow_device.cuh`)**: `kOffset = 0x00555555u`, 1-pointer `STG.E.CS.128` hidden epilogue (`0` loop-top `MOV`s), 2-batch `a0`/`a1` RS-WGMMA `head_epilogue_wg_opt<!keep_w5>` (gating `first_bias` preload on `!keep_w5` resolves `resident[4]` register conflict -> `166..167r`, `0` spills), single-launch `prg_fill_all_model_kernel` (`32r`), hoisted `__ldcs` `head_digest_kernel` (`50r`) + Hopper `__funnelshift_r`/`__byte_perm` SHA-256, 4-slot pinned `h_embed_in` `prepare_batch`, `100%` full-grid `cudaGraphLaunch` coverage, `396`-unit `tpow_init` probe, and `TPOW_PRE_READY_IDLE_S = 205`.
+4. **Pure-CPU Zen 4 AVX-512 VNNI Suffix (`amx.h`, `amx.cpp`)**: Runtime-CPUID `VPDPBUSD` fallback + instant-abort `join()` + pure-CPU parallel `generate_model` using 2-way interleaved `SHA-NI` (`amx_sha::prg2`), removing GPU `pack_amx`, `67.5 MiB` PCIe D2H DMA, and `cudaEventSynchronize(S.host_ready)`.
+
+## Verification (`[CPU / CUDA 13.4.92]`)
+
+- `tools/build-solver.sh solvers/h100-nvl sm_90a` + 3 fallback builds (`TPOW_FORCE_PORTABLE_CLUSTER=1`, `TPOW_EMBED_V4=0`, `TPOW_HEAD_RED=1`) + `x86_64` `g++ -O3 -Wall -Wextra` `amx.cpp`: exit `0`.
+- `nvcc -Xptxas=-v,--warn-on-spills` + `cuobjdump -sass`: **`0` stack, `0` spill stores/loads, `0` `C75xx`, `0` `CALL`, `0` `STL`/`LDL`** across all 24 entry functions (`feed_first` `166r`, `feed_side` `157r`, `hidden<T,2,8,F>` `155r`, `hidden<T,2,8,T>` `166r`, `hidden<T,2,4,T>` `167r`, `hidden<T,1,2,T>` `160r`, `bmma_dist1024_128x128_v6` `127r`, `extract_top32_1024_v6` `36r`, `smem_spauc_p4_1024_v6` `48r`).
+- `tools/run-host-test.sh`: `HOST TEST OK (8 units)` on both `tpow-v1.json` and `tpow-tiny.json`.
+- Host verifier (`verify_winner_v15.cpp`): `PASS` on `first_product` 16,896-tile bijection + monotonic `epoch = 1..3`, `grid_steps`/`padded` monotonicity, `booth8_swar` exhaustive 256-byte check, `8/8` `tpow-v1.json` KATs through 6-layer permuted `S8 x S8` GPU data-path, and `amx.cpp` pure-CPU `generate_model` + VNNI on `65/65` units.
+- Expected ranked H100 NVL throughput `[estimate]`: `~1,285-1,298 TOPS` (pending official ranked measurement).

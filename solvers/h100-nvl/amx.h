@@ -74,8 +74,10 @@ constexpr int start(int l) { return l == 0 ? 0 : 64 * width + (l - 1) * width * 
 
 bool supported();
 bool check(const Model* model, const uint8_t* seed, const uint8_t* reference);
+bool check_from_seed(const uint8_t* seed, const uint8_t* reference);
 void begin(const uint8_t* seed, uint64_t end, uint64_t units);
 void launch(const Model* model);
+void launch_from_seed();
 unsigned completed();
 void observe(uint64_t n, uint64_t gpu_progress, unsigned batch, unsigned grid);
 unsigned join();
