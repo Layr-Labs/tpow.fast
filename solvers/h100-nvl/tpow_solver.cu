@@ -119,7 +119,9 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 
 // Fold -kOffset into the bias before multiplying by Q_MUL. This keeps most
 // intermediate dot products positive without changing any output bit.
-constexpr uint32_t kOffset = 1376256;
+// Alternating bits separate the center of the sum distribution from
+// several high-bit boundaries. The bias fold removes the full offset.
+constexpr uint32_t kOffset = 0x155555;
 template<bool Preload = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr) {
@@ -618,28 +620,47 @@ __global__ void __launch_bounds__(128) pack_w5_kernel(const int8_t* __restrict__
     w5p[idx] = make_uint2(b0, b1);
 }
 
-// The following permutation, repacking kernels and model preprocessing come from
+// The original permutation, repacking kernels and model preprocessing came from
 // 0x471 754938a1-adc3-40a6-beee-67c9b91812ac, with per-layer event publication.
 // Ordering from dadon dadd2447-6a39-4f0b-a4e6-25a09dc3a398.
-// Batch all 16 independent groups. Read canonical PRG rows directly.
+// Match the embedding to W1 columns and the four hidden outputs to their rows.
 // Applying a common K permutation to both operands leaves Hamming invariant.
-__global__ void __launch_bounds__(128)
+// Only W1 needs a transposed view.
+__global__ void transpose_for_order(const int8_t* source, int8_t* target) {
+    __shared__ int8_t tile[32][36];
+    const unsigned t = threadIdx.x, x = t & 31, y = t >> 5;
+    const unsigned x0 = blockIdx.x * 32, y0 = blockIdx.y * 32;
+    #pragma unroll
+    for (unsigned i = 0; i < 32; i += 8)
+        tile[y+i][x] = source[(y0+y+i)*4096 + x0+x];
+    __syncthreads();
+    #pragma unroll
+    for (unsigned i = 0; i < 32; i += 8)
+        target[(x0+y+i)*4096 + y0+x] = tile[x][y+i];
+}
+
+__global__ void __launch_bounds__(256)
 bmma_dist1024_u8(const int8_t* __restrict__ packed, uint8_t* __restrict__ dist_u8) {
-    if (blockIdx.x > blockIdx.y) return;
-    __shared__ __align__(16) uint32_t sA[64][36];
-    __shared__ __align__(16) uint32_t sB[64][36];
+    // Traverse small square groups together for cache reuse.
+    constexpr unsigned side = 4;
+    const unsigned flat = blockIdx.y * 8 + blockIdx.x;
+    const unsigned tx = flat % side + (flat / (side * side) % (8 / side)) * side;
+    const unsigned ty = (flat / side) % side + (flat / (8 * side)) * side;
+    if (tx > ty) return;
+    __shared__ __align__(16) uint32_t sA[128][36];
+    __shared__ __align__(16) uint32_t sB[128][36];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int wy = warp >> 1, wx = warp & 1;
-    const int grp = blockIdx.z; // 4 layers x 4 independent groups
+    const int wy = warp >> 2, wx = warp & 3;
+    const int grp = blockIdx.z; // 20 independent blocks of 1024
     const int g0 = grp * 1024;
-    const int row0 = blockIdx.y * 64, col0 = blockIdx.x * 64;
-    int acc[2][4][4] = {};
+    const int row0 = ty * 128, col0 = tx * 128;
+    int acc[4][4][4] = {};
     const int g = lane >> 2, t = lane & 3;
     const uint4* wp = reinterpret_cast<const uint4*>(packed);
     for (int p = 0; p < 32; ++p) {
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            int idx = tid + i * 128;
+            int idx = tid + i * 256;
             int r = idx >> 3, c = idx & 7;
             reinterpret_cast<uint4*>(sA[r])[c] = wp[size_t(g0+row0+r)*256u+p*8+c];
             reinterpret_cast<uint4*>(sB[r])[c] = wp[size_t(g0+col0+r)*256u+p*8+c];
@@ -656,8 +677,8 @@ bmma_dist1024_u8(const int8_t* __restrict__ packed, uint8_t* __restrict__ dist_u
                 b1[nj] = sB[br][kw + 4];
             }
             #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                int ar = wy * 32 + mi * 16 + g;
+            for (int mi = 0; mi < 4; ++mi) {
+                int ar = wy * 64 + mi * 16 + g;
                 uint32_t a0 = sA[ar][kw], a1 = sA[ar + 8][kw], a2 = sA[ar][kw + 4], a3 = sA[ar + 8][kw + 4];
                 #pragma unroll
                 for (int nj = 0; nj < 4; ++nj) {
@@ -681,10 +702,10 @@ bmma_dist1024_u8(const int8_t* __restrict__ packed, uint8_t* __restrict__ dist_u
     };
     uint8_t* dst = dist_u8 + size_t(grp) * 1024u * 1024u;
     #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
+    for (int mi = 0; mi < 4; ++mi) {
         #pragma unroll
         for (int nj = 0; nj < 4; ++nj) {
-            int r0 = row0 + wy * 32 + mi * 16 + g;
+            int r0 = row0 + wy * 64 + mi * 16 + g;
             int c0 = col0 + wx * 32 + nj * 8 + t * 2;
             uint8_t v0 = q8(acc[mi][nj][0]), v1 = q8(acc[mi][nj][1]);
             uint8_t v2 = q8(acc[mi][nj][2]), v3 = q8(acc[mi][nj][3]);
@@ -696,44 +717,69 @@ bmma_dist1024_u8(const int8_t* __restrict__ packed, uint8_t* __restrict__ dist_u
     }
 }
 
-__global__ void __launch_bounds__(64)
-chain1024_u8(const uint8_t* __restrict__ dist_u8, uint16_t* __restrict__ perm) {
-    __shared__ uint32_t s_best[2][2];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int grp = blockIdx.x, g0 = grp * 1024;
-    const uint8_t* dgrp = dist_u8 + size_t(grp) * 1024u * 1024u;
-    uint16_t used = 0;
-    int cur = 0;
-    for (int t = 0; t < 1024; ++t) {
-        if ((cur >> 4) == tid) {
-            perm[g0 + t] = uint16_t((g0 & 4095) + cur);
-            used |= uint16_t(1u << (cur & 15));
+// Four output-row tables and one table of W1 input columns. Each
+// block walks 1024 channels. A tie is resolved by the original channel index.
+// P0..P3 feed another hidden layer, so store their maps in packed K order.
+// The projection continues to read P4 in ordinary logical order.
+__global__ void __launch_bounds__(256)
+chain1024_u8(const uint8_t* __restrict__ distances, uint16_t* __restrict__ perm) {
+    __shared__ uint32_t winners[2][8];
+    __shared__ uint32_t history[256];
+    const unsigned tid = threadIdx.x, base = blockIdx.x * 1024;
+    const unsigned layer = base / 4096, start = base & 4095;
+    const bool embedding = layer == 4;
+    auto row = [&](unsigned channel) {
+        const uint8_t* ptr = distances + (base + channel) * 1024;
+        return reinterpret_cast<const uint32_t*>(ptr)[tid];
+    };
+    auto byte = [](uint32_t v, unsigned i) {
+        const uint32_t words[1] = {v};
+        return (words[i / 4] >> (8 * (i & 3))) & 255;
+    };
+    unsigned used = 0, cur = 0;
+    for (unsigned t = 0; t < 1024; ++t) {
+        const auto adjacent = row(cur);
+        if (!tid) {
+            history[t & 255] = cur;
+            const unsigned position = start + t;
+            // P0 follows one byte lane through successive K32 panels.
+            const unsigned input = (position % 128) * 32 + position / 128;
+            const unsigned slot = embedding ? input : (layer == 3 ? position : wire::packed(position));
+            perm[layer * 4096 + slot] = uint16_t(start + cur);
         }
-        uint4 v = reinterpret_cast<const uint4*>(dgrp + size_t(cur) * 1024u)[tid];
-        uint32_t words[4] = {v.x, v.y, v.z, v.w};
-        uint32_t best = 0xffffffffu;
-        if (used != 0xffffu) {
-            #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                uint32_t ww = words[w];
-                #pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    int bit = w * 4 + b;
-                    if (!(used & (1u << bit))) {
-                        uint32_t d = (ww >> (b * 8)) & 255u;
-                        best = min(best, (d << 10) | uint32_t(tid * 16 + bit));
-                    }
-                }
-            }
+        if (cur / 4 == tid) used |= 1u << (cur % 4);
+        // The same K32 panel in the previous byte lane is 128 visits back.
+        const unsigned prior = embedding && t >= 127 ? history[(t - 127) & 255] : cur;
+        const auto previous = row(prior);
+        unsigned best = 0xffffffffu;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned cost = byte(adjacent, i);
+            if (embedding && t >= 127) cost = 3 * cost + byte(previous, i);
+            const unsigned key = (cost << 10) | (tid * 4 + i);
+            best = min(best, (used & (1u << i)) ? 0xffffffffu : key);
         }
         best = __reduce_min_sync(0xffffffffu, best);
-        if (lane == 0) s_best[t & 1][warp] = best;
+        if (!(tid & 31)) winners[t & 1][tid / 32] = best;
         __syncthreads();
-        cur = int(min(s_best[t & 1][0], s_best[t & 1][1]) & 1023u);
+        best = winners[t & 1][0];
+        #pragma unroll
+        for (unsigned w = 1; w < 8; ++w) best = min(best, winners[t & 1][w]);
+        cur = best & 1023;
     }
 }
 
-// Batched 4-layer coalesced SMEM-staged repack of canonical W_l[4096][4096] into preswizzled SW128 32-panel 64-col-permuted W_l.
+// The first hidden product has no preceding hidden permutation. Choose
+// one for the embedding too, then carry its rows and biases together.
+__global__ void reorder_embed(const int8_t* w, const uint32_t* b, const uint16_t* order,
+                              int8_t* out_w, uint32_t* out_b) {
+    const unsigned word = blockIdx.x * 256 + threadIdx.x;
+    const unsigned row = word / 4, i = order[wire::packed(row)];
+    reinterpret_cast<uint4*>(out_w)[word] = reinterpret_cast<const uint4*>(w)[4*i + word%4];
+    if ((word & 3) == 0) out_b[row] = b[i];
+}
+
+// Permute both axes of W1..W4 while packing the final panels.
 __global__ void __launch_bounds__(256)
 repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_t* __restrict__ raw_b_all,
                              const uint16_t* __restrict__ perm_all,
@@ -748,45 +794,30 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
     const int8_t* raw_w   = raw_w_all + size_t(layer) * 4096u * 4096u;
     const uint32_t* raw_b = raw_b_all + size_t(layer) * 4096u;
     const uint16_t* P_out = perm_all  + size_t(layer) * 4096u;
-    const uint16_t* P_in  = (layer == 0) ? nullptr : (perm_all + size_t(layer - 1) * 4096u);
+    const uint16_t* P_in  = perm_all + size_t(layer == 0 ? 4 : layer - 1) * 4096u;
     int8_t* dst_w         = (layer == 0) ? w1 : ((layer == 1) ? w2 : ((layer == 2) ? w3 : w4));
     uint32_t* dst_b       = (layer == 0) ? b1 : ((layer == 1) ? b2 : ((layer == 2) ? b3 : b4));
 
-    const int src_row = P_out[t];
+    const int src_row = P_out[layer == 3 ? t : wire::packed(t)];
     reinterpret_cast<uint4*>(s_row)[tid] =
         reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u)[tid];
     if (tid == 0) dst_b[t] = raw_b[src_row];
     __syncthreads();
 
-    const int panel = tid >> 3;        // 0..31
-    const int vec = tid & 7;           // 0..7 (16 bytes each)
-    const int half64 = vec >> 2;
-    const int lane4 = vec & 3;
-    const int base_k = (panel << 7) | (half64 << 6) | (lane4 << 1);
-
+    // The input indices have already been placed in physical K order.
+    // Each thread fetches its sixteen u16 indices with two aligned loads.
+    const auto* pairs = reinterpret_cast<const uint4*>(P_in) + 2 * tid;
+    const uint4 lo = pairs[0], hi = pairs[1];
+    const uint32_t indices[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
     uint32_t out_words[4];
-    if (P_in == nullptr) {
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const int u0 = w * 4;
-            const uint32_t b0 = s_row[base_k | (((u0 + 0) >> 1) << 3) | ((u0 + 0) & 1)];
-            const uint32_t b1 = s_row[base_k | (((u0 + 1) >> 1) << 3) | ((u0 + 1) & 1)];
-            const uint32_t b2 = s_row[base_k | (((u0 + 2) >> 1) << 3) | ((u0 + 2) & 1)];
-            const uint32_t b3 = s_row[base_k | (((u0 + 3) >> 1) << 3) | ((u0 + 3) & 1)];
-            out_words[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-        }
-    } else {
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const int u0 = w * 4;
-            const uint32_t b0 = s_row[P_in[base_k | (((u0 + 0) >> 1) << 3) | ((u0 + 0) & 1)]];
-            const uint32_t b1 = s_row[P_in[base_k | (((u0 + 1) >> 1) << 3) | ((u0 + 1) & 1)]];
-            const uint32_t b2 = s_row[P_in[base_k | (((u0 + 2) >> 1) << 3) | ((u0 + 2) & 1)]];
-            const uint32_t b3 = s_row[P_in[base_k | (((u0 + 3) >> 1) << 3) | ((u0 + 3) & 1)]];
-            out_words[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-        }
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t a = indices[2*i], b = indices[2*i+1];
+        const uint32_t x0 = s_row[a & 65535], x1 = s_row[a >> 16];
+        const uint32_t x2 = s_row[b & 65535], x3 = s_row[b >> 16];
+        out_words[i] = x0 | (x1 << 8) | (x2 << 16) | (x3 << 24);
     }
-    *reinterpret_cast<uint4*>(dst_w + wire::address<TPOW_W_SWIZZLE>(t,panel*128+vec*16)) =
+    *reinterpret_cast<uint4*>(dst_w + wire::address<TPOW_W_SWIZZLE>(t, tid * 16)) =
         make_uint4(out_words[0], out_words[1], out_words[2], out_words[3]);
 }
 
@@ -894,10 +925,10 @@ struct State {
     bool has_grid_graphs = false;
     cudaGraphExec_t grid_graph[kBuffers][kBundle] = {};
     LayerDev layers[6];
-    int8_t* raw_w = nullptr;      // 4 x 16 MiB scratch for canonical W1..W4
-    uint32_t* raw_b = nullptr;    // 4 x 16 KiB scratch for canonical folded b1..b4
-    uint8_t* dist = nullptr;      // 16 x 1024 x 1024 clipped distances
-    uint16_t* perm = nullptr;     // 4 x 8 KiB P1..P4 permutations
+    int8_t* raw_w = nullptr;      // 4 hidden matrices, one transpose and the embedding
+    uint32_t* raw_b = nullptr;    // folded b1..b4 and b0
+    uint8_t* dist = nullptr;      // 20 x 1024 x 1024 clipped distances
+    uint16_t* perm = nullptr;     // 5 x 8 KiB P1..P4 and P0
     uint32_t* part[kBuffers] = {};   // [kBatchUnits][512] reduced L5 int32 partials
     uint2* w5p = nullptr;       // packed W5 m16n8k32 B fragments (128 KiB)
     int8_t* x0[kBuffers] = {};
@@ -917,9 +948,8 @@ int prg_fill(const SeedWords& sw, uint32_t stream_id, uint64_t first_block,
 }
 
 int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
-    if (prg_fill(sw, tpow::stream_w(0), 0, uint64_t(S.layers[0].out) * S.layers[0].in, S.layers[0].w, st)) return -1;
-    if (prg_fill(sw, tpow::stream_b(0), 0, uint64_t(S.layers[0].out) * 4,              S.layers[0].b, st)) return -1;
-    if (record_events) CK(cudaEventRecord(S.w_ready[0], st));
+    if (prg_fill(sw, tpow::stream_w(0), 0, uint64_t(S.layers[0].out) * S.layers[0].in, S.raw_w + 5*4096*4096, st)) return -1;
+    if (prg_fill(sw, tpow::stream_b(0), 0, uint64_t(S.layers[0].out) * 4,              S.raw_b + 4*4096, st)) return -1;
     for (unsigned idx = 0; idx < 4; ++idx) {
         const LayerDev& L = S.layers[idx + 1];
         if (prg_fill(sw, tpow::stream_w(idx + 1), 0, uint64_t(L.out) * L.in, S.raw_w + size_t(idx) * 4096u * 4096u, st)) return -1;
@@ -928,8 +958,13 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
     if (prg_fill(sw, tpow::stream_w(5), 0, uint64_t(S.layers[5].out) * S.layers[5].in, S.layers[5].w, st)) return -1;
     if (prg_fill(sw, tpow::stream_b(5), 0, uint64_t(S.layers[5].out) * 4,              S.layers[5].b, st)) return -1;
 
-    bmma_dist1024_u8<<<dim3(16,16,16),128,0,st>>>(S.raw_w,S.dist);
-    chain1024_u8<<<16,64,0,st>>>(S.dist,S.perm);
+    transpose_for_order<<<dim3(128,128),256,0,st>>>(
+        S.raw_w, S.raw_w + 4*4096*4096);
+    bmma_dist1024_u8<<<dim3(8,8,20),256,0,st>>>(S.raw_w,S.dist);
+    chain1024_u8<<<20,256,0,st>>>(S.dist,S.perm);
+    reorder_embed<<<64,256,0,st>>>(S.raw_w + 5*4096*4096, S.raw_b + 4*4096,
+        S.perm + 4*4096, S.layers[0].w, S.layers[0].b);
+    if (record_events) CK(cudaEventRecord(S.w_ready[0], st));
     repack_hidden_sw128_4_kernel<<<dim3(4096, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
@@ -1208,10 +1243,10 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         CK(cudaMalloc(&L.b, size_t(L.out) * 4));
         CK(cudaEventCreateWithFlags(&S.w_ready[l], cudaEventDisableTiming));
     }
-    CK(cudaMalloc(&S.raw_w, size_t(4) * 4096 * 4096));
-    CK(cudaMalloc(&S.raw_b, size_t(4) * 4096 * sizeof(uint32_t)));
-    CK(cudaMalloc(&S.dist,size_t(16)*1024*1024*sizeof(uint8_t)));
-    CK(cudaMalloc(&S.perm,  size_t(4) * 4096 * sizeof(uint16_t)));
+    CK(cudaMalloc(&S.raw_w, size_t(5)*4096*4096 + 4096*64));
+    CK(cudaMalloc(&S.raw_b, size_t(5) * 4096 * sizeof(uint32_t)));
+    CK(cudaMalloc(&S.dist,size_t(5)*4096*1024*sizeof(uint8_t)));
+    CK(cudaMalloc(&S.perm,  size_t(5) * 4096 * sizeof(uint16_t)));
     CK(cudaFuncSetAttribute(head_digest_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDigestSmem));
     for (int buf = 0; buf < kBuffers; ++buf) {
 #if TPOW_EMBED_V4
