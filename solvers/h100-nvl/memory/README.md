@@ -67,6 +67,8 @@ Record actual measurements only. Leave unmeasured cells blank or `pending`; neve
 | 2026-12-15 / iter 11 (exp) | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | `./benchmark.sh --track h100-nvl --units 4194304 --warmup 1 --trials 2 --audit 128` (dev override) | `1,042.784` (4M) | `62.4%` | trials `1,047.29` / `1,038.32` (heat drift) | `1,235-1,260 MHz` SM / `366-371 W` med / `52-63 C` | Doubled the macro-batch to `kBatchUnits=16384` (262,144 rows): halves the per-layer weight re-reads from HBM and the persistent-scheduler wave quantization (128 vs 64 waves). `+0.25%` vs the 8,192-unit 4M result (`1,040.224`), with the first measured trial at `1,047.29` before the die heats up. | kept if b32k does not improve |
 | 2026-12-15 / iter 11 (exp) | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | `./benchmark.sh --track h100-nvl --units 1048576 --warmup 1 --trials 2 --audit 128` (dev override) | `1,045.046` (1M) | `62.6%` | `0.08%` | `1,460 MHz` SM / `291 W` med / `51 C` | Cross-batch software pipeline: batch `b+1`'s PRG fill + embed GEMM on `aux_stream` while batch `b`'s hidden chain runs on the main stream; parity-duplicated `CachedOp`s, 4 activation buffers, private CUTLASS workspace per concurrent op. Audits clean, but **1.2% slower** than the serial embed-retile base (`1,057.56` at 1M): the aux-stream kernels steal SMs from the full-device persistent hidden GEMM, and the 400 W board cap leaves no idle headroom to absorb the extra work in parallel. | reverted |
 | 2026-12-16 / launch seed | `NVIDIA H100 NVL` (`ranked H100 NVL host`, driver `595.112.07`, CUDA `13.4`) | Official CI (`2^22` units, 2+5 trials) | `1,043.886` (`1,043.586` re-run) | `62.49%` | `0.03%` run-to-run | `~1,250 MHz` SM / `~370 W` med / `<= 0.03` CPU cores | Seeded prod baseline: embed retile `128x256x64` Coop (`128x128` epilogue), hidden `128x256x128` Coop (`128x64` epilogue), `kBatchUnits = 16384`, fused weight PRG + bias fold, `cudaGraphExec_t` replay, SHA-256 midstates. `512/512` conformance + `7,182/7,182` audits (`0` failures) | launch baseline |
+| 2026-12-17 / `c1a13069` (on `78771f6`) | `NVIDIA H100 NVL` (ranked host, official CI; developed without a local GPU) | Official CI (`2^22` units, 2+5 trials) | `1,070.803` | `64.1%` | `0.48%` | `1,277.6 MHz` SM / `362.8 W` med, `66 C` max / `0.03` CPU cores, `SW Power Cap` | On the CUTLASS `256x192x128` solver (`187c25d`, `1,065.532`): hidden-layer `1x2` cluster with TMA multicast of the `W` tile (56 -> 40 KiB L2->SM per CTA k-step). +0.5%, inside the spread; 0 audit failures. Superseded by the PTX solver below, which already multicasts both operands (`Cluster<2,8,1>`) | inconclusive (rejected: below +1% bar) |
+| 2026-12-17 / `830347ca` (on `bff28c9`) | `NVIDIA H100 NVL` (ranked host, official CI; developed without a local GPU, `sm_90a` compile-checked with `nvcc 12.8.93`) | Official CI (`2^22` units, 2+5 trials) | `948.248` | `56.8%` | `1.18%` | `1,620.3 MHz` SM / `367.9 W` med, `66 C` max / `0.01` CPU cores | `hidden<M,N>` k-loop with one wgmma batch in flight (`kStages = 2`): wait ready(t) -> 8x `IGMMA` -> `warpgroup_wait<1>` -> release stage t-1 -> TMA-issue stage t+1 into the freed slot. SASS was clean (8 `IGMMA` per `ARRIVE`, `DEPBAR.LE gsb0, 0x1`, no serialisation, 165-166 regs). **-20.9%**, 0 audit failures. The clock *rose* to 1,620 MHz at the same power, so the tensor pipes were starved, not power-capped. Root cause: with 2 stages, releasing stage t-1 now waits until ready(t) has arrived and batch t is issued, so the load of t+1 is chained behind the arrival of t. Prefetch depth collapses to about zero, and every stage pays the full 16-CTA multicast TMA latency. The base's `wait<0>` releases t-1 the moment batch t-1 retires, independent of ready(t). `wait<1>` therefore needs at least 3 slots (for example `4 x K128`, 230,464 B), and even then it only recovers drain time that costs little energy under the power cap | dead-end (with 2 stages) |
 
 ## Known dead ends
 
@@ -250,3 +252,76 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 · SXM proxy measurements (Claude Opus 5.5, unranked dev runs)
+
+Hardware: one `NVIDIA H100 80GB HBM3` SXM (700 W cap, board runs about 1,545-1,605 MHz at 699 W on this kernel), CUDA 13.x, Xeon Gold 6130 host (no AMX). These are dev measurements with a private timing script (one resident worker, 3 x `2^22`-unit RUNs with fresh seeds, nvidia-smi sampling), not the harness. Run-to-run spread on this board is about +-0.5% from thermal drift, so compare only alternating A/B pairs. SXM TOPS are not NVL TOPS.
+
+Baselines: dadon `bff28c9` about 1,564-1,580; the `fdb2f20` frontier kernel (`c40422ff` + idle-before-READY, idle disabled for dev) 1,640-1,656, i.e. +4.7% on SXM. Bit-exact digests matched across all exact variants below.
+
+Where `fdb2f20` spends a `2^22` run on SXM (nsys, `--cuda-graph-trace=node`): hidden layers 98% (about 4,070 us per layer per 202,752-row pass, 99% of the 132-SM dense INT8 peak *at the measured clock*), L4 with the fused head +84 us per pass (0.5%), embed 282 us per pass (1.7%, HBM-write floor about 248 us), seed-dependent model setup (PRG + `bmma_dist1024_u8` + `chain1024_u8` + repack) 1.6 ms per run (0.03%). The only remaining large lever is the power-capped clock.
+
+Power probes (NOT exact; weights or data altered, timing only):
+
+| Probe | TOPS | MHz / W | Reading |
+|---|---:|---|---|
+| control (`fdb2f20`, CPU suffix off) | 1,627-1,640 | 1,560 / 699 | |
+| logical weight rows identical in pairs (`n & ~1`) | 1,742 | 1,665 / 698 | B rows that are neighbours along N dominate tensor-core power |
+| identical in groups of 8 | 1,860 | 1,792 / 699 | |
+| identical in groups of 32 / all rows identical | 1,884 | 1,905 / 646-675 | hits the clock ceiling, no longer power-capped |
+| every row repeats its first 32 bytes along K | 1,631 | 1,560 / 699 | transitions along K cost nothing |
+| all weights zero | 1,884 | 1,980 / 506 | |
+| activations never stored (next layers read zeros) | 1,777 | 1,710 / 699 | A operand = 0 |
+| X reads always hit L2 (no HBM reads of activations) | 1,663-1,665 | 1,590 / 699 | HBM read traffic is worth only about 1.7% |
+
+Exact variants:
+
+| Variant | Result | Verdict |
+|---|---|---|
+| identity row permutation instead of `chain1024_u8` (XOR-popcount greedy chain) | 1,637 / 1,636 vs control 1,631 / 1,633 | the chain buys nothing measurable. With random rows a permutation can only cut neighbour Hamming distance by about 1.7% (best of 1,023 random rows is about 3 sigma below the mean), worth about 0.2% at most. Dead end for better tours or other metrics |
+| unsigned weights (see h2 in `campaign.md`: +6 MHz only) | not re-run | dead: the multiplier sign handling is not where the power goes |
+
+Earlier on `bff28c9` (same SXM, same script), all bit-exact and all superseded by the `fdb2f20` design: fused L4 + head with cross-CTA owner reduction + persistent embed (`+0..0.5%`, never above the 1% bar); per-K128-panel pipeline with per-panel barriers (`-2%` and `-1%`); 4 x K128 ring with `wait<1>` (`-1.3%`); 3-stage K128 (`-7.5%`, TC starved); per-WG rotated K order (`-0.5%`); lock-stepped WGs (`-2%`: the natural 1,000-2,000-cycle WG stagger matters); 1 x 16 cluster (`-4%`); zero-initialised first wgmma instead of `kOffset` MOVs (neutral).
+
+Conclusion for the next contributor: the frontier hidden kernel is at the tensor-core roofline for its clock, and the clock is set by data-dependent operand toggling that an exact transform of random int8 weights cannot reduce (permutation and sign choices are bounded by order statistics of random rows). The remaining exact headroom is the embed (about 0.2%), the head fusion (about 0.5%) and HBM traffic (about 3% total, but removing it needs cross-layer fusion with roughly double the L2 weight traffic).
+
+## 2026-12-18 · H100 SXM 8-GPU Campaign (`final_v2`, unranked dev runs on `fdb2f20`)
+
+Hardware: 8x `NVIDIA H100 80GB HBM3` SXM (`h100-sxm-1`, driver `580.196.07`, CUDA `13.4.92`, `700 W` cap, `1980 MHz` max SM, Intel Xeon Platinum 8480CL). All dev ABBA benchmarks ran GPU-only (`DEV_NO_AMX=1`, `-DTPOW_PRE_READY_IDLE_S=0`, `2^22` units/trial, 1-2 warmup + 4-8 paired ABBA same-seed trials, 32-48 audits/trial, `cpu_cores_max <= 0.007`) against untouched `fdb2f20_gpu` (`1,642.559 TOPS` baseline, `1,612.5 MHz` SM, `698.6 W` med, `65.0 C` max). `h100-sxm-1` `Cluster<16>` max active clusters = `7` (`112 SMs`; 8th GPC harvested).
+
+### Silicon & Architecture Probes (non-exact, timing only, 1 warm + 2 ABBA trials)
+
+| Probe | Base -> Probe (TOPS) | Delta | SM Clock (MHz) | Reading |
+|---|---:|---:|---:|---|
+| `W & 0xF0` / `W & 0x0F` | 1640.5 -> 1797.3 / 1674.0 -> 1833.0 | +9.56% / +9.50% | +154 / +157 | Zero MSB/LSB skew |
+| `W & 0xAA` / `W & 0x55` | 1640.4 -> 1774.9 / 1655.1 -> 1782.4 | +8.20% / +7.69% | +116 / +120 | Lower than `F0`/`0F` -> Radix-4 Booth encoding |
+| `W & 0xC0` / `W & 0x03` | 1644.5 -> 1883.4 / 1673.2 -> 1896.7 | +14.53% / +13.36% | +232 / +237 | 6 bits zeroed (~3 Booth digits off) |
+| N-stride `n & ~1` (`s1`) / `~2` (`s2`) / `~3` (`s3`) / `~7` (`s7`) | 1659.9 -> 1767.6 / 1659.1 -> 1656.4 / 1656.9 -> 1878.3 / 1653.2 -> 1879.7 | +6.49% / -0.16% / +13.37% / +13.70% | +150 / -12 / +233 / +237 | Virtually 100% of N-switching sits inside aligned 4-row groups `(4k..4k+3)` |
+| `probe_l2_x_rw_12m` / `24m` (wrap all X R/W in 12/24 MiB L2, `.wb` + `evict_normal`) | 1636.2 -> 1636.1 / 1665.9 -> 1659.3 | -0.003% / -0.401% | 1568 -> 1560 / 1598 -> 1590 | `embed` -33 us, `hidden` +92/+101 us (all-layer `.wb` clashes with W in 50 MiB L2) |
+| `probe_l0l1_ideal_wb_en` (L0 `.wb` + L1 `evict_normal`, 12 MiB ring, L2-L4 untouched) | 1645.6 -> 1650.5 | +0.301% | — | `embed` 277 -> 243 us, L1 3757.5 vs L2/3 3762.1 us (no L2 clash when `.wb` is L0-only) |
+| `probe_embed_nostore` (skip `st.global` in `embed_panel_v4`) | 1640.4 -> 1686.6 | +2.814% | — | `embed` 277 -> 70.4 us (DCE also strips epilogue IMAD/PRMT) |
+
+### Exact Bit-Exact Variants (6-12/12 `verify_exact` PASS, zero audit failures, `STACK:0` unless noted)
+
+| Variant | Med TOPS vs Base | Med Delta / Med Pair | SM Clock (MHz) | Verdict |
+|---|---|---:|---:|---|
+| **`TPOW_HEAD_OPT=1`** (`MOV_SPLIT=64`, `cp.async.ca` W5, `first_bias` preload, 2-batch RS-WGMMA + `next[128]=kOffset`, 160-162 regs / `STACK:0`) | 1656.62 vs 1652.43 (6 ABBA) | **+0.253% / +0.157%** | — (`L4-L1..3` 111 -> 73 us) | **kept** |
+| **`TPOW_TILES_PER_BLOCK=512`** (`kBundle=1`, `kRows=811,008`, `3.32 GiB < 4 GiB`, 154-159 regs / `STACK:0`) | 1640.27 vs 1640.71 (4 ABBA); +0.10-0.15% in 8-trial `final_v1` ablations | -0.027% / **+0.083%** | 1598 -> **1620** (+22) | **kept** |
+| **`TPOW_KOFFSET=0x00555555u`** (`5,592,405`, `TPOW_USE_SAT=1`) | 1656.29 vs 1656.00 (4 ABBA) | **+0.017% / +0.094%** | 1616 -> **1628** (+12) | **kept** |
+| **`TPOW_FAST_WARMUP=1`** (`steps=8`, 792u warmup + `cudaStreamSynchronize` after graph upload) + **`TPOW_PRE_READY_IDLE_S=195`** | 1650.84 vs 1650.53 (4 ABBA, resident idle=0) | +0.019% / +0.015% (`init` 2.59 -> 0.41-0.90 s) | 1624 -> 1620 | **kept** (cold-start NVL cooling + 115-151 s deadline margin) |
+| **`final_v2` combined (`HEAD_OPT=1 + TILES=512 + KOFF=0x555555 + FAST_WARMUP=1`, `BOOTH_PERM=0`, 8 ABBA)** | **1650.87 vs 1648.97** (6/8 pairs +) | **+0.115% / +0.103%** | `L4-L1..3` 111 -> 81 us, `head_digest` 27.6 -> 13.6 ms | **kept (submission candidate)** |
+| `TPOW_BOOTH_PERM=2` (12b Booth + 4b XOR, `chain4_u8<2048>`, 2.91 ms setup) | 1660.04 vs 1658.00 (4 ABBA); H2H vs `final_b0`: -0.041% (5/6 neg) | +0.123% solo / -0.041% H2H | 1628 -> 1635 | **reverted** (+1.75 ms setup outweighs gain on SXM) |
+| `TPOW_BOOTH_PERM=1` (`N=1024`, 1.58 ms setup) / `TPOW_SKIP_CHAIN=1` (identity) | 1669.51 vs 1668.92 / 1636.66 vs 1641.36 | +0.035% / -0.286% | 1646 -> 1650 / 1590 | **reverted** (keep `chain1024_u8`) |
+| `TPOW_HEAD_OPT=1, W5_BULK=1` (`MOV_SPLIT=64 / 96 / 0`) | -0.086% / +0.059% / -0.041% (6 ABBA) | slower than `cp.async.ca` (`+0.253%`) | — | **reverted** |
+| `TPOW_EMBED_3WG=1` (3-WG 192x256 independent CTAs, 160 regs / `STACK:0`) | 1659.30 vs 1660.04 (6 ABBA) | -0.045% / -0.136% (`embed` 276.7 -> 291.4 us) | — | **dead-end** (loses WG2 pipelined PRG) |
+| `TPOW_X_HINT=1` / `TPOW_X_HINT=2` (all X `evict_normal`) | 1636.07 vs 1641.05 / 1659.27 vs 1668.90 | -0.303% / -0.577% | -7 / -19 | **dead-end** (`evict_first` on X stays best) |
+| `TPOW_X_SWIZZLE=32` / `TPOW_W_SWIZZLE=64` / `TPOW_W_SWIZZLE=128` | -0.210% / -0.178% / -0.014% (+0.070% pair) | regressed / regressed / tied | -7 / 0 / +11 | **reverted** (keep `X=64, W=32`) |
+| `TPOW_L2_DIGEST=1` (per-grid `S.aux` digest + inline zero) | 1662.34 vs 1667.97 | -0.337% / -0.371% | 1650 -> 1654 | **dead-end** (`S.aux` steals SMs/L2 mid-bundle) |
+| `TPOW_WG1_WAIT2=1` / `TPOW_STAGGER_T=14` / `TPOW_K_UNROLL=2` | -2.906% / -0.731% / -0.236% | all regressed | 0 / 0 / -8 | **dead-end** (`wg==2`, `STAGGER_T=15`, `UNROLL=4` optimal) |
+| `TPOW_WGMMA_RS=1` (`ldmatrix.x4` ping-pong `ar[2][4]`) | 1548.26 vs 1639.54 (168 regs / **8 B spill**) | -5.567% | 1605 -> 1646 | **dead-end** (8 B spill + `wait<1>` stall) |
+| `TPOW_PDL=1` (`ProgrammaticStreamSerialization` on 3 concurrent grids) | 649.70 vs 1661.42 | -60.895% | 1631 -> 1980 (435 W) | **dead-end** (serialized main/mid/side) |
+| Store hints: `st.global.wt` (L1-L3 / L0-L3) / `L1::no_allocate` / `L1::no_alloc+L2::evict_first` | -0.478% / -0.437% / -0.132% / -0.024% | all worse or tied vs `.cs` | — | **dead-end** (`.cs` stays best) |
+| `kOffset` sweep: `768k` / `1M` / `2M` / `-1376256` / `0x05555555` / `0x15555555` / `0x002AAAAA` / `0x006AAAAA` / `0x40000000` | -0.025% / -0.079% / -0.409% / -0.376% / -0.057% / -0.036% / -0.069% / -0.071% / -1.533% | all neutral or regressed | — | **reverted** (`0x00555555` best) |
+| Chunked CUDA-graph L2-ring fusion (`L0+L1 C=2,4`, `L3+L4 C=2,3`, `both`, `STACK:0`) | -2.223% to -7.810% | `+550-620 us/pass` from 32-64 kernel relaunches/cold KREUSE | +15 to +165 | **dead-end** |
+| Spatial streaming `L0 (4 SMs) -> L1 (128 SMs)` (`STG.128` / `TMA store`, `STACK:0`) | -10.336% / -18.358% | 4-SM `embed` took `6.61-8.56 ms` vs L1 `3.64 ms` | +71 to +262 | **dead-end** (4-SM `STG.128`/compute starved 128 SMs) |
+| Spatial streaming `L2 (66 SMs) -> L3 (66 SMs)` (`9/12/15 MiB` L2 ring, `STACK:0`) | -4.532% to -7.476% | `L2+L3` `8,316-9,286 us` vs `7,530 us` unfused (`+786 us`) | 1620-1650 | **dead-end** (strip atomics + 44 MiB L2 clash + fewer `2x8` clusters) |
