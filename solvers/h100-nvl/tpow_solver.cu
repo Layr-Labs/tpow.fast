@@ -200,15 +200,15 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
     if (lane >= 32) return;
-    // A group can finish slot 1 while another still reads slot 0.
-    // Count their first warps independently per slot, then signal peers once.
+    // Each slot has a separate gate for its three representative warps.
     const unsigned gate = 6 + slot;
     if (threadIdx.x >= 128) {
         asm volatile("barrier.arrive %0, 96;" :: "r"(gate) : "memory");
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
+    const unsigned sources = (0x1554u << (rank & 1)) | (3u << (rank & 14));
+    if (M == 2 && N == 8 ? ((sources >> lane) & 1u) : lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -385,7 +385,7 @@ hidden(const int8_t* __restrict__ x,
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr int consumers = M + N - 1;
+    const int consumers = M == 2 && N == 8 ? ((blockIdx.x & 15u) - 2u < 12u ? 9 : 2) : M + N - 1;
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -446,14 +446,14 @@ hidden(const int8_t* __restrict__ x,
                                         "r"(bar), "l"(activation) : "memory");
                     }
                 } else {
-                    // A 1x2 pair shares one row: rank c sends *all* of X panel c
-                    // to mask 3. Larger clusters distribute eight 48-row slices.
+                    // Columns 1..6 each send one 8 KiB plane. Unsigned c-1 excludes column zero.
+                    constexpr bool six = M == 2 && N == 8;
                     constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
-                    constexpr unsigned perPanel = N == 2 ? 1 : 4;
+                    constexpr unsigned perPanel = N == 2 ? 1 : (six ? 3 : 4);
                     constexpr unsigned bytes = kXBytes / perPanel;
                     #pragma unroll
-                    for (unsigned slice = c; slice < 2 * perPanel; slice += N) {
-                        unsigned half = slice / perPanel, offset = (slice % perPanel) * bytes;
+                    for (unsigned slice = c - unsigned(six); slice < 2 * perPanel; slice += N) {
+                        unsigned half = six ? c >> 2 : slice / perPanel, offset = (slice - half * perPanel) * bytes;
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                                      "[%0], [%1], %5, [%2], %3, %4;"
                                      :: "r"(dst + half * kPanelBytes + offset),
