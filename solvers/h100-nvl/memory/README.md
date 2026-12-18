@@ -252,3 +252,32 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore ~2-minute ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 2026-12-18 · Candidate v16: Zero-sleep 400 W Hopper NVL + Zen 4 VNNI synthesis (on `1a2fc05`)
+
+### Prior settled submissions informing this design
+
+| Submission | PR | Status | Score (TOPS) | Telemetry | Finding |
+|---|---|---|---:|---|---|
+| `691cfa1a-e280-4e65-b644-2160e167982c` | `#193` (v12) | rejected | `1,260.984` | `0` audit failures | `Cluster<4,4,1>` lost `-8.3 TOPS` vs `Cluster<2,8,1>` at `1,300+ MHz` on 400 W NVL. |
+| `0bc73115-7c78-49fc-a4cb-da6cfbd78090` | `#202` (v13) | rejected | `1,171.158` | `0` audit failures | Early alternative schedule regressed clocks under 400 W cap. |
+| `575d7db6-1311-48c7-99a6-efb773d362d6` | `#215` (v14) | rejected | `1,254.059` | `0` audit failures | `IGMMA.U8.U8.SAT` + `row_sum` bias compensation regressed vs signed `IGMMA.S8.S8.SAT` (`c40422ff`). |
+| `10ab062b-22c7-4c62-b815-ad5b5ded72e6` | `#226` (v15) | rejected | `1,262.677` | `7.175214 s`, `1,403.63 MHz`, `354.74 W`, `1.7368` CPU cores, `0` audit failures | Confirmed `first_product.cuh` cooperative L0+L1 ring (`PR #224` `-5.33 TOPS`) and `keep_w5` register bloat (`166-167r`, disabling `first_bias` preload) cost ~`7 TOPS` vs the clean `2x8` SW64/SW32 persistent path. |
+
+### Architecture (v16, `0 s` pre-READY sleep)
+
+Built directly on `origin/main` `1a2fc05e525ce6c40438f3e48a700b2dcabf473e` (`init_timeout_s = 15 s`, zero pre-READY sleep, `wire_layout.h` `X = SW64` / `W = SW32` and `embed_panel_v4.cuh` unchanged):
+
+1. **L2-resident `T = 256` persistent schedule (`schedule.cuh`, `tpow_solver.cu`):** `TPOW_TILES_PER_BLOCK = 256` (`kRows = 405,504`, `kGridUnits = 25,344`, `kBundle = 2`, `kBatchUnits = 50,688`) keeps the per-grid activation working set (`49.5 MiB`) inside the H100 NVL `60 MiB` L2 while halving grid launches, with `1`-step partial-grid resolution (`trim_tail`, `grid_units`, `grid_steps`), `active_steps = steps & ~3u` on supplemental side CTAs `8..11`, and `band * 8` (`0, 8, 16, 24`) K-panel phases.
+2. **Low-power `kOffset` & register-diet mainloop/head (`tpow_solver.cu`):** `TPOW_KOFFSET = 0x00140000u` (2 static 1-bits vs 12 in `0x00555555u`), `TPOW_SASS_DIET = 1` (hoisted `dst0` base pointer and `issue_tile`), and `TPOW_HEAD_OPT = 1` (`head_epilogue_wg_opt` 2-batch RS-WGMMA with `first_bias` preload and `64/64` split `next[128]` hiding, without `keep_w5`).
+3. **Aligned 4-row quad Booth8 SWAR permutation (`perm_v7_quad.cuh`):** 4-silo parallel channel ordering (`TPOW_PERM_V7_SILOS = 4`, `MODE = 3` Raw8 + SWAR Booth8, `W30 = 2` aligned 4-row quads), `__forceinline__` device helpers (`0` SASS `CALL`s), and freed `S.dist` temporary buffer.
+4. **Hopper SHA-256 & single-launch model setup (`tpow_device.cuh`, `tpow_solver.cu`):** `__funnelshift_r` / `__byte_perm` + `#pragma unroll 1` 8-block `unit_digest_512_mid`, hoisted `__ldcs` `head_digest_kernel`, single-launch `prg_fill_all_model_kernel`, 4-slot pinned `h_embed_in`, `100%` `cudaGraphLaunch` coverage, and minimal `396`-unit `tpow_init` warmup (`<< 15 s` init timeout).
+5. **AMD EPYC Zen 4 AVX-512 VNNI suffix (`amx.h`, `amx.cpp`, `amx_policy.h`):** `TPOW_AMX_CHUNK = 24`, `TPOW_AMX_BATCH = 1`, `target = 193`, `pause_ns` cap `197`, cross-CCD L3 affinity (`l3`, `same_l3`, `diff_l3`), `12 + 12 + 8` zero-spill `VPDPBUSD` inline-asm microkernel, 2-way interleaved `amx_sha::prg2` for `X0`, GPU-side `pack_amx_from_raw_kernel<<<641, 256>>>` pre-folding `b_vnni[]` via `__dp4a` over dedicated `S.copy` D2H stream, `try_launch_host(b == 0)`, and `late_join` (`g_safe`).
+
+### Local verification (pre-submit)
+
+- **Bit-exact math & CPU/GPU parity (`verify_winner_v16.cpp`):** `GATE 1 ALL PASSED` (`T = 256` `kRows = 405,504` partial-grid bijections, `booth8_swar` 256-byte check, `8/8` `tpow-v1.json` KATs with `kOffset = 0x00140000u`, and `pack_amx_from_raw_kernel` + VNNI `CHUNK = 24, BATCH = 1, has_b_vnni = 1/0` bit-exact on KATs `0..3` & `49/49` units).
+- **Ranked `sm_90a` build & fallback builds (CUDA `13.4.92`, CUTLASS `3.9.2`):** `tools/build-solver.sh solvers/h100-nvl sm_90a` + 4 fallback variants (`TPOW_FORCE_PORTABLE_CLUSTER=1`, `TPOW_EMBED_V4=0`, `TPOW_HEAD_RED=1`, `TPOW_TILES_PER_BLOCK=128`) + `g++ -O3 -Wall -Wextra` on `amx.cpp` all exited `0`.
+- **`ptxas` & `cuobjdump --dump-sass`:** `0` bytes stack frame, `0` spill stores/loads, `0` `C75xx` warnings, `0` SASS `CALL`s, `0` SASS `STL`/`LDL`s across all 22 entry functions (`hidden<T,2,8,F>` = `156r`, `hidden<T,2,8,T>` = `160r`, `hidden<T,2,4,T>` = `160r`, `hidden<T,1,2,T>` = `159r`, `pack_amx_from_raw_kernel` = `28r`, `prg_fill_all_model_kernel` = `32r`, `head_digest_kernel` = `50r`, `smem_v7_quad` = `32r`, `extract_top32_v7` = `48r`, `bmma_dist_128x128_v7` = `127r`, `embed_panel_v4_kernel` = `168r`).
+- **Host KAT suite (`tools/run-host-test.sh`):** `HOST TEST OK (8 units)` on both `tests/vectors/tpow-v1.json` and `tests/vectors/tpow-tiny.json`.
+- **Ranked throughput projection (`[estimate]`):** Target `~1,275-1,285 TOPS` at `0 s` pre-READY sleep on the 400 W H100 NVL + 2x EPYC 9654 ranked host (`pending` official CI measurement).
