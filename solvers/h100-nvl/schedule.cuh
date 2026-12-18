@@ -36,6 +36,12 @@
 #ifndef TPOW_K_UNROLL
 #define TPOW_K_UNROLL 2
 #endif
+#ifndef TPOW_X_UNICAST
+#define TPOW_X_UNICAST 0   // 0 here; X multicast kept for the W-unicast A/B
+#endif
+#ifndef TPOW_W_UNICAST
+#define TPOW_W_UNICAST 1   // 1: main-like clusters (M==2) load W via 2x32KiB unicast instead of 2-way cluster multicast
+#endif
 
 #ifdef __CUDACC__
 #define SCHED_HD __host__ __device__ __forceinline__
