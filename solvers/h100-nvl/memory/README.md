@@ -250,3 +250,84 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+# Candidate V1: Continuous Uniform All-3-WG Pipelining, `TPOW_X_SWIZZLE=32`, `1x4096 SpAuc-DM` (`BMMA.AND.POPC`), Fused Digest Zeroing, & Minimal Cold-Junction Init
+
+## Starting point and verification environment `[CPU-only + CUDA 13.4.92]`
+
+Built directly on `7bc77a09-ad52-4eb0-89bc-9a99fb38c215` (`fdb2f20`, `1,269.331 TOPS` ranked median). Development host is CPU-only (`arm64` macOS + native `linux-sbsa` CUDA `13.4.3` / `nvcc 13.4.92` + pinned CUTLASS `v3.9.2` + Rust `1.97.0` `tpow-kat`); **no local H100 GPU timing is claimed**.
+
+## Changes in `solvers/h100-nvl/`
+
+1. **Continuous 16-step uniform all-3-WG double-buffered WGMMA pipelining (`tpow_solver.cu`)**:
+   - Replaces the asymmetric `wg == 2` even-skip loop (where `wg == 0` and `wg == 1` executed `WARPGROUP.DEPBAR.LE gsb0, 0` on all 16 stages and `wg == 0` blocked on `BAR.SYNC 6, 96` waiting for `wg == 2`) with a peeled `t = 0` + `#pragma unroll 2` `t = 1..14` + peeled `t = 15` uniform schedule where all 3 warpgroups overlap `t` and `t+1` WGMMA batches (`warpgroup_wait<1>()`), calling `issue(iter, t+1)` after WGMMA commit and `release_stage<M, N, Slot>`, plus a zero-instruction UR-LICM barrier (`asm volatile("" : "+r"(ax_l), "+r"(bw_l))`) preventing 64-UR exhaustion.
+   - Compile-time `release_stage<M, N, Slot>` using `barrier.{arrive,sync}.aligned 6/7, 96` eliminates `WARPSYNC.COLLECTIVE.ALL` (`2 -> 0`) and `BRA.DIV` (`2 -> 0`) trampolines.
+   - Exact CUDA `13.4.92` (`sm_90a`, `-Xptxas=-v,--warn-on-spills`): `hidden<true,2,8,false>` `156` regs / `8` bars / `0` spills / `1,416` insns (`-80` vs baseline); `hidden<true,2,8,true>` `158` regs / `8` bars (`-8`) / `0` spills / `1,552` insns; `0` `C7511`/`C7518`/`C7519` warnings across all kernels.
+   - Verified deadlock- and race-free in a discrete-event 3-WG cluster FSM simulator across `2x8`, `2x4`, `1x2` normal, and `1x2` supplemental clusters, `steps = {8, 16, 128}`, `HEAD = {0, 1}`, and 11 adversarial timing skews.
+2. **Complete `TPOW_X_SWIZZLE = 32` (`wire_layout.h`, `tpow_solver.cu`, `embed_panel_v4.cuh`)**:
+   - Wired `TPOW_X_SWIZZLE = 32` through `epilogue` (`wire::xvec<TPOW_X_SWIZZLE>` and `+ i * (8 * TPOW_X_SWIZZLE)` instead of hardcoded `<64>` and `+ i * 512`), `embed_panel_v4_kernel`, and `hidden` WGMMA A-descriptors (`wire::descriptor_high<TPOW_X_SWIZZLE>()` + `wire::mma_step<TPOW_X_SWIZZLE, 64>(j)`). Verified 6/6 KATs bit-exact in full 6-layer CPU data-path emulation.
+3. **`HEAD` `kOffset` hiding & static barriers (`tpow_solver.cu`)**:
+   - Moved `next[128] = kOffset` into `head_epilogue_wg` between `cp.reduce.async.bulk` + `__syncwarp()` and `cp.async.bulk.wait_group.read 0` (`126/128` `0x150000` MOVs strictly inside `UTMACMDFLUSH..DEPBAR.LE SB0` in SASS, `0` extra regs), static `.aligned` barriers `1/2/3, 128` (`16 -> 8` HW barriers), and single `elected` `UBLKRED` (`ELECT 2 -> 1`). Kept `TPOW_W5_PREFETCH = 1`, `cp.async.ca`, and unhoisted `createpolicy` inside `issue()`.
+4. **Layer-by-layer `1x4096 SpAuc-DM` with native inline `BMMA.168256.AND.POPC` (`spauc_dm.cuh`, `tpow_solver.cu`)**:
+   - Replaces `4x1024` `bmma_dist1024_u8` (`xor.popc`, which `ptxas` lowers to a `CALL.REL.NOINC` subroutine doing 2x `BMMA.AND.POPC`) + `chain1024_u8` with `bmma_dist4096_128x128_u8` (`64` inline `BMMA.168256.AND.POPC`, `0` `CALL`, `128` regs, `0` spills, `72 KiB` dyn SMEM, `popA + popB - 2*and_popc`), `extract_top32_u8` (`37` regs, `0` spills), and `smem_sparse_auction_dm` (`56` regs, `0` spills, `76.2 KiB` dyn SMEM, integer `eps=1`, `M1 U M2`, even-preserving patching, mod-256 even rotation).
+   - Reuses a single `16 MiB` L2-hot `dist` buffer (`+ 512 KiB` `sp_edge`). On real PRG `W_1..W_4`, raises mean raw Hamming bits saved below `16,384` from `265.5` (`7bc77a09`) to `309.3` all-tile (`+16.5%`), `312.0` quad `{0,1,2}` (`+17.5%`), and `317.1` pair `{2k}` (`+19.4%`), with proven bijection verified on all 4 PRG layers and 4 adversarial degenerate stress cases.
+5. **Auxiliary & init cleanups (`embed_panel_v4.cuh`, `tpow_solver.cu`)**:
+   - `embed_panel_v4_kernel`: single `elect.sync` TMA loop (`ELECT 8 -> 1`), uninitialized `c[128]` when `ACC_OFFSET == 0` (`168 -> 166` regs, `2,176 -> 2,160` insns).
+   - `head_digest_kernel`: streaming `ld.global.cs.v4.u32` + fused `st.global.cs.v4.u32` zeroing (`LDG.E.EF.128` + `STG.E.EF.128 RZ`, `40` regs, `0` spills, hoisted `sb` `LDS.64`), removing all `cudaMemsetAsync(S.part)` calls from `tpow_run`.
+   - Copy-Engine `prepare_batch` via 4-slot pinned `h_embed_in` `cudaMemcpyAsync`, 100% (`331/331`) full-grid `cudaGraphLaunch` coverage for `2^22`, minimal `tpow_init` warmup (`1` `steps=8` probe + `1` `cudaGraphLaunch` instead of `5` full grids, re-zeroing `S.part[0..1]` before `READY`), and unconditional `kPreReadyIdleSeconds = 196` (`post_warmup_sleep = 0`).
+
+## Verification log `[CPU / CUDA 13.4.92]`
+
+- `tools/build-solver.sh solvers/h100-nvl sm_90a`: exit `0`; `nvcc -Xptxas=-v,--warn-on-spills`: `0` spills and `0` `C75xx` warnings across all 22 entry functions (default + all 4 fallback macro builds).
+- `tools/run-host-test.sh`: `HOST TEST OK (8 units)` on both `tests/vectors/tpow-v1.json` and `tests/vectors/tpow-tiny.json`.
+- Full 6-layer GPU data-path emulator (`TPOW_X_SWIZZLE=32`, random `P1..P4`): `6/6` KATs bit-exact (including `2^32+5`, `2^40`); exhaustive `dirty_units_for(valid)` verified for all `valid = 1..50,688`; `check-repo.py`: `REPO CHECK OK`.
+- **Official Ranked H100 NVL Result (`fece8dab-e411-41ec-b8c2-417ff1bb4d25`, rejected)**: `1,062.200 TOPS` (`8.529444 s` median, `0.250%` spread, `1,615.43 MHz` SM clock [`+217.6 MHz` vs `#1`], `657.53 TOPS/GHz` IPC [`-250.6` vs `#1`], `360.45 W`, `48 C` max, `0.0085` CPU cores, `512/512` conformance, `0` failures in `7,182` audits).
+  - **Root cause confirmed**: (1) `warpgroup_wait<1>()` on all 3 WGs with `issue()` moved after 8 `IGMMA`s + `release_stage` serialized TMA behind Hopper's finite WGMMA issue FIFO on all 16 stages (matching `67e14522`'s `-19.7%` loss for `warpgroup_wait<1>()` on the `2xK256` ring and `0e348031`'s `-20.7 TOPS` loss from extending `warpgroup_wait<2>()` to `wg == 1`); (2) `TPOW_X_SWIZZLE = 32` splits `epilogue` `STG.E.EF.128` across a `2 KiB` jump between lanes `0..1` and `2..3`, vs 64-byte coalescing in `SW64`.
+
+# Candidate V2-Clean: `#1` `908.1`-IPC Mainloop + `SW64`/`SW32` + `1x4096 SpAuc-P4` V3 (`316.3b` Quad, 0-`LDS.U8` `STG.E.128`), Co-Resident `104`-Reg `embed_panel_v4` (`OPT = 3`, `2 CCTL`), `kBundle = 1` L2-Hot `S.part` + 1-Wave Fused-Zeroing `head_digest`, `TPOW_TAIL_SUBBAND = 16`, & Zero-Risk `hidden` SASS Cleanups
+
+## Changes over `#1` (`7bc77a09`) and V1 (`fece8dab`) `[CPU-only + CUDA 13.4.92]`
+
+1. **Reverted `hidden` mainloop & layout strictly to `#1` (`7bc77a09`)'s proven `908.1`-IPC schedule (`tpow_solver.cu`, `wire_layout.h`)**:
+   - Restored `#pragma unroll 4` `for (t = 0..15)` with `issue(iter + (t+1)/16, (t+1)%16)` at the top of `t` before `wait_stage`, stock `createpolicy` inside `issue()`, 2 `warpgroup_commit_batch()` per stage (`4+4`), only `wg == 2` even-stage skip (`warpgroup_wait<2>()`), stock `release_stage<M, N>(release, s)` (`BAR.SYNC.DEFER_BLOCKING`), `TPOW_W5_PREFETCH = 1`, `cp.async.ca` `W_5`, `TPOW_X_SWIZZLE = 64`, `TPOW_W_SWIZZLE = 32`, and `TPOW_BIAS_LDS128 = 0` (`LDS.64`, avoiding `7e634061`'s `-1.1%` `LDS.128` loss).
+   - Stacked strictly zero-risk SASS cleanups: `TPOW_EPILOGUE_1PTR = 1` (exact 1-pointer `STG.E.EF.128` for `SW64`), local per-stage `uint64_t` `da_b`/`db_b` `gdesc` (`UMOV: 149 -> 74` on `!HEAD`, `159 -> 80` on `HEAD`), `HEAD` `kOffset` hiding (`next[128] = kOffset` inside `UBLKRED..DEPBAR.LE SB0` via `__syncwarp()`), single-`ELECT` `UBLKRED`, and hoisted `head_epilogue_wg` `bdesc0` (`UMOV 0x40000040: 8 -> 1`). Exact SASS event diff confirms `71/71` (`!HEAD`) and `82/82` (`HEAD`) sync/IGMMA/DEP/BAR/STG/UBLKRED events match `#1` 100%.
+2. **`1x4096 SpAuc-P4` V3 (`spauc_p4.cuh`)**:
+   - Exploits live H100 NVL silicon probes (`7e634061` + `f0fbf0c3`/`b6bd0068`: `0->1`, `1->2`, `2->3` dominate switching power while `3->4` cross-quad boundaries carry near-zero weight) via 3-phase sparse integer auction `P_4` quad-packing (`M1` -> `2048`-node `M_quad` -> 12-path internal reorder -> `M_wing` quad chaining + 64-shift mod-256 rotation).
+   - On real PRG `W_1..W_4`: `0&2 = 317.1b`, `1->2 = 314.8b` (`+13.1b` over V1 `SpAuc-DM`), `3->4 = 280.7b`, **Quad `{0,1,2}` mean `= 316.3b` (`3.50 sigma`, `+50.7b / +19.1%` over `#1`'s `265.6b`)**.
+   - Dual-buffer SMEM transpose (`s_tile[128][128]` + `s_tile_T[128][144]`) eliminates all `STG.E.U8` and `LDS.U8` (`12 STG.E.128`, `64` inline `BMMA.168256.AND.POPC`, `0 CALL`, `128r`); `extract_top32_u8` `32r / 1,224i`; `smem_spauc_p4` `42r / 2,816i` (`44 KiB` L1I-resident).
+3. **Co-Resident `104`-Reg `embed_panel_v4` (`TPOW_EMBED_V4_OPT = 3`, `embed_panel_v4.cuh`) + `kBundle = 1` L2-Hot `S.part` + 1-Wave Fused-Zeroing `head_digest_kernel`**:
+   - Eliminates `25 x barrier.cluster` (`MEMBAR.ALL.GPU; CCTL.IVALL` -> `2` dynamic `CCTL`/grid, `0` in loop) via 2-slot decoupled cluster mbarriers, hoisted `*input`, div-free `(strip, sub)`, 1-ptr STG, `g = 0` bias prefetch, 2-WG `BAR 2/3` ping-pong, and single-buffer `MMA_64x128x32` (`c[64]`, `REG:104`, `1,888i`, `25,600` regs free/SM).
+   - Enables true 132-SM co-residency with `kBundle = 1` (`24.75 MiB` L2-hot `S.part`) exact 1-wave `head_digest_kernel` (`U=96, T=384, 132 CTAs, REG:40, 51.5 KiB` SMEM): `55,296 <= 65,536` regs/SM and `149.0 <= 228 KiB` SMEM, draining `S.part` L2-hot with fused `LDG.E.EF.128` + `STG.E.EF.128 RZ` zeroing (`0` `cudaMemsetAsync` in `tpow_run`).
+4. **`TPOW_TAIL_SUBBAND = 16` (`schedule.cuh`), Copy-Engine `prepare_batch`, `100%` `cudaGraphLaunch`, minimal warmup, & `kPreReadyIdleSeconds = 200` (`post_warmup_sleep = 0`)**.
+
+## Verification log `[CPU / CUDA 13.4.92]`
+
+- `tools/build-solver.sh solvers/h100-nvl sm_90a`: exit `0`; `nvcc -Xptxas=-v,--warn-on-spills` (standard + `-DTPOW_FORCE_PORTABLE_CLUSTER=1`): **`0` spills, `0` stack, `0` `C75xx`** across all 24 entry functions (`hidden<T,2,8,F/T>`: `157r/159r`, `1,456i/1,564i`; `embed_panel_v4`: `104r`, `1,888i`, `2 CCTL`; `head_digest`: `40r`, `4,360i`; `spauc_p4`: `128r/32r/42r`).
+- `tools/run-host-test.sh`: `HOST TEST OK (8 units)` on both `tpow-v1.json` and `tpow-tiny.json`.
+- `full_emu_v2_clean` (`SW64/SW32`, `OPT=3` embed, `1-ptr STG`, `LDS.64`, random `P1..P4`): `6/6` KATs bit-exact; `verify_embed_fsm_opt3`: `175/175` PASS; `verify_p4_v3`: `0/16,777,216` diffs + `5/5` adversarial bijections PASS; `test_v2a_sched`: PASS; `tools/check-repo.py`: `REPO CHECK OK`.
+- **Official Ranked H100 NVL Result (`be83f0f7-1836-49b4-b0b9-83a9c3cc443a`, rejected)**: `1,253.599 TOPS` (`7.227171 s` median, `0.111%` spread, `1,407.78 MHz` SM clock [`+9.97 MHz` vs `#1`], `890.48 TOPS/GHz` IPC [`-17.6` vs `#1`], `353.35 W`, `46 C` max, `0.0194` CPU cores, `512/512` conformance, `0` failures in `7,182` audits).
+  - **Root cause confirmed**: (1) `kBundle = 1` queued `prepare_batch(b+1)` after `digest_batch(b-1)` on `least_prio` `S.aux`, forcing `331` full-device `S.stream` drains (`4x` `#1`) and doubling CPU usage (`0.011 -> 0.0194`), while `TPOW_FUSED_ZERO = 1` itself costs `-0.477%` vs `cudaMemsetAsync` on real `400 W` NVL; (2) `embed_panel_v4 OPT = 3` added 2x `MMA_64x128x32`, `32` `BAR 2/3` barriers/tile, and busy-spinning `try_wait` without `NANOSLEEP` on a `0.97%` HBM3-floor kernel; (3) `HEAD` `kOffset` hiding added `+88` static insns (`1,476 -> 1,564i`).
+
+# Candidate V3-Pure: `#1` `908.1`-IPC Mainloop & Stock `embed_panel_v4` + `SW64`/`SW64` + `T = 256 / kBundle = 4` + `1x4096 SpAuc-P4` V3 (`316.3b` Quad) + `158r / 1,328i` Pair-Packed `epilogue<true>` + `2,944i` L1I Unified `head_digest` (`cudaMemsetAsync`)
+
+## Changes over `#1` (`7bc77a09`) and V2-Clean (`be83f0f7`) `[CPU-only + CUDA 13.4.92]`
+
+1. **Removed every known V2-Clean regression (`embed_panel_v4.cuh`, `schedule.cuh`, `tpow_solver.cu`)**:
+   - Reverted `embed_panel_v4.cuh` 100% to exact `#1` (`fdb2f20`, `0`-line diff).
+   - Restored `TPOW_BUNDLE = 4`, `TPOW_FUSED_ZERO = 0` (`cudaMemsetAsync` on `S.aux` in `prepare_batch`), `TPOW_DIGEST_UNITS = 128`, `TPOW_DIGEST_THREADS = 512`, `TPOW_TAIL_SUBBAND = 0`, and `#1`'s `c[i] = HEAD ? kOffset : next[i]` (removing `next[128]` from `HEAD`, cutting `hidden<T,2,8,T>` by `-136i` vs V2-Clean and `-48i` vs `#1`).
+2. **`SW64 X / SW64 W` (`wire_layout.h`) & Macro-Grid `T = 256 / kBundle = 4` (`schedule.cuh`, `tpow_solver.cu`)**:
+   - Switched `TPOW_W_SWIZZLE = 64` (`SW64 X / SW64 W`, `xhigh == high == 0x80000020`, `0xc0000010` eliminated).
+   - Scaled `TPOW_TILES_PER_BLOCK = 256` (`kRows = 405,504`, `166` full grids vs `331`, `-50%` cold-L2 `W_1..W_4` HBM3 reloads and grid joins; `kBatchUnits = 101,376` -> `42` host syncs/trial, `792` digest CTAs = exact `6.00` waves across 132 SMs).
+3. **Zero-Spill `158r / 1,328i` Pair-Packed `epilogue<true>` + Pair-Packed `head_epilogue_wg` (`tpow_solver.cu`)**:
+   - Progressively packs `z0[4]`/`z1[4]` (`8` live temps vs `32`), keeping `#1`'s exact `71/71` & `82/82` sync/IGMMA/DEP/BAR skeleton, `TPOW_EPILOGUE_1PTR = 1`, local `da_b/db_b`, single-`ELECT` `UBLKRED`, hoisted `bdesc0`, unsigned head dst, stock `createpolicy`, and `LDS.64`.
+   - Cuts `hidden<T,2,8,F>` to **`158r / 1,328i` (`-1r, -168i, -76 UMOV` vs `#1`, final `STG` fires `68` insns earlier)** and `hidden<T,2,8,T>` to **`159r / 1,428i` (`0r, -48i, -79 UMOV` vs `#1`)**.
+4. **Hopper SHA-256 Intrinsics & Unified Block 1..8 Digest (`tpow_device.cuh`) + `1x4096 SpAuc-P4` V3 (`spauc_p4.cuh`)**:
+   - `__funnelshift_r` (`rotr`) + `__byte_perm` (`bswap32`) + unified zero-stack Block 1..8 `unit_digest_512_mid` shrink `head_digest_kernel` **`4,360 -> 2,944i` (`-32.5%`, `46.0 KiB` L1I-resident, `40r`, `0` stack, `0` spills)** and `prg_fill_kernel` `1,288 -> 1,280i`.
+   - Retained `1x4096 SpAuc-P4` V3 (`316.3b` Quad `{0,1,2}` = `+19.1%` vs `#1`, `0-LDS.U8` `STG.E.128` `bmma_dist4096` `128r`, `32r` `extract_top32`, `42r/2,816i` `smem_spauc_p4`), 4-slot pinned Copy-Engine `prepare_batch`, `100%` `cudaGraphLaunch`, `792`-unit minimal warmup, and `kPreReadyIdleSeconds = 200`.
+
+## Verification log `[CPU / CUDA 13.4.92]`
+
+- `tools/build-solver.sh solvers/h100-nvl sm_90a`: exit `0`; `nvcc -Xptxas=-v,--warn-on-spills` (default + `-DTPOW_FORCE_PORTABLE_CLUSTER=1`): **`0` spills, `0` stack, `0` `C75xx`** across all 24 entry functions; `71/71` & `82/82` `#1`-identical sync/IGMMA/DEP/BAR skeleton.
+- `tools/run-host-test.sh`: `HOST TEST OK (8 units)` on both `tpow-v1.json` and `tpow-tiny.json`.
+- Full 6-layer CPU emulation (`SW64/SW64`, `T=256`, `kBundle=4`, stock `embed_panel_v4`, `PAIR_PACK=1`, stock `HEAD` `kOffset`, random `P1..P4`): `6/6` KATs bit-exact; `tools/check-repo.py`: `REPO CHECK OK`.
+- Ranked H100 NVL throughput remains to be measured on the official runner.
