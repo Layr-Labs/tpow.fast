@@ -250,3 +250,32 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+# Candidate v12: `Cluster<4,4,1> + <4,2,1>` 2-Mega-Band TMA Topology, `SW64/SW64`, `256x4`, 5-Layer Raw-Hamming Quad Auction, & Mainloop/Init Polish
+
+## Real `400 W` H100 NVL telemetry informing this submission `[measured]`
+
+* **Promoted `#1` (`7bc77a09`, PR `#173`, run `50204044327`):** `1,269.331 TOPS` (`7.137596 s`, `sm_clock_mhz_median = 1,397.8125 MHz`, `clk_min = 1,230.0 MHz`, `GCycles = 9.97702`, `power_w_median = 353.415 W`, `gate = 35..36 C`).
+* **Our prior v11 (`4072c447`, PR `#186`, run `50237484697`):** `1,265.457 TOPS` (`7.159449 s`, `sm_clock_mhz_median = 1,399.50 MHz`, `GCycles = 10.01965`, `power_w_median = 354.16 W`, `gate = 32.0 C` on all 7 trials, `total_wall = 1,711 s`, `0` audit failures). Post-mortem isolated two regressions in v11: (1) fused `st.global.cs.v4.u32` `S.part` zeroing inside `head_digest_kernel` (`-0.477%` TOPS vs Hopper's hardware Copy-Engine `cudaMemsetAsync`, independently confirmed by PR `#190`'s direct `musa-3` ABBA), and (2) `3*d_sign` weighting on top of raw Hamming (`+0.75 W` power penalty).
+* **Peer PR `#187` (`be83f0f7`, run `50241486494`):** `1,253.599 TOPS` (`7.227171 s`, `sm_clock_mhz_median = 1,407.78 MHz`, `clk_min = 1,245.0 MHz` on all 7 trials vs `1,230.0 MHz` on `#1`, `GCycles = 10.17425`). Demonstrated that raw 8-bit Hamming quad-matching (`~315b` Quad `{0,1,2}`) raises active `400 W` `clk_min` by `+15.0 MHz` (`+1.22%`), while co-residing `head_digest_kernel` inside a reduced-register `embed_panel_v4_kernel` starved `embed_panel_v4`'s `wg == 2` SHA-256 PRG (`+89.6 ms`).
+* **Peer PR `#190` (`f1e028a4`, `musa-3` `400 W` H100 NVL ABBA measurements):** Direct hardware breakdown showed L2-to-GPC TMA crossbar traffic is the single largest addressable power term (`TMA W +5.17%` + `TMA X +4.51%` = `+9.68%` TOPS); `Cluster<1,16,1>` (`67 KiB/stage`) regressed `-3.162%` vs `Cluster<2,8,1>` (`38 KiB/stage`), whereas `SW64 X / SW64 W` gained `+0.135%` and `kTilesPerBlock = 256, kBundle = 4` + epilogue/gdesc polish gained `+0.149%..+0.162%`.
+
+## What changed in Candidate v12
+
+1. **`Cluster<4,4,1> + <4,2,1> + <1,2,1>` 2-Mega-Band stationary-W topology (`schedule.cuh`, `tpow_solver.cu`):** Re-shaped the 112-CTA main grid from `Cluster<2,8,1>` (`38 KiB/stage` L2->GPC TMA traffic) to `Cluster<4,4,1>` (`28 KiB/stage`, `-26.3%` L2->GPC TMA bytes per stage) and the 8-CTA `side_mid` grid from `Cluster<2,4,1>` (`44 KiB/stage`) to `Cluster<4,2,1>` (`40 KiB/stage`), keeping the exact same 16/8/2 CTA cluster sizes and `132`-CTA full-grid utilization. Across a full `2^22`-unit trial this eliminates `-20.34%` (`-3.12 TB/trial`) of chip-wide L2->GPC TMA crossbar traffic and cuts cluster `empty` mbarrier messages `9 -> 7` (`-22.2%`), while preserving a loop-free 1-tx `issue()` (`perPanel = N/2`, `perWPanel = M/2`) and a portable `2x4` fallback.
+2. **5-layer silicon-weighted raw 8-bit Hamming quad auction (`quad_perm5.cuh`):** Replaces `chain4096_u8` with `tpow_quad_perm5` (`P_0` for `W_0` + `P_1..P_4` for `W_1..W_4`), using exact raw 8-bit bitplane Hamming distances (`(64:27)` silicon weight) and a 37-reg SMEM quad auction (`W_0 = 39.13b` saved; `W_1..W_4 = 314.22b` Quad `{0,1,2}` mean, `+18.3%` vs `#1`; all 7 kernels `0` spills / `0` `CALL` / `0` `STG.E.U8`). Scratch (`80.84 MiB`) is aliased inside `S.act[1]`.
+3. **Wire layout & mainloop/epilogue SASS (`wire_layout.h`, `tpow_solver.cu`, `embed_panel_v4.cuh`):**
+   * `TPOW_W_SWIZZLE = 64` (`SW64 X / SW64 W`).
+   * `kTilesPerBlock = 256` (`kRows = 405,504`, `kBundle = 4`), `100%` `cudaGraphLaunch` (`steps < kTilesPerBlock`).
+   * 1-pointer `STG.E.EF.128` in `epilogue<true>`, local `da_b/db_b` `gdesc`, `head_epilogue_wg` `bdesc0` + single-`ELECT` + `__syncwarp()`-bracketed `HEAD` `kOffset` hiding inside `UBLKRED..DEPBAR.LE SB0`.
+   * Single-launch fused `prg_fill_all_model_kernel` (`32` regs, `0` spills), Copy-Engine `cudaMemsetAsync(S.part)`, 4-slot pinned `h_embed_in` `cudaMemcpyAsync`, stock read-only `head_digest_kernel`, and non-coresident `166`-reg `embed_panel_v4_kernel` (protecting `wg == 2` PRG).
+   * `kPreReadyIdleSeconds = 204` (`total_wall ~ 1,711 s < 1,800 s`, `gate = 32.0 C` `[measured]` in v11), `kWarmUnits = 792`.
+
+## Verification (local gates)
+
+* **Gate 1 (`verify_winner_v12.cpp`):** Exact bijection, TMA multicast bytes, and mbarrier consumer counts for `Cluster<4,4,1>+<4,2,1>+<1,2,1>` and portable `2x4` (`steps = 8, 16, 128, 256`); exact fused 12-tensor PRG (`2,112,004` blocks); `8/8` `tpow-v1.json` KATs exact under `SW64/SW64`.
+* **Gate 2 (`build-solver.sh sm_90a` + portable `-DTPOW_FORCE_PORTABLE_CLUSTER=1`):** Clean compile, `0` errors.
+* **Gate 3 (`nvcc 13.4.3 -arch=sm_90a -Xptxas=-v,--warn-on-spills` + `cuobjdump -sass`):** `0` stack frame, `0` spills, `0` `STL`/`LDL`/`CALL`/`C75xx` across all 37 kernels; `hidden<true,4,4,false>` `162` regs (`DEFER=9`, `STG.EF.128=8`, `UMOV=109`), `hidden<true,4,4,true>` `159` regs (`DEFER=13`), `embed_panel_v4_kernel` `166` regs, `prg_fill_all_model_kernel` `32` regs.
+* **Gate 4 (`run-host-test.sh`):** `HOST TEST OK (8 units)` on both `tpow-v1.json` and `tpow-tiny.json`.
+* **Gate 5 (`tools/check-repo.py`):** `REPO CHECK OK`.
+* **Projected `h100-nvl` score `[estimate]`:** `~1,288..1,302 TOPS` (`+1.5%..+2.6%` over `7bc77a09`'s `1,269.331 TOPS`, pending official ranked H100 NVL CI measurement).

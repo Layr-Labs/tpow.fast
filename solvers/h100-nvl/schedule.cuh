@@ -49,11 +49,11 @@ static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
-constexpr unsigned kTilesPerBlock = 128;
+constexpr unsigned kTilesPerBlock = 256;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
-static_assert(kRows == 202752 && kRows % kActRows == 0);
+static_assert(kRows == 405504 && kRows % kActRows == 0);
 
 // SW128 stays entirely within a row. All 192-row transfers start on a
 // multiple of 192, so even a two-panel copy needs no boundary fixup.
@@ -75,12 +75,26 @@ struct Tile {
     bool load_bias, reuse_w, reuse_x, x_evict_first;
 };
 
-template<int M, int N>
+template<int M, int N, bool Mega4 = (M == 4)>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
-        // Main assigns both halves of bands 0..2 and the low half of 3.
-        // Splitting an octet into two portable clusters changes no coordinates.
-        if constexpr (M == 2) {
+        // 2-Mega-Band 4-row topology (4x4 main + 4x2 mid + 1x2 side):
+        // Mega-Band 0 (blocks 0..63): rows 8*it+{0..3}, cols 0..15.
+        // Mega-Band 1 (blocks 64..111 + mid 0..7 + side 0..7): rows 8*it+{4..7}, cols 0..15.
+        if constexpr (M == 4 && N == 4) {
+            unsigned mega = block / 64;
+            unsigned cl   = (block % 64) / 16;
+            unsigned r    = block % 4;
+            unsigned c    = (block / 4) % 4;
+            bool evict_x  = (mega == 0 && cl == 3);
+            return {8 * it + 4 * mega + r, 4 * cl + c, mega * 16, 0,
+                    it == 0, it != 0, false, evict_x};
+        } else if constexpr (M == 4 && N == 2) {
+            unsigned r = block % 4;
+            unsigned c = block / 4;
+            return {8 * it + 4 + r, 12 + c, 16, 0,
+                    it == 0, it != 0, false, false};
+        } else if constexpr (M == 2) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
@@ -94,6 +108,10 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
             // With no mid grid the first eight side CTAs take its even row.
             constexpr unsigned tail = kSideBlocks - 4;
             if (block < tail) {
+                if constexpr (Mega4) {
+                    return {8 * it + 4 + block / 2, 14 + block % 2, 16, 0,
+                            it == 0, it != 0, false, true};
+                }
                 // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
                 if constexpr (TPOW_SIDE_TOPO == 2)
                     return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
