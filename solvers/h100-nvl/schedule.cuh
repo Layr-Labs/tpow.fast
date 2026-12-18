@@ -1,4 +1,4 @@
-#pragma once
+#pragma once  // Modified from fdb2f20b for the 4x4 cluster schedule, 2026-12-18.
 
 // 0: original 2x1 side (linear schedule); 1: ten 1x2 pairs;
 // 2: one 2x4 mid cluster and six 1x2 pairs.
@@ -80,7 +80,14 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
         // Main assigns both halves of bands 0..2 and the low half of 3.
         // Splitting an octet into two portable clusters changes no coordinates.
-        if constexpr (M == 2) {
+        if constexpr (M == 4) {
+            // The final 4x4 hole is filled by logical 2x4 ranks 88..95
+            // and the usual first four pairs in the side grid.
+            const unsigned band = block / 32;
+            const unsigned row = ((block % 32) / (M*4)) * M + block % M;
+            return {8*it + row, 4*band + (block/M)%4, 16*(row/4), 0,
+                    it == 0, it != 0, false, band == 3};
+        } else if constexpr (M == 2) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.

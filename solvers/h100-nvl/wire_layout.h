@@ -1,10 +1,10 @@
-#pragma once
+#pragma once  // Modified from fdb2f20b for SW64 weights and bias packing, 2026-12-18.
 #include <stdint.h>
 #ifndef TPOW_X_SWIZZLE
 #define TPOW_X_SWIZZLE 64
 #endif
 #ifndef TPOW_W_SWIZZLE
-#define TPOW_W_SWIZZLE 32
+#define TPOW_W_SWIZZLE 64
 #endif
 #ifdef __CUDACC__
 #define WIRE_HD __host__ __device__
@@ -12,6 +12,11 @@
 #define WIRE_HD
 #endif
 namespace wire {
+// Adjacent uint2 pairs for the same lane occupy one 16-byte vector.
+// Applied only to W1 through W4. W0 and W5 keep their original layouts.
+WIRE_HD constexpr unsigned bias_slot(unsigned i) {
+    return (i & ~15u) | ((i & 6u) << 1) | ((i >> 2) & 2u) | (i & 1u);
+}
 static_assert(TPOW_X_SWIZZLE==128 || TPOW_X_SWIZZLE==64 || TPOW_X_SWIZZLE==32);
 static_assert(TPOW_W_SWIZZLE==128 || TPOW_W_SWIZZLE==64 || TPOW_W_SWIZZLE==32);
 // One 32 KiB tile remains a single linear multicast. Planes start on

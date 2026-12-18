@@ -1,5 +1,7 @@
 # H100 NVL: solver notes
 
+Modified from fdb2f20b on 2026-12-18 to document the transfer and adaptive solver experiments.
+
 **Active launch track** (one ranked job per node at a time). Track target: one NVIDIA H100 NVL 94GB (`sm_90a`, 132 SMs, 1,670.5 TOPS dense INT8 at 1,545 MHz reference clock, 3.9 TB/s HBM3, 60 MiB L2, `400 W` board power limit, `<= 55 C` thermal gate, `<= 2.0` average CPU cores across all timed trials, physical ceiling ~1,988 TOPS at 1,785 MHz max clock).
 
 > **Launch baseline notice:** This track is seeded with the top pre-launch Hopper solver (`~1,043.9 TOPS`, `62.5%` of `1,670.5 TOPS` dense INT8 peak: CUTLASS 3.9.2 `sm_90a` TMA + `wgmma` fused `q(c,b)` EVT kernels, `kBatchUnits = 16384`, CUDA Graph replay, and SHA-256 midstates). The official production baseline score is re-measured on the dedicated ranked `h100-nvl` host at import time. The earlier `646.732 TOPS` entry below is retained for historical comparison against the original unfused cuBLASLt starter.
@@ -250,3 +252,11 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 · Arithmetic transfer addresses on the three grids
+
+This revision of the 7bc77a09 tree changes the producer and the release lane mapping in tpow_solver.cu. It uses a fixed origin for the two-row clusters, refreshes the side origin on stage zero, and packs the panel displacement by direct arithmetic. See [the experiment record](transfer-addresses.md) for the comparison, proof, limits and credit to 7bc77a09, c40422ff, 2710ac6b and a3c8eec2. The CUDA 13.4.92 main full-grid text sections occupy 1320 and 1304 instruction slots. All twelve hidden kernels compiled without spills. The host vectors and independent CPU and laptop GPU addressing checks passed. There is no H100 measurement for this revision.
+
+## 2026-12-18 · Selecting the multicast layout and digest kernel
+
+The [new experiment](adaptive.md) extends the previous transfer-address work. It changes the transfer geometry, wire layout, bias packing, epilogue addressing and digest scheduling. The standard and square layouts can be compared on the same disposable grid before any real seed is available. The final candidate passed the sandbox build, host vectors, static schedule checks and isolated GPU arithmetic tests. No H100 NVL score or live cluster validation is claimed. The earlier section describes its own intermediate checkpoint. The newer combined build has 1288 and 1296 static slots in the main full-grid kernels.
