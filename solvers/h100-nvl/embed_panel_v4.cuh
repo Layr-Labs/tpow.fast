@@ -175,6 +175,8 @@ embed_panel_v4_kernel(
         } else {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         uint64_t da = desc_sw64(base + slot * A + wg * 4096);
+        const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
+        int8_t* const tile_y = y_panel + tpow_schedule::act_offset(0, unsigned(r0) & ~63u);
         #pragma unroll 1
         for (int p = 0; p < NC; ++p) {
             uint64_t db = desc_sw64(base + 2 * A + p * B);
@@ -194,11 +196,10 @@ embed_panel_v4_kernel(
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
 
-            const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
 
             // Keep the public parent's adjacent 128-channel panels within each strip.
-            int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(nt * 2, r0);
+            int8_t* p0_r0 = tile_y + size_t(nt * 2) * tpow_schedule::kActStride;
             int8_t* p1_r0 = p0_r0 + tpow_schedule::kActStride;
 
             #pragma unroll
@@ -210,7 +211,7 @@ embed_panel_v4_kernel(
                     bp[2*j] = make_uint2(z.x, z.y);
                     bp[2*j+1] = make_uint2(z.z, z.w);
                 }
-                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + ((((g & 1) * 4 + t) ^ (r0 & 7)) * 16);
+                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<64>(r0&63,(g%2)*4+t);
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     uint32_t p[16];
@@ -226,7 +227,7 @@ embed_panel_v4_kernel(
                     uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
                     {
                         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                     :: "l"(base_r0 + i * 1024), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+                                     :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
                     }
                 }
             }
