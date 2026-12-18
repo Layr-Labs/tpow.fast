@@ -48,6 +48,12 @@ WIRE_HD constexpr unsigned xvec(unsigned r,unsigned v) {
     const unsigned x=r/64*8192+(v*16/X)*64*X+(r%64)*X+(v*16%X);
     return x ^ ((x>>3)&(X-16));
 }
+// Two consecutive N8 fragments of a lane use one 16-byte bias load.
+// The natural column bits [3,2,1] encode fragment, lane-hi, lane-lo.
+// In shared memory the lane comes first, then the fragment within the pair.
+WIRE_HD constexpr unsigned bias_index(unsigned n) {
+    return (n & ~14u) | ((n & 6) << 1) | ((n & 8) >> 2);
+}
 WIRE_HD constexpr unsigned packed(unsigned k) {
     return (k&~63u)+(k&6)*8+((k>>2)&14)+(k&1);
 }

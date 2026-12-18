@@ -250,3 +250,37 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 · Immediate initialization and stationary TMA senders
+
+[Experiment, controls, command lines and checks](stationary-senders.md). The current solver removes the pre-READY idle described above. The main and middle grids reuse per-block source origins, the hidden bias layout pairs consecutive fragments, and the projection orders group one's next K block after group zero's W5 commit. The full 2 by 8 regular kernel dropped from 1,496 to 1,328 static instructions on CUDA 13.4.92. All hidden kernels compiled without spills. The local GTX 1070 Ti failed the H100 model gate after a successful sandboxed build. The ranked result appears below.
+
+## 2026-12-18 · PTX cache and scheduling experiments
+
+[Experiments and negative controls](ptx-cache.md) cover projection register reuse, L1 embedding loads, L2 replacement priorities, mixed-width products, cluster-private activation reuse and the startup selector. The measurements in that section distinguish generated machine code and host or Pascal component checks from H100 throughput.
+
+## 2026-12-18 · Ranked stationary-sender result
+
+[Official measurements for 9c090c2b](stationary-senders.md#official-h100-nvl-result-2026-12-18) give 1,250.430 TOPS with 512 conformance cases, 7,182 audits and zero failures. The 0.195% deficit against the no-delay control is smaller than the run's 0.5464% spread. No promotion. The next worker compares the extra projection wait directly with independent warpgroup progress.
+
+## 2026-12-18 · Hopper capacity and historical controls
+
+[Architecture limits and matched measurements](hopper-nvl.md) cover the 185 official scores through PR 201 and a follow-up check against PR 202. The five immediate-start controls with the same GPU source span 1,249.219–1,252.878 TOPS. Three separate source comparisons found that the per-tile activation priority switch lost about 0.5%. The simulator and the measured scores do not establish the actual L2 hit rate. The new experiments keep activation and weight multicast and test smaller live sets.
+
+## 2026-12-18 · Block-owned intermediate activations
+
+[Scratch reuse, input generation and checks](owner-rings.md) describes the one- and two-hidden-layer embedding alternatives, the L3 and L4 pair, the split K128 senders, the scope of the PTX discards and the fallback if host inputs arrive late. Both toolchains compiled 67 functions without spills. The stock local run built successfully but stopped at the required H100 NVL model check. Treat the traffic sweep as a model until hardware measurements are available.
+
+A follow-up check of the actual allocations caught a missing double allocation for L3 and L4. The revised solver groups both pairs, protects scratch reuse with a separate cluster-scope arrival and waits for every bias reader. The updated checker rejected eleven deliberately broken versions. The initial local build mentioned above preceded this correction.
+
+## 2026-12-18 · Block compression and digest checks
+
+[Block compression measurements](block-compression.md) cover the Local Inference Lab CSF layouts, lossless integer packing, exact sparse products and a small-matrix search. The 32 × 2 CSF checkpoint format expanded the hidden bytes to 213–239% of their original size. The head sums compressed but were already reduced in place. No software codec was added to the hot path. The [updated scratch and digest log](owner-rings.md) records the allocation fix, multicast acknowledgments and the 68-function build. The digest measurements are for a Pascal component only.
+
+## 2026-12-18 · Hopper shared-memory transfers
+
+[Main-grid experiments and verification](owner-rings.md) add direct input generation and two pairs using distributed shared memory. The original controller can retain the conventional kernels. The new main kernels passed the transfer and arithmetic replays and compiled without spills on both toolchains. A register-based variant caused serialization or stack traffic, and a four-matrix design increased median traffic in the model. The actual host selector matched 800,000 randomized decisions. The local H100 NVL run linked with a longer build timeout and then stopped at the GPU model check.
+
+## 2026-12-18 · Ranked adaptive PTX result
+
+[PR 211](https://github.com/Layr-Labs/tpow.fast/pull/211) scored 1,248.750 TOPS with zero failures over 512 conformance units and 7,182 audits. It missed promotion. The [full trial and telemetry record](ptx-cache.md) shows a 0.6083% spread and a 0.302% deficit to the five-run immediate-start median. This does not isolate a particular cache policy. The subsequent on-chip candidate passed 46,340,640 host dispatch traces covering all 864 plan combinations before submission.

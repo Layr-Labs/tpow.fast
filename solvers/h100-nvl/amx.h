@@ -94,3 +94,11 @@ void prepare_panel(const Model*);
 const int8_t* panel_output(int,unsigned);
 #endif
 } // namespace amx
+
+namespace tpow { struct PrgMidstate; }
+namespace raw_input {
+bool supported();
+// Each group of 16 rows supplies exactly 32 SHA blocks. The caller
+// passes a whole number of 192-row tiles with no out-of-range counters.
+void fill(const tpow::PrgMidstate&, uint64_t, uint8_t*, unsigned);
+}
