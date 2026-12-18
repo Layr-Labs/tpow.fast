@@ -469,7 +469,7 @@ hidden(const int8_t* __restrict__ x,
                 asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
                 #pragma unroll
                 for (unsigned p = r; p < 2; p += M) {
-                    const int8_t* src = w + ((tx.panel + p) * 4096 + col) * 128;
+                    const int8_t* src = w + wire::weight_panel<M>(tile.col, tx.panel, p);
                     unsigned b = dst + p * kPanelBytes + kXBytes;
                     if constexpr (M == 1) {
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "

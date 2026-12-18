@@ -22,9 +22,23 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+// Group 32 KiB W tiles by output column, then by the sender of each
+// K pair. The low four slot bits permute the pairs within each half.
+// even_panel and skew encode twice the pair index, so the byte shift is 14.
+template<unsigned M=2>
+WIRE_HD constexpr unsigned weight_panel(unsigned col, unsigned even_panel, unsigned half) {
+    const unsigned skew = ((col & 3u) << 3) | ((col & 12u) >> 1);
+    // A single sender issues both halves in 1x2 clusters. Expose the
+    // constant 512 KiB distance between the two global source addresses.
+    if constexpr (M == 1)
+        return (col << 20) + (half << 19) + ((skew ^ even_panel) << 14);
+    const unsigned base = (col << 6) | (half << 5) | skew;
+    return (base ^ even_panel) * 16384u;
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    const unsigned panel = packed_k / 128;
+    return weight_panel(row/256, panel & ~1u, panel & 1u) + panel_byte<W>(row%256,packed_k%128);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {

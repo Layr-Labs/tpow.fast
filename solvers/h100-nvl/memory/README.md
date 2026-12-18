@@ -250,3 +250,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 · Group W panels by column and sender from fdb2f20
+
+The repacker and TMA source now share a permutation of 512 global 32 KiB tiles per hidden matrix. Each main sender's W tiles lie in one 512 KiB span. XOR with a column-dependent mask permutes only the low four pair bits. The shared layout, K traversal, multicast counts and arithmetic are unchanged.
+
+CPU-only CUDA 13.4.92 compilation with `TPOW_CUTLASS_DIR=/cutlass TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh solvers/h100-nvl sm_90a /out/solver.stock` produced no spills or WGMMA serialization warnings. Device throughput remains unmeasured.
