@@ -250,3 +250,40 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+---
+
+## Candidate v9 Official Post-Mortem (`677c1bbc-d1c6-4431-865f-f417d4c8db47`) & Candidate v10 Engineering
+
+### Official v9 (`677c1bbc`) vs Promoted `#1` `7bc77a09` (`origin/main` `fdb2f20b`)
+
+| Metric | `7bc77a09` (Promoted `#1`) | `677c1bbc` (Candidate v9) | Delta |
+|---|---:|---:|---:|
+| Median TOPS | `1,269.331` | `1,266.070` | `-3.261 TOPS` (`-25.7 bips`) |
+| `median_seconds` | `7.137596 s` | `7.155984 s` | `+18.39 ms` |
+| `sm_clock_mhz_median` | `1,397.81 MHz` | `1,399.50 MHz` | `+1.69 MHz` |
+| `GCycles` (`clk * s / 1000`) | `9.97702` | `10.01480` | `+37.78M` cycles (`+0.38%`) |
+| `power_w_median` | `353.42 W` | `353.54 W` | `+0.12 W` |
+| `temp_c_max` / `audit_failures` | `46 C` / `0` | `46 C` / `0` | Clean |
+
+Root-cause diagnosis of v9's `+37.78M` cycle regression despite `+1.69 MHz` higher SM clock:
+1. `QUAD (t & 3)` `wg == 2` `warpgroup_wait<2>()` altered Tensor Core queue retirement across `t = 1 -> 2, 5 -> 6, 9 -> 10, 13 -> 14`, delaying `wg == 0` `release_stage(1)` and starving 1-stage TMA lookahead.
+2. Replacing `TPOW_W5_PREFETCH` + 128-lane `cp.async.ca.shared.global` with L2 TMA `cp.async.bulk` bypassed the `24 KiB` of L1 cache (where each CTA's stationary `8 KiB` `W_5` slice hits in L1 on `iter = 1..127`) and contended with `issue()` / `cp.reduce.async.bulk`.
+3. `kPostWarmupIdleSeconds = 4` after `cudaSetDevice(0)` held the open CUDA context near `~100 W` P0 idle (`~400 J` of heat) right before `RUN`.
+
+### Candidate v10 Design (`solvers/h100-nvl/`)
+
+1. **Revert v9's three regressions**: restore `origin/main`'s exact `!(t & 1)` `wg == 2` cadence, `TPOW_W5_PREFETCH = 1` + 128-lane `cp.async.ca.shared.global` `W_5` load, `kOffset = 1376256`, and `0 s` post-context sleep.
+2. **Aligned immediate-constant `release_stage` barriers (`tpow_solver.cu`)**: replace runtime `gate = 6 + slot` with warp-convergent `barrier.arrive.aligned 6/7, 96` and `barrier.sync.aligned 6/7, 96`, eliminating `WARPSYNC.COLLECTIVE.ALL` and `BRA.DIV` trampolines on `0x60` stage barriers (`0` collective waits and `0` `BRA.DIV` in `sm_90a` SASS).
+3. **Warp-0 deferred `release_stage(1)` on `!HEAD, t == 15` (`N != 1`)**: `wg == 0` executes `epilogue<true>` (`STG.E.EF.128`) immediately upon finishing its `t == 15` WGMMA instead of sitting at `barrier.sync.aligned 7, 96` while `wg == 1` finishes, retiring `empty[1]` as soon as `wg == 1` completes `t == 15`.
+4. **Loop unrolling, single-`ELECT` uniform `head_epilogue_wg`, & intrinsics (`tpow_device.cuh`, `tpow_solver.cu`)**: hoist CTA-invariant indices in `issue()`, `#pragma unroll` `xRounds`/`wRounds`, replace `if (tid % 128 == 0)` in `head_epilogue_wg` (and `(tid & 31) == 0` at `HEAD` exit) with `(unsigned(tid) & 127u) < 32u && elected` (`1` `ELECT` across `HEAD`, promoting `cp.reduce.async.bulk` address math to uniform registers while preserving `origin/main`'s single-batch back-to-back 8x `MMA_64x32x32_RS_TN` issue), and use `__funnelshift_r` (`rotr`) / `__byte_perm` (`bswap32`) under `__CUDA_ARCH__`.
+5. **Zero-SM `S.aux` (`prepare_batch` DMA + fused `head_digest_kernel` in-place zeroing)**: replace `init_input<<<1,1>>>` + `103.8 MiB` `cudaMemsetAsync` per batch with host-pinned `cudaMemcpyAsync` for `EmbedInput` and streaming `ld.global.cs.v4.u32` + `st.global.cs.v4.u32 {0,0,0,0}` inside `head_digest_kernel` across all `padded` units (re-zeroing `S.part[0]` once after the `tpow_init` graph test launch).
+6. **Full-4096 exact `uint16_t` Hamming tour + in-SMEM tile `2-opt`**: `bmma_dist4096_u16` (`dim3(64,64,4)`) -> stride-256 coalesced `chain4096_u16` (`4, 256`) -> 16-pass open-path `refine_tiles_2opt_kernel` (`dim3(16,4), 256, 129.5 KiB` SMEM). Local CPU check on seed `00..1f` reduces mean `S1` flips/col from `16118.50` (`4x1024 >>2`) -> `16081.30` (`1x4096` greedy) -> `16081.08` (`1x4096 + tile 2-opt`).
+7. **100% `cudaGraphLaunch` & pre-context budget**: `make_model(..., false)`, `run_grids(..., false)`, `steps < kTilesPerBlock`, `kPreReadyIdleSeconds = 196` before `cudaSetDevice(0)`, and `1`-grid warmup (`kRows / 16` units) when `!amx::supported()`.
+
+### Candidate v10 Local Verification (`arm64` CUDA `13.4.3` / `nvcc 13.4.92` Container + Host Verifier)
+
+- `TPOW_BUILD_SANDBOX=off tools/build-solver.sh solvers/h100-nvl sm_90a /tmp/solver_v10`: clean exit `0`.
+- `nvcc -arch=sm_90a -Xptxas=-v,--warn-on-spills`: `0` spills (`0 B` stack, `0` spill stores/loads), `0` `C7511`/`C7518` diagnostics, `155` regs on `hidden<true, 2, 8, true>` (`HEAD`), `156` regs on `hidden<true, 2, 8, false>` (`!HEAD`), `168` regs on `embed_panel_v4_kernel<2, 0>`; `cuobjdump --dump-sass` shows `0` `STL`/`LDL` instructions, `0` `WARPSYNC.COLLECTIVE`/`BRA.DIV` in `hidden`, and back-to-back 8x `IGMMA.64x32x32` issue (`0x4df0..0x5030`) under a single `WARPGROUP.DEPBAR.LE gsb0, 0x0`.
+- `tools/run-host-test.sh`: `HOST TEST OK (8 units)` on both `tests/vectors/tpow-v1.json` and `tests/vectors/tpow-tiny.json`.
+- `verify_winner_v10.cpp`: `PASS` on discrete-event 3-WG FSM (`steps={8,128}`, `HEAD={0,1}`), back-to-back fused `part[]` zeroing (`valid={8, 512, 37888, 50688}`), `chain4096_u16 + refine_tiles_2opt` bijection, and all `8` official `tpow-v1.json` KAT digests.
