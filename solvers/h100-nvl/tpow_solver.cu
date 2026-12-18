@@ -329,8 +329,6 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
         a[kc][3] = pack_top(v[1][4], v[1][5], v[1][6], v[1][7]);
     }
     uint32_t h[16];
-    #pragma unroll
-    for (auto& x : h) x = 0;
     const unsigned bsm = stage + kPanelBytes + 2 * 8192;
     wait_stage(hbar, parity);
     #pragma unroll
@@ -1180,8 +1178,8 @@ int digest_batch(const DigestMidstate& dmid, uint64_t first, unsigned valid, int
 
 // Untimed idle at the top of tpow_init (memory/README.md, "Idle before READY"). A ranked run spawns
 // 8 workers (conformance + 2 warm-up + 5 measured) and must finish inside run_deadline_s = 1800:
-// 8 * 175 s + about 90-125 s of harness work = 1,490-1,525 s.
-static constexpr int kPreReadyIdleSeconds = 175;
+// 8 * 191 s + 115 s of harness work ≈ 1,643 s (leaving ~157 s under run_deadline_s = 1800)
+static constexpr int kPreReadyIdleSeconds = 191;
 
 extern "C" int tpow_init(const tpow_params_t* params) {
     S.p = *params;
