@@ -642,3 +642,68 @@ const int8_t* panel_output(int,unsigned) {return nullptr;}
 #endif
 }
 #endif
+
+namespace raw_input {
+#if T8_NATIVE
+bool supported() {
+    unsigned a,b,c,d;
+    return __get_cpuid(1,&a,&b,&c,&d) && (c & bit_SSSE3) &&
+           __get_cpuid_count(7,0,&a,&b,&c,&d) && (b & bit_SHA);
+}
+// The first eight rounds are independent of the block counter. Interleave
+// two message schedules and emit the bytes directly at the SW64 offsets.
+__attribute__((target("sha,ssse3")))
+void fill(const tpow::PrgMidstate& prefix,uint64_t ctr,uint8_t* output,unsigned count) {
+    constexpr int Count=2;
+    using namespace amx_sha;
+    alignas(16) static constexpr uint32_t constants[64] = TPOW_SHA256_K;
+    const auto* K=(const __m128i*)constants;
+    const __m128i m0=load(prefix.w),m1=load(prefix.w+4);
+    State common=initial();
+    for(int t=0;t<2;t++){
+        const auto v=_mm_add_epi32(t?m1:m0,K[t]);
+        common.cdgh=_mm_sha256rnds2_epu32(common.cdgh,common.abef,v);
+        common.abef=_mm_sha256rnds2_epu32(common.abef,common.cdgh,_mm_srli_si128(v,8));
+    }
+    const State base=initial();
+    for(unsigned i=0;i<count;i+=Count){
+        __m128i w[4][Count];State st[Count];
+        #pragma GCC unroll 2
+        for(int p=0;p<Count;p++){
+            uint64_t c=ctr+i+p;
+            w[0][p]=m0;w[1][p]=m1;
+            w[2][p]=_mm_setr_epi32(prefix.w[8],prefix.w[9],prefix.w[10],__builtin_bswap32(uint32_t(c)));
+            w[3][p]=_mm_setr_epi32(__builtin_bswap32(uint32_t(c>>32)),0x80000000u,0,52*8);
+            st[p]=common;
+        }
+        #pragma GCC unroll 14
+        for(int t=2;t<16;t++){
+            const int j=t%4;
+            #pragma GCC unroll 2
+            for(int p=0;p<Count;p++){
+                if(t>=4){
+                    __m128i x=_mm_sha256msg1_epu32(w[j][p],w[(j+1)&3][p]);
+                    x=_mm_add_epi32(x,_mm_alignr_epi8(w[(j+3)&3][p],w[(j+2)&3][p],4));
+                    w[j][p]=_mm_sha256msg2_epu32(x,w[(j+3)&3][p]);
+                }
+                const auto v=_mm_add_epi32(w[j][p],K[t]);
+                auto& s=st[p];
+                s.cdgh=_mm_sha256rnds2_epu32(s.cdgh,s.abef,v);
+                s.abef=_mm_sha256rnds2_epu32(s.abef,s.cdgh,_mm_srli_si128(v,8));
+            }
+        }
+        #pragma GCC unroll 2
+        for(int p=0;p<Count;p++){
+            unsigned u=(i+p)*32;
+            u^=(u>>3)&48;
+            const auto a=_mm_add_epi32(st[p].abef,base.abef),b=_mm_add_epi32(st[p].cdgh,base.cdgh);
+            write16(output+u,_mm_unpackhi_epi64(b,a));
+            write16(output+(u^16),_mm_unpacklo_epi64(b,a));
+        }
+    }
+}
+#else
+bool supported() {return false;}
+void fill(const tpow::PrgMidstate&, uint64_t, uint8_t*, unsigned) {}
+#endif
+}

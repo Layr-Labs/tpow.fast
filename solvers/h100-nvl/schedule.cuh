@@ -50,13 +50,18 @@ constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
-constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
+constexpr unsigned kRowsPerStep = (kMainBlocks + kMidBlocks + kSideBlocks) * 192 / 16;
+constexpr unsigned kRows = kRowsPerStep * kTilesPerBlock;
+// Eight steps fill 33 complete 384-row strips, including the side grid.
+constexpr unsigned kStepGroup = 8;
+constexpr unsigned kUnitsPerGroup = kStepGroup * kRowsPerStep / 16;
+static_assert(kTilesPerBlock % kStepGroup == 0 && kStepGroup * kRowsPerStep % 384 == 0);
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
+// One 128-channel panel per strip. The swizzled subplanes stay within
+// their 64-row groups, so no 192-row tile crosses a strip boundary.
 SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
     return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
 }
@@ -111,15 +116,98 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         }
     } else {
         // Linear comparison schedule. Each grid owns a disjoint row range.
-        constexpr bool main = M == 2 && N != 1;
-        constexpr bool mid = (M == 1 && N == 8);
-        constexpr unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
-        constexpr unsigned first = main ? 0 : (kMainBlocks + (mid ? 0 : kMidBlocks)) * kTilesPerBlock / 16;
-        unsigned tile = block + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
+        // A 2x4 middle launch receives a block id displaced by kMainBlocks.
+        const bool mid = (M == 2 && N == 4 && block >= kMainBlocks) || (M == 1 && N == 8);
+        const bool main = M == 2 && N != 1 && !mid;
+        const unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
+        const unsigned first = main ? 0 : (kMainBlocks + (mid ? 0 : kMidBlocks)) * steps / 16;
+        const unsigned local = mid && M == 2 ? block - kMainBlocks : block;
+        unsigned tile = local + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
         return {first + strip * M + tile % M, col, (strip * 8) & 31,
                 main ? col / 8 : (N == 1 ? 0 : it & 1), !main || it < 2, false, false, true};
     }
 }
+
+// A cluster visits every column of its own rows in two successive layers.
+// The first pass writes to a cluster-private 192-row tile in the spare
+// activation buffer. The second pass writes the result back in place.
+// No other cluster reads or writes those rows in either buffer.
+template<int M, int N>
+struct PairPlan {
+    static constexpr unsigned span = 16 / N;
+    unsigned ring, start, stride, first_col, first_k;
+
+    SCHED_HD static constexpr PairPlan make(unsigned block, unsigned steps) {
+        const unsigned cluster = block / (M * N);
+        const bool middle = M == 2 && block >= kMainBlocks;
+        // Slots 0..27 are for the main clusters, 28..29 for the middle
+        // cluster and 30..35 for the six side pairs.
+        const unsigned slot = M == 1 ? 30 + cluster : cluster * M + block % M;
+        const unsigned row = M == 1 ? 15 * steps / 2 + cluster
+                                    : middle ? 7 * steps + block % M : slot;
+        const unsigned col = N == 4 ? 0u : (cluster * N) % 16;
+        return {slot, row, M == 1 ? 6u : middle ? 2u : N == 8 ? 14u : 28u, col + block / M % N, col * 2};
+    }
+
+    SCHED_HD constexpr bool second(unsigned it) const { return (it & span) != 0; }
+    SCHED_HD constexpr unsigned outer(unsigned it) const { return start + it / (2 * span) * stride; }
+    SCHED_HD constexpr unsigned column(unsigned it) const { return (first_col + (it % span) * N) % 16; }
+    // Before the last column group, a reader still needs the entire
+    // input. The final group can reuse its own input slot after reading
+    // it. Both K128 halves belong to the same group under the split XOR.
+    SCHED_HD constexpr unsigned embed_row() const { return kRows / 192 + ring; }
+    SCHED_HD constexpr unsigned middle_row(unsigned panel) const {
+        return embed_row() + (((panel - first_k) & 31u) < 32 - 2 * N ? 36 : 0);
+    }
+    SCHED_HD constexpr Tile triple(unsigned it) const {
+        return {second(it) ? outer(it) : middle_row(2 * column(it)), column(it), first_k,
+                it & 1, true, false, it % span != 0, !second(it)};
+    }
+    // A single hidden layer alternates column order at each row
+    // change. W1 then stays on the same column at the turn. The next
+    // embedding always uses the forward order so its leading K panels
+    // are published before the early stage-zero request.
+    SCHED_HD constexpr unsigned turn_column(unsigned it) const {
+        return column(second(it) ? (span - 1) - it % span : it);
+    }
+    SCHED_HD constexpr unsigned next_row(unsigned it) const {
+        return second(it) ? embed_row() : middle_row(2 * column(it));
+    }
+    SCHED_HD constexpr Tile compact(unsigned it) const {
+        return {outer(2 * it), turn_column(it), first_k, it & 1, true,
+                it && it % span == 0, it % span != 0, false};
+    }
+    SCHED_HD constexpr Tile destination(unsigned it) const {
+        return {second(it) ? outer(it) : kRows / 192 + ring, column(it), first_k,
+                it & 1, true, false, it % span != 0, !second(it)};
+    }
+};
+
+// The seven 2x8 clusters begin at row tiles 0..13. The 2x4
+// cluster starts at 896 and the six 1x2 clusters at 960..965.
+struct StartRow {
+    unsigned src, dst;
+    SCHED_HD static constexpr StartRow make(unsigned id, unsigned steps) {
+        const unsigned row = id < 14 ? id : id < 16 ? 7 * steps + id - 14
+                                                    : 15 * steps / 2 + id - 16;
+        return {row, kRows / 192 + (id < 14 ? id : id + 14)};
+    }
+};
+
+// A slot's readers can retire a retained operand without receiving
+// a transfer from its owner. Keep two generations of acknowledgments.
+// To release step t to B, A first arms its ready barrier at t. That
+// requires B's release of t-S, which is after B has observed the
+// preceding acknowledgments at t-2S. The peer sets are symmetric.
+// The two-stage paths use tile-local steps (16 and 32 are multiples
+// of the full period 8). The three-stage paths use absolute steps.
+template<unsigned S>
+struct Releases {
+    static_assert(S == 2 || S == 3);
+    SCHED_HD static constexpr unsigned index(unsigned t) { return t % (2 * S); }
+    SCHED_HD static constexpr unsigned prior(unsigned t) { return index(t + S); }
+    SCHED_HD static constexpr unsigned parity(unsigned t) { return ((t + 3 * S) / (2 * S)) & 1u; }
+};
 
 constexpr unsigned kXBytes = 192 * 128;
 constexpr unsigned kWBytes = 256 * 128;
