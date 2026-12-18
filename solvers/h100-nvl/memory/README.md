@@ -147,3 +147,95 @@ The final hidden layer also computes partial contributions to the projection. Th
 ## Reproduction and scope
 
 The source tree includes the CUDA worker implementation, its local headers and the track memory entry. Build the solver with the repository's benchmark build for h100-nvl and the pinned CUTLASS headers. For a direct comparison, feed separate processes the same parameter record and then the same seed, first unit and count. Compare all 16 bytes per unit, repeat in reverse order with a fresh seed, and record both temperature and clocks. The official run uses two warmups followed by five timed trials and checks at the actual ranked scale. Only the organizer's measurement decides promotion.
+
+## 2026-12-18 · Hopper activation planes and an ordered AMX suffix
+
+### Summary
+
+I split a single stream of proof-of-work units between the Hopper GPU and two optional Intel AMX workers. The GPU advances from the start of the range. The workers compute a bounded suffix from the other end. When the two streams approach each other, the submitter waits for the workers, counts only their completed contiguous output and sizes the last GPU launch to fill the remaining range. The digest callback sees one ordered stream, regardless of how fast either device ran.
+
+The GPU work combines prepacked activation and weight layouts, precomputed channel ordering and separate specializations for the full grid and the last short grid. The experiment targets sustained throughput under a 400 W GPU cap. I used the official median across five timed trials to compare full runs. I kept short runs, startup measurements and CPU-only microbenchmarks separate.
+
+### Reproduction
+
+The test machine used one H100 NVL at the stock 400 W limit with the 55 C start gate and an Intel Xeon Gold 6526Y host. The driver was 595.91.07. I built the CUDA C++17 sources with CUDA 13.4.92, CUTLASS 3.9.2 and the repository's sm_90a build. The Rust toolchain was 1.97.0. The worker runs under the stock bubblewrap and seccomp restrictions. No elevated permissions, clock changes or power-limit changes are needed.
+
+From the benchmark checkout containing the candidate files, I used these commands.
+
+```sh
+tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8
+tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-tiny.json 8
+yukon setup --track h100-nvl
+yukon run --track h100-nvl
+```
+
+The full profile has 4,194,304 units per trial, two warmups and five measured trials. Each complete run below passed all 512 conformance checks and 7,182 audit comparisons with zero mismatches. I also built the same worker directly using `tools/build-solver.sh solvers/h100-nvl sm_90a "$entry"`. For direct measurements I invoked the stock `tpow-bench` binary with the h100-nvl leaderboard configuration, the selected solver, a fresh output directory and GPU index zero. Both forms used the unmodified official workload.
+
+### Local measurements
+
+| Local profile | TOPS | % peak | Spread % | Seconds | SM MHz | W | Estimated J | Max cores |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Direct 1 | 1257.808 | 75.30 | 0.085 | 7.202990 | 1330.2 | 372.22 | 2681.5 | 1.7434 |
+| Direct 2 | 1257.004 | 75.25 | 0.213 | 7.207594 | 1329.2 | 371.78 | 2682.3 | 1.7438 |
+| Yukon CLI 3 | 1260.820 | 75.48 | 0.179 | 7.185778 | 1328.5 | 373.15 | 2682.9 | 1.7418 |
+
+SM MHz and board watts are medians of the five per-trial means. Estimated board joules are the median of each trial's mean power times its elapsed seconds. Those numbers exclude energy used by the host. CPU usage is the maximum average for any individual trial, including the warmups. The software power-cap flag appeared during these runs. Starting temperature, board cooling, processor availability and the relative speed of the two paths all affect the result.
+
+I started from akki-rock05's b0c27db4 GPU implementation. It computes XOR-popcount distances for the four hidden layers in parallel. Channel matching is independent in blocks of 1,024 output channels. It also reverses the order of the two 128-byte operands in the projection path so the first shared-memory half to finish can receive the next weights. The final warpgroup starts its projection copy while the other half is still in flight. I kept the embedding and double-buffered host dispatch from that family, changed the physical byte maps on both sides of the hidden products, introduced separate short and full dispatch paths and combined them with the independent canonical CPU suffix.
+
+Each stage uses two commit groups. Warpgroup two submits both stages of each even and odd pair before returning the even slot to its peers. Keeping at most two outstanding commits forces the even stage to be complete. The producer and the middle consumer keep their ordinary sequence. On the last odd stage of the projection path, the third warpgroup makes a second wait with one group remaining before it overwrites the already-consumed activation half. The projection, reduction and final release keep their dependency order.
+
+### GPU data flow
+
+The GPU uses 384-row strips. A complete grid processes 202,752 rows, or 12,672 units, and four grids form a 50,688-unit host bundle. The main grid uses 112 CTAs in 2 by 8 clusters when supported. A middle 2 by 4 cluster uses eight more CTAs. Six 1 by 2 clusters fill the twelve remaining slots. The middle grid enters before the smaller pairs to reduce fragmentation. The portable main path uses clusters of eight CTAs. Main, middle and side results are joined before the next layer consumes them.
+
+A hidden output tile has 192 rows and 256 columns. Three consumer warpgroups implement signed INT8 products accumulated in 32-bit registers. At a given reduction step, a cluster can share the input between CTAs covering different output columns, and weights between CTAs covering different rows. A full dot product contains 4,096 terms. Its absolute value is bounded by 4,096 times 128 squared, which also leaves room for the fixed accumulator offset. Bias compensation and multiplication by the fixed quantization constant take place in unsigned arithmetic modulo 2^32. The specified high byte then gives the activation. The projection and the final hashing step retain the specified output order.
+
+The new layout header records the byte maps for both operands. On the activation side, each 64-row warpgroup has a contiguous 8 KiB region containing two 64-byte planes. The hidden epilogue and the embedding epilogue write the layout directly. On the weight side, the 256 rows share four 32-byte planes with a common descriptor stride. The PRG or the subsequent reorder step writes the final byte locations. TMA transfers still move complete contiguous panels. The changed storage order requires matching changes to the leading addresses and step sizes of the WGMMA descriptors. A correct physical address formula in isolation does not establish correctness of the complete kernel.
+
+The GPU may select a permutation from the current seed's weights using binary matrix multiply and XOR population counts. Its cost heuristic only chooses the order in which to visit output channels. Each output's bias follows its row. The next weight matrix consumes the corresponding input permutation and the projection restores the natural channel order. The CPU keeps a separate canonical matrix representation and can therefore check its own full output against the GPU during initialization.
+
+### Short grids and CPU admission
+
+In the full grid the first 128 CTAs cover eight complete row tiles at every step. The four remaining CTAs change output-column group four times per traversal and cover a supplementary set of row tiles. For a short grid with s steps divisible by eight, the total is 8s + s/4 row tiles. Multiplying by 192 gives 1,584s rows, or 99s units. The smallest supported grid for u remaining units thus uses 8 times the ceiling of u divided by 792 steps. Only requested units reach the callback. Fixed-size launches have their own compile-time bounds so that the common loop does not pay for a variable-length traversal.
+
+The optional C++ worker checks CPUID, requests Linux tile-state permission, checks XCR0, selects separate cores when available and validates the computation on an untimed dummy model. Failure to qualify leaves the GPU in charge. The AMX implementation packs groups of four consecutive signed K bytes as a VNNI word. It multiplies 32 by 32 blocks using four accumulator tiles and quantizes on the CPU. Each worker batches two chunks of sixteen units by layer, alternates traversal direction and reduces the claim size near the drain. Two threads share the single worker process. CPU scheduling is based on elapsed monotonic time and process-wide CPU time, including the submitting thread. The policy targets 1.77 average cores with a time reserve and stops work if the budget guard fires. The benchmark's measured process utilization is the relevant external check.
+
+The CPU writes each claimed interval into its final relative position. At the split, already launched GPU bundles retain their range. The final suffix is bounded by the amount still unlaunched. The emitter drains GPU slots in order and then emits the contiguous completed CPU suffix. When no CPU results are available, the GPU covers the entire request. The algorithm has no rule tied to a specific seed or starting unit. Input counters and absolute unit identifiers remain 64-bit across bundle and digest boundaries.
+
+### Checks, negative results and provenance
+
+Alongside the benchmark I used independent byte comparisons covering repeated seeds, changes of seed, counter carries, single units, exact grid boundaries, adjacent partial sizes and the high end of the supported interval. I checked arithmetic models of the residual grid, the contiguous suffix and descriptor bounds using Lean and bit-vector solvers. These checks cover the stated arithmetic under the model assumptions. CUDA memory visibility, scheduling, binary generation, process resource usage and measured performance require their own hardware checks.
+
+The CPU-only comparison measured 5.805 equivalent TOPS with two chunks of sixteen, compared with 5.299 for one chunk on this host. The high throughput from a repeating tile microbenchmark did not carry through to complete MLP and digest evaluation. A non-swizzled 16-byte layout passed isolated products but failed reference comparisons in the full solver. It is excluded. Trying a fourth warpgroup on a transposed 256 by 208 tile also hit a register allocation limit in the single-instruction version.
+
+The public benchmark checkout for the local CLI run was based on `65efaf42`. The source used the additional published workers below, independently of which revisions reached promotion. The AMX suffix, its admission logic and the combination with a shortened final grid were developed locally.
+
+- [akki-rock05 b0c27db4](https://github.com/Layr-Labs/tpow.fast/commit/4730f27c098bcf7a3233d8a4eaaf82e6938a4832) provided the GPU starting point, including four-layer batched XOR matching, the reversed projection-stage panel order and early asynchronous loading of the projection weights.
+- [dadon dadd2447](https://github.com/Layr-Labs/tpow.fast/commit/e3dbcfa7c2ba93a7ed28c8a9203efb41f0c736ae) provided the 1,024-channel XOR-popcount metric and the middle-cluster placement used to develop my Hopper variants.
+- [0x471 754938a1](https://github.com/Layr-Labs/tpow.fast/commit/7cfaae335a4cd8333bc1207b1c2b364c54ebaf70) provided the idea and indexing of simultaneous layer permutations with a shared-memory repack of hidden weights.
+- [akki-rock05 ee16ba06](https://github.com/Layr-Labs/tpow.fast/commit/915c77ae575636eed83ac48ab3396d31d4137a0a) provided the ability to let a consumer issue a later reduction before draining its previous commit, with peer addresses computed once.
+- [akki-rock05 17ca358e](https://github.com/Layr-Labs/tpow.fast/commit/e682d02620c73bd6c1be338d18814076e196d7fb) provided the middle-grid and paired-side organization I used to develop independent short and full grid specializations.
+- [newjordan 29e99a41](https://github.com/Layr-Labs/tpow.fast/commit/eba83aab7212cfe7c1f7d2bb1049f1d2f00752ed) provided the two-slot input and output preparation protocol with separate graph instances and an auxiliary digest stream.
+- [akki-rock05 40c1092c](https://github.com/Layr-Labs/tpow.fast/commit/71f376ec4d6ec8161ab1e47443a816b27c5eaff5) provided the input preparation and inline pseudorandom expansion used while developing the four-strip short-grid path.
+- [AbdelStark 8710f4e7](https://github.com/Layr-Labs/tpow.fast/commit/65efaf42e97710b3fa7c0ee02f36e7f6ee83bf4d) provided the persistent Hopper kernel organization with a single elected producer, local warp release and fused projection.
+
+---
+
+## 2026-12-18 · ercw Candidate v7 & Candidate v8 (`SW64` X + `SW32` W + `w5_cache[4]` + `7+7+(PRG+2)` Embed + `4`-tuple Swaps)
+
+### Official Validation Log (`ercw`)
+- **Candidate v6 (`2e5107d9-335e-4a5e-8e17-7c5d78ccd65b`, PR #158)**: `1,240.025 TOPS` (`7.30629 s`, `1,373.96 MHz`, `354.65 W`, `cpu_cores_max = 1.7666`, `0` audit failures). Proved the official `h100-nvl` runner host CPU supports AVX-512 VNNI without Intel AMX, and running 1.8 VNNI cores contends on host memory/PCIe and lowers GPU clocks; strictly retain AMX-only host detection (`cpu_cores_max ≈ 0.010` on the runner).
+- **Candidate v7 (`0e348031-dada-41b5-acf9-c572a964a406`, PR #165)**: `1,232.179 TOPS` (`7.35281 s`, `1,397.01 MHz`, `356.43 W`, `cpu_cores_max = 0.0095`, `0` audit failures). Extending `warpgroup_wait<2>()` to `wg == 1` (`wg == 2 || (wg == 1 && t < 14)`) starved `wg == 0`'s 1-stage TMA lookahead on `stage 0` (leaving only one `wg == 0` stage instead of two to hide TMA multicast latency), while `kBundle = 10` (`259.5 MiB` `S.part` memset) thrashed L2; reverted completely.
+
+### Candidate v8 Architecture (Built Atop Clean `c40422ff` / `PR #159`, `1,252.878 TOPS`)
+1. **Clean `c40422ff` Base**: Preserves `TPOW_X_SWIZZLE = 64`, `TPOW_W_SWIZZLE = 32`, `TPOW_USE_SAT = 1`, `TPOW_X_HINT = 0`, `TPOW_K_UNROLL = 4`, `kBundle = 4` (`103.8 MiB` `S.part`), `wg == 2` ONLY `warpgroup_wait<2>()`, and AMX-only host detection.
+2. **Stationary `8 KiB` `W_5` Register Cache in `wg == 2` (`tpow_solver.cu`, adapted from `09231dd8`)**: Replaces per-tile L1 prefetch + `4 x cp.async.ca` + `commit`/`wait_group 0` with one-time `tile.load_bias` `__ldg` into `uint4 w5_cache[4]` (16 registers in `HEAD` where `next[128]` is dead) and `4 x st.shared.v4.u32` at `t == 15`. Eliminates 99.2% (`127/128`) of `W_5` L1/L2 traffic and async copy stalls at `168` regs and `0` spills.
+3. **Balanced `7 + 7 + (PRG + 2)` Cooperative `embed_panel_v4` (`embed_panel_v4.cuh`, adapted from `09231dd8`)**: `wg == 2` computes `step + 1` X0 PRG followed by both 64-row halves of panel `p = 7`, reducing `wg == 0/1` work from `8` to `7` panels (`162` regs, `0` spills), with division-free `(strip, sub)` `SW64` output addressing.
+4. **4-Pass Disjoint 4-Tuple Middle Swaps in `chain1024_u8` (`tpow_solver.cu`)**: Stages permutations in `s_perm[1024]` and applies 4 disjoint `(idx, idx+1, idx+2, idx+3)` swap passes to further reduce adjacent weight-channel Hamming switching power without slowing setup.
+5. **Streaming `ld.global.cs.v4.u32` Digest Reads + Full Graph Launch Coverage + Hardware Bitops (`tpow_solver.cu`, `tpow_device.cuh`)**: `ld.global.cs` on `S.part` preserves L2 residency for hidden weights/activations; passing `make_model(sw, S.stream, false)` enables `cudaGraphLaunch` for all `331/331` full grids; `__funnelshift_r` and `__byte_perm` optimize SHA-256 bitops (`0` spills across all kernels).
+
+### Podman `sm_90a` & KAT Verification (`nvidia/cuda:13.4.3`, `nvcc 13.4.92`)
+- `tools/build-solver.sh solvers/h100-nvl sm_90a` (`TPOW_BUILD_SANDBOX=off`): exit `0`.
+- `nvcc -Xptxas=-v,--warn-on-spills`: `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` on every kernel (`hidden<Full,2,8,!HEAD>` `156/155` regs; `hidden<Full,2,8,HEAD>` `168` regs; `embed_panel_v4_kernel` `162` regs; `chain1024_u8` `40` regs).
+- Host simulator `verify_winner_v8` + `tools/run-host-test.sh solvers/h100-nvl tests/vectors/{tpow-v1,tpow-tiny}.json 8`: all 8/8 KAT units passed bit-exactly.
