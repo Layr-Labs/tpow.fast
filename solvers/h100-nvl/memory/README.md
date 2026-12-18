@@ -250,3 +250,14 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 · Ordinary K256 commit groups
+
+Each ordinary stage commits all eight multiplies together. After submitting the odd stage, warpgroup 2 waits for at most one pending group before releasing the even slot. FIFO completion protects both halves. Full waits still precede odd release and scalar access. The fused head retains two groups per stage for its early W5 copy. This isolates retirement granularity on the two-stage schedule from 4d8ce0ac. Earlier eight-operation groups appear in 8ddea359 and fece8dab.
+
+Unranked verification on H100 NVL, 400 W, driver 620.70.06, CUDA 13.4.92, sm_90a, CUTLASS 3.9.2. Stock local-gpu without overrides or sandbox. All 512 known answers and 1032 audit units passed. Median 1269.655 TOPS (76.00% of peak), 0.637% spread, 1550.0 MHz, 222.3 W, 62.16 °C maximum, throttle 0x4, 0.0000 cores maximum.
+
+    tools/build-solver.sh /workspace/variants/grouped/solvers/h100-nvl sm_90a build/verified-grouped
+    target/release/tpow-bench --leaderboard leaderboards/local-gpu.json --solver "$PWD/build/verified-grouped" --out-dir /workspace/reports/final/grouped --note "Development verification"
+
+Separate shared-input checks used 18 full-length measurements per version with identical digest streams. Session medians against the parent were -0.003%, +0.050%. Verdict inconclusive given execution order, temperature and run variation.

@@ -529,14 +529,18 @@ hidden(const int8_t* __restrict__ x,
                     mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
                         std::make_index_sequence<128>{});
                 }
-                cute::warpgroup_commit_batch();
+                // The projection reclaims one half early for W5.
+                if constexpr (HEAD) cute::warpgroup_commit_batch();
             }
+            if constexpr (!HEAD) cute::warpgroup_commit_batch();
             if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
             // WG0 issues both stages. The other groups may retire an even
             // stage once the immediately following odd stage has been submitted.
             if ((wg==2) && true) {
                 if (!(t & 1)) continue;
-                cute::warpgroup_wait<2>();
+                // Only the newest odd slot's groups can still be pending.
+                if constexpr (HEAD) cute::warpgroup_wait<2>();
+                else                cute::warpgroup_wait<1>();
                 release_stage<M,N>(release,0);
             }
 #if TPOW_HEAD_WGMMA
