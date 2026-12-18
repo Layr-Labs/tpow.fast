@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #ifndef TPOW_X_SWIZZLE
-#define TPOW_X_SWIZZLE 64
+#define TPOW_X_SWIZZLE 32
 #endif
 #ifndef TPOW_W_SWIZZLE
 #define TPOW_W_SWIZZLE 32
