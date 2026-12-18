@@ -29,6 +29,7 @@
 #include "tpow_solver.h"
 #include "amx.h"
 #include "tpow_device.cuh"
+#include "path_refine.cuh"
 #include "wire_layout.h"
 #include "schedule.cuh"
 
@@ -930,6 +931,7 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
 
     bmma_dist1024_u8<<<dim3(16,16,16),128,0,st>>>(S.raw_w,S.dist);
     chain1024_u8<<<16,64,0,st>>>(S.dist,S.perm);
+    path_refine::refine<<<16,256,0,st>>>(S.dist,S.perm);
     repack_hidden_sw128_4_kernel<<<dim3(4096, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,

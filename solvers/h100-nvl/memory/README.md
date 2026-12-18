@@ -250,3 +250,28 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 — bounded channel reversals on fdb2f20
+
+Hypothesis: lower adjacent weight-row Hamming cost by revisiting the last
+256 boundaries of each 1024-channel greedy chain. See path_refine.cuh.
+One launch per model, before repack. Verdict inconclusive pending GPU CI.
+
+Apple silicon macOS, C++17 host simulation compiled with `c++ -O3 -std=c++17`.
+For seed bytes offset+i, i=0..31, sum exact adjacent row XOR popcounts
+within each of the 16 groups. Serial reversal and simulated warp reductions
+agreed and produced bijections for all 64 groups.
+
+| Offset | Greedy | Refined | Accepted moves |
+| --- | ---: | ---: | ---: |
+| 0 | 263826922 | 263818104 | 200 |
+| 32 | 263837338 | 263827530 | 200 |
+| 64 | 263835077 | 263825577 | 212 |
+| 96 | 263833458 | 263824552 | 190 |
+
+Rejected on offset 0: cheapest insertion of the last 128 rows (263857284)
+and suffix-only reversal (zero moves). Counts are a switching proxy only.
+`TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 100`
+passed 8/8 host vectors. `yukon setup --track h100-nvl` lacked bubblewrap.
+`yukon run --track h100-nvl` lacked nvcc. No GPU, driver, CUDA, TOPS,
+peak percentage, spread, clock, power or CPU-core measurement locally.
