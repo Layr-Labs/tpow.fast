@@ -108,6 +108,7 @@ embed_panel_v4_kernel(
     const __grid_constant__ CUtensorMap tmap_w0,
     const uint32_t* __restrict__ b0_adj,
     int8_t* __restrict__ y_panel,
+    uint32_t* __restrict__ row_sum,
     int M_rows,
     int M_tiles,
     int x0_row_base)
@@ -175,6 +176,7 @@ embed_panel_v4_kernel(
         } else {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         uint64_t da = desc_sw64(base + slot * A + wg * 4096);
+        uint32_t rsum0 = 0u, rsum1 = 0u;
         #pragma unroll 1
         for (int p = 0; p < NC; ++p) {
             uint64_t db = desc_sw64(base + 2 * A + p * B);
@@ -210,7 +212,7 @@ embed_panel_v4_kernel(
                     bp[2*j] = make_uint2(z.x, z.y);
                     bp[2*j+1] = make_uint2(z.z, z.w);
                 }
-                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<64>(r0&63,(g%2)*4+t);
+                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<TPOW_X_SWIZZLE>(r0&63,(g%2)*4+t);
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     uint32_t p[16];
@@ -226,10 +228,24 @@ embed_panel_v4_kernel(
                     uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
                     {
                         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                     :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+                                     :: "l"(base_r0 + i * (8 * TPOW_X_SWIZZLE)), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+                        uint32_t& rs = (i == 0) ? rsum0 : rsum1;
+                        asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o0), "r"(0x01010101u), "r"(rs));
+                        asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o1), "r"(0x01010101u), "r"(rs));
+                        asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o2), "r"(0x01010101u), "r"(rs));
+                        asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o3), "r"(0x01010101u), "r"(rs));
                     }
                 }
             }
+        }
+        rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 1);
+        rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 2);
+        rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 1);
+        rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 2);
+        if (t == 0) {
+            const int r0_s = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
+            asm volatile("red.global.add.u32 [%0], %1;" :: "l"(row_sum + r0_s),     "r"(rsum0) : "memory");
+            asm volatile("red.global.add.u32 [%0], %1;" :: "l"(row_sum + r0_s + 8), "r"(rsum1) : "memory");
         }
         }
         // Consumers finish the old slot and the producer publishes the other.
@@ -245,16 +261,19 @@ struct CachedEmbedPanelV4Op {
     CUtensorMap tmap_w0{};
     const uint32_t* b0_adj = nullptr;
     int8_t* y_panel = nullptr;
+    uint32_t* row_sum = nullptr;
     int M_rows = 0;
     int n_pairs = 0;
 
     // The X0 descriptor covers all kBundle slices.
     int init(int M_rows_per_grid, int total_x0_rows,
              const int8_t* x0_ptr, const int8_t* w0_ptr,
-             const uint32_t* b0_adj_ptr, int8_t* y_panel_ptr, int sm_count) {
+             const uint32_t* b0_adj_ptr, int8_t* y_panel_ptr, int sm_count,
+             uint32_t* row_sum_ptr) {
         M_rows = M_rows_per_grid;
         b0_adj = b0_adj_ptr;
         y_panel = y_panel_ptr;
+        row_sum = row_sum_ptr;
         input = reinterpret_cast<const EmbedInput*>(x0_ptr);
         if (detail::make_tmap_sw64(&tmap_w0, w0_ptr, 64, 4096,                    64, 256) != 0) return -1;
 
@@ -272,7 +291,7 @@ struct CachedEmbedPanelV4Op {
         const int mt = mr / 128;
         embed_panel_v4_kernel<CN, ACC_OFFSET>
             <<<dim3(unsigned(n_pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
-                input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base);
+                input, tmap_w0, b0_adj, y_panel, row_sum, mr, mt, x0_row_base);
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
 };

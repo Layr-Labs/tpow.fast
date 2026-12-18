@@ -4,7 +4,7 @@
 #define TPOW_X_SWIZZLE 64
 #endif
 #ifndef TPOW_W_SWIZZLE
-#define TPOW_W_SWIZZLE 32
+#define TPOW_W_SWIZZLE 64
 #endif
 #ifdef __CUDACC__
 #define WIRE_HD __host__ __device__

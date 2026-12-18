@@ -250,3 +250,36 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+---
+
+## 2026-12-18 — Candidate v14: Unsigned `IGMMA.64x256x32.U8.U8.SAT` Across `L1..L4` (`ScaleOut::Zero` on `L1..L3`, Strictly-Positive `kHeadOffset` on `L4`) + Zero-`CALL` Packed `BMMA.168256.AND.POPC`
+
+### Prior Ranked Telemetry & Negative Results
+
+* **`7bc77a09-ad52-4eb0-89bc-9a99fb38c215` (commit `fdb2f20b`, promoted `#1`):** `1,269.331 TOPS` (`7.137596 s`, `1,397.8125 MHz`, `9.9770 GCycles`, `353.415 W`, `2,522.5 J`, `46 C` max, `0` audit failures).
+* **`691cfa1a-e280-4e65-b644-2160e167982c` (`PR #193`, Candidate v12, settled):** `1,260.984 TOPS` (`7.184846 s`, `1,387.50 MHz`, `9.9690 GCycles` — fewest GPU cycles of any ranked submission, `354.71 W`, `2,548.6 J`, `32..33 C` gate, `1,720 s` wall, `0` audit failures). Confirmed that `Cluster<4,4,1> + <4,2,1>` loses `-10.3 MHz` from inter-TPC `W` multicast and doubled L2 working set, while validating `kPreReadyIdleSeconds = 204` (`~80 s` headroom inside `1,800 s` `run_deadline_s`) and single-launch `prg_fill_all_model_kernel`.
+* **`0bc73115-7c78-49fc-a4cb-da6cfbd78090` (`PR #202`, Candidate v13, settled):** `1,171.158 TOPS` (`7.735913 s`, `1,453.55 MHz`, `11.245 GCycles`, `364.79 W`, `0` audit failures). Isolated that moving odd-stage `issue()` after `warpgroup_commit_batch()` breaks `wg == 2`'s 1-stage phase lead and exposes TMA latency (`+12.7%` cycles). Candidate v14 restores `origin/main`'s exact `issue()` placement before `wait_stage`, stock `release_stage` (Warp 0 owner), and `Cluster<2,8,1> + <2,4,1> + <1,2,1>` on `kTilesPerBlock = 128, kBundle = 4`.
+* **Additional settled negative results excluded:** `AVX-512 VNNI` CPU offloading on EPYC (`2e5107d9`: `-5.95 TOPS` from `pack_amx` + `64 MiB` PCIe D2H DMA + `host_ready` sync; `amx.cpp` kept 100% stock), local `da_b/db_b` 64-bit uniform descriptor adds (`+55` `UIADD3.64`/`UIADD3.X` instructions in `hidden`'s K-loop), fused `S.part` zeroing (`-0.477%`), and `1x4096` multi-millisecond serial permutations.
+
+### Core Breakthrough: Exact Bit-Identical Unsigned `U8 x U8` WGMMA (`L1..L4`)
+
+Under the `400 W` cap (`throttle_reasons = 0x4`), signed `S8 x S8` WGMMA toggles sign-extension wires across the 32-input Carry-Save Adder (CSA) tree on every MAC because 50% of byte products $x_k w_k$ are negative (`0xFFFFxxxx`) and 50% are positive (`0x0000xxxx`). Shifting both operands to unsigned (`u_x = uint8_t(x) ^ 0x80 = x + 128 in [0, 255]`, `u_w = uint8_t(w) ^ 0x80 = w + 128 in [0, 255]`) via `MMA_64x256x32_S32U8U8_SS_TN_SATURATE` cuts simulated 22-bit CSA toggles by `-31.5%` (`347.61 -> 238.13`), 32-bit `K=32` output toggles by `-37.6%` (`16.13 -> 10.06`), and total internal Tensor Core datapath toggles by `-30.4%` (`372.49 -> 259.32`) `[estimate]`.
+
+Exact algebraic identity (mod $2^{32}$):
+$$\sum_{k=0}^{4095} x_k w_{t,k} = \sum_{k=0}^{4095} u_{x,k} u_{w,t,k} - 128 S_w(t) - 128 S_u(r)$$
+where $S_w(t) = \sum_{k=0}^{4095} \text{int32\_t}(w_{t,k})$ is the signed weight row sum (computed once per seed via `dp4a.s32.s32` in `repack_hidden_sw128_4_kernel`) and $S_u(r) = \sum_{k=0}^{4095} \text{uint32\_t}(u_{x,k})$ is the unsigned activation row sum accumulated via `dp4a.u32.u32` + 2 warp shuffles + `red.global.add.u32` into L2-resident `792 KiB` `S.row_sum[2]`.
+
+1. **`L0` (`embed_panel_v4`):** Runs `S8 x S8` (`ACC_OFFSET = 0u`); `b_0` folds `+ 0x80000000u` (`0` runtime instructions) so `L0` emits `u_x1 = x1 ^ 0x80` directly and writes `S.row_sum[0]`.
+2. **`L1..L3` (`hidden<*, *, *, false>`):** Uses `MMA_64x256x32_S32U8U8_SS_TN_SATURATE` with hardware `ScaleOut::Zero` on `(t == 0 && i == 0 && j == 0)`, deleting `uint32_t next[128]` and eliminating all `256` `MOV 0x150000` instructions per tile (`0` spills, `168` regs, `0` `C75xx`). At `t == 15`, `corr0/corr1 = __ldg(row_sum_in + row + r_loc{,+8}) * (-128u * Q_MUL)` is folded into `epilogue<true>` alongside 1-ptr `STG.E.CS.128` stores and `dp4a.u32.u32` `row_sum_out`.
+3. **`L4 -> L5` (`hidden<*, *, *, true>`):** Initializes `c[0..127]` to `kHeadOffset - (__ldg(row_sum_in + row + r_loc) << 7)` with `kHeadOffset = 0x08000000u` (`134,217,728 > max 128 * 4096 * 255 = 133,693,440`), keeping every `L4` accumulator strictly positive (`[524,288, 400,560,128] << INT32_MAX`) with zero sign-bit zero-crossings and zero saturation, while keeping `head_epilogue_wg` at `154..156` registers (`0` spills, `0` `C75xx`) and emitting canonical signed `S8` `X_5` for untouched `L5` RS-WGMMA and `head_digest_kernel`. (Note: concurrent open peer `PR #212` also explores `U8 x U8` on `L1..L4`, but bundles `AVX-512 VNNI`, keeps `da_b/db_b` `UIADD3.64` bloat, and initializes `L4` negative at `0 - (row_sum << 7)`.)
+4. **Zero-`CALL` Packed Upper-Triangular `bmma_dist1024_u8` (`dim3(136, 16)`):** Replaces `origin/main`'s `.xor.popc` (`32` emulated SASS `CALL`s, `46.9%` idle CTAs) with native `BMMA.168256.AND.POPC` (`0` `CALL`s, half the BMMAs) via `popc(A ^ B) = popc(A) + popc(B) - 2 * popc(A & B)` and a branchless 4-step integer binary search for `tri -> (bx, by)`, aliased into `S.act[1]`.
+5. **Additional Verified Optimizations:** Unified `SW64 X / SW64 W`, `TPOW_K_UNROLL = 2`, 32-bit WGMMA low-word descriptor arithmetic (`UIADD3.64 = 6`, no `da_b/db_b`), single-launch `prg_fill_all_model_kernel`, 4-slot pinned `h_embed_in` Copy-Engine H2D, `100%` `cudaGraphLaunch` replay, `1`-grid warmup, `kPreReadyIdleSeconds = 204`, and `tpow_device.cuh` `__funnelshift_r`/`__byte_perm`.
+
+### Pre-Submission Verification Gates (All Passed)
+
+* **Gate 1 (C++17 6-layer `U8 x U8` + `BMMA.AND.POPC` emulator):** `8/8` `tests/vectors/tpow-v1.json` KATs bit-exact (`max_u8_acc = 137,429,504 << INT32_MAX`), upper-triangular `0..135` unpack & `.and.popc` Hamming identity exact.
+* **Gate 2 (Podman CUDA 13.4.3 builds):** `tools/build-solver.sh solvers/h100-nvl sm_90a`, `-DTPOW_FORCE_PORTABLE_CLUSTER=1`, and `-DTPOW_EMBED_V4=0` all exited `0`.
+* **Gate 3 (`ptxas -v` + `cuobjdump -sass` audit):** `0` `C75xx` warnings, `0` stack/spills across all 24 compiled entry kernels (`155` regs on `hidden<1,2,8,true>`, `168` regs on `hidden<1,2,8,false>` and `embed_panel_v4_kernel`, `92` regs on `bmma_dist1024_u8`), `0` `CALL`, `0` `STL/LDL`, `0` `MOV 0x150000`, `16` `IGMMA.64x256x32.U8.U8.SAT` per hidden kernel.
+* **Gate 4 (`tools/run-host-test.sh`):** `HOST TEST OK (8 units)` on both `tpow-v1.json` and `tpow-tiny.json`.
+* **Expected Ranked Outcome `[estimate]`:** Lower Tensor Core CSA/datapath dynamic power should raise sustained SM clock under the `400 W` cap (`~1,415..1,445 MHz`, `~1,285..1,310 TOPS` `[estimate]`) while retaining `~9.97 GCycles` and `~1,717..1,722 s` total wall time.
