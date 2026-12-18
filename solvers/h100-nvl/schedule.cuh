@@ -35,6 +35,15 @@
 #ifndef TPOW_K_UNROLL
 #define TPOW_K_UNROLL 4
 #endif
+#ifndef TPOW_TILES_PER_BLOCK
+#define TPOW_TILES_PER_BLOCK 256
+#endif
+#ifndef TPOW_TAIL_SUBBAND
+#define TPOW_TAIL_SUBBAND 32
+#endif
+#ifndef TPOW_MEGA4
+#define TPOW_MEGA4 0
+#endif
 
 #ifdef __CUDACC__
 #define SCHED_HD __host__ __device__ __forceinline__
@@ -49,11 +58,12 @@ static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
-constexpr unsigned kTilesPerBlock = 128;
+constexpr unsigned kTilesPerBlock = TPOW_TILES_PER_BLOCK;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
-static_assert(kRows == 202752 && kRows % kActRows == 0);
+static_assert(kTilesPerBlock % 8 == 0 && kRows % kActRows == 0);
+static_assert(uint64_t(kRows) * 4096ull < (1ull << 31), "act_offset must fit signed 32-bit");
 
 // SW128 stays entirely within a row. All 192-row transfers start on a
 // multiple of 192, so even a two-panel copy needs no boundary fixup.
@@ -75,12 +85,52 @@ struct Tile {
     bool load_bias, reuse_w, reuse_x, x_evict_first;
 };
 
-template<int M, int N>
+template<int M, int N, bool Mega4 = false>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
-        // Main assigns both halves of bands 0..2 and the low half of 3.
-        // Splitting an octet into two portable clusters changes no coordinates.
-        if constexpr (M == 2) {
+        if constexpr (Mega4) {
+            static_assert(TPOW_SIDE_TOPO == 2, "Mega4 requires TPOW_SIDE_TOPO == 2");
+            // 2-Mega-Band stationary-W topology (132 CTAs):
+            //   Mega-Band 0 (rows 8*it+0..3, phase=0):  4x Cluster<4,4,1> (bid 0..63, cols 0..15)
+            //   Mega-Band 1 (rows 8*it+4..7, phase=16): 3x Cluster<4,4,1> (bid 64..111, cols 0..11),
+            //                                           1x Cluster<4,2,1> (bid 112..119, cols 12..13),
+            //                                           4x Cluster<1,2,1> (side 0..7, cols 14..15)
+            //   Supplemental tail (rows 8*steps..8*steps+steps/4-1): 2x Cluster<1,2,1> (side 8..11)
+            if constexpr (M == 4) {
+                unsigned mega = block >> 6;
+                unsigned col = (block >> 2) & 15u;
+                bool evict_x = (mega == 0u && col >= 12u);
+                return {8u * it + (mega << 2) + (block & 3u), col, mega << 4, 0u,
+                        it == 0, it != 0, false, evict_x};
+            } else {
+                constexpr unsigned tail = kSideBlocks - 4;
+                if (block < tail) {
+                    return {8u * it + 4u + (block >> 1), 14u + (block & 1u), 16u, 0u,
+                            it == 0, it != 0, false, (block & 1u) != 0};
+                }
+                const unsigned n = steps / 4;
+#if TPOW_TAIL_SUBBAND > 0
+                const unsigned chunk = (n > unsigned(TPOW_TAIL_SUBBAND) && (n % unsigned(TPOW_TAIL_SUBBAND) == 0))
+                                       ? unsigned(TPOW_TAIL_SUBBAND) : n;
+                const unsigned sub = it / (4u * chunk);
+                const unsigned rem = it % (4u * chunk);
+                const unsigned ph_raw = rem / chunk;
+                const unsigned u = rem % chunk;
+                const unsigned ph = (sub & 1u) ? (3u - ph_raw) : ph_raw;
+                const unsigned row_in_chunk = (ph_raw & 1u) ? (chunk - 1u - u) : u;
+                const bool same_col_prev = (u != 0) || (sub > 0 && ph_raw == 0);
+                const bool same_row_prev = (u == 0) && (ph_raw != 0);
+                return {8u * steps + sub * chunk + row_in_chunk, 4u * ph + block - tail, 0u, ph & 1u,
+                        !same_col_prev, same_col_prev, same_row_prev, ph_raw == 3u};
+#else
+                unsigned ph = it / n, u = it % n;
+                return {8u * steps + ((ph & 1u) ? n - 1u - u : u), 4u * ph + block - tail, 0u, ph & 1u,
+                        u == 0, u != 0, u == 0 && it != 0, ph == 3u};
+#endif
+            }
+        } else if constexpr (M == 2) {
+            // Main assigns both halves of bands 0..2 and the low half of 3.
+            // Splitting an octet into two portable clusters changes no coordinates.
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
@@ -104,10 +154,25 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
             }
             // The same four column groups cover steps/4 supplemental
             // row tiles for any positive multiple of eight steps.
-            const unsigned n=steps/4;
+            const unsigned n = steps / 4;
+#if TPOW_TAIL_SUBBAND > 0
+            const unsigned chunk = (n > unsigned(TPOW_TAIL_SUBBAND) && (n % unsigned(TPOW_TAIL_SUBBAND) == 0))
+                                   ? unsigned(TPOW_TAIL_SUBBAND) : n;
+            const unsigned sub = it / (4u * chunk);
+            const unsigned rem = it % (4u * chunk);
+            const unsigned ph_raw = rem / chunk;
+            const unsigned u = rem % chunk;
+            const unsigned ph = (sub & 1u) ? (3u - ph_raw) : ph_raw;
+            const unsigned row_in_chunk = (ph_raw & 1u) ? (chunk - 1u - u) : u;
+            const bool same_col_prev = (u != 0) || (sub > 0 && ph_raw == 0);
+            const bool same_row_prev = (u == 0) && (ph_raw != 0);
+            return {8u * steps + sub * chunk + row_in_chunk, 4u * ph + block - tail, 0u, ph & 1u,
+                    !same_col_prev, same_col_prev, same_row_prev, ph_raw == 3u};
+#else
             unsigned ph = it / n, u = it % n;
             return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
                     u == 0, u != 0, u == 0 && it != 0, ph == 3};
+#endif
         }
     } else {
         // Linear comparison schedule. Each grid owns a disjoint row range.
