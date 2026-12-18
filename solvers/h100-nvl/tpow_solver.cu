@@ -401,6 +401,13 @@ hidden(const int8_t* __restrict__ x,
     // Only lanes 0..M*N-1 of warp zero send remote releases. Never map
     // an out-of-cluster rank, even on the other lanes.
     const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, tid % (M * N)) : empty;
+    // Fractional L2 policies are independent of the tile and pipeline slot.
+    // Keep the encoded values live instead of rebuilding them at each send.
+    uint64_t evict_first, evict_last, evict_normal = 0;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(evict_first));
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(evict_last));
+    if constexpr (TPOW_X_HINT)
+        asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(evict_normal));
     auto issue = [&](unsigned it, unsigned t) {
         if (tid < 32 && elected && it < kTilesPerBlock) {
             const auto tile = tile_at<M, N, MID>(blockIdx.x, it);
@@ -422,15 +429,7 @@ hidden(const int8_t* __restrict__ x,
             }
             const unsigned r = blockIdx.x % M, c = blockIdx.x / M % N;
             if (tx.x) {
-                uint64_t activation;
-                if constexpr (TPOW_X_HINT) {
-                    if (tile.x_evict_first)
-                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
-                    else
-                        asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(activation));
-                } else {
-                    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
-                }
+                const uint64_t activation = TPOW_X_HINT && !tile.x_evict_first ? evict_normal : evict_first;
                 const int8_t* input = x + act_offset_tile(tx.panel, tile.row);
                 if constexpr (N == 1) {
                     #pragma unroll
@@ -446,8 +445,12 @@ hidden(const int8_t* __restrict__ x,
                     constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
                     constexpr unsigned perPanel = N == 2 ? 1 : 4;
                     constexpr unsigned bytes = kXBytes / perPanel;
+                    // Count rounds, not slices: starting at runtime rank c left a
+                    // loop backedge in SASS even for the single-round 2x8 cluster.
+                    static_assert((2 * perPanel) % N == 0);
                     #pragma unroll
-                    for (unsigned slice = c; slice < 2 * perPanel; slice += N) {
+                    for (unsigned round = 0; round < 2 * perPanel / N; ++round) {
+                        const unsigned slice = c + round * N;
                         unsigned half = slice / perPanel, offset = (slice % perPanel) * bytes;
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                                      "[%0], [%1], %5, [%2], %3, %4;"
@@ -458,10 +461,11 @@ hidden(const int8_t* __restrict__ x,
                 }
             }
             if (tx.w) {
-                uint64_t policy;
-                asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+                const uint64_t policy = evict_last;
+                static_assert(2 % M == 0);
                 #pragma unroll
-                for (unsigned p = r; p < 2; p += M) {
+                for (unsigned round = 0; round < 2 / M; ++round) {
+                    const unsigned p = r + round * M;
                     const int8_t* src = w + ((tx.panel + p) * 4096 + col) * 128;
                     unsigned b = dst + p * kPanelBytes + kXBytes;
                     if constexpr (M == 1) {
