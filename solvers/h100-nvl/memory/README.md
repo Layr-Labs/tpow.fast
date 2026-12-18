@@ -250,3 +250,11 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 · Concurrent successor embedding on fdb2f20
+
+An independent 128-thread CTA computes the next grid's embedding over three phases of 4224 units alongside L1–L3. Each warp expands one unit from its absolute PRG counter, transposes X in registers and applies signed m16n8k32 products with scaled biases. The weight packing draws on e1601e70. Alternating activation buffers and the cross-bundle handoff follow ad67ec55. Only the read-only input descriptor extends into the next bundle. Stores use disjoint 384-row strips. Every phase explicitly waits for input readiness and joins before the following layer.
+
+The full ordinary main and middle grids use only bias bank zero, so their concurrent launches reserve 230432 dynamic bytes. Offline CUDA 13.4.92 sm_90a compilation retained all parent device functions. The helper uses 32 registers with no spills. The disposable warmup requires each phase to finish at least 0.25 ms before the corresponding ordinary join. It also compares the total duration through L3, including all helper joins, against a regular embedding followed by L1–L3. Both checks must pass. The original path covers serialized execution, unsupported clusters, missing optional resources, AMX and short grids.
+
+CPU checks covered signed extremes, packed weights, zero padding, final valid counters, alternating graph pointers and complete reference digests. Concurrency and throughput remain unmeasured.

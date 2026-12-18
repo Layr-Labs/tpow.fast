@@ -863,6 +863,18 @@ prg_fill_kernel(PrgMidstate mid, uint32_t stream, uint64_t first_block,
 
 // ── solver state ─────────────────────────────────────────────────────────────
 
+#if TPOW_EMBED_V4 && TPOW_AUX_OVERLAP && TPOW_SIDE_TOPO == 2 && TPOW_STATIONARY_W && \
+    TPOW_BLOCK384 && TPOW_X_SWIZZLE == 64 && !TPOW_FORCE_PORTABLE_CLUSTER
+#define TPOW_COMPANION 1
+#include "companion.cuh"
+#else
+#define TPOW_COMPANION 0
+#endif
+
+struct Handoff {
+    bool incoming = false, outgoing = false, sample = false;
+};
+
 struct LayerDev {
     int out = 0, in = 0;
     int8_t* w = nullptr;
@@ -870,6 +882,9 @@ struct LayerDev {
 };
 
 struct State {
+#if TPOW_COMPANION
+    companion::Plan paired;
+#endif
     bool use_host = false;
     amx::Model *device_model = nullptr, *host_model = nullptr;
     cudaEvent_t host_ready = nullptr;
@@ -916,9 +931,15 @@ int prg_fill(const SeedWords& sw, uint32_t stream_id, uint64_t first_block,
     return 0;
 }
 
-int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
+int make_model(const SeedWords& sw, cudaStream_t st, bool record_events, bool paired = false) {
     if (prg_fill(sw, tpow::stream_w(0), 0, uint64_t(S.layers[0].out) * S.layers[0].in, S.layers[0].w, st)) return -1;
     if (prg_fill(sw, tpow::stream_b(0), 0, uint64_t(S.layers[0].out) * 4,              S.layers[0].b, st)) return -1;
+#if TPOW_COMPANION
+    if (paired) {
+        companion::pack<<<128, 128, 0, st>>>(S.layers[0].w, S.layers[0].b, S.paired.wb);
+        CK(cudaGetLastError());
+    }
+#endif
     if (record_events) CK(cudaEventRecord(S.w_ready[0], st));
     for (unsigned idx = 0; idx < 4; ++idx) {
         const LayerDev& L = S.layers[idx + 1];
@@ -950,17 +971,25 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
 
 // One 202,752-row grid: embed, L1..L3, fused L4+L5 head partials into part[g * kGridUnits ...].
 template<bool Full>
-int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock) {
+int specialized_grid(int buf, int g, bool wait_weights, unsigned steps, Handoff h) {
     const unsigned off = unsigned(g) * (kRows / 16);
     if (wait_weights && g == 0) {
         CK(cudaStreamWaitEvent(S.stream, S.w_ready[0], 0));
     }
+#if TPOW_COMPANION
+    auto& p = S.paired;
+    if (h.sample && !h.outgoing) CK(cudaEventRecord(p.control_start, S.stream));
+#endif
 #if TPOW_EMBED_V4
-    if (S.embed_op[buf].run(S.stream, g * kRows, steps * 1584) != 0) return -1;
+    if (!h.incoming && S.embed_op[buf].run(S.stream, g * kRows, steps * 1584) != 0) return -1;
 #else
     embed<<<kRows / 64 * 16, 128, 0, S.stream>>>(
         S.x0[buf] + size_t(off) * 1024u, S.layers[0].w, S.layers[0].b, S.act[0]);
     CK(cudaGetLastError());
+#endif
+    int8_t* current = S.act[0];
+#if TPOW_COMPANION
+    if (h.incoming && (g & 1)) current = p.extra;
 #endif
     for (int j = 0; j < 4; ++j) {
         if (wait_weights && g == 0) {
@@ -968,13 +997,18 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
             if (j == 3) CK(cudaStreamWaitEvent(S.stream, S.w_ready[5], 0));
         }
 
+        const bool overlap = Full && h.outgoing && j < 3;
+#if TPOW_COMPANION
+        if (overlap && h.sample) CK(cudaEventRecord(p.start[j], S.stream));
+#endif
         CK(cudaEventRecord(S.input_ready, S.stream));
         CK(cudaStreamWaitEvent(S.side, S.input_ready, 0));
 #if TPOW_SIDE_TOPO == 2
         CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
 #endif
         const bool head = j == 3;
-        int8_t* y = S.act[1 - (j & 1)];
+        int8_t* x = (j & 1) ? S.act[1] : current;
+        int8_t* y = (j & 1) ? current : S.act[1];
         uint32_t* part = S.part[buf] + size_t(off) * 512u;
         cudaLaunchAttribute attr{};
         attr.id = cudaLaunchAttributeLaunchCompletionEvent;
@@ -983,12 +1017,16 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         cfg.gridDim = kMainBlocks;
         cfg.blockDim = 384;
         cfg.dynamicSmemBytes = kSmem;
+#if TPOW_COMPANION
+        // Full ordinary 2x8 and 2x4 clusters only use bias bank zero.
+        if (overlap) cfg.dynamicSmemBytes = companion::ordinary_bytes;
+#endif
         cfg.stream = S.stream;
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
         auto mainK = S.use_cluster16 ? (head ? hidden<Full, 2, 8, true> : hidden<Full, 2, 8, false>)
                                      : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
-        CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
+        CK(cudaLaunchKernelEx(&cfg, mainK, x, S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
         // Both branches fork from launch admission, not main completion or
         // each other. The next layer consumes all three grids' outputs.
@@ -1001,12 +1039,12 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         cudaLaunchConfig_t mcfg{};
         mcfg.gridDim = kMidBlocks;
         mcfg.blockDim = 384;
-        mcfg.dynamicSmemBytes = kSmem;
+        mcfg.dynamicSmemBytes = cfg.dynamicSmemBytes;
         mcfg.stream = S.side_mid;
         mcfg.attrs = &mattr;
         mcfg.numAttrs = 1;
         auto midK = head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>;
-        CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
+        CK(cudaLaunchKernelEx(&mcfg, midK, x, S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
         CK(cudaEventRecord(S.mid_done, S.side_mid));
         CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
@@ -1014,21 +1052,60 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         CK(cudaStreamWaitEvent(S.side, S.launched, 0));
 #endif
         auto sideK = head ? hidden<Full, kSideM, kSideN, true> : hidden<Full, kSideM, kSideN, false>;
-        sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
-            S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps);
-        CK(cudaGetLastError());
+#if TPOW_COMPANION
+        if (overlap) {
+            // Ask to admit all three cluster grids first. Launch events
+            // only hint at scheduling. The explicit input wait protects
+            // model, descriptor and buffer lifetimes even if grids reorder.
+            cudaLaunchAttribute admission{};
+            admission.id = cudaLaunchAttributeLaunchCompletionEvent;
+            admission.val.launchCompletionEvent.event = p.admitted;
+            cudaLaunchConfig_t scfg{};
+            scfg.gridDim = kSideBlocks;
+            scfg.blockDim = 384;
+            scfg.dynamicSmemBytes = kSmem;
+            scfg.stream = S.side;
+            scfg.attrs = &admission;
+            scfg.numAttrs = 1;
+            CK(cudaLaunchKernelEx(&scfg, sideK, x, S.layers[j + 1].w, S.layers[j + 1].b, y,
+                                  (const uint2*)S.w5p, part, steps));
+            CK(cudaStreamWaitEvent(p.stream, S.input_ready, 0));
+            CK(cudaStreamWaitEvent(p.stream, p.admitted, 0));
+            int8_t* next = (g & 1) ? S.act[0] : p.extra;
+            const unsigned start = (g + 1) * companion::grid + j * companion::phase;
+            companion::embed<<<companion::phase / 4, 128, 0, p.stream>>>(
+                reinterpret_cast<const tpow_embed_v4::EmbedInput*>(S.x0[buf]), start,
+                p.wb, next + size_t(j) * companion::phase * 65536);
+            CK(cudaGetLastError());
+            if (h.sample) CK(cudaEventRecord(p.finished[j], p.stream));
+            CK(cudaEventRecord(p.done, p.stream));
+        } else
+#endif
+        {
+            sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
+                x, S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps);
+            CK(cudaGetLastError());
+        }
         CK(cudaEventRecord(S.side_done, S.side));
 #if TPOW_SIDE_TOPO == 2
         CK(cudaStreamWaitEvent(S.stream, S.mid_done, 0));
 #endif
         CK(cudaStreamWaitEvent(S.stream, S.side_done, 0));
+#if TPOW_COMPANION
+        if (overlap) {
+            if (h.sample) CK(cudaEventRecord(p.joined[j], S.stream));
+            CK(cudaStreamWaitEvent(S.stream, p.done, 0));
+        }
+        if (h.sample && j == 2)
+            CK(cudaEventRecord(h.outgoing ? p.paired_end : p.control_end, S.stream));
+#endif
     }
     return 0;
 }
 
-int run_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock) {
-    return steps==kTilesPerBlock ? specialized_grid<true>(buf,g,wait_weights,kTilesPerBlock)
-                                  : specialized_grid<false>(buf,g,wait_weights,steps);
+int run_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock, Handoff h={}) {
+    return steps==kTilesPerBlock ? specialized_grid<true>(buf,g,wait_weights,kTilesPerBlock,h)
+                                  : specialized_grid<false>(buf,g,wait_weights,steps,h);
 }
 
 #if TPOW_GRID_GRAPHS
@@ -1042,12 +1119,11 @@ void destroy_grid_graphs() {
     S.has_grid_graphs = false;
 }
 
-bool capture_grid(int buf, int g) {
+bool capture_grid(int buf, int g, cudaGraphExec_t& ge, Handoff h={}) {
     cudaGraph_t graph = nullptr;
     if (cudaStreamBeginCapture(S.stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
-    bool ok = run_grid(buf, g, false) == 0;
+    bool ok = run_grid(buf, g, false, kTilesPerBlock, h) == 0;
     cudaError_t end = cudaStreamEndCapture(S.stream, &graph);
-    auto& ge = S.grid_graph[buf][g];
     ok = ok && end == cudaSuccess && graph &&
          cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0) == cudaSuccess;
     if (graph) cudaGraphDestroy(graph);
@@ -1059,7 +1135,7 @@ void try_capture_grid_graphs() {
     // value. Never launch a graph against the opposite buffer's pointers.
     for (int buf = 0; buf < kBuffers; ++buf) {
         for (int g = 0; g < kBundle; ++g) {
-            if (!capture_grid(buf, g)) {
+            if (!capture_grid(buf, g, S.grid_graph[buf][g])) {
                 (void)cudaStreamSynchronize(S.stream);
                 (void)cudaGetLastError();
                 destroy_grid_graphs();
@@ -1068,6 +1144,94 @@ void try_capture_grid_graphs() {
         }
     }
     S.has_grid_graphs = true;
+}
+#endif
+
+#if TPOW_COMPANION
+// Optional resources are acquired before the disposable warmup. Streams
+// must be idle before this plan is discarded or selected.
+void discard_companion() {
+    auto& p = S.paired;
+    for (auto& bundle : p.graphs)
+        for (auto ge : bundle) if (ge) cudaGraphExecDestroy(ge);
+    for (unsigned j = 0; j < 3; ++j) {
+        if (p.start[j]) cudaEventDestroy(p.start[j]);
+        if (p.joined[j]) cudaEventDestroy(p.joined[j]);
+        if (p.finished[j]) cudaEventDestroy(p.finished[j]);
+    }
+    if (p.control_start) cudaEventDestroy(p.control_start);
+    if (p.control_end) cudaEventDestroy(p.control_end);
+    if (p.paired_end) cudaEventDestroy(p.paired_end);
+    if (p.admitted) cudaEventDestroy(p.admitted);
+    if (p.done) cudaEventDestroy(p.done);
+    if (p.stream) cudaStreamDestroy(p.stream);
+    if (p.extra) cudaFree(p.extra);
+    if (p.wb) cudaFree(p.wb);
+    p = {};
+}
+
+bool allocate_companion(int priority) {
+    auto& p = S.paired;
+    bool ok = cudaMalloc(&p.extra, size_t(kRows) * 4096) == cudaSuccess &&
+              cudaMalloc(&p.wb, 512 * sizeof(companion::WB)) == cudaSuccess &&
+              cudaStreamCreateWithPriority(&p.stream, cudaStreamNonBlocking, priority) == cudaSuccess &&
+              cudaEventCreateWithFlags(&p.admitted, cudaEventDisableTiming) == cudaSuccess &&
+              cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming) == cudaSuccess &&
+              cudaEventCreate(&p.control_start) == cudaSuccess &&
+              cudaEventCreate(&p.control_end) == cudaSuccess &&
+              cudaEventCreate(&p.paired_end) == cudaSuccess;
+    for (unsigned j = 0; j < 3 && ok; ++j)
+        ok = cudaEventCreate(&p.start[j]) == cudaSuccess &&
+             cudaEventCreate(&p.joined[j]) == cudaSuccess &&
+             cudaEventCreate(&p.finished[j]) == cudaSuccess;
+    if (!ok) {
+        (void)cudaGetLastError();
+        discard_companion();
+    }
+    return ok;
+}
+
+int join_companion_streams() {
+    CK(cudaStreamSynchronize(S.stream));
+    CK(cudaStreamSynchronize(S.side_mid));
+    CK(cudaStreamSynchronize(S.side));
+    CK(cudaStreamSynchronize(S.paired.stream));
+    CK(cudaStreamSynchronize(S.aux));
+    return 0;
+}
+
+int select_companion() {
+    auto& p = S.paired;
+    if (join_companion_streams()) return -1;
+    bool ok = !S.use_host && S.use_cluster16;
+    // A second stream can serialize on the device. Require a measurable
+    // lead at all three joins in the disposable warmup, before READY.
+    for (unsigned j = 0; j < 3 && ok; ++j) {
+        float ordinary, helper;
+        CK(cudaEventElapsedTime(&ordinary, p.start[j], p.joined[j]));
+        CK(cudaEventElapsedTime(&helper, p.start[j], p.finished[j]));
+        ok = helper > 0 && helper + 0.25f < ordinary;
+    }
+    // An early helper could also have delayed the ordinary grids. Compare
+    // equal work in the same warmup, including every helper join. Both
+    // intervals cover one embedding and L1 through L3, excluding the head.
+    if (ok) {
+        float control, paired;
+        CK(cudaEventElapsedTime(&control, p.control_start, p.control_end));
+        CK(cudaEventElapsedTime(&paired, p.start[0], p.paired_end));
+        ok = paired > 0 && paired < control;
+    }
+#if TPOW_GRID_GRAPHS
+    ok = ok && S.has_grid_graphs;
+    for (int buf = 0; buf < kBuffers && ok; ++buf)
+        for (int g = 0; g < kBundle && ok; ++g)
+            ok = capture_grid(buf, g, p.graphs[buf][g], {true, true, false});
+    if (!ok) (void)cudaGetLastError();
+    if (join_companion_streams()) return -1;
+#endif
+    if (ok) p.enabled = true;
+    else discard_companion();
+    return 0;
 }
 #endif
 
@@ -1128,13 +1292,14 @@ struct HostTail {
     }
 };
 
-int prepare_batch(const SeedWords& sw, uint64_t first, unsigned valid, int buf, cudaStream_t st) {
+int prepare_batch(const SeedWords& sw, uint64_t first, unsigned valid, int buf, cudaStream_t st,
+                  unsigned span = 0) {
     // Only generate counters for valid units, even at the 2^59 boundary.
     // Full-grid padding reads initialized X0 and reduces into private, ignored partials.
 #if TPOW_EMBED_V4
     tpow_embed_v4::init_input<<<1, 1, 0, st>>>(
         reinterpret_cast<tpow_embed_v4::EmbedInput*>(S.x0[buf]),
-        tpow::make_prg_midstate(sw, tpow::STREAM_X), first * 32u, valid * 32u);
+        tpow::make_prg_midstate(sw, tpow::STREAM_X), first * 32u, (span ? span : valid) * 32u);
     CK(cudaGetLastError());
 #else
     if (prg_fill(sw, tpow::STREAM_X, first * 32u, uint64_t(valid) * 1024u, S.x0[buf], st)) return -1;
@@ -1148,9 +1313,25 @@ int prepare_batch(const SeedWords& sw, uint64_t first, unsigned valid, int buf, 
     return 0;
 }
 
-int run_grids(int buf, unsigned valid, bool wait_weights) {
+int run_grids(int buf, unsigned valid, bool wait_weights, unsigned span = 0) {
     for (int g = 0; unsigned(g) * (kRows / 16) < valid; ++g) {
         const unsigned left=valid-unsigned(g)*(kRows/16);
+#if TPOW_COMPANION
+        // Only a full traversal can receive or produce an activation.
+        // At a bundle boundary g wraps 3 -> 0, preserving buffer parity.
+        if (span && left >= companion::min_full) {
+            const bool incoming = g != 0 || !wait_weights;
+            const bool outgoing = span >= (g + 1) * companion::grid + companion::min_full;
+#if TPOW_GRID_GRAPHS
+            if (incoming && outgoing) {
+                CK(cudaGraphLaunch(S.paired.graphs[buf][g], S.stream));
+                continue;
+            }
+#endif
+            if (run_grid(buf, g, wait_weights, kTilesPerBlock, {incoming, outgoing, false})) return -1;
+            continue;
+        }
+#endif
         if (left<kRows/16 && TPOW_EMBED_V4) {
             static_assert(kTilesPerBlock==128 && kRows==202752);
             if (run_grid(buf,g,wait_weights,8*((left+791)/792))) return -1;
@@ -1295,16 +1476,38 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     uint8_t warm[32] = {0};
     SeedWords sw = tpow::seed_words(warm);
     DigestMidstate dmid = tpow::make_digest_midstate(sw);
-    if (make_model(sw, S.stream, false)) return -1;
+    bool sample = false;
+#if TPOW_COMPANION
+    sample = S.use_cluster16 && allocate_companion(greatest_prio);
+#endif
+    if (make_model(sw, S.stream, false, sample)) return -1;
     for (int buf = 0; buf < kBuffers; ++buf) {
         if (prepare_batch(sw, 0, kBatchUnits, buf, S.stream)) return -1;
     }
-    if (run_grids(0, kBatchUnits, false) != 0 || cudaStreamSynchronize(S.stream) != cudaSuccess) {
+    // With the optional plan, use two normal grids to validate cluster
+    // launches. Replace only the fourth warmup embedding with the helper.
+    const int warm_rc = sample
+        ? (run_grid(0, 0, false) || run_grid(0, 1, false, kTilesPerBlock, {false, false, true}))
+        : run_grids(0, kBatchUnits, false);
+    if (warm_rc != 0 || cudaStreamSynchronize(S.stream) != cudaSuccess) {
         if (!S.use_cluster16) return -1;
         (void)cudaGetLastError();
+#if TPOW_COMPANION
+        if (sample) {
+            if (join_companion_streams()) return -1;
+            discard_companion();
+            sample = false;
+        }
+#endif
         S.use_cluster16 = false;
         if (prepare_batch(sw, 0, kBatchUnits, 0, S.stream) || run_grids(0, kBatchUnits, false)) return -1;
     }
+#if TPOW_COMPANION
+    if (sample) {
+        if (run_grid(0, 2, false, kTilesPerBlock, {false, true, true}) ||
+            run_grid(0, 3, false, kTilesPerBlock, {true, false, false})) return -1;
+    }
+#endif
     if (digest_batch(dmid, 0, kBatchUnits, 0, S.stream)) return -1;
     CK(cudaStreamSynchronize(S.stream));
 #if TPOW_GRID_GRAPHS
@@ -1333,6 +1536,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
             if (S.device_model) (void)cudaFree(S.device_model);
         }
     }
+#if TPOW_COMPANION
+    if (sample && select_companion()) return -1;
+#endif
     return 0;
 }
 
@@ -1350,15 +1556,27 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     unsigned suffix=0;
     uint64_t gpu_units=n_units;
     uint64_t n_batches = (n_units + kBatchUnits - 1) / kBatchUnits;
+    // Extend only the read-only input descriptor. The next bundle's
+    // first grid can be produced before that bundle is prepared on aux.
+    auto span = [&](uint64_t b) -> unsigned {
+#if TPOW_COMPANION
+        if (S.paired.enabled && !assist && n_units >= companion::grid + companion::min_full) {
+            const uint64_t remaining = n_units - b * kBatchUnits;
+            constexpr uint64_t cap = kBatchUnits + companion::grid;
+            return unsigned(remaining < cap ? remaining : cap);
+        }
+#endif
+        return 0;
+    };
     auto count = [&](uint64_t b) {
         uint64_t left = gpu_units - b * kBatchUnits;
         return left < kBatchUnits ? unsigned(left) : unsigned(kBatchUnits);
     };
 #if TPOW_AUX_OVERLAP
     // Prepare input on aux while the model is built on the high-priority stream.
-    if (prepare_batch(sw, first_unit, count(0), 0, S.aux)) return -1;
+    if (prepare_batch(sw, first_unit, count(0), 0, S.aux, span(0))) return -1;
 #endif
-    if (make_model(sw, S.stream, true)) return -1;
+    if (make_model(sw, S.stream, true, span(0) != 0)) return -1;
     if (assist && prepare_host(sw)) return -1;
 
     for (uint64_t b = 0; b <= n_batches; ++b) {
@@ -1382,7 +1600,7 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
 #else
             if (prepare_batch(sw, first, valid, buf, S.stream)) return -1;
 #endif
-            if (run_grids(buf, valid, b == 0)) return -1;
+            if (run_grids(buf, valid, b == 0, span(b))) return -1;
             if (assist && !b) {
                 CK(cudaEventSynchronize(S.host_ready));
                 amx::launch(S.host_model);
@@ -1393,7 +1611,7 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
             // FIFO on aux: digest(b-1) -> prepare(b+1) -> digest(b).
             // Publish the next input BEFORE waiting on this bundle's head.
             // This also protects slot reuse without an extra host sync.
-            if (b + 1 < n_batches && prepare_batch(sw, first + kBatchUnits, count(b + 1), buf ^ 1, S.aux))
+            if (b + 1 < n_batches && prepare_batch(sw, first + kBatchUnits, count(b + 1), buf ^ 1, S.aux, span(b + 1)))
                 return -1;
             CK(cudaStreamWaitEvent(S.aux, S.partials_ready[buf], 0));
             if (digest_batch(dmid, first, valid, slot, S.aux)) return -1;
