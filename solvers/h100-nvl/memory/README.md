@@ -1,5 +1,65 @@
 # H100 NVL: solver notes
 
+## 2026-12-18 — Cooperative first product
+
+The [first product](../first_product.cuh) keeps the first 172,032
+rows of embedding output in a rotating set of eight 384-row slots.
+The other 30,720 rows have an independent input region. This reduces
+the distinct input locations touched in a full grid from 792 MiB to
+132 MiB plus 4 KiB of counters. The allocation remains full sized
+because it is reused for subsequent products. In the regular
+schedule the K starts now advance by 12 panels per band.
+
+The [tests](frontier.md#first-product-results-2026-12-18) include the
+earlier failure to overlap three streams when the cooperative kernel
+and the other layers were in a single graph. Launch the cooperative
+part directly and capture the remaining products. Use separate
+embedding for partial grids, unsupported cluster sizes and layouts.
+
+The final build agreed with fdb2f20b on all bytes over 292 boundary
+requests and 14 full-length comparisons. The mean advantage in
+shorter paired tests did not carry over in full on the hot GPU.
+See [launch.md](launch.md) for the unmodified benchmark and limits.
+
+On a second 310 W NVL with driver 595.112.07 and CUDA 13.4.92,
+the first product and panel rotation led in all twelve full-length
+comparisons with the optional AMX helper disabled on both workers.
+The average gain was 0.39%. The [additional experiments](study.md)
+include measurements of weight capacity, reversed traversal,
+split epilogues and continuous input generation.
+
+## 2026-12-18 — Warm-up and transfer experiments
+
+The [second campaign](frontier.md) measures tile timing, activation
+traffic, channel layouts and the handoff between producer and consumer
+warps. The worker now runs one four-step partial grid on the disposable
+model and replays one independently initialized full grid. The initial
+175-second wait is unchanged. The smaller exercise still checks the
+two kernel specializations and supplies the CPU comparison digests.
+
+An experimental single weight sender produced an intermittent mismatch
+on a 4,194,304-unit input. The [counterexample](frontier.md#rejected-the-one-sender-protocol-on-correctness)
+includes the seed and the independent CPU result. I reverted that
+protocol. With the original senders the worker matched the control on
+292 ranges, two repeats of the failing input and six fresh full-size
+requests. The last six showed no clear sustained speed change.
+
+## 2026-12-18 — Native binary products and smaller final grids
+
+[Measurements and rejected alternatives](dec18.md) cover the changes
+on top of `fdb2f20b`. Native AND with row counts gives the same XOR
+distances. A warp scans a list of promising channels, using a complete
+search on exhaustion or overflow. Small requests generate the hidden
+weights directly. The smallest final grid covers 96 units instead of
+792. On a 310 W H100 NVL, median time for a one-unit request after
+READY fell from 3.247 to 0.749 ms. No significant sustained throughput
+change was resolved. The inherited 175 s initialization delay remains.
+
+Yukon [`313e3305`](dec18.md#official-yukon-result-2026-12-18)
+measured **1,268.338 TOPS** on the ranked 400 W card. All 512
+conformance units and 7,182 audits passed. The result was 0.078%
+below the starting record and did not earn promotion.
+
 **Active launch track** (one ranked job per node at a time). Track target: one NVIDIA H100 NVL 94GB (`sm_90a`, 132 SMs, 1,670.5 TOPS dense INT8 at 1,545 MHz reference clock, 3.9 TB/s HBM3, 60 MiB L2, `400 W` board power limit, `<= 55 C` thermal gate, `<= 2.0` average CPU cores across all timed trials, physical ceiling ~1,988 TOPS at 1,785 MHz max clock).
 
 > **Launch baseline notice:** This track is seeded with the top pre-launch Hopper solver (`~1,043.9 TOPS`, `62.5%` of `1,670.5 TOPS` dense INT8 peak: CUTLASS 3.9.2 `sm_90a` TMA + `wgmma` fused `q(c,b)` EVT kernels, `kBatchUnits = 16384`, CUDA Graph replay, and SHA-256 midstates). The official production baseline score is re-measured on the dedicated ranked `h100-nvl` host at import time. The earlier `646.732 TOPS` entry below is retained for historical comparison against the original unfused cuBLASLt starter.

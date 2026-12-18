@@ -55,8 +55,8 @@ constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
+// Each 192-row transfer contains three complete 64-row groups. The
+// active SW64 layout stays within a group, including on short grids.
 SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
     return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
 }
@@ -69,6 +69,23 @@ SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
         return (panel * kRows + tile_row * 192) * 128;
     }
 }
+
+// The stationary part covers eight 192-row tiles (96 units) per
+// iteration. Four more CTAs together finish one extra tile per four
+// iterations. Their last incomplete group must not publish partial rows.
+constexpr bool trim_tail = TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0;
+SCHED_HD constexpr unsigned grid_units(unsigned steps) {
+    return 96 * steps + 12 * (steps / 4);
+}
+SCHED_HD constexpr unsigned grid_steps(unsigned units) {
+    if constexpr (!trim_tail) return 8 * ((units + 791) / 792);
+    // 99 is an upper bound on average units/iteration. One more step
+    // always covers the deficit (at most nine units).
+    unsigned s = (units + 98) / 99;
+    return s + (grid_units(s) < units);
+}
+static_assert(grid_units(kTilesPerBlock) == kRows / 16);
+static_assert(!trim_tail || (grid_steps(1) == 1 && grid_steps(397) == 5));
 
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
@@ -83,27 +100,29 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         if constexpr (M == 2) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
+            // Rotate by six K steps per band, preserving both stages at each
+            // turn. Band three wraps from panel 36 to panel 4.
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
             bool evict_x = (band < 3 && half == 1);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
+            return {8 * it + 2 * band + block % 2, block / 2 % 16, (band * 12) & 31, 0,
                     it == 0, it != 0, false, evict_x};
         } else if constexpr (N == 8) {
             // Mid 1x8 is the second & final reader of band 3's even row.
-            return {8 * it + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
+            return {8 * it + 6, 8 + block, 4, 0, it == 0, it != 0, false, true};
         } else {
             // With no mid grid the first eight side CTAs take its even row.
             constexpr unsigned tail = kSideBlocks - 4;
             if (block < tail) {
                 // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
                 if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
+                    return {8 * it + 6 + block / 4, 12 + block % 4, 4, 0,
                             it == 0, it != 0, false, block % 4 >= 2};
                 bool evict_x = ((block % 8) >= 6);
-                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
+                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 4, 0,
                         it == 0, it != 0, false, evict_x};
             }
             // The same four column groups cover steps/4 supplemental
-            // row tiles for any positive multiple of eight steps.
+            // row tiles. Only the complete groups run on these four CTAs.
             const unsigned n=steps/4;
             unsigned ph = it / n, u = it % n;
             return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
