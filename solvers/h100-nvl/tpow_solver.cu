@@ -534,7 +534,7 @@ hidden(const int8_t* __restrict__ x,
             if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
             // WG0 issues both stages. The other groups may retire an even
             // stage once the immediately following odd stage has been submitted.
-            if ((wg==2) && true) {
+            if ((wg>=1) && true) {
                 if (!(t & 1)) continue;
                 cute::warpgroup_wait<2>();
                 release_stage<M,N>(release,0);

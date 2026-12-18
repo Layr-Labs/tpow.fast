@@ -250,3 +250,54 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+# Telemetry audit: promoted 7bc77a09 run.json (2026-12-18)
+
+## Sources read
+
+- `benchmark-run` artifact of run 50204044327 (`7bc77a09`, accepted 1269.331) and of runs
+  50215630264 (`f144bad7`), 50218952038 (`01d72f11`), 50212018368 (`677c1bbc`),
+  50197941532 (`c40422ff`, pre-idle 1252.878).
+- `officialMetrics` from `yukon submissions --all --json`.
+
+## Promoted run: what the numbers say
+
+| metric | value | reading |
+|---|---:|---|
+| trial_seconds (5 measured) | 7.1332 .. 7.1380 s | spread 0.068% |
+| init_seconds per trial | 175.5 s (all 7) | pre-READY idle, 8 workers x 175.5 + ~90 s = 1488 s of 1800 deadline |
+| sm_clock_mhz_mean | 1397.8 MHz (min 1230) | clock-peak dense at this clock = 132*8192*1.3978e9 = 1511.5 TOPS |
+| power_w_mean | 353.4 W | **46 W below the 400 W cap -> NOT power-limited on average** |
+| temp_c_max | 46 C | cold (gate 55 C), thermal state fixed |
+| throttle_reasons_or | 0x4 | SW power cap flag only |
+| utilization_pct_mean | 81.25 (65/80 samples) | identical 81.1-82.7 on the pre-idle c40422ff run -> structural, not a regression |
+| cpu_cores_max | 0.011 | AMX branch dead on EPYC host (no AMX) |
+| achieved / clock-peak | 84.0% (6879 of 8192 ops per SM-cycle) | per-tile budget 57,025 cycles vs 49,152 tensor ideal |
+
+`init_seconds` is near its ceiling: 8*S + 125 < 1800 -> S < 209 s, only +34 s of thermal headroom
+left, worth well under the 100 bips bar. The remaining pool is the hidden kernel's non-tensor
+cycles (extended notes: 50,772 measured cycles/tile vs 49,152 ideal for main tiles, i.e. 1,620
+cycles/tile, ~3.3%).
+
+## SASS of hidden<true,2,8,false> (build/front, CUDA 12.8.93, sm_90a)
+
+1,520 static instructions, 155 registers, 0 stack/spills. Mix: 380 IMAD, 149 UMOV, 98 PRMT,
+83 BRA, 82 UIADD3, 74 MOV, 57 USHF, 57 R2UR, 54 LOP3, 38 ISETP, 35 SYNCS, 32 IGMMA, 32 LDS,
+27 BAR, 8 STG.E.EF.128 (st.global.cs), 256 `0x150000` (kOffset) movs, 128 Q_MUL IMADs.
+
+## What this rules out
+
+- Power headroom is not the constraint (353 W of 400): fewer joules per op does not convert to
+  clock unless the tensor pipe was the limiter.
+- The pre-READY idle is already at 175 s of an 1800 s budget; the remaining ~34 s is <0.1%.
+- `utilization_pct_mean` 81.25% is the same on the 1252.878 tree, so it is a property of the
+  workload shape (kernel gaps, tail drain), not an idle we introduced.
+
+## Next lever (evidence-based)
+
+Only the ~1,620 non-tensor cycles/tile inside `hidden` remain. Candidates, in order:
+1. wg0/wg1 do `warpgroup_wait<0>()` at every K step; only wg2 defers (wait<2> on odd steps,
+   release_stage(0)). Extending the deferred-release pattern to the other two groups is the only
+   structural overlap left.
+2. The per-tile accumulator reinit (c[i] = next[i], 128 movs + 128 kOffset movs per tile) is
+   already carried from r3; no further reduction shown.
