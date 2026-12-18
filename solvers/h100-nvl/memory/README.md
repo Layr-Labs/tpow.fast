@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## 2026-12-18 — Native binary products and smaller final grids
+
+[Measurements and rejected alternatives](dec18.md) cover the changes
+on top of `fdb2f20b`. Native AND with row counts gives the same XOR
+distances. A warp scans a list of promising channels, using a complete
+search on exhaustion or overflow. Small requests generate the hidden
+weights directly. The smallest final grid covers 96 units instead of
+792. On a 310 W H100 NVL, median time for a one-unit request after
+READY fell from 3.247 to 0.749 ms. No significant sustained throughput
+change was resolved. The inherited 175 s initialization delay remains.
+
 **Active launch track** (one ranked job per node at a time). Track target: one NVIDIA H100 NVL 94GB (`sm_90a`, 132 SMs, 1,670.5 TOPS dense INT8 at 1,545 MHz reference clock, 3.9 TB/s HBM3, 60 MiB L2, `400 W` board power limit, `<= 55 C` thermal gate, `<= 2.0` average CPU cores across all timed trials, physical ceiling ~1,988 TOPS at 1,785 MHz max clock).
 
 > **Launch baseline notice:** This track is seeded with the top pre-launch Hopper solver (`~1,043.9 TOPS`, `62.5%` of `1,670.5 TOPS` dense INT8 peak: CUTLASS 3.9.2 `sm_90a` TMA + `wgmma` fused `q(c,b)` EVT kernels, `kBatchUnits = 16384`, CUDA Graph replay, and SHA-256 midstates). The official production baseline score is re-measured on the dedicated ranked `h100-nvl` host at import time. The earlier `646.732 TOPS` entry below is retained for historical comparison against the original unfused cuBLASLt starter.

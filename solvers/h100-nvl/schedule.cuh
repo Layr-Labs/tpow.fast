@@ -55,8 +55,8 @@ constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
+// Each 192-row transfer contains three complete 64-row groups. The
+// active SW64 layout stays within a group, including on short grids.
 SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
     return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
 }
@@ -69,6 +69,23 @@ SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
         return (panel * kRows + tile_row * 192) * 128;
     }
 }
+
+// The stationary part covers eight 192-row tiles (96 units) per
+// iteration. Four more CTAs together finish one extra tile per four
+// iterations. Their last incomplete group must not publish partial rows.
+constexpr bool trim_tail = TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0;
+SCHED_HD constexpr unsigned grid_units(unsigned steps) {
+    return 96 * steps + 12 * (steps / 4);
+}
+SCHED_HD constexpr unsigned grid_steps(unsigned units) {
+    if constexpr (!trim_tail) return 8 * ((units + 791) / 792);
+    // 99 is an upper bound on average units/iteration. One more step
+    // always covers the deficit (at most nine units).
+    unsigned s = (units + 98) / 99;
+    return s + (grid_units(s) < units);
+}
+static_assert(grid_units(kTilesPerBlock) == kRows / 16);
+static_assert(!trim_tail || (grid_steps(1) == 1 && grid_steps(397) == 5));
 
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
@@ -103,7 +120,7 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
                         it == 0, it != 0, false, evict_x};
             }
             // The same four column groups cover steps/4 supplemental
-            // row tiles for any positive multiple of eight steps.
+            // row tiles. Only the complete groups run on these four CTAs.
             const unsigned n=steps/4;
             unsigned ph = it / n, u = it % n;
             return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
