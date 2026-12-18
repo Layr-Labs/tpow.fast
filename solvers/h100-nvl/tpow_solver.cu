@@ -198,6 +198,13 @@ __device__ __forceinline__ unsigned map_peer(unsigned bar, unsigned lane) {
 }
 
 template<int M, int N>
+__host__ __device__ constexpr unsigned release_rank(unsigned rank, unsigned lane) {
+    static_assert(M == 1 || M == 2);
+    // Inactive lanes also execute mapa, so they must map a valid rank.
+    return lane < N ? lane * M + rank % M : (rank ^ (M - 1));
+}
+
+template<int M, int N>
 __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
@@ -210,8 +217,9 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
-        unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
+    // Dense sender prefix: N row peers, then the other rank of this column (M=2).
+    if (lane < M + N - 1) {
+        unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, release_rank<M,N>(rank, lane));
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
 }
@@ -404,9 +412,8 @@ hidden(const int8_t* __restrict__ x,
 
     unsigned elected;
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
-    // Only lanes 0..M*N-1 of warp zero send remote releases. Never map
-    // an out-of-cluster rank, even on the other lanes.
-    const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, tid % (M * N)) : empty;
+    // All sender addresses are loop-invariant, including the cross-row peer.
+    const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, release_rank<M,N>(blockIdx.x % (M*N), tid)) : empty;
     auto issue = [&](unsigned it, unsigned t) {
         if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
