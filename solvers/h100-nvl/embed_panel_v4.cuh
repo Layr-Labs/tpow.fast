@@ -101,13 +101,14 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int RowSumMode = 0>
 __global__ void __launch_bounds__(384, 1) __cluster_dims__(2, 1, 1)
 embed_panel_v4_kernel(
     const EmbedInput* __restrict__ input,
     const __grid_constant__ CUtensorMap tmap_w0,
     const uint32_t* __restrict__ b0_adj,
     int8_t* __restrict__ y_panel,
+    uint32_t* __restrict__ row_sum,
     int M_rows,
     int M_tiles,
     int x0_row_base)
@@ -175,6 +176,7 @@ embed_panel_v4_kernel(
         } else {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         uint64_t da = desc_sw64(base + slot * A + wg * 4096);
+        uint32_t rsum0 = 0u, rsum1 = 0u;
         #pragma unroll 1
         for (int p = 0; p < NC; ++p) {
             uint64_t db = desc_sw64(base + 2 * A + p * B);
@@ -227,17 +229,41 @@ embed_panel_v4_kernel(
                     {
                         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                                      :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+                        if constexpr (RowSumMode == 1) {
+                            uint32_t& rs = (i == 0) ? rsum0 : rsum1;
+                            asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o0), "r"(0x01010101u), "r"(rs));
+                            asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o1), "r"(0x01010101u), "r"(rs));
+                            asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o2), "r"(0x01010101u), "r"(rs));
+                            asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o3), "r"(0x01010101u), "r"(rs));
+                        } else if constexpr (RowSumMode == 2) {
+                            uint32_t& rs = (i == 0) ? rsum0 : rsum1;
+                            asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o0), "r"(0x01010101u), "r"(rs));
+                            asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o1), "r"(0x01010101u), "r"(rs));
+                            asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o2), "r"(0x01010101u), "r"(rs));
+                            asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(rs) : "r"(o3), "r"(0x01010101u), "r"(rs));
+                        }
                     }
                 }
             }
         }
+        if constexpr (RowSumMode != 0) {
+            rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 1);
+            rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 2);
+            rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 1);
+            rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 2);
+            if (t == 0) {
+                const int r0_s = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
+                asm volatile("red.global.add.u32 [%0], %1;" :: "l"(row_sum + r0_s),     "r"(rsum0) : "memory");
+                asm volatile("red.global.add.u32 [%0], %1;" :: "l"(row_sum + r0_s + 8), "r"(rsum1) : "memory");
+            }
+        } else { (void)row_sum; (void)rsum0; (void)rsum1; }
         }
         // Consumers finish the old slot and the producer publishes the other.
         asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
     }
 }
 
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int RowSumMode = 0>
 struct CachedEmbedPanelV4Op {
     static constexpr int kSmemBytes = embed_panel_v4_smem_bytes<CN>();
 
@@ -245,20 +271,23 @@ struct CachedEmbedPanelV4Op {
     CUtensorMap tmap_w0{};
     const uint32_t* b0_adj = nullptr;
     int8_t* y_panel = nullptr;
+    uint32_t* row_sum = nullptr;
     int M_rows = 0;
     int n_pairs = 0;
 
     // The X0 descriptor covers all kBundle slices.
     int init(int M_rows_per_grid, int total_x0_rows,
              const int8_t* x0_ptr, const int8_t* w0_ptr,
-             const uint32_t* b0_adj_ptr, int8_t* y_panel_ptr, int sm_count) {
+             const uint32_t* b0_adj_ptr, int8_t* y_panel_ptr, int sm_count,
+             uint32_t* row_sum_ptr = nullptr) {
         M_rows = M_rows_per_grid;
         b0_adj = b0_adj_ptr;
         y_panel = y_panel_ptr;
+        row_sum = row_sum_ptr;
         input = reinterpret_cast<const EmbedInput*>(x0_ptr);
         if (detail::make_tmap_sw64(&tmap_w0, w0_ptr, 64, 4096,                    64, 256) != 0) return -1;
 
-        auto kern = embed_panel_v4_kernel<CN, ACC_OFFSET>;
+        auto kern = embed_panel_v4_kernel<CN, ACC_OFFSET, RowSumMode>;
         if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {
             return -1;
         }
@@ -270,9 +299,9 @@ struct CachedEmbedPanelV4Op {
         const int mr = (active_rows > 0) ? active_rows : M_rows;
         if (mr % 128) return -1;
         const int mt = mr / 128;
-        embed_panel_v4_kernel<CN, ACC_OFFSET>
+        embed_panel_v4_kernel<CN, ACC_OFFSET, RowSumMode>
             <<<dim3(unsigned(n_pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
-                input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base);
+                input, tmap_w0, b0_adj, y_panel, row_sum, mr, mt, x0_row_base);
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
 };
