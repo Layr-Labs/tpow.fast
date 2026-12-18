@@ -505,7 +505,6 @@ hidden(const int8_t* __restrict__ x,
 #endif
         for (unsigned t = 0; t < 16; ++t) {
             int s = t % kStages;
-            issue(iter + (t + 1) / 16, (t + 1) % 16);
             wait_stage(ready + 8 * s, (t / kStages) & 1);
             // Give group 2 a head start on the epilogue while group 1 finishes K.
             if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
@@ -531,11 +530,16 @@ hidden(const int8_t* __restrict__ x,
                                  : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory");
                 }
             }
+            // Release the stage used by the previous t-step (or the previous
+            // tile's last stage at t == 0) and issue the next TMA while this
+            // step's wgmma run, so the tensor pipe never waits on the release
+            // and empty-barrier round trip.
+            if (t > 0) release_stage<M, N>(release, 1 - s);
+            else if (iter > 0) release_stage<M, N>(release, 1);
+            issue(iter + (t + 1) / 16, (t + 1) % 16);
             cute::warpgroup_wait<0>();
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
-            // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
-            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(release, s);
 #if TPOW_HEAD_WGMMA
             // WG 2 lends its retired A slab to all three groups until stage release.
             if (HEAD && t == 15 && wg == 2) asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
@@ -563,8 +567,6 @@ hidden(const int8_t* __restrict__ x,
             head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes);
             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
 #endif
-            // Only the first warp releases the stage. Its leader waited for the bulk read.
-            if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
         } else {
             epilogue<true>(c, row, col, tile_bias, y, first_bias, next);
             if constexpr (N == 1) {
