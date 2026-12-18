@@ -4,7 +4,7 @@
 // 2: one 1x8 mid cluster and six 1x2 pairs.
 // 3: one 2x4 mid cluster (X shared along its rows, W along its columns) and six 1x2 pairs.
 #ifndef TPOW_SIDE_TOPO
-#define TPOW_SIDE_TOPO 3
+#define TPOW_SIDE_TOPO 4
 #endif
 #ifndef TPOW_STATIONARY_W
 #define TPOW_STATIONARY_W 1
@@ -45,11 +45,12 @@
 
 namespace tpow_schedule {
 
-static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 3);
+static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 4);
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
-constexpr unsigned kMainBlocks = 112;
-constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO >= 2 ? 8 : 0;
-constexpr unsigned kSideBlocks = 20 - kMidBlocks;
+constexpr unsigned kTotalBlocks = 132;
+constexpr unsigned kMainBlocks = TPOW_SIDE_TOPO == 4 ? 128 : 112;
+constexpr unsigned kMidBlocks = (TPOW_SIDE_TOPO == 2 || TPOW_SIDE_TOPO == 3) ? 8 : 0;
+constexpr unsigned kSideBlocks = kTotalBlocks - kMainBlocks - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
@@ -91,7 +92,7 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
-            bool evict_x = (band < 3 && half == 1);
+            bool evict_x = (TPOW_SIDE_TOPO == 4) ? (half == 1) : (band < 3 && half == 1);
             return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
                     it == 0, it != 0, false, evict_x};
         } else if constexpr (N == 8) {

@@ -925,7 +925,7 @@ struct State {
     tpow_params_t p{};
     cudaStream_t stream = nullptr;
     cudaStream_t side = nullptr;
-#if TPOW_SIDE_TOPO >= 2
+#if TPOW_SIDE_TOPO == 2 || TPOW_SIDE_TOPO == 3
     cudaStream_t side_mid = nullptr;
     cudaEvent_t mid_launched = nullptr, mid_done = nullptr;
 #endif
@@ -1037,7 +1037,7 @@ int run_grid(int buf, int g, bool wait_weights) {
                               (const uint2*)S.w5p, part));
         // Both branches fork from launch admission, not main completion or
         // each other. The next layer consumes all three grids' outputs.
-#if TPOW_SIDE_TOPO >= 2
+#if TPOW_SIDE_TOPO == 2 || TPOW_SIDE_TOPO == 3
         // Admit 1x8 into GPC 7 before 6x(1x2) claims remaining pairs (prevents GPC-7 fragmentation).
         CK(cudaStreamWaitEvent(S.side_mid, S.launched, 0));
         cudaLaunchAttribute mattr{};
@@ -1063,7 +1063,7 @@ int run_grid(int buf, int g, bool wait_weights) {
             S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part);
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
-#if TPOW_SIDE_TOPO >= 2
+#if TPOW_SIDE_TOPO == 2 || TPOW_SIDE_TOPO == 3
         CK(cudaStreamWaitEvent(S.stream, S.mid_done, 0));
 #endif
         CK(cudaStreamWaitEvent(S.stream, S.side_done, 0));
@@ -1202,7 +1202,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         CK(cudaEventCreateWithFlags(&S.done[i], cudaEventDisableTiming | cudaEventBlockingSync));
     }
     CK(cudaEventCreateWithFlags(&S.launched, cudaEventDisableTiming));
-#if TPOW_SIDE_TOPO >= 2
+#if TPOW_SIDE_TOPO == 2 || TPOW_SIDE_TOPO == 3
     CK(cudaStreamCreateWithPriority(&S.side_mid, cudaStreamNonBlocking, greatest_prio));
     CK(cudaEventCreateWithFlags(&S.mid_launched, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&S.mid_done, cudaEventDisableTiming));
@@ -1234,7 +1234,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         probe_cfg.numAttrs = 1;
         int num_clusters = 0;
         if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<2, 8>, &probe_cfg) == cudaSuccess &&
-            num_clusters >= 7) {
+            num_clusters >= int(kMainBlocks / 16)) {
             S.use_cluster16 = true;
         }
     }
