@@ -200,15 +200,15 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
     if (lane >= 32) return;
-    // A group can finish slot 1 while another still reads slot 0.
-    // Count their first warps independently per slot, then signal peers once.
+    // Warp zero gates its own reuse. Skip self in the two-row clusters.
     const unsigned gate = 6 + slot;
     if (threadIdx.x >= 128) {
         asm volatile("barrier.arrive %0, 96;" :: "r"(gate) : "memory");
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
+    if (lane < M * N && (M == 1 ? (lane % M == rank % M || lane / M == rank / M)
+                                : ((lane % M == rank % M) != (lane / M == rank / M)))) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -385,7 +385,7 @@ hidden(const int8_t* __restrict__ x,
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr int consumers = M + N - 1;
+    constexpr int consumers = M + N - (M == 1 ? 1 : 2);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
