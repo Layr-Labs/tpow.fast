@@ -31,6 +31,7 @@
 #include "tpow_device.cuh"
 #include "wire_layout.h"
 #include "schedule.cuh"
+#include "panel_cycle.cuh"
 
 #ifndef TPOW_AUX_OVERLAP
 #define TPOW_AUX_OVERLAP 1
@@ -407,8 +408,68 @@ hidden(const int8_t* __restrict__ x,
     // Only lanes 0..M*N-1 of warp zero send remote releases. Never map
     // an out-of-cluster rank, even on the other lanes.
     const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, tid % (M * N)) : empty;
+    // The 112 main CTAs and (in topology 2) eight middle CTAs have a
+    // stationary column and a regular X stride. Keep the general issuer for
+    // side-band turns and alternate schedules. No changes to stage ownership.
+    constexpr bool regular = M == 2 && (N == 4 || N == 8) && TPOW_BLOCK384 &&
+        TPOW_STATIONARY_W && TPOW_KREUSE && TPOW_SIDE_TOPO != 0 && !TPOW_X_HINT;
+    const unsigned block = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
+    unsigned slot = 0;
+    uint64_t x_policy = 0, w_policy = 0;
+    unsigned xd = 0, wd = 0, xm = 0, wm = 0;
+    if constexpr (regular) {
+        slot = panel_cycle::entry<N>(block, tid & 31);
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(x_policy));
+        asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(w_policy));
+        asm volatile("mov.b32 %0, %1;" : "=r"(xd) : "r"(base + panel_cycle::x_dest<N>(block)));
+        asm volatile("mov.b32 %0, %1;" : "=r"(wd) : "r"(base + panel_cycle::w_dest(block)));
+        asm volatile("mov.b32 %0, %1;" : "=r"(xm) : "r"(panel_cycle::x_mask<N>(block)));
+        asm volatile("mov.b32 %0, %1;" : "=r"(wm) : "r"(panel_cycle::w_mask<N>(block)));
+    }
     auto issue = [&](unsigned it, unsigned t) {
-        if (tid < 32 && elected && it < steps) {
+        if constexpr (regular) {
+            if (tid < 32 && it < steps) {
+                // All lanes in warp zero execute the shuffle, even when
+                // the outgoing weight panel survives the turn.
+                unsigned src = panel_cycle::index(it,t);
+                unsigned pair;
+                asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;"
+                             : "=r"(pair) : "r"(slot), "r"(src));
+                unsigned xo = panel_cycle::x_byte(pair,it);
+                unsigned wo = panel_cycle::w_byte(pair);
+                if (elected) {
+                    const unsigned s = t & 1;
+                    const unsigned dst = s * kStageBytes;
+                    const unsigned bar = ready + s * 8;
+                    if (it || t >= 2) wait_empty(empty + s * 8, 1 ^ ((t >> 1) & 1));
+                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                                 :: "r"(bar), "r"(panel_cycle::credit(it,t)) : "memory");
+                    if (panel_cycle::load_bias(it,t)) {
+                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+                                     "[%0], [%1], %3, [%2];"
+                                     :: "r"(base + kBiasOffset), "l"(bias + ((block >> 1) & 15) * 256),
+                                        "r"(bar), "n"(kBiasBytes) : "memory");
+                    }
+                    // One slice in a 2x8 cluster. The 2x4 senders also
+                    // supply the corresponding slice of the second panel.
+                    #pragma unroll
+                    for (unsigned j = 0; j < 8 / N; ++j) {
+                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                     "[%0], [%1], %5, [%2], %3, %4;"
+                                     :: "r"(dst + xd + j*kPanelBytes),
+                                        "l"(x + xo + j*kActStride), "r"(bar),
+                                        "h"(uint16_t(xm)),
+                                        "l"(x_policy), "n"(panel_cycle::slice) : "memory");
+                    }
+                    if (panel_cycle::load_weight(it,t)) {
+                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                     "[%0], [%1], 32768, [%2], %3, %4;"
+                                     :: "r"(dst + wd), "l"(w + wo), "r"(bar),
+                                        "h"(uint16_t(wm)), "l"(w_policy) : "memory");
+                    }
+                }
+            }
+        } else if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
             const auto tile = tile_at<M, N>(bid, it, steps);
             const auto tx = transfer<HEAD>(tile, it, t);

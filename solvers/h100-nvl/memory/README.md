@@ -250,3 +250,22 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 • Warp register cycle for regular producers
+
+Started at the ranked H100 NVL tree `fdb2f20b` (7bc77a09, 1269.331 official TOPS). The regular 2x8 and 2x4 TMA producers can use a lane per stage of a two-tile traversal. Pack a 32 KiB W plane index into nine unused X offset bits and broadcast one word. Preserve the side schedule, arithmetic, multicast order, reuse, barriers, graph, startup and trial behavior. Target is lower producer issue cost with the same tensor work and bytes. No local NVIDIA GPU or driver, hence no score, clock, power, thermal or stall measurements for this change. The ranked run is the test of the performance hypothesis.
+
+Local build on Linux AArch64 with CUDA 13.4.92 and CUTLASS 3.9.2, plus an x86-64 host object check. Commands from the repository root with the tools on PATH, CUDA libraries on the link path and CUTLASS at the path shown
+
+```sh
+D=solvers/h100-nvl
+nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo -Iworker -I$D -I../third_party/cutlass/include --expt-relaxed-constexpr -Xptxas=-v worker/main.cpp $D/*.cu $D/*.cpp -L$HOME/cuda/lib -o solver
+x86_64-linux-gnu-g++ -std=c++17 -O3 -Iworker -I$D -c $D/amx.cpp -o amx-x86.o
+cuobjdump -sass solver > gpu.sass
+c++ -O2 -std=c++17 -Wall -Wextra -Werror -x c++ $D/checks/check_cycle.h -o check_cycle && ./check_cycle
+for v in tpow-v1 tpow-tiny; do TPOW_HOST_CXX=1 tools/run-host-test.sh "$D" "tests/vectors/$v.json" 8; done
+```
+
+Static cuobjdump instruction counts for full 2x8 ordinary/head kernels, including padding, with ptxas registers per thread in parentheses. The control built at 1496/1496 (156/158). The first two-broadcast version produced 1496/1544 (166/162), so it was discarded. One packed broadcast produced 1368/1408 (159/159) with no spills. This is a code size comparison only.
+
+Host results were 8,355,840 stage checks, 20,139,008 multicast requests and 1,029,120 retained weights checked across both main shapes, both modes and all 16 grid lengths. Both sets of eight public digest vectors passed. These checks cannot exercise GPU synchronization or measure latency.
