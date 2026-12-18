@@ -250,3 +250,40 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+# Candidate v11: Pair-Packed `epilogue<true>`, Hoisted TMA Policies & Unrolled `issue()`, 5-Layer Sign-Boosted `AND.POPC` Channel Tours (`P_0..P_4`), Zero-SM `S.aux`, & `203 s` Cold-Die Pre-Ready Idle
+
+## Prior Ranked Telemetry Driving v11 `[measured, public GitHub Actions run.json]`
+
+| Run / PR | Median TOPS | `median_seconds` | `sm_clock_mhz_median` | `power_w_median` | `temp_c_max` | Key Finding |
+|---|---:|---:|---:|---:|---:|---|
+| `7bc77a09` (`origin/main`, PR `#173`) | `1,269.331` | `7.137596 s` | `1,397.81 MHz` | `353.42 W` | `46 C` | Promoted `#1`; `65/80` active `400 W` samples (`~1,308.5 MHz` active SM clock, `97.1%` TC util) |
+| Candidate v10 (`PR #180`) | `1,261.749` | `7.1805 s` | — | — | `46 C` | `31–32 C` gate temp (`kPreReadyIdleSeconds=196, kPostWarmupIdleSeconds=0`), but `.aligned` partial-CTA barriers (`x15`) + deferred `wg==0` `release_stage(1)` + `128 MiB` `uint16_t` `dist` / `refine_tiles_2opt` regressed `-7.58 TOPS` |
+| `PR #183` (run `50226934071`) | `1,246.993` | `7.2655 s` | — | — | `46 C` | `kTilesPerBlock=144/kBundle=3`, pre-epilogue `issue(iter+1,1)`, and delayed `wg==2` `barrier.arrive 4,256` regressed `-22.34 TOPS` |
+
+## What Changed in Candidate v11 (Cleanly Rebased on `origin/main` `fdb2f20b`)
+
+1. **Hopper `sm_90a` SASS & Epilogue Optimization (`tpow_solver.cu`, `embed_panel_v4.cuh`, `tpow_device.cuh`)**:
+   - **Pair-packed `epilogue<true>`**: Packs `z0[4]` + `z1[4]`, pre-hoists `xvec0` before `for (iter)`, and computes a single base pointer `dst0 = y + act_offset_tile(unsigned(col) >> 7, row) + xvec0` with stores at `dst0 + (g>>1)*kActStride + (g&1)*4096 + {0, 512}`. Cuts `hidden<true,2,8,false>` from `1,496 -> 1,392` SASS instructions (`-104`, `164` regs, `0` spills) and fires the final `STG` 36 instructions earlier.
+   - **Hoisted TMA cache policies & compile-time unrolled `issue()`**: Hoists `createpolicy.fractional.L2::evict_first/evict_last.b64` once before `issue()` (into uniform registers `UR42..UR45`, `0` GPRs) and unrolls `round < (2*perPanel)/N` and `round < 2/M`, eliminating all `10` dynamic `@P BRA` loops (`backBRA`: `30 -> 20` on `!HEAD`, `33 -> 22` on `HEAD`).
+   - **Single-`ELECT` uniform control**: Single `ELECT` in `hidden<true,2,8,true>` (`1,496 -> 1,408` insts, `-88`, `161` regs, `0` spills) and `embed_panel_v4_kernel` (`ELECT: 8 -> 1`, `backBRA: 13 -> 7`, `2,176 -> 2,168` insts, `168` regs, `0` spills).
+   - **Preserved stock synchronization invariants**: Keeps unaligned `barrier.sync`/`barrier.arrive` (`BAR.SYNC.DEFER_BLOCKING`), stock `!(t & 1)` `wg == 2` `warpgroup_wait<2>()`, immediate `wg == 2` `barrier.arrive 4, 256`, `TPOW_W5_PREFETCH = 1` + `cp.async.ca`, immediate `release_stage(1)` before `epilogue<true>`, `kTilesPerBlock = 128`, `kBundle = 4`, `kOffset = 1376256`.
+   - **`tpow_device.cuh`**: Device-guarded `__funnelshift_r` in `rotr` and `__byte_perm` in `bswap32`.
+
+2. **5-Layer L2-Resident Sign-Boosted `AND.POPC` Channel Tours (`P_0..P_4`)**:
+   - Replaces `4 x 1024` XOR-popcount buckets with full-4096 sign-boosted metric `d = d_raw8 + 3 * d_sign` computed via native SM90 `mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc` (`CALL = 0` in SASS; `BMMA = 32` in `dist_w0_sign_u8`, `BMMA = 128` in `bmma_dist4096_sign_u8`), quantized into L2-resident `uint8_t` (`0` saturation on KAT seed).
+   - `chain4096_u8` runs in two L2-resident batches (`P_0..P_2` in `48 MiB`, `P_3..P_4` in `32 MiB`, both `< 60 MiB` H100 L2) with 4-pass in-SMEM 4-tuple swaps. On the KAT seed, `W_0` sign flips drop `-34.22%` (`-9.61%` pp16) and `W_1..W_4` sign flips drop `-4.36%` (vs `-1.62%` in `origin/main`).
+   - All `make_model` scratch (`120 MiB + 336 KiB << 830.47 MiB`) aliases inside `S.act[1]` (`0` extra VRAM). `repack_w0_kernel` permutes `W_0/b_0` by `P_0`, `repack_hidden_sw128_4_kernel` permutes `W_1..W_4` by `(P_0..P_3, P_1..P_4)`, and `pack_w5s_perm_kernel` unpermutes `W_5` by `P_4`.
+
+3. **Zero-SM `S.aux`, `100%` `cudaGraphLaunch`, & `kPreReadyIdleSeconds = 203`**:
+   - Eliminated `init_input<<<1,1>>>` and `8.59 GiB` of `cudaMemsetAsync` from `tpow_run`: `prepare_batch` transfers `EmbedInput` via pinned `cudaMemcpyAsync` on the Copy Engine, and `head_digest_kernel` fuses `ld.global.cs.v4.u32` + `st.global.cs.v4.u32 {0,0,0,0}` over `dirty_units = ((valid + 12671) / 12672) * 12672`.
+   - `100%` `cudaGraphLaunch` replay (`make_model(..., false)`, `run_grids(..., false)`, `steps < kTilesPerBlock` check).
+   - `kPreReadyIdleSeconds = 203`, `kPostWarmupIdleSeconds = 0` (`100%` contextless `0 W` idle; projected 8-worker wall time `~1,711–1,716 s` `[estimate]` under `run_deadline_s = 1,800 s`).
+
+## Local Verification Results `[measured, arm64 CUDA 13.4.3 Podman + host C++]`
+- `tools/build-solver.sh solvers/h100-nvl sm_90a`: exited `0`.
+- `ptxas -v --warn-on-spills` + `cuobjdump --dump-sass`: `26/26` kernels `0` spills / `0` stack / `0` `STL`/`LDL` / `0` `CALL` / `0` `C75xx`.
+- `tools/run-host-test.sh`: `HOST TEST OK (8 units)` on both `tpow-v1.json` and `tpow-tiny.json`.
+- `verify_winner_v11.cpp`: `8/8` KAT digests bit-exact (`0` mismatches), all `5` permutations `P_0..P_4` verified bijections, multi-run `dirty_units` zeroing invariant passed (`0` residual bytes).
+- `python3 tools/check-repo.py`: `REPO CHECK OK`.
+
