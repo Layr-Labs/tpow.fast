@@ -22,7 +22,7 @@
 #define TPOW_STAGGER_T 15
 #endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 0
+#define TPOW_USE_SAT 1
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
@@ -34,7 +34,7 @@
 #define TPOW_X_HINT 0
 #endif
 #ifndef TPOW_K_UNROLL
-#define TPOW_K_UNROLL 2
+#define TPOW_K_UNROLL 4
 #endif
 
 #ifdef __CUDACC__
@@ -155,7 +155,7 @@ SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
 __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
     asm volatile("{ .reg .pred p;\n"
 #if TPOW_READY_SLEEP
-                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 10000000;\n"
+                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 1000000;\n"
 #else
                  "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
 #endif
