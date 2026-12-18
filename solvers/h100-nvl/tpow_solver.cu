@@ -202,10 +202,12 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
     if (lane >= 32) return;
-    // A group can finish slot 1 while another still reads slot 0.
-    // Count their first warps independently per slot, then signal peers once.
+    // Keep independent gates for the two slots. WG2 can signal even
+    // releases while its odd matrix work runs. WG0 still signals odd releases.
+    static_assert(128 % (M * N) == 0);
     const unsigned gate = 6 + slot;
-    if (threadIdx.x >= 128) {
+    const unsigned owner = slot == 0 ? 2u : 0u;
+    if ((threadIdx.x >> 7) != owner) {
         asm volatile("barrier.arrive %0, 96;" :: "r"(gate) : "memory");
         return;
     }
@@ -404,8 +406,8 @@ hidden(const int8_t* __restrict__ x,
 
     unsigned elected;
     asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
-    // Only lanes 0..M*N-1 of warp zero send remote releases. Never map
-    // an out-of-cluster rank, even on the other lanes.
+    // The first warp of WG0 or WG2 sends releases from lanes 0..M*N-1.
+    // Each group starts at a multiple of M*N, so the peer map is identical.
     const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, tid % (M * N)) : empty;
     auto issue = [&](unsigned it, unsigned t) {
         if (tid < 32 && elected && it < steps) {
