@@ -115,12 +115,36 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
 }
 
+// Inspired by FlashProve v0.20.0 product.cu (Anthropic PBC, Apache-2.0).
+// Exchange the high lane bit first, then interleave 16-bit column pairs.
+// For each group of 64, lane l writes logical channels 16*l through 16*l+15.
+__device__ __forceinline__ uint4 consecutive_channels(uint4 z, unsigned lane) {
+    const uint32_t inputs[4] = {z.x, z.y, z.z, z.w};
+    const bool high = lane & 2, odd = lane & 1;
+    uint32_t half[2][2], out[4];
+    #pragma unroll
+    for (unsigned p = 0; p < 2; ++p) {
+        const unsigned own = high ? inputs[p + 2] : inputs[p];
+        const unsigned peer = __shfl_xor_sync(0xffffffffu, high ? inputs[p] : inputs[p + 2], 2, 4);
+        half[0][p] = high ? peer : own;
+        half[1][p] = high ? own : peer;
+    }
+    #pragma unroll
+    for (unsigned h = 0; h < 2; ++h) {
+        const unsigned x = odd ? half[h][1] : half[h][0];
+        const unsigned y = __shfl_xor_sync(0xffffffffu, odd ? half[h][0] : half[h][1], 1, 4);
+        out[h] = __byte_perm(x, y, odd ? 0x1054 : 0x5410);
+        out[h + 2] = __byte_perm(x, y, odd ? 0x3276 : 0x7632);
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+}
+
 // Fold -kOffset into the bias before multiplying by Q_MUL. This keeps most
 // intermediate dot products positive without changing any output bit.
 constexpr uint32_t kOffset = 1376256;
 template<bool Preload = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
-                                         const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr) {
+                                         const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr, bool keep = false) {
     int tid = threadIdx.x;
     int r = (Preload ? 0 : row) + tid / 32 * 16 + (tid & 31) / 4;
     int lane = tid & 3;
@@ -149,11 +173,19 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                  pack_top(p[4], p[5], p[6], p[7]),
                                  pack_top(p[8], p[9], p[10], p[11]),
                                  pack_top(p[12], p[13], p[14], p[15]));
+            if constexpr (Preload) z = consecutive_channels(z, lane);
             int channel = col + g * 64;
             int8_t* dst = y + (Preload ? act_offset_tile(unsigned(channel)>>7,row)+(r&~63)*128u : act_offset(channel/128,r&~63))
                 + wire::xvec<64>(r&63,(g%2)*4+lane)+i*512;
-            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+            if constexpr (Preload) {
+                asm volatile("{ .reg .pred selected; setp.ne.u32 selected, %5, 0; "
+                             "@selected st.global.wb.v4.u32 [%0], {%1,%2,%3,%4}; "
+                             "@!selected st.global.cs.v4.u32 [%0], {%1,%2,%3,%4}; }"
+                             :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w), "r"(unsigned(keep)) : "memory");
+            } else {
+                asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                             :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+            }
         }
     }
 }
@@ -377,7 +409,7 @@ __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const int8_t* __restrict__ x,
        const int8_t* __restrict__ w,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y,
-       const uint2* __restrict__ w5p, uint32_t* __restrict__ part, unsigned length) {
+       const uint2* __restrict__ w5p, uint32_t* __restrict__ part, unsigned length, bool reverse) {
     const unsigned steps=Full ? kTilesPerBlock : length;
     extern __shared__ __align__(1024) unsigned char storage[];
     static_assert((M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)));
@@ -408,7 +440,7 @@ hidden(const int8_t* __restrict__ x,
     auto issue = [&](unsigned it, unsigned t) {
         if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-            const auto tile = tile_at<M, N>(bid, it, steps);
+            const auto tile = tile_at<M, N>(bid, it, steps, reverse);
             const auto tx = transfer<HEAD>(tile, it, t);
             const unsigned col = tile.col * 256;
             const unsigned s = t % kStages;
@@ -497,7 +529,7 @@ hidden(const int8_t* __restrict__ x,
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
         const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-        const auto tile = tile_at<M, N>(bid, iter, steps);
+        const auto tile = tile_at<M, N>(bid, iter, steps, reverse);
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
         #pragma unroll
@@ -590,7 +622,7 @@ hidden(const int8_t* __restrict__ x,
             // Only the first warp releases the stage. Its leader waited for the bulk read.
             if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
         } else {
-            epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
+            epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next, last_four(iter, tile.row, steps));
             if constexpr (N == 1) {
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
@@ -776,11 +808,12 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
     } else {
         #pragma unroll
         for (int w = 0; w < 4; ++w) {
-            const int u0 = w * 4;
-            const uint32_t b0 = s_row[P_in[base_k | (((u0 + 0) >> 1) << 3) | ((u0 + 0) & 1)]];
-            const uint32_t b1 = s_row[P_in[base_k | (((u0 + 1) >> 1) << 3) | ((u0 + 1) & 1)]];
-            const uint32_t b2 = s_row[P_in[base_k | (((u0 + 2) >> 1) << 3) | ((u0 + 2) & 1)]];
-            const uint32_t b3 = s_row[P_in[base_k | (((u0 + 3) >> 1) << 3) | ((u0 + 3) & 1)]];
+            // Layers two through four see consecutive channels from their producers.
+            const ushort4 cols = reinterpret_cast<const ushort4*>(P_in)[tid * 4 + w];
+            const uint32_t b0 = s_row[cols.x];
+            const uint32_t b1 = s_row[cols.y];
+            const uint32_t b2 = s_row[cols.z];
+            const uint32_t b3 = s_row[cols.w];
             out_words[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
         }
     }
@@ -987,7 +1020,7 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         auto mainK = S.use_cluster16 ? (head ? hidden<Full, 2, 8, true> : hidden<Full, 2, 8, false>)
                                      : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
         CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
-                              (const uint2*)S.w5p, part, steps));
+                              (const uint2*)S.w5p, part, steps, reverse_rows(j)));
         // Both branches fork from launch admission, not main completion or
         // each other. The next layer consumes all three grids' outputs.
 #if TPOW_SIDE_TOPO == 2
@@ -1005,7 +1038,7 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         mcfg.numAttrs = 1;
         auto midK = head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>;
         CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
-                              (const uint2*)S.w5p, part, steps));
+                              (const uint2*)S.w5p, part, steps, reverse_rows(j)));
         CK(cudaEventRecord(S.mid_done, S.side_mid));
         CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
 #else
@@ -1013,7 +1046,7 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
 #endif
         auto sideK = head ? hidden<Full, kSideM, kSideN, true> : hidden<Full, kSideM, kSideN, false>;
         sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
-            S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps);
+            S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps, reverse_rows(j));
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
 #if TPOW_SIDE_TOPO == 2

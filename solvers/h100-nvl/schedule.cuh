@@ -70,14 +70,22 @@ SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
     }
 }
 
+SCHED_HD constexpr bool last_four(unsigned it, unsigned row, unsigned steps) {
+    return it >= steps - 4 && row < 8 * steps;
+}
+
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
     bool load_bias, reuse_w, reuse_x, x_evict_first;
 };
 
+SCHED_HD constexpr bool reverse_rows(unsigned j) { return j & 1u; }
+
 template<int M, int N>
-SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
+SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock, bool reverse=false) {
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
+        // Only regular rows reverse. K rotation, parity and supplemental rows keep temporal order.
+        const unsigned strip = reverse ? steps - 1 - it : it;
         // Main assigns both halves of bands 0..2 and the low half of 3.
         // Splitting an octet into two portable clusters changes no coordinates.
         if constexpr (M == 2) {
@@ -85,21 +93,21 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
             bool evict_x = (band < 3 && half == 1);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
+            return {8 * strip + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
                     it == 0, it != 0, false, evict_x};
         } else if constexpr (N == 8) {
             // Mid 1x8 is the second & final reader of band 3's even row.
-            return {8 * it + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
+            return {8 * strip + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
         } else {
             // With no mid grid the first eight side CTAs take its even row.
             constexpr unsigned tail = kSideBlocks - 4;
             if (block < tail) {
                 // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
                 if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
+                    return {8 * strip + 6 + block / 4, 12 + block % 4, 24, 0,
                             it == 0, it != 0, false, block % 4 >= 2};
                 bool evict_x = ((block % 8) >= 6);
-                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
+                return {8 * strip + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
                         it == 0, it != 0, false, evict_x};
             }
             // The same four column groups cover steps/4 supplemental
