@@ -111,6 +111,52 @@ __device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool ad
 #endif
 }
 
+// The last panel's first W address is base + 192 KiB. Its 14-bit
+// WGMMA start in 16-byte units leaves <64 KiB for the CTA-local base.
+// storage[] is 1024-aligned. Cluster rank bits are not descriptor bits.
+static_assert(3 * kPanelBytes + kXBytes == 192 * 1024);
+struct alignas(16) DescriptorPair { uint64_t x, w; };
+struct DescriptorTable { DescriptorPair pairs[64][3][16]; };
+static_assert(sizeof(DescriptorTable) == 48 * 1024);
+
+constexpr DescriptorPair descriptor_pair(unsigned b, unsigned wg, unsigned q) {
+    const unsigned slab = (b * 1024 + (q / 4) * kPanelBytes) / 16;
+    const unsigned j = q % 4;
+    const unsigned x = slab + wg * 512 + (j / 2) * 256 + (j % 2) * 2;
+    const unsigned w = slab + kXBytes / 16 + wire::mma_step<TPOW_W_SWIZZLE>(j);
+    // Swizzled K-major leading stride is one. Only the 14-bit start varies.
+    return {wire::descriptor_high<64>() | (1u << 16) | (x & 0x3fff),
+            wire::descriptor_high<TPOW_W_SWIZZLE>() | (1u << 16) | (w & 0x3fff)};
+}
+
+constexpr DescriptorTable descriptor_table() {
+    DescriptorTable table{};
+    for (unsigned b = 0; b < 64; ++b)
+        for (unsigned wg = 0; wg < 3; ++wg)
+            for (unsigned q = 0; q < 16; ++q)
+                table.pairs[b][wg][q] = descriptor_pair(b, wg, q);
+    return table;
+}
+
+__constant__ DescriptorTable desc_pairs = descriptor_table();
+
+template<unsigned Q>
+__device__ __forceinline__ void mma_pair(unsigned ptr, uint32_t* c) {
+    uint64_t x, w;
+    asm("ld.const.v2.b64 {%0,%1}, [%2+%3];"
+        : "=l"(x), "=l"(w) : "r"(ptr), "n"(Q * 16));
+    mma(x, w, c, true, std::make_index_sequence<128>{});
+}
+
+template<unsigned Panel>
+__device__ __forceinline__ void mma_panel(unsigned ptr, uint32_t* c) {
+    mma_pair<4 * Panel + 0>(ptr, c);
+    mma_pair<4 * Panel + 1>(ptr, c);
+    mma_pair<4 * Panel + 2>(ptr, c);
+    mma_pair<4 * Panel + 3>(ptr, c);
+    cute::warpgroup_commit_batch();
+}
+
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
 }
@@ -489,11 +535,9 @@ hidden(const int8_t* __restrict__ x,
     #pragma unroll
     for (auto& v : next) v = kOffset;
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
-    // Only the low descriptor word changes. Keep all offsets in 16-byte units.
-    const uint32_t low = (base >> 4) + (1u << 16);
-    const uint32_t ax = low + wg * (64 * 8);
-    const uint32_t bw = low + 192 * 8;
-    constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
+    const unsigned b = (base >> 10) & 63;
+    const unsigned pairs = unsigned(__cvta_generic_to_constant(&desc_pairs)) +
+                           (b * 3 + wg) * 256;
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
         const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
@@ -518,17 +562,12 @@ hidden(const int8_t* __restrict__ x,
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             cute::warpgroup_arrive();
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                constexpr bool reversed = HEAD && TPOW_HEAD_WGMMA;
-                unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
-                        std::make_index_sequence<128>{});
-                }
-                cute::warpgroup_commit_batch();
-            }
+            unsigned ptr;
+            asm volatile("shfl.sync.idx.b32 %0,%1,0,31,0xffffffff;"
+                         : "=r"(ptr) : "r"(pairs + s * 128));
+            constexpr unsigned first = HEAD && TPOW_HEAD_WGMMA;
+            mma_panel<first>(ptr, c);
+            mma_panel<1 - first>(ptr, c);
             if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
             // WG0 issues both stages. The other groups may retire an even
             // stage once the immediately following odd stage has been submitted.
