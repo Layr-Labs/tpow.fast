@@ -70,9 +70,14 @@ using tpow::SeedWords;
 using namespace tpow_schedule;
 constexpr int kSideM = TPOW_SIDE_TOPO == 0 ? 2 : 1;
 constexpr int kSideN = TPOW_SIDE_TOPO == 0 ? 1 : 2;
-// Mid grid shape: 1x8 (topology 2) or 2x4 (topology 3). Either is one portable 8-CTA cluster.
-constexpr int kMidM = TPOW_SIDE_TOPO == 3 ? 2 : 1;
-constexpr int kMidN = TPOW_SIDE_TOPO == 3 ? 4 : 8;
+// Main grid shape: 4x4 cluster16 for topology 5, else 2x8; portable fallback 4x2 for topology 5.
+constexpr int kMainM = TPOW_SIDE_TOPO == 5 ? 4 : 2;
+constexpr int kMainN = TPOW_SIDE_TOPO == 5 ? 4 : 8;
+constexpr int kPortM = TPOW_SIDE_TOPO == 5 ? 4 : 2;
+constexpr int kPortN = TPOW_SIDE_TOPO == 5 ? 2 : 4;
+// Mid grid shape: 1x8 (topology 2) or 2x4 (topology 3/4). Either is one portable 8-CTA cluster.
+constexpr int kMidM = TPOW_SIDE_TOPO >= 3 ? 2 : 1;
+constexpr int kMidN = TPOW_SIDE_TOPO >= 3 ? 4 : 8;
 // Bundle 4 grids (50,688 units) per host emit/SHA batch.
 constexpr int kBundle = 4;
 constexpr int kBatchUnits = kBundle * (kRows / 16);
@@ -375,7 +380,8 @@ hidden(const int8_t* __restrict__ x,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y,
        const uint2* __restrict__ w5p, uint32_t* __restrict__ part) {
     extern __shared__ __align__(1024) unsigned char storage[];
-    static_assert((M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)));
+    static_assert((M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)) ||
+                  (M == 4 && (N == 2 || N == 4)));
     static_assert(!MID || (M == 1 && N == 8) || (M == 2 && N == 4));
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
@@ -471,7 +477,7 @@ hidden(const int8_t* __restrict__ x,
                     } else {
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                                      "[%0], [%1], 32768, [%2], %3, %4;"
-                                     :: "r"(b), "l"(src), "r"(bar), "h"(uint16_t(3u << (2 * c))), "l"(policy) : "memory");
+                                     :: "r"(b), "l"(src), "r"(bar), "h"(uint16_t(((1u << M) - 1) << (M * c))), "l"(policy) : "memory");
                     }
                 }
             }
@@ -1031,8 +1037,8 @@ int run_grid(int buf, int g, bool wait_weights) {
         cfg.stream = S.stream;
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
-        auto mainK = S.use_cluster16 ? (head ? hidden<2, 8, true> : hidden<2, 8, false>)
-                                     : (head ? hidden<2, 4, true> : hidden<2, 4, false>);
+        auto mainK = S.use_cluster16 ? (head ? hidden<kMainM, kMainN, true> : hidden<kMainM, kMainN, false>)
+                                     : (head ? hidden<kPortM, kPortN, true> : hidden<kPortM, kPortN, false>);
         CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part));
         // Both branches fork from launch admission, not main completion or
@@ -1212,17 +1218,17 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaEventCreateWithFlags(&S.side_done, cudaEventDisableTiming));
 
     CK(cudaFuncSetAttribute(hidden<kSideM, kSideN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CK(cudaFuncSetAttribute(hidden<2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    CK(cudaFuncSetAttribute(hidden<kPortM, kPortN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
     CK(cudaFuncSetAttribute(hidden<kSideM, kSideN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CK(cudaFuncSetAttribute(hidden<2, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    CK(cudaFuncSetAttribute(hidden<kPortM, kPortN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
 
     // Probe non-portable 16-CTA cluster support; cleanly fall back to portable 8-CTA Cluster<2,4,1> if rejected.
     S.use_cluster16 = false;
 #if !TPOW_FORCE_PORTABLE_CLUSTER
-    if (cudaFuncSetAttribute(hidden<2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<2, 8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
+    if (cudaFuncSetAttribute(hidden<kMainM, kMainN>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<kMainM, kMainN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<kMainM, kMainN, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<kMainM, kMainN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
         cudaLaunchConfig_t probe_cfg{};
         probe_cfg.gridDim = kMainBlocks;
         probe_cfg.blockDim = 384;
@@ -1233,7 +1239,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         probe_cfg.attrs = &probe_attr;
         probe_cfg.numAttrs = 1;
         int num_clusters = 0;
-        if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<2, 8>, &probe_cfg) == cudaSuccess &&
+        if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<kMainM, kMainN>, &probe_cfg) == cudaSuccess &&
             num_clusters >= 7) {
             S.use_cluster16 = true;
         }

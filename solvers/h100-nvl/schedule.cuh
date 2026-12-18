@@ -3,8 +3,9 @@
 // 0: original 2x1 side (linear schedule); 1: ten 1x2 pairs;
 // 2: one 1x8 mid cluster and six 1x2 pairs.
 // 3: one 2x4 mid cluster (X shared along its rows, W along its columns) and six 1x2 pairs.
+// 5: 4x4 main clusters (16-CTA) + 4x2 portable fallback, 2x4 mid, 1x2 pairs, 2 tail pairs.
 #ifndef TPOW_SIDE_TOPO
-#define TPOW_SIDE_TOPO 3
+#define TPOW_SIDE_TOPO 5
 #endif
 #ifndef TPOW_STATIONARY_W
 #define TPOW_STATIONARY_W 1
@@ -45,7 +46,7 @@
 
 namespace tpow_schedule {
 
-static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 3);
+static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 5);
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO >= 2 ? 8 : 0;
@@ -79,7 +80,39 @@ struct Tile {
 // MID marks the mid grid; it distinguishes the 2x4 mid cluster from a portable 2x4 main cluster.
 template<int M, int N, bool MID = (M == 1 && N == 8)>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it) {
-    if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
+    if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO == 5) {
+        if constexpr (M == 4) {
+            // Main 4x4 (cluster16) or 4x2 (portable fallback). 7 logical 4x4 clusters:
+            // L=0..5 cover cols 0..11 for rows 0..1023; L=6 covers cols 12..15 rows 0..511.
+            unsigned L4 = (N == 4) ? (block / 16) : (block / 16);
+            unsigned col_half = (N == 4) ? 0u : ((block / 8) & 1u);
+            unsigned col_group = L4 / 2;
+            unsigned row_half = L4 & 1u;
+            unsigned col_base = 4 * col_group + 2 * col_half;
+            unsigned row_base = 512 * row_half;
+            unsigned r = block % 4;
+            unsigned c = (block / 4) % N;
+            return {row_base + 4 * it + r, col_base + c, row_half ? 8u : 0u, 0,
+                    it == 0, it != 0, false, false};
+        } else if constexpr (MID) {
+            // Mid 2x4: cols 12..15, rows 512..1023 with row%4 in {0,1}, aligned to main L=1,3,5.
+            return {512 + 4 * it + block % 2, 12 + block / 2 % 4, 8, 0,
+                    it == 0, it != 0, false, false};
+        } else {
+            // Side 1x2 pairs: blocks 0..7 cover cols 12..15, rows 512..1023 with row%4 in {2,3},
+            // aligned to main L=1,3,5; blocks 8..11 are two tail pairs covering rows 1024..1055.
+            constexpr unsigned tail = kSideBlocks - 4;
+            if (block < tail) {
+                unsigned p = block / 2;
+                return {512 + 4 * it + 2 + (p & 1), 12 + 2 * (p >> 1) + block % 2, 8, 0,
+                        it == 0, it != 0, false, false};
+            }
+            unsigned p = (block - tail) / 2;
+            unsigned ph = it / 32, u = it % 32;
+            return {1024 + ((ph & 1) ? 31 - u : u), 8 * p + 2 * ph + block % 2, 0, ph & 1,
+                    u == 0, u != 0, u == 0 && it != 0, ph == 3};
+        }
+    } else if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
         if constexpr (MID && M == 2) {
             // Mid 2x4 takes columns 8..11 of both band-3 rows in the step band 3 reads them
             // (same K rotation). The pairs launch later and are the final readers.
