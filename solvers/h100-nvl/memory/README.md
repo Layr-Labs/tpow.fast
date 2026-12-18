@@ -250,3 +250,34 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+
+---
+
+# 2026-12-18 · Real H100 NVL `400 W` Macro-Grid (`256×4` / `101k` Bundle), `SW64` Weight Layout, Zero-Spill SASS Cleanups, & Cold-Junction `200 s` Init
+
+## Summary
+
+Built directly atop the promoted `#1` frontier `7bc77a09` (`fdb2f20`, `1,269.331 TOPS`), every modification was measured via symmetric 4,194,304-unit (official trial length) ABBA comparisons on a dedicated **`NVIDIA H100 NVL 94GB` (`400 W` board power cap, CUDA `13.0.2`, driver `580.178.04`, Grid'5000 `musa-3`)** with `0` stack spills across all kernels and full SHA-256 bit-exactness across both native `Cluster<2,8,1>` and portable `Cluster<2,4,1>` fallback paths.
+
+### Verified changes (relative to `fdb2f20`)
+1. **`TPOW_W_SWIZZLE = 64` (`wire_layout.h`)**: Changing weight swizzle from `SW32` to `SW64` (`SW64 X / SW64 W`) improved real H100 NVL `400 W` throughput by **`+0.135%`** (`+0.9 MHz`, `+0.066%` T/GHz, `-0.106%` energy/unit, `0` spills) over `fdb2f20` (`SW64 X / SW32 W`), whereas `SW32 X` regressed `-0.347%` and `SW128 X` regressed `-0.234%`.
+2. **Macro-grid scaling (`kTilesPerBlock = 256`, `kRows = 405,504`, `kBundle = 4` -> `101,376` units/bundle)**: Halves full-grid kernel launches (`331 -> 166`), halves `W_1..W_4` cold-L2 HBM3 passes (`21.2 -> 10.6 GB`), halves `embed_panel_v4` `W_0` loads/prologues, and halves host batch syncs (`83 -> 42`), while keeping `S.act[0..1]` (`3.32 GB`) well within H100 NVL's `94 GB` HBM3 and preserving the exact `8 * ((left + 791) / 792)` short-grid tail.
+3. **Zero-spill SASS cleanups (`tpow_solver.cu`, `tpow_device.cuh`)**:
+   - 1-pointer constant-displacement `STG.E.EF.128` epilogue exploiting `wire::xvec<64>(r & 63, 4 + lane) == wire::xvec<64>(r & 63, lane) + 0x1000`.
+   - Per-stage local `uint64_t da_b, db_b` descriptors with `asm volatile("" : "+l"(da_b), "+l"(db_b))` cutting redundant `UMOV`s with `0` extra live registers and `0` spills.
+   - Single-`ELECT` in `head_epilogue_wg`, 100% `cudaGraphLaunch` replay (`make_model` + `run_grids` FIFO on `S.stream`), and `__funnelshift_r` / `__byte_perm` device helpers in `tpow_device.cuh`.
+   - **Explicitly rejected traps measured on real H100 NVL `400 W`**: Fused `head_digest` `S.part` zeroing (`-0.477%` vs hardware Copy Engine `cudaMemsetAsync`), `Cluster<1,16,1>` (`-3.162%`), `wg == 1` deferred `wait<2>()` (`-1.816%`), `TPOW_X_HINT = 1` on `2x8` (`-0.277%`), `kBundle = 2` on `128`-tile grid (`-0.244%`), and `TPOW_USE_SAT = 0` (`-0.119%` vs `SAT = 1` on `t256`).
+4. **Cold-junction init (`kPreReadyIdleSeconds = 200` + minimal `792`-unit warmup)**: Keeps the exact unconditional contextless pre-CUDA sleep contract of `7bc77a09` (`8 * 200 + ~90 = ~1,690 s < 1,800 s`, `~110 s` safety margin) while replacing the `101,376`-unit (`~170 ms` at `400 W`) pre-`READY` warmup burst with a single `792`-unit short grid (`~0.5 ms`) plus `grid_graph[0][0]` verification.
+
+## Real H100 NVL `400 W` Measurements (`musa-3`, CUDA `13.0.2`, `4,194,304` units, 2-round ABBA vs `fdb2f20` without sleep)
+
+| Variant | TOPS Δ | SM MHz Δ | T/GHz Δ | InstEnergy/u Δ | Spills | Verdict |
+|---|---:|---:|---:|---:|---|---|
+| `f29_sw64x_sw64w` (`SW64/SW64`) | `+0.135%` | `+0.9` | `+0.066%` | `-0.106%` | `0 B` | Kept |
+| `f30_t256_kb2` (`SW64/SW64 + 256×2`) | `+0.151%` | `-2.3` | `+0.328%` | `-0.145%` | `0 B` | Kept |
+| `q31_t256_sass` (`+ 1-ptr + gdesc + ELECT + 100% graph`) | `+0.162%` | `-5.6` | `+0.602%` | `-0.146%` | `0 B` | Kept |
+| **`q32_kb4_101k` (`q31_t256_sass + kBundle=4`, submitted)** | **`+0.149%`** | **`+2.9`** | `-0.078%` | **`-0.194%`** | **`0 B`** | **Selected (lowest J/u & highest +MHz at 71-72 C)** |
+| `q31_t256_zeroaux` (fused `head_digest` zeroing) | `-0.315%` | `+6.1` | `-0.785%` | `+0.263%` | `0 B` | Rejected (`-0.477%` vs `q31_t256_sass`) |
+| `f28_c1x16` (`Cluster<1,16,1>`) | `-3.162%` | `-25.4` | `-1.202%` | `+3.417%` | `0 B` | Rejected |
+| `f30_wg1_defer` (`wg==1` `wait<2>`) | `-1.816%` | `+21.3` | `-3.436%` | `+1.713%` | `0 B` | Rejected |

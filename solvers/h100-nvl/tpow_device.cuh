@@ -47,7 +47,13 @@ TPOW_HD uint32_t sha_k(int i) {
     return K[i];
 }
 
-TPOW_HD uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+TPOW_HD uint32_t rotr(uint32_t x, int n) {
+#if defined(__CUDA_ARCH__)
+    return __funnelshift_r(x, x, unsigned(n));
+#else
+    return (x >> n) | (x << (32 - n));
+#endif
+}
 
 TPOW_HD void sha256_iv(uint32_t st[8]) {
     st[0] = 0x6a09e667u; st[1] = 0xbb67ae85u; st[2] = 0x3c6ef372u; st[3] = 0xa54ff53au;
@@ -84,7 +90,11 @@ TPOW_UNROLL
 }
 
 TPOW_HD uint32_t bswap32(uint32_t x) {
-    return (x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24);
+#if defined(__CUDA_ARCH__)
+    return __byte_perm(x, 0u, 0x0123u);
+#else
+    return ((x & 0xff000000u) >> 24) | ((x & 0x00ff0000u) >> 8) | ((x & 0x0000ff00u) << 8) | ((x & 0x000000ffu) << 24);
+#endif
 }
 
 // Seed as 8 big-endian words (word i = bytes 4i..4i+3 read big-endian).
