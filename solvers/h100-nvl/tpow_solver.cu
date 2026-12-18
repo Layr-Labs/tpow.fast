@@ -40,7 +40,7 @@
 #define TPOW_HEAD_RED 0       // 1: per-element red.global.add (no smem staging, no deferred release)
 #endif
 #ifndef TPOW_W5_PREFETCH
-#define TPOW_W5_PREFETCH 1    // 1: prefetch the tile's 8 KiB W5 fragment slice into L1 during the mainloop
+#define TPOW_W5_PREFETCH 0    // 1: prefetch the tile's 8 KiB W5 fragment slice into L1 during the mainloop
 #endif
 #ifndef TPOW_HEAD_WGMMA
 #define TPOW_HEAD_WGMMA (!TPOW_HEAD_RED) // 1: head via async wgmma m64n32k32 RS (B = swizzled W5 slice bulk-copied to smem)
