@@ -50,13 +50,18 @@ constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
-constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
+constexpr unsigned kRowsPerStep = (kMainBlocks + kMidBlocks + kSideBlocks) * 192 / 16;
+constexpr unsigned kRows = kRowsPerStep * kTilesPerBlock;
+// Eight steps fill 33 complete 384-row strips, including the side grid.
+constexpr unsigned kStepGroup = 8;
+constexpr unsigned kUnitsPerGroup = kStepGroup * kRowsPerStep / 16;
+static_assert(kTilesPerBlock % kStepGroup == 0 && kStepGroup * kRowsPerStep % 384 == 0);
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
+// One 128-channel panel per strip. The swizzled subplanes stay within
+// their 64-row groups, so no 192-row tile crosses a strip boundary.
 SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
     return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
 }
@@ -111,15 +116,47 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         }
     } else {
         // Linear comparison schedule. Each grid owns a disjoint row range.
-        constexpr bool main = M == 2 && N != 1;
-        constexpr bool mid = (M == 1 && N == 8);
-        constexpr unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
-        constexpr unsigned first = main ? 0 : (kMainBlocks + (mid ? 0 : kMidBlocks)) * kTilesPerBlock / 16;
-        unsigned tile = block + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
+        // A 2x4 middle launch receives a block id displaced by kMainBlocks.
+        const bool mid = (M == 2 && N == 4 && block >= kMainBlocks) || (M == 1 && N == 8);
+        const bool main = M == 2 && N != 1 && !mid;
+        const unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
+        const unsigned first = main ? 0 : (kMainBlocks + (mid ? 0 : kMidBlocks)) * steps / 16;
+        const unsigned local = mid && M == 2 ? block - kMainBlocks : block;
+        unsigned tile = local + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
         return {first + strip * M + tile % M, col, (strip * 8) & 31,
                 main ? col / 8 : (N == 1 ? 0 : it & 1), !main || it < 2, false, false, true};
     }
 }
+
+// A cluster visits every column of its own rows in two successive layers.
+// The first pass writes to a cluster-private 192-row tile in the spare
+// activation buffer. The second pass writes the result back in place.
+// No other cluster reads or writes those rows in either buffer.
+template<int M, int N>
+struct PairPlan {
+    static constexpr unsigned span = 16 / N;
+    unsigned ring, start, stride, first_col, first_k;
+
+    SCHED_HD static constexpr PairPlan make(unsigned block, unsigned steps) {
+        const unsigned cluster = block / (M * N);
+        const bool middle = M == 2 && block >= kMainBlocks;
+        // Slots 0..27 are for the main clusters, 28..29 for the middle
+        // cluster and 30..35 for the six side pairs.
+        const unsigned slot = M == 1 ? 30 + cluster : cluster * M + block % M;
+        const unsigned row = M == 1 ? 15 * steps / 2 + cluster
+                                    : middle ? 7 * steps + block % M : slot;
+        const unsigned col = N == 4 ? 0u : (cluster * N) % 16;
+        return {slot, row, M == 1 ? 6u : middle ? 2u : N == 8 ? 14u : 28u, col + block / M % N, col * 2};
+    }
+
+    SCHED_HD constexpr bool second(unsigned it) const { return (it & span) != 0; }
+    SCHED_HD constexpr unsigned outer(unsigned it) const { return start + it / (2 * span) * stride; }
+    SCHED_HD constexpr unsigned column(unsigned it) const { return (first_col + (it % span) * N) % 16; }
+    SCHED_HD constexpr Tile destination(unsigned it) const {
+        return {second(it) ? outer(it) : kRows / 192 + ring, column(it), first_k,
+                it & 1, true, false, it % span != 0, !second(it)};
+    }
+};
 
 constexpr unsigned kXBytes = 192 * 128;
 constexpr unsigned kWBytes = 256 * 128;
