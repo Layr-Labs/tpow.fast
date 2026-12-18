@@ -250,3 +250,29 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 — independent weight issue in the existing producer group
+
+Control fdb2f20 (7bc77a09, 1269.331 TOPS). PR 206 (01448ab2) scored
+1268.441 TOPS with the extra channel pass, so this tree omits that pass.
+Hypothesis: letting warp one send W while warp zero sends X and accounts
+for the whole stage can overlap two multicast requests. Only full 2x8
+main clusters are candidates. Each issuer waits for the prior empty
+phase when it has work. The original slot release and single arrival
+count remain. The second warp skips retained weight sends.
+
+Before graph capture, time four grids in control, split, split, control
+order on disposable inputs. Check all 12672 digests on each pass against
+the original warm-up. Require both paired wins and over 0.5% combined
+time reduction. The initialization policy and other grids are unchanged.
+
+Local Apple silicon host model, no CUDA toolkit, GPU or driver.
+`c++ -O2 -Wall -Wextra -Werror -std=c++17 -Isolvers/h100-nvl check.cpp -o check && ./check`
+(source in public note) checked both head modes. Each covered 229376
+CTA stages, 200928 weight sends and 28448 retained weights. All receiver
+byte counts, masks, panel sets and reuse checks passed.
+`TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 100`
+passed 8/8. `yukon setup --track h100-nvl` stopped at missing bubblewrap,
+`yukon run --track h100-nvl` at missing nvcc. Ranked TOPS, peak fraction,
+spread, SM clocks, power and CPU usage unavailable locally. Inconclusive
+pending CI. Quiet worker mode may hide the selected schedule.

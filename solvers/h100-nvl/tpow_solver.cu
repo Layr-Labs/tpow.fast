@@ -23,6 +23,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <utility>
 
@@ -374,7 +375,7 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
 }
 
 // Flatten M (rows) fastest, then N (columns), inside a contiguous CUDA cluster.
-template<bool Full, int M, int N, bool HEAD = false>
+template<bool Full, int M, int N, bool HEAD = false, bool Split = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const int8_t* __restrict__ x,
        const int8_t* __restrict__ w,
@@ -408,10 +409,14 @@ hidden(const int8_t* __restrict__ x,
     // an out-of-cluster rank, even on the other lanes.
     const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, tid % (M * N)) : empty;
     auto issue = [&](unsigned it, unsigned t) {
-        if (tid < 32 && elected && it < steps) {
+        static_assert(!Split || (Full && M == 2 && N == 8));
+        if (tid < (Split ? 64 : 32) && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
             const auto tile = tile_at<M, N>(bid, it, steps);
-            const auto tx = transfer<HEAD>(tile, it, t);
+            const auto tx = issuer<Split>(transfer<HEAD>(tile, it, t), tid >> 5);
+            if constexpr (Split) {
+                if (tid >= 32 && !tx.w) return;
+            }
             const unsigned col = tile.col * 256;
             const unsigned s = t % kStages;
             const unsigned dst = base + s * kStageBytes;
@@ -419,8 +424,12 @@ hidden(const int8_t* __restrict__ x,
             // Keep every slot's arrival/empty protocol intact even when a
             // resident operand survives. Each tile advances each parity 8 times.
             if (it != 0 || t >= kStages) wait_empty(empty + 8 * s, 1 ^ ((t / kStages) & 1));
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                         :: "r"(bar), "r"(tx.bytes) : "memory");
+            // The weight warp observes the same empty phase independently.
+            // Its completions (like peer multicast) can precede this arrival.
+            if (!Split || tid < 32) {
+                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                             :: "r"(bar), "r"(tx.bytes) : "memory");
+            }
             if (tx.bias) {
                 asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
                              "[%0], [%1], %3, [%2];"
@@ -888,6 +897,7 @@ struct State {
     cudaEvent_t prepared[2] = {}, partials_ready[2] = {};
 #endif
     bool use_cluster16 = false;
+    bool split_issue = false;
 #if TPOW_EMBED_V4
     tpow_embed_v4::CachedEmbedPanelV4Op<2, 0u> embed_op[kBuffers]{};
 #endif
@@ -988,6 +998,10 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         cfg.numAttrs = 1;
         auto mainK = S.use_cluster16 ? (head ? hidden<Full, 2, 8, true> : hidden<Full, 2, 8, false>)
                                      : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
+        if constexpr (Full) {
+            if (S.use_cluster16 && S.split_issue)
+                mainK = head ? hidden<true, 2, 8, true, true> : hidden<true, 2, 8, false, true>;
+        }
         CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
         // Both branches fork from launch admission, not main completion or
@@ -1176,6 +1190,66 @@ int digest_batch(const DigestMidstate& dmid, uint64_t first, unsigned valid, int
     return 0;
 }
 
+// Only specialize the seven full main clusters. Require both kernels
+// to admit all seven concurrently before testing the variant.
+template<bool Head>
+bool admits_split() {
+    auto kernel = hidden<true, 2, 8, Head, true>;
+    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess ||
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess)
+        return false;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim = {16, 1, 1};
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = kMainBlocks;
+    cfg.blockDim = 384;
+    cfg.dynamicSmemBytes = kSmem;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    int clusters = 0;
+    return cudaOccupancyMaxActiveClusters(&clusters, kernel, &cfg) == cudaSuccess &&
+           clusters >= int(kMainBlocks / 16);
+}
+
+// Compare joined four-layer grids on identical disposable inputs before
+// capturing any graphs. Keep the original digest in slot zero for AMX.
+int choose_issue(const DigestMidstate& mid) {
+    if (!S.use_cluster16) return 0;
+    if (!admits_split<false>() || !admits_split<true>()) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    constexpr unsigned units = kRows / 16;
+    constexpr int buf = 1 % kBuffers;
+    cudaEvent_t begin, end;
+    CK(cudaEventCreate(&begin));
+    CK(cudaEventCreate(&end));
+    float ms[4]{};
+    bool match = true;
+    for (int i = 0; i < 4; ++i) {
+        S.split_issue = i == 1 || i == 2;
+        CK(cudaMemsetAsync(S.part[buf], 0, size_t(units) * 2048, S.stream));
+        CK(cudaEventRecord(begin, S.stream));
+        if (run_grid(buf, 0, false)) return -1;
+        CK(cudaEventRecord(end, S.stream));
+        if (digest_batch(mid, 0, units, 1, S.stream)) return -1;
+        CK(cudaEventSynchronize(S.done[1]));
+        CK(cudaEventElapsedTime(&ms[i], begin, end));
+        if (std::memcmp(S.hdig[0], S.hdig[1], size_t(units) * 16) != 0) {
+            match = false;
+            break;
+        }
+    }
+    CK(cudaEventDestroy(begin));
+    CK(cudaEventDestroy(end));
+    S.split_issue = match && ms[1] < ms[0] && ms[2] < ms[3] &&
+                    ms[1] + ms[2] < 0.995f * (ms[0] + ms[3]);
+    std::fprintf(stderr, "issue ABBA ms %.3f %.3f %.3f %.3f match=%d split=%d\n",
+                 ms[0], ms[1], ms[2], ms[3], int(match), int(S.split_issue));
+    return 0;
+}
+
 }  // namespace
 
 // Untimed idle at the top of tpow_init (memory/README.md, "Idle before READY"). A ranked run spawns
@@ -1307,6 +1381,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     }
     if (digest_batch(dmid, 0, kBatchUnits, 0, S.stream)) return -1;
     CK(cudaStreamSynchronize(S.stream));
+    if (choose_issue(dmid)) return -1;
 #if TPOW_GRID_GRAPHS
     try_capture_grid_graphs();
     if (S.has_grid_graphs && (cudaGraphLaunch(S.grid_graph[0][0], S.stream) != cudaSuccess ||

@@ -144,6 +144,15 @@ SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
             x, w, bias};
 }
 
+// One ready arrival per slot. Warp zero owns all byte accounting, X
+// and bias. A retained weight needs no second issuer or empty wait.
+template<bool Split>
+SCHED_HD constexpr Transfer issuer(Transfer tx, unsigned warp) {
+    if constexpr (!Split) return tx;
+    if (warp == 0) return {tx.panel, tx.bytes, tx.x, false, tx.bias};
+    return {tx.panel, 0, false, tx.w, false};
+}
+
 #ifdef __CUDACC__
 // Only consumer waits may sleep. Producer empty[] waits use the short form.
 __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
