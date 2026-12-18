@@ -1,6 +1,6 @@
 // Two 64-row consumers per CTA. A third warpgroup expands X during the previous tile.
 // Double-buffer the K=64 input rows. The output uses the same permutation
-// and SW128 vector addresses as the hidden layers. ACC_OFFSET must match
+// and activation swizzle as the hidden layers. ACC_OFFSET must match
 // the input-layer bias adjustment in the solver (currently zero).
 #pragma once
 
@@ -210,7 +210,7 @@ embed_panel_v4_kernel(
                     bp[2*j] = make_uint2(z.x, z.y);
                     bp[2*j+1] = make_uint2(z.z, z.w);
                 }
-                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<64>(r0&63,(g%2)*4+t);
+                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<TPOW_X_SWIZZLE>(r0 & 63, (g % 2) * 4 + t);
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     uint32_t p[16];
@@ -226,7 +226,7 @@ embed_panel_v4_kernel(
                     uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
                     {
                         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                     :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+                                     :: "l"(base_r0 + i * 8 * TPOW_X_SWIZZLE), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
                     }
                 }
             }

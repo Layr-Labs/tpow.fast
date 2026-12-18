@@ -50,13 +50,18 @@ constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
-constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
+constexpr unsigned kRowsPerStep = (kMainBlocks + kMidBlocks + kSideBlocks) * 192 / 16;
+constexpr unsigned kRows = kRowsPerStep * kTilesPerBlock;
+// Eight steps fill 33 complete 384-row strips, including the side grid.
+constexpr unsigned kStepGroup = 8;
+constexpr unsigned kUnitsPerGroup = kStepGroup * kRowsPerStep / 16;
+static_assert(kTilesPerBlock % kStepGroup == 0 && kStepGroup * kRowsPerStep % 384 == 0);
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
+// One 128-channel panel per strip. The swizzled subplanes stay within
+// their 64-row groups, so no 192-row tile crosses a strip boundary.
 SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
     return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
 }
@@ -111,11 +116,13 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         }
     } else {
         // Linear comparison schedule. Each grid owns a disjoint row range.
-        constexpr bool main = M == 2 && N != 1;
-        constexpr bool mid = (M == 1 && N == 8);
-        constexpr unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
-        constexpr unsigned first = main ? 0 : (kMainBlocks + (mid ? 0 : kMidBlocks)) * kTilesPerBlock / 16;
-        unsigned tile = block + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
+        // A 2x4 middle launch receives a block id displaced by kMainBlocks.
+        const bool mid = (M == 2 && N == 4 && block >= kMainBlocks) || (M == 1 && N == 8);
+        const bool main = M == 2 && N != 1 && !mid;
+        const unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
+        const unsigned first = main ? 0 : (kMainBlocks + (mid ? 0 : kMidBlocks)) * steps / 16;
+        const unsigned local = mid && M == 2 ? block - kMainBlocks : block;
+        unsigned tile = local + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
         return {first + strip * M + tile % M, col, (strip * 8) & 31,
                 main ? col / 8 : (N == 1 ? 0 : it & 1), !main || it < 2, false, false, true};
     }

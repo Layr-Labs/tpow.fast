@@ -250,3 +250,7 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 · Immediate initialization and stationary TMA senders
+
+[Experiment, controls, command lines and checks](stationary-senders.md). The current solver removes the pre-READY idle described above. The main and middle grids reuse per-block source origins, the hidden bias layout pairs consecutive fragments, and the projection orders group one's next K block after group zero's W5 commit. The full 2 by 8 regular kernel dropped from 1,496 to 1,328 static instructions on CUDA 13.4.92. All hidden kernels compiled without spills. The local GTX 1070 Ti failed the H100 model gate after a successful sandboxed build. Ranked throughput remains pending.
