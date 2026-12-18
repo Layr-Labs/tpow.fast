@@ -31,6 +31,10 @@
 #include "tpow_device.cuh"
 #include "wire_layout.h"
 #include "schedule.cuh"
+#include "window.cuh"
+#include "geometry.cuh"
+#include "braid.h"
+#include <cstring>
 
 #ifndef TPOW_AUX_OVERLAP
 #define TPOW_AUX_OVERLAP 1
@@ -303,8 +307,8 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
     __syncwarp();
 }
 
-// wgmma variant: the WG's own consumed panel-1 A rows (8 KiB) hold the tile's pre-swizzled W5
-// slice (two 32x128 B SW128 K-major panels, same virtual-K order as w5p); 8 async RS wgmmas.
+// All groups use the projection panel in the retired upper
+// activation rows of group two in the last stage.
 __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, const uint32_t* bias,
                                                  uint32_t* __restrict__ part, unsigned stage,
                                                  unsigned hbar, int parity, int wg) {
@@ -605,6 +609,12 @@ hidden(const int8_t* __restrict__ x,
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
 }
 
+#include "panels.h"
+#include "produce.cuh"
+#include "warp.cuh"
+#include "staggered.cuh"
+#include "tall.cuh"
+
 // Pack natural row-major W5[32][4096] into m16n8k32 B fragments matching head_epilogue's A
 // packing: w5p[k32][n8][lane] = {W5[8n8+g][32k32 + {2t, 2t+1, 8+2t, 9+2t}],
 //                                W5[8n8+g][32k32 + 16 + {2t, 2t+1, 8+2t, 9+2t}]}.
@@ -740,7 +750,8 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
                              int8_t* __restrict__ w1, int8_t* __restrict__ w2,
                              int8_t* __restrict__ w3, int8_t* __restrict__ w4,
                              uint32_t* __restrict__ b1, uint32_t* __restrict__ b2,
-                             uint32_t* __restrict__ b3, uint32_t* __restrict__ b4) {
+                             uint32_t* __restrict__ b3, uint32_t* __restrict__ b4,
+                             int8_t* __restrict__ tall_w) {
     __shared__ __align__(16) uint8_t s_row[4096];
     const int layer = blockIdx.y; // 0..3 -> W1..W4
     const int t = blockIdx.x;
@@ -786,19 +797,20 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
             out_words[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
         }
     }
-    *reinterpret_cast<uint4*>(dst_w + wire::address<TPOW_W_SWIZZLE>(t,panel*128+vec*16)) =
-        make_uint4(out_words[0], out_words[1], out_words[2], out_words[3]);
+    const uint4 data=make_uint4(out_words[0], out_words[1], out_words[2], out_words[3]);
+    *reinterpret_cast<uint4*>(dst_w + wire::address<TPOW_W_SWIZZLE>(t,panel*128+vec*16)) = data;
+    if(layer<3 && t<3840) {
+        auto row=tall_w+size_t(layer)*32*weft::plane;
+        *reinterpret_cast<uint4*>(row+weft::waddress(t,panel*128+vec*16))=data;
+    }
 }
 
 // Swizzled W5 slices for the RS-WGMMA head, un-permuting L4's output channels via P4 so L5 remains canonical.
 __global__ void __launch_bounds__(256)
 pack_w5s_perm_kernel(const int8_t* __restrict__ w5, const uint16_t* __restrict__ P4, uint8_t* __restrict__ w5s) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;   // 16 * 8192 bytes
-    int tile = idx >> 13, q = (idx >> 12) & 1, phys = idx & 4095;
-    int n = phys >> 7, o = ((((phys >> 4) & 7) ^ (n & 7)) << 4) | (phys & 15);
-    int kc = 4 * q + (o >> 5), vk = o & 31, m = vk & 15, b = m & 3;
-    int lc = (vk & 16) + 8 * (b >> 1) + 2 * (m >> 2) + (b & 1);
-    int k_phys = tile * 256 + kc * 32 + lc;
+    int n = (idx & 4095) >> 7;
+    unsigned k_phys = window::channel(idx);
     w5s[idx] = reinterpret_cast<const uint8_t*>(w5)[size_t(n) * 4096u + P4[k_phys]];
 }
 
@@ -869,7 +881,11 @@ struct LayerDev {
     uint32_t* b = nullptr;
 };
 
+static_assert(kBuffers==2 && kBundle==4 && kRows/16==strips::grid_units && TPOW_EMBED_V4);
 struct State {
+    uint4 *front[kBuffers]{}, *w0=nullptr;
+    uint2 *b0=nullptr;
+    braid::Route route=braid::baseline;
     bool use_host = false;
     amx::Model *device_model = nullptr, *host_model = nullptr;
     cudaEvent_t host_ready = nullptr;
@@ -894,6 +910,7 @@ struct State {
     bool has_grid_graphs = false;
     cudaGraphExec_t grid_graph[kBuffers][kBundle] = {};
     LayerDev layers[6];
+    int8_t* tall_w = nullptr;     // 3 x 15 MiB, twenty 192-column panels
     int8_t* raw_w = nullptr;      // 4 x 16 MiB scratch for canonical W1..W4
     uint32_t* raw_b = nullptr;    // 4 x 16 KiB scratch for canonical folded b1..b4
     uint8_t* dist = nullptr;      // 16 x 1024 x 1024 clipped distances
@@ -919,6 +936,8 @@ int prg_fill(const SeedWords& sw, uint32_t stream_id, uint64_t first_block,
 int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
     if (prg_fill(sw, tpow::stream_w(0), 0, uint64_t(S.layers[0].out) * S.layers[0].in, S.layers[0].w, st)) return -1;
     if (prg_fill(sw, tpow::stream_b(0), 0, uint64_t(S.layers[0].out) * 4,              S.layers[0].b, st)) return -1;
+    stripe_weights<<<strips::w_count/256,256,0,st>>>(S.layers[0].w,S.layers[0].b,S.w0,S.b0);
+    CK(cudaGetLastError());
     if (record_events) CK(cudaEventRecord(S.w_ready[0], st));
     for (unsigned idx = 0; idx < 4; ++idx) {
         const LayerDev& L = S.layers[idx + 1];
@@ -933,7 +952,7 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
     repack_hidden_sw128_4_kernel<<<dim3(4096, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
-        S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
+        S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b, S.tall_w);
     CK(cudaGetLastError());
     if (record_events) {
         for (int l = 1; l <= 4; ++l) CK(cudaEventRecord(S.w_ready[l], st));
@@ -950,19 +969,34 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
 
 // One 202,752-row grid: embed, L1..L3, fused L4+L5 head partials into part[g * kGridUnits ...].
 template<bool Full>
-int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock) {
+int specialized_grid(int buf, int g, bool wait_weights, unsigned steps,
+                     bool incoming,bool outgoing,unsigned round=0,cudaEvent_t* mark=nullptr) {
     const unsigned off = unsigned(g) * (kRows / 16);
     if (wait_weights && g == 0) {
         CK(cudaStreamWaitEvent(S.stream, S.w_ready[0], 0));
     }
 #if TPOW_EMBED_V4
-    if (S.embed_op[buf].run(S.stream, g * kRows, steps * 1584) != 0) return -1;
+    if (!incoming && S.embed_op[buf].run(S.stream,g*kRows,steps*1584)) return -1;
 #else
     embed<<<kRows / 64 * 16, 128, 0, S.stream>>>(
         S.x0[buf] + size_t(off) * 1024u, S.layers[0].w, S.layers[0].b, S.act[0]);
     CK(cudaGetLastError());
 #endif
+    if(mark) CK(cudaEventRecord(mark[0],S.stream));
     for (int j = 0; j < 4; ++j) {
+        const bool head=j==3, next=head && outgoing;
+        const auto mode=!Full ? braid::Basic : head ?
+                        (next?braid::Early:S.route.last) :
+                        (mark?braid::stage(round,j):S.route.inner);
+        Shuttle pad{};
+        if(next) {
+            pad={S.front[buf]+size_t(g)*strips::grid_units*64,S.w0,S.b0};
+            if(mark) {
+                stripe_rows<<<strips::grid_units/4,128,0,S.stream>>>(
+                    reinterpret_cast<const tpow_embed_v4::EmbedInput*>(S.x0[buf]),S.front[buf],0);
+                CK(cudaGetLastError());
+            }
+        }
         if (wait_weights && g == 0) {
             CK(cudaStreamWaitEvent(S.stream, S.w_ready[j + 1], 0));
             if (j == 3) CK(cudaStreamWaitEvent(S.stream, S.w_ready[5], 0));
@@ -973,7 +1007,6 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
 #if TPOW_SIDE_TOPO == 2
         CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
 #endif
-        const bool head = j == 3;
         int8_t* y = S.act[1 - (j & 1)];
         uint32_t* part = S.part[buf] + size_t(off) * 512u;
         cudaLaunchAttribute attr{};
@@ -986,10 +1019,23 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         cfg.stream = S.stream;
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
-        auto mainK = S.use_cluster16 ? (head ? hidden<Full, 2, 8, true> : hidden<Full, 2, 8, false>)
-                                     : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
-        CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
-                              (const uint2*)S.w5p, part, steps));
+        if (mode!=braid::Basic) {
+            if(mode==braid::Early) {
+                auto mainK=S.use_cluster16 ? (next?staggered<8,true,false,true>:head?staggered<8,true>:staggered<8,false>)
+                                           : (next?staggered<4,true,false,true>:head?staggered<4,true>:staggered<4,false>);
+                CK(cudaLaunchKernelEx(&cfg,mainK,S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,
+                                      (const uint2*)S.w5p,part,pad));
+            } else {
+                cfg.blockDim=512;
+                auto mainK=S.use_cluster16?tall<16>:tall<8>;
+                CK(cudaLaunchKernelEx(&cfg,mainK,S.act[j&1],S.tall_w+j*32*weft::plane,S.layers[j+1].b,y));
+            }
+        } else {
+            auto mainK=S.use_cluster16 ? (head?hidden<Full,2,8,true>:hidden<Full,2,8,false>)
+                                       : (head?hidden<Full,2,4,true>:hidden<Full,2,4,false>);
+            CK(cudaLaunchKernelEx(&cfg,mainK,S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,
+                                  (const uint2*)S.w5p,part,steps));
+        }
         // Both branches fork from launch admission, not main completion or
         // each other. The next layer consumes all three grids' outputs.
 #if TPOW_SIDE_TOPO == 2
@@ -1005,30 +1051,52 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         mcfg.stream = S.side_mid;
         mcfg.attrs = &mattr;
         mcfg.numAttrs = 1;
-        auto midK = head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>;
-        CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
-                              (const uint2*)S.w5p, part, steps));
+        if (mode!=braid::Basic) {
+            if(mode==braid::Early) {
+                auto midK=next?staggered<4,true,false,true>:head?staggered<4,true>:staggered<4,false>;
+                CK(cudaLaunchKernelEx(&mcfg,midK,S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,
+                                      (const uint2*)S.w5p,part,pad));
+            } else {
+                mcfg.blockDim=512;
+                CK(cudaLaunchKernelEx(&mcfg,tall<8>,S.act[j&1],S.tall_w+j*32*weft::plane,S.layers[j+1].b,y));
+            }
+        } else {
+            auto midK=head?hidden<Full,2,4,true>:hidden<Full,2,4,false>;
+            CK(cudaLaunchKernelEx(&mcfg,midK,S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,
+                                  (const uint2*)S.w5p,part,steps));
+        }
         CK(cudaEventRecord(S.mid_done, S.side_mid));
         CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
 #else
         CK(cudaStreamWaitEvent(S.side, S.launched, 0));
 #endif
-        auto sideK = head ? hidden<Full, kSideM, kSideN, true> : hidden<Full, kSideM, kSideN, false>;
-        sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
-            S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps);
+        if (mode!=braid::Basic) {
+            auto sideK=next?staggered<1,true,false,true>:head?staggered<1,true>:
+                       (mode==braid::Mixed?staggered<1,false,true>:staggered<1,false>);
+            sideK<<<kSideBlocks,384,kSmem,S.side>>>(
+                S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,(const uint2*)S.w5p,part,pad);
+        } else {
+            auto sideK=head?hidden<Full,kSideM,kSideN,true>:hidden<Full,kSideM,kSideN,false>;
+            sideK<<<kSideBlocks,384,kSmem,S.side>>>(
+                S.act[j&1],S.layers[j+1].w,S.layers[j+1].b,y,S.w5p,part,steps);
+        }
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
 #if TPOW_SIDE_TOPO == 2
         CK(cudaStreamWaitEvent(S.stream, S.mid_done, 0));
 #endif
         CK(cudaStreamWaitEvent(S.stream, S.side_done, 0));
+        if(mark) {
+            if(head && !next && S.embed_op[buf].run(S.stream,0,kRows)) return -1;
+            CK(cudaEventRecord(mark[j+1],S.stream));
+        }
     }
     return 0;
 }
 
-int run_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock) {
-    return steps==kTilesPerBlock ? specialized_grid<true>(buf,g,wait_weights,kTilesPerBlock)
-                                  : specialized_grid<false>(buf,g,wait_weights,steps);
+int run_grid(int buf, int g, bool wait_weights, unsigned steps,bool bridge) {
+    return steps==kTilesPerBlock ? specialized_grid<true>(buf,g,wait_weights,kTilesPerBlock,bridge && g>0,bridge && g+1<kBundle)
+                                  : specialized_grid<false>(buf,g,wait_weights,steps,false,false);
 }
 
 #if TPOW_GRID_GRAPHS
@@ -1045,7 +1113,7 @@ void destroy_grid_graphs() {
 bool capture_grid(int buf, int g) {
     cudaGraph_t graph = nullptr;
     if (cudaStreamBeginCapture(S.stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
-    bool ok = run_grid(buf, g, false) == 0;
+    bool ok = run_grid(buf,g,false,kTilesPerBlock,S.route.bridge) == 0;
     cudaError_t end = cudaStreamEndCapture(S.stream, &graph);
     auto& ge = S.grid_graph[buf][g];
     ok = ok && end == cudaSuccess && graph &&
@@ -1136,6 +1204,12 @@ int prepare_batch(const SeedWords& sw, uint64_t first, unsigned valid, int buf, 
         reinterpret_cast<tpow_embed_v4::EmbedInput*>(S.x0[buf]),
         tpow::make_prg_midstate(sw, tpow::STREAM_X), first * 32u, valid * 32u);
     CK(cudaGetLastError());
+    if (S.route.bridge && valid==kBatchUnits) {
+        constexpr unsigned full=(kBundle-1)*strips::grid_units;
+        stripe_rows<<<full/4,128,0,st>>>(
+            reinterpret_cast<const tpow_embed_v4::EmbedInput*>(S.x0[buf]),S.front[buf],strips::grid_units);
+        CK(cudaGetLastError());
+    }
 #else
     if (prg_fill(sw, tpow::STREAM_X, first * 32u, uint64_t(valid) * 1024u, S.x0[buf], st)) return -1;
 #endif
@@ -1149,21 +1223,22 @@ int prepare_batch(const SeedWords& sw, uint64_t first, unsigned valid, int buf, 
 }
 
 int run_grids(int buf, unsigned valid, bool wait_weights) {
+    const bool bridge=S.route.bridge && valid==kBatchUnits;
     for (int g = 0; unsigned(g) * (kRows / 16) < valid; ++g) {
         const unsigned left=valid-unsigned(g)*(kRows/16);
         if (left<kRows/16 && TPOW_EMBED_V4) {
             static_assert(kTilesPerBlock==128 && kRows==202752);
-            if (run_grid(buf,g,wait_weights,8*((left+791)/792))) return -1;
+            if (run_grid(buf,g,wait_weights,8*((left+791)/792),false)) return -1;
             continue;
         }
 #if TPOW_GRID_GRAPHS
         // The first grid alone consumes per-layer model readiness events.
-        if (S.has_grid_graphs && !(wait_weights && g == 0)) {
+        if (S.has_grid_graphs && bridge==S.route.bridge && !(wait_weights && g == 0)) {
             CK(cudaGraphLaunch(S.grid_graph[buf][g], S.stream));
             continue;
         }
 #endif
-        if (run_grid(buf, g, wait_weights)) return -1;
+        if (run_grid(buf,g,wait_weights,kTilesPerBlock,bridge)) return -1;
     }
     return 0;
 }
@@ -1175,6 +1250,8 @@ int digest_batch(const DigestMidstate& dmid, uint64_t first, unsigned valid, int
     CK(cudaEventRecord(S.done[slot], st));
     return 0;
 }
+
+#include "pace.cuh"
 
 }  // namespace
 
@@ -1208,6 +1285,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         CK(cudaMalloc(&L.b, size_t(L.out) * 4));
         CK(cudaEventCreateWithFlags(&S.w_ready[l], cudaEventDisableTiming));
     }
+    CK(cudaMalloc(&S.tall_w,size_t(3)*32*weft::plane));
+    CK(cudaMalloc(&S.w0,size_t(strips::w_count)*sizeof(uint4)));
+    CK(cudaMalloc(&S.b0,size_t(strips::b_count)*sizeof(uint2)));
     CK(cudaMalloc(&S.raw_w, size_t(4) * 4096 * 4096));
     CK(cudaMalloc(&S.raw_b, size_t(4) * 4096 * sizeof(uint32_t)));
     CK(cudaMalloc(&S.dist,size_t(16)*1024*1024*sizeof(uint8_t)));
@@ -1219,6 +1299,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #else
         CK(cudaMalloc(&S.x0[buf], size_t(kBatchUnits) * 1024));
 #endif
+        CK(cudaMalloc(&S.front[buf],size_t(kBundle-1)*strips::grid_units*1024));
         CK(cudaMalloc(&S.part[buf], size_t(kBatchUnits) * 2048));
 #if TPOW_AUX_OVERLAP
         CK(cudaEventCreateWithFlags(&S.prepared[buf], cudaEventDisableTiming));
@@ -1251,10 +1332,27 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 
     CK(cudaFuncSetAttribute(hidden<true, 2, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
 
+    CK(cudaFuncSetAttribute(staggered<1,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(staggered<1,false,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(staggered<1,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(staggered<1,true,false,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(tall<8>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(staggered<4,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(staggered<4,true,false,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+    CK(cudaFuncSetAttribute(staggered<4,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem));
+
     // Probe non-portable 16-CTA cluster support; cleanly fall back to portable 8-CTA Cluster<2,4,1> if rejected.
     S.use_cluster16 = false;
 #if !TPOW_FORCE_PORTABLE_CLUSTER
-    if (cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+    if (cudaFuncSetAttribute(tall<16>,cudaFuncAttributeNonPortableClusterSizeAllowed,1)==cudaSuccess &&
+        cudaFuncSetAttribute(tall<16>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem)==cudaSuccess &&
+        cudaFuncSetAttribute(staggered<8,true>,cudaFuncAttributeNonPortableClusterSizeAllowed,1)==cudaSuccess &&
+        cudaFuncSetAttribute(staggered<8,true,false,true>,cudaFuncAttributeNonPortableClusterSizeAllowed,1)==cudaSuccess &&
+        cudaFuncSetAttribute(staggered<8,false>,cudaFuncAttributeNonPortableClusterSizeAllowed,1)==cudaSuccess &&
+        cudaFuncSetAttribute(staggered<8,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem)==cudaSuccess &&
+        cudaFuncSetAttribute(staggered<8,true,false,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem)==cudaSuccess &&
+        cudaFuncSetAttribute(staggered<8,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem)==cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<true, 2, 8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<true, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
@@ -1264,7 +1362,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
         cudaLaunchConfig_t probe_cfg{};
         probe_cfg.gridDim = kMainBlocks;
-        probe_cfg.blockDim = 384;
+        probe_cfg.blockDim = 512;
         probe_cfg.dynamicSmemBytes = kSmem;
         cudaLaunchAttribute probe_attr{};
         probe_attr.id = cudaLaunchAttributeClusterDimension;
@@ -1272,7 +1370,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         probe_cfg.attrs = &probe_attr;
         probe_cfg.numAttrs = 1;
         int num_clusters = 0;
-        if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<true, 2, 8>, &probe_cfg) == cudaSuccess &&
+        if (cudaOccupancyMaxActiveClusters(&num_clusters, tall<16>, &probe_cfg) == cudaSuccess &&
             num_clusters >= (kMainBlocks / 16)) {
             S.use_cluster16 = true;
         }
@@ -1307,14 +1405,11 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     }
     if (digest_batch(dmid, 0, kBatchUnits, 0, S.stream)) return -1;
     CK(cudaStreamSynchronize(S.stream));
+    if(measure_plans(sw)) return -1;
 #if TPOW_GRID_GRAPHS
     try_capture_grid_graphs();
-    if (S.has_grid_graphs && (cudaGraphLaunch(S.grid_graph[0][0], S.stream) != cudaSuccess ||
-                              cudaStreamSynchronize(S.stream) != cudaSuccess)) {
-        (void)cudaGetLastError();
-        destroy_grid_graphs();
-    }
 #endif
+    if(validate_selection(sw,dmid)) return -1;
     if (amx::supported()) {
         // The untimed dummy model checks both the packing path and the
         // two-thread arithmetic before either is trusted for a real seed.

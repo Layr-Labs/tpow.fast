@@ -51,7 +51,7 @@ constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
-constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
+constexpr unsigned kActRows = TPOW_BLOCK384 ? 1536 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
@@ -61,13 +61,10 @@ SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
     return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
 }
 
-// Fast division-free offset when row == tile_row * 192 (since 384 == 2 * 192).
-SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        return ((((tile_row >> 1) * 32 + panel) * 384) + ((tile_row & 1) * 192)) * 128;
-    } else {
-        return (panel * kRows + tile_row * 192) * 128;
-    }
+// A span covers eight 192-row tiles or six 256-row tiles.
+// Each 128-channel slab is contiguous for either partition.
+SCHED_HD constexpr unsigned act_offset_tile(unsigned panel,unsigned tile_row) {
+    return (tile_row/8*32+panel)*kActStride + tile_row%8*192*128;
 }
 
 struct Tile {

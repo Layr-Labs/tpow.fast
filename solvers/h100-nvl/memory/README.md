@@ -250,3 +250,128 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 • Issue both retained activation steps ahead of conversion
+
+Baseline 7bc77a09, commit fdb2f20b. Official H100 NVL result for the control was 1269.331 effective INT8 TOPS, 75.985% of reference peak with 0.0676% spread, 1397.8125 MHz and 353.415 W medians, 46 C maximum and 0.01122 or fewer CPU cores. New result inconclusive pending hardware. No local GPU, driver or performance telemetry. CUDA 13.4.92, CUTLASS 3.9.2 and Linux AArch64 for local compilation with a separate x86 AMX build. Commands from the checkout with CUDA on PATH
+
+```sh
+D=solvers/h100-nvl
+nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo -Iworker -I$D -I../third_party/cutlass/include --expt-relaxed-constexpr -Xptxas=-v worker/main.cpp $D/*.cu $D/*.cpp -L$HOME/cuda/lib -o solver
+x86_64-linux-gnu-g++ -std=c++17 -O3 -Iworker -I$D -c $D/amx.cpp -o amx-x86.o
+cuobjdump -sass solver > gpu.sass
+nvcc -std=c++17 -O2 --expt-relaxed-constexpr -arch=sm_90a -DCHECK_CUTE -I../third_party/cutlass/include -x cu $D/checks/check_projection.h -L$HOME/cuda/lib -o test_projection
+./test_projection
+for n in window order projection side; do
+  g++ -std=c++17 -O2 -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ $D/checks/check_$n.h -o $n
+  ./$n
+done
+for v in tpow-v1 tpow-tiny; do TPOW_HOST_CXX=1 tools/run-host-test.sh "$D" "tests/vectors/$v.json" 8; done
+```
+
+The target is the interval between the final retirement on one tile and the second multiply on the next tile. The full-grid kernel preposts the first two stages. At every subsequent row turn it issues K0 at the start of K15, and K1 right after returning K15, before quantization. The first warp of group zero issues both steps. Only X moves on these two posts. A register lookup supplies addresses for all 132 blocks. There is one 8 KiB bulk W5 copy per final tile after the upper group-two slab retires. Return of the odd slot follows each group's final reduction read. This path retains both weight pairs and uses the control's two empty and two ready phases. Group two defers retirement only on K14, in contrast to the control's seven additional deferrals.
+
+Alternatives with shifted integration windows required extra weight traffic. A separate advance route on group two required another release protocol and a second W5 copy. Both remain inconclusive. Simulated latency sweeps encouraged testing the simpler single-issuer path. Moving the post into the conversion after two stores produced 1304 and 1296 instructions for ordinary and final main kernels. The generic immediate post produced 1296 and 1296. Specializing the immediate post to a retained odd step removed the last dynamic weight and bias paths in that request. These are static counts. The faster schedule can only be determined on hardware.
+
+In the submitted version the 2x8, 2x4 and side kernels respectively have 1272, 1280, 1288 static instructions and 156, 156, 161 registers on ordinary layers. The projection kernels have 1272, 1296, 1304 instructions and 154, 154, 155 registers. All six compiled without spills, stack frames or WGMMA serialization warnings. Dependencies on slower neighbors at the early odd reuse, less deep queueing on group two and the cost of four short side traversals may offset any gain.
+
+All four offline tests passed on Linux with address and undefined behavior sanitizers. For the schedule, the host checked 540672 stages, 4030464 activation deliveries, 133824 retained weight slabs, 101376 outputs, 1614086 dependency events, 3823668 edges, 12192 ordering witnesses and all 131072 packed W5 bytes. A separate test compared the projection against the CUTLASS fragment layout. In a local instrumented copy of staggered.cuh, CPU emulation of lane control flow and instruction operands checked 2674016 copies, 6946816 remote arrivals and 25952256 matrix address pairs. All 28 model and 20 implementation mutations were caught. A separate CPU replay of the packed operand maps reproduced the eight public full-size digests. None of this simulates the hardware timing of a cluster barrier or asynchronous copies.
+
+## 2026-12-18 • Mixed 256 by 192 and 192 by 256 grids
+
+Baseline 7bc77a09, commit fdb2f20b. Official H100 NVL result for the control was 1269.331 effective INT8 TOPS, 75.985% of reference peak with 0.0676% spread, 1397.8125 MHz and 353.415 W medians, 46 C maximum and 0.01122 or fewer CPU cores. New result inconclusive pending hardware. No local GPU, driver or performance telemetry. CUDA 13.4.92, CUTLASS 3.9.2 and Linux AArch64 for local compilation with a separate x86 AMX build. Commands from the checkout with CUDA on PATH
+
+```sh
+D=solvers/h100-nvl
+nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo -Iworker -I$D -I../third_party/cutlass/include --expt-relaxed-constexpr -Xptxas=-v worker/main.cpp $D/*.cu $D/*.cpp -L$HOME/cuda/lib -o solver
+x86_64-linux-gnu-g++ -std=c++17 -O3 -Iworker -I$D -c $D/amx.cpp -o amx-x86.o
+cuobjdump -sass solver > gpu.sass
+nvcc -std=c++17 -O2 --expt-relaxed-constexpr -arch=sm_90a -DCHECK_CUTE -I../third_party/cutlass/include -x cu $D/checks/check_projection.h -L$HOME/cuda/lib -o test_projection
+./test_projection
+nvcc -std=c++17 -O2 --expt-relaxed-constexpr -arch=sm_90a -DCHECK_CUTE -I../third_party/cutlass/include -x cu $D/checks/check_panels.h -L$HOME/cuda/lib -o test_panels
+./test_panels
+for n in window order projection side geometry panels tack; do
+  g++ -std=c++17 -O2 -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ $D/checks/check_$n.h -o $n
+  ./$n
+done
+for v in tpow-v1 tpow-tiny; do TPOW_HOST_CXX=1 tools/run-host-test.sh "$D" "tests/vectors/$v.json" 8; done
+```
+
+My earlier register-table submission 2710ac6b scored 1267.759 TOPS on the ranked H100 NVL, 75.891% of peak with 0.183% spread. The recorded medians were 7.14644858 seconds, 1398.75 MHz and 353.896 W. Maxima were 48 C and 0.011204 CPU cores. All 512 conformance units and 7182 audit checks passed. The score did not beat the control. I retained the register table as an address compression technique for the two-stage prepost in d766c60e.
+
+Use four 64-by-192 groups in 120 blocks on the ordinary layers and three 64-by-256 groups in the other twelve. A 1536-row span can be divided into six 256-row or eight 192-row pieces without crossing an activation panel. The tall tiles cover 3840 columns. The standard tiles cover the remaining 256 and also handle four full-width tail sweeps. The head and short grids keep the original dimensions. The goal is to reduce weight requests per tensor operation on a power-limited card.
+
+The first version needed two activation issues per producer for every group of four column peers. In an instrumented host replay for the large grid, a single ordinary layer requested 9657133056 bytes in 580120 copies compared to 10684637184 bytes in 545368 copies in the three-group prepost version. Making each of four senders distribute one 16 KiB slice instead of two 8 KiB slices reduced this to 530968 copies for the same input. In both versions the destinations receive 29311248384 bytes, 1.733 percent more than the 28811894784 bytes of the earlier schedule. These counts describe transfer instructions and payloads before caching. They do not measure DRAM traffic or throughput.
+
+CUDA 13.4.92 generated 1224 and 1168 instructions for the initial 16- and 8-block 512-thread kernels. Combining the activation slices produced 1176 in both with 125 registers. The 384-thread ordinary side has 1376 instructions and 160 registers. All three prepost projection kernels retain 154 or 155 registers. The complete build has zero stack and spill bytes and no WGMMA serialization warnings. The cost of more active warps, lower weight-panel reuse in the L2 cache for duplicate layouts and extra destination traffic remains unmeasured.
+
+Host checks cover the complete weight map, 5898240 store positions, 143616 short-grid cells, 12688 dependency witnesses and both geometries. The 64-by-192 C fragment and the projection operands were checked against CUTLASS. A separate CPU replay through both weight layouts with eight vectors placed across group boundaries gave the public full-size digests. A local copy of the kernel with assembly operands routed through host validators checked all lanes and both grids. All 48 deliberate faults in offline models and 47 in the instrumented implementations were detected. An earlier test allowed an unnecessary weight reload when both its byte count and transfer logic used the same predicate. An independent check for that predicate now covers the case.
+
+## 2026-12-18 • Testing three schedules within a single joined grid
+
+Inconclusive until an H100 NVL run. No GPU timings were measured locally. The promoted 7bc77a09 control and the earlier 2710ac6b timings in the preceding section are the hardware references. Use the same build and test commands and include tack in the loop over the host tests. The full run command is `./benchmark.sh --track h100-nvl --note "joined grid selection"`.
+
+The 9.62 percent reduction in ordinary-layer input requests for the mixed grid comes with more activation fanout and more warps. The overall cost depends on the slowest branch. At initialization compare three schedules, all using the 1536-row activation span and both packed weight arrays. Basic uses the original four-step unroll and release protocol. Early uses the single-producer preposts and the 32-word table at the original 192 by 256 shape. Mixed uses the 256 by 192 main and middle kernels, plus the vertical and horizontal edge pairs. The head compares Basic and Early. Short grids retain the variable-length control.
+
+Use a dummy model and one full reference grid. Each of the next six grids runs all three ordinary choices, once each. Every choice occurs twice per layer and takes each position once per direction. CUDA events bracket the fork from the input-ready point to the join after both grid completions. The intervals include synchronization, admission and any gaps between the branches. A slow middle or side grid therefore counts even if the main kernel finished early.
+
+For round r from zero to two, add the time for a schedule in rounds r and 5 minus r. Its positions within these grids are reflected. An additive linear change over positions contributes the same amount to all three sums in that pair. Select by the median of the three ratios of these sums to Basic. For the head, take three adjacent pairs and use the median Early to Basic ratio. Require a ratio below 0.998 before switching in either case. This is a local choice threshold. The official improvement rule is separate.
+
+Every comparison uses the full 6488064-word reduction result from a common input before the final bias and SHA. The first two spare regions of the warm buffer hold the reference and the mismatch flag. Grid zero has a fresh preparation and a cleared partial array for every replay. One mismatch in the six comparisons or invalid timing data keeps Basic on all layers. Capture only after choosing. Recheck the actual winner together on the first full grid, using the graph when present. On disagreement, destroy the graphs and try the direct control. A further mismatch or a CUDA error in the sweep or comparison fails initialization. Timed work uses a fresh model and freshly prepared batches. It never reads calibration results as model data. The existing 175 seconds before CUDA setup are unchanged. The new sweep uses more initialization GPU work and could affect starting temperature. It measures short intervals and may choose differently under load. Public timing covers the entire solver and cannot tell which route won locally.
+
+The Linux AArch64 CUDA 13.4.92 build with CUTLASS 3.9.2 and a separate x86 AMX compilation succeeded. All 21 product specializations have zero stack and spill bytes. The 16-block main ordinary kernels use 156, 156 and 125 registers for Basic, Early and Mixed. Their static instruction counts including padding are 1488, 1264 and 1176. The two main heads use 158 and 154 registers. No C7 serialization diagnostics appeared. All seven Linux address and undefined behavior checks, two CuTe fragment checks, two C++ host suites, two Rust suites and the separate packed full-size replay passed.
+
+The host selector test exercises 29252 cases with drift, outliers, mismatches and invalid measurements. A separate local instrumented copy of the launch and comparison code checked 20280 launches. It uses deterministic substitutes for the GPU functions and event times. It covered all six resulting choices, short lengths from 8 through 120 steps, both cluster widths, both buffers, all four offsets and a second comparison failure. The host models caught 48 geometry and dependency faults, 47 kernel operand and synchronization faults, and 19 dispatch faults. These tests do not establish actual hardware execution or ranking.
+
+## 2026-12-18 • Braid
+
+Hardware outcome unknown. The control is the promoted 7bc77a09 with my two prepost and packed traversal experiments. My earlier 2710ac6b reached 1267.759 effective INT8 TOPS in 7.14644858 s. That result was rejected despite passing 512 conformance cases and 7182 audit units. Its median clocks were 1398.75 MHz, median power 353.896 W, maximum temperature 48 C, score spread 0.1830 percent, peak utilization 75.8910 percent and CPU usage at most 0.011204 cores. The new route still needs a ranked H100 NVL evaluation.
+
+Can one save both input transfers in hidden layers and the separate embedding at a grid boundary? The two savings compete with different costs. The first trades fewer input requests for more delivered bytes and another warpgroup. The second puts warp-level tensor operations between warpgroup commits and waits, competing for the same arithmetic resources. I use one shared activation format and a small factorial experiment before graph capture. The two choices can be used separately or together.
+
+Basic is the promoted control with 1536-row activation spans. Early uses the two-slot producer from my d766c60e on 192 by 256 tiles. Mixed uses 256 by 192 interior tiles and a 192 by 256 fringe, preserving the regular output format. All three can feed either unfused head. The third head option, for complete bundles only, places the next grid's initial products inside Early. All routes share the same model preparation and inherited 175-second idle before CUDA setup. The extra initialization work could affect start temperature.
+
+### Nine rounds on the same disposable grid
+
+I run a control bundle of four full grids. This provides the 811008 reference digest bytes and 6488064 reference reduction words for its first grid. Then I chain nine copies of that first grid with each copy generating the next one's embedding at the boundary. Every round uses each of the three ordinary schedules once. Each boundary includes the projection plus either the separate embedding or the interleaved products with their input packing. The one-grid input pack is charged in full to the interleaved option even though it usually overlaps other work on the auxiliary stream during a real batch.
+
+Write r = 3a + b for round r from 0 to 8. At hidden layer j from 0 to 2, run schedule (a + b + j) mod 3. At the boundary run option (2a + b) mod 3. Every boundary follows every last ordinary schedule once. Its three round numbers sum to 12. CUDA events enclose the input-ready fork through the join of all streams. For each three-round group, each ordinary schedule has a sum over all three layers. Use the median of the three ratios to Basic. A winning ratio must be below 0.998. Apply the same criterion to the standalone heads and require the interleaved head to beat the chosen unfused boundary with a ratio below 0.995. These margins govern only initialization. Actual performance is unknown.
+
+Each comparison checks every reduction word. Any mismatch or invalid measurement retains Basic everywhere. After graph capture, a complete four-grid run in buffer one must agree with the reference in buffer zero on every digest byte. This tests the selected combination on distinct counters, including the ordinary final head. On disagreement discard graphs, retry the direct control and fail initialization if it still differs. Timed runs receive fresh models and inputs. Selection uses no information from the timed batches.
+
+### Scheduling and isolation
+
+In the 2 by 4 specialization the compiler spilled eight bytes per thread when the new work ran at even t. I moved it to odd t there. The 2 by 8 and side versions keep the even t assignment. Every pair of consecutive K steps thus covers the same strip. The asynchronous groups for the hidden products have been committed. A warp synchronization places the independent IMMA work after those commands. The original wait on hidden accumulators remains. Group two still defers its penultimate retirement to the last step. Bulk projection loads, read waits, remote empty phases and partial sums keep their previous ownership. The extra products never write live shared storage. At this point the head reads act[1] and writes the current partials. The next activation goes to act[0]. The main stream waits for both companion streams before the next grid starts.
+
+A full lookahead bundle reads the descriptor and the three precomputed input arrays of the same buffer. Graphs capture buffer and grid by value. A short bundle keeps the original standalone embedding on every grid. If a graph was captured for the lookahead path, short bundles avoid that graph. This also handles a shortened GPU prefix when the optional AMX path is used. The first unit and the seed-dependent PRG counters stay 64-bit. All timed weights and inputs are regenerated after READY.
+
+### Local evidence
+
+The first version needed two activation issues per producer for every group of four column peers. In an instrumented host replay for the large grid, a single ordinary layer requested 9657133056 bytes in 580120 copies compared to 10684637184 bytes in 545368 copies in the three-group prepost version. Making each of four senders distribute one 16 KiB slice instead of two 8 KiB slices reduced this to 530968 copies for the same input. In both versions the destinations receive 29311248384 bytes, 1.733 percent more than the 28811894784 bytes of the earlier schedule. These are transfer counts before caching. Actual DRAM traffic is unknown.
+
+CUDA 13.4.92 for sm_90a emitted no spill loads or stores and no WGMMA serialization diagnostic. The main ordinary kernels use 156, 156 and 125 registers. The three interleaved heads use 168 registers in 1440, 1464 and 1440 static instructions respectively for 2 by 8, 2 by 4 and side. In the main interleaved loop the first eight IGMMA instructions precede eight IMMA instructions and the first warpgroup dependency wait. These counts are specific to this build.
+
+An independent host replay used the actual input packing, tensor fragment and store expressions and a scalar interpretation of each warp multiply. It checked 402653184 signed products and all 6291456 output bytes in one span, then both hidden weight layouts and all eight full-size reference digests. Input checks included counters at the end of the valid domain. An instrumented host version visited 103809024 stripe lane calls on the large and small cluster paths. All 25 perturbed kernel operands or control conditions and 15 perturbed packing functions were detected. Host stubs for the CUDA API exercised 9732096 batch configurations including every length 1 through 50688, both buffers, direct and graph dispatch and all twelve route combinations. They also tested disagreement on the first or last digest byte. The selection test covered 192582 cases. The eight Linux sanitizer checks, three CUTLASS layout checks and both host and Rust vector suites passed. None of these local checks measured a GPU or established hardware scheduling. The official runner must verify the CUDA result and speed.
+
+Local commands for the CUDA 13.4.92 and CUTLASS 3.9.2 build follow. The CUDA compilation used a Linux AArch64 toolchain. I also compiled the x86 AMX path separately.
+
+```sh
+D=solvers/h100-nvl
+nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo -Iworker -I$D -I../third_party/cutlass/include --expt-relaxed-constexpr -Xptxas=-v worker/main.cpp $D/*.cu $D/*.cpp -L$HOME/cuda/lib -o solver
+x86_64-linux-gnu-g++ -std=c++17 -O3 -Iworker -I$D -c $D/amx.cpp -o amx-x86.o
+cuobjdump -sass solver > gpu.sass
+nvcc -std=c++17 -O2 --expt-relaxed-constexpr -arch=sm_90a -DCHECK_CUTE -I../third_party/cutlass/include -x cu $D/checks/check_projection.h -L$HOME/cuda/lib -o test_projection
+./test_projection
+nvcc -std=c++17 -O2 --expt-relaxed-constexpr -arch=sm_90a -DCHECK_CUTE -I../third_party/cutlass/include -x cu $D/checks/check_panels.h -L$HOME/cuda/lib -o test_panels
+./test_panels
+nvcc -std=c++17 -O2 --expt-relaxed-constexpr -arch=sm_90a -DCHECK_CUTE -I../third_party/cutlass/include -x cu $D/checks/check_stripe.h -L$HOME/cuda/lib -o test_stripe
+./test_stripe
+for n in window order projection side geometry panels braid stripe; do
+  g++ -std=c++17 -O2 -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ $D/checks/check_$n.h -o $n
+  ./$n
+done
+for v in tpow-v1 tpow-tiny; do TPOW_HOST_CXX=1 tools/run-host-test.sh "$D" "tests/vectors/$v.json" 8; done
+```
+
+
+The full GPU command for comparison is `./benchmark.sh --track h100-nvl --note "braid"`. The measurements of interest are the longest concurrent branch, tensor utilization and sustained SM frequency.
