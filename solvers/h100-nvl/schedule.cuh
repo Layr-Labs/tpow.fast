@@ -76,11 +76,25 @@ struct Tile {
 };
 
 template<int M, int N>
+constexpr bool octet_main = M == 2 && N == 8 && TPOW_STATIONARY_W && TPOW_SIDE_TOPO == 2;
+
+template<int M, int N, bool OctetMid = false>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
+    static_assert(!OctetMid || (M == 2 && N == 4));
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
-        // Main assigns both halves of bands 0..2 and the low half of 3.
-        // Splitting an octet into two portable clusters changes no coordinates.
-        if constexpr (M == 2) {
+        if constexpr (octet_main<M, N>) {
+            // Each 16-CTA cluster covers a 4x4 square. Rank 8h+2c+r
+            // owns row 2h+r, column c. Both octets request the same W.
+            unsigned g = block / 16;
+            return {8 * it + 4 * (g / 4) + 2 * ((block / 8) & 1) + block % 2,
+                    4 * (g % 4) + (block / 2) % 4, 8 * (g / 2), 0,
+                    it == 0, it != 0, false, g == 3};
+        } else if constexpr (OctetMid && TPOW_SIDE_TOPO == 2) {
+            // Rows 4 and 5 of the last square. Side pairs own rows 6 and 7.
+            return {8 * it + 4 + block % 2, 12 + (block / 2) % 4, 24, 0,
+                    it == 0, it != 0, false, true};
+        } else if constexpr (M == 2) {
+            // Original mapping for all portable main and middle launches.
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
@@ -94,7 +108,7 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
             // With no mid grid the first eight side CTAs take its even row.
             constexpr unsigned tail = kSideBlocks - 4;
             if (block < tail) {
-                // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
+                // Four side pairs cover the final four columns in both layouts.
                 if constexpr (TPOW_SIDE_TOPO == 2)
                     return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
                             it == 0, it != 0, false, block % 4 >= 2};

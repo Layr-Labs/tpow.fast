@@ -208,7 +208,15 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
+    if constexpr (octet_main<M, N>) {
+        // Bits 4,3,0 exclude lanes 16..31 and select the same octet
+        // and row. The adjacent pair adds the other W sender.
+        const unsigned d = lane ^ rank;
+        if ((d & 0x19u) == 0 || d < 2) {
+            unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
+            asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
+        }
+    } else if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -371,8 +379,8 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     __syncwarp();
 }
 
-// Flatten M (rows) fastest, then N (columns), inside a contiguous CUDA cluster.
-template<bool Full, int M, int N, bool HEAD = false>
+// M*N is the physical cluster size even when the peers form two octets.
+template<bool Full, int M, int N, bool HEAD = false, bool OctetMid = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const int8_t* __restrict__ x,
        const int8_t* __restrict__ w,
@@ -385,7 +393,7 @@ hidden(const int8_t* __restrict__ x,
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr int consumers = M + N - 1;
+    constexpr int consumers = octet_main<M, N> ? 5 : M + N - 1;
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -408,7 +416,7 @@ hidden(const int8_t* __restrict__ x,
     auto issue = [&](unsigned it, unsigned t) {
         if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-            const auto tile = tile_at<M, N>(bid, it, steps);
+            const auto tile = tile_at<M, N, OctetMid>(bid, it, steps);
             const auto tx = transfer<HEAD>(tile, it, t);
             const unsigned col = tile.col * 256;
             const unsigned s = t % kStages;
@@ -445,6 +453,15 @@ hidden(const int8_t* __restrict__ x,
                                      :: "r"(dst + p * kPanelBytes), "l"(input + p * kActStride),
                                         "r"(bar), "l"(activation) : "memory");
                     }
+                } else if constexpr (octet_main<M, N>) {
+                    // Four 12 KiB slices per row, confined to this octet.
+                    constexpr unsigned bytes = kXBytes / 2;
+                    unsigned half = (c % 4) / 2, offset = (c % 2) * bytes;
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                 "[%0], [%1], %5, [%2], %3, %4;"
+                                 :: "r"(dst + half * kPanelBytes + offset),
+                                    "l"(input + half * kActStride + offset), "r"(bar),
+                                    "h"(uint16_t(0x55u << (blockIdx.x & 9u))), "l"(activation), "n"(bytes) : "memory");
                 } else {
                     // A 1x2 pair shares one row: rank c sends *all* of X panel c
                     // to mask 3. Larger clusters distribute eight 48-row slices.
@@ -497,7 +514,7 @@ hidden(const int8_t* __restrict__ x,
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
         const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-        const auto tile = tile_at<M, N>(bid, iter, steps);
+        const auto tile = tile_at<M, N, OctetMid>(bid, iter, steps);
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
         #pragma unroll
@@ -1003,7 +1020,8 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         mcfg.stream = S.side_mid;
         mcfg.attrs = &mattr;
         mcfg.numAttrs = 1;
-        auto midK = head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>;
+        auto midK = S.use_cluster16 ? (head ? hidden<Full, 2, 4, true, true> : hidden<Full, 2, 4, false, true>)
+                                    : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
         CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
         CK(cudaEventRecord(S.mid_done, S.side_mid));
@@ -1250,7 +1268,11 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         cudaFuncSetAttribute(hidden<false, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<false, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
+        cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 2, 4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 2, 4, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<false, 2, 4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<false, 2, 4, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
         cudaLaunchConfig_t probe_cfg{};
         probe_cfg.gridDim = kMainBlocks;
         probe_cfg.blockDim = 384;

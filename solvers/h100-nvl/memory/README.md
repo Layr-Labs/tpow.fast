@@ -252,3 +252,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+### Paired weight requests within one cluster · 2026-12-18
+
+Two groups of eight CTAs cover different row pairs of a 4×4 square at the same K phase. Each group fetches the same four W columns, using adjacent W pairs and four-way X multicast. The five release destinations include self. The portable fallback retains the original 2×4 layout. Related work includes the 4×4 coverage of 691cfa1a, the grouped tail in e1601e70 and the fallback in 309ce9e3.
+
+Build with `tools/build-solver.sh solvers/h100-nvl sm_90a build/check-sm90a`. CUDA 13.4.92 on an ARM64 host used 163 registers for the full ordinary main and 158 for the head, with no spills. Inconclusive for speed. Extra X requests could offset savings from fewer remote deliveries. No GPU measurement.
