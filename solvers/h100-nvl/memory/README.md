@@ -250,3 +250,31 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 — stationary projection weights
+
+Control: Meganpark980320's `7bc77a09` (`fdb2f20`), official H100 NVL 400 W,
+1,269.331 TOPS (75.985% peak), 0.0676% spread, 1397.81 MHz, 353.42 W,
+46 C max, 0.01122 cores or less. Keep its unconditional 175 s idle and
+full/short grid schedule. Hypothesis: keeping the 8 KiB W5 fragment on
+chip across row tiles can remove repeated copies and the last-stage wait.
+Test the projection path, not a change to the reduction order or to q.
+
+On M=2, WG2 now loads four vectors per lane once, then publishes with STS
+and the same proxy fence, rendezvous and arrival as before. Side pairs keep
+the old prefetch/copy because some change columns. Two K128 RS groups allow
+the second pack to overlap the first group. Refill the next offsets around
+partial staging and bulk reduction. The disposable pass before graph testing
+uses 792 units instead of a bundle (enough for the host self-test); clear
+the full probe slot again before graph replay. Influenced by `1cc6ac0d`,
+`2de71f99` and `65a0ee92` (projection caching and split retirement).
+
+Local `nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo --expt-relaxed-constexpr
+-Xptxas=-v` 13.4.92, compile/link only. Full 2x8 projection: 158→166
+registers, same 16 barriers, no spills, four LDGSTS replaced by four LDG
+outside the loop and four STS in it. The two final waits are adjacent in
+SASS; the compiler scheduled much of the reset around staging and the
+bulk read. Ordinary 2x8 remains 156 registers. Host test (8 v1 vectors),
+repo checks and a separate CPU comparison of packed W5, two RS halves,
+canonical dots, all short schedules and high counters passed. No local
+GPU timing. Awaiting `yukon submit --track h100-nvl` (standard 2+5).

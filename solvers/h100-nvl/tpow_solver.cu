@@ -307,51 +307,70 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
 // slice (two 32x128 B SW128 K-major panels, same virtual-K order as w5p); 8 async RS wgmmas.
 __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, const uint32_t* bias,
                                                  uint32_t* __restrict__ part, unsigned stage,
-                                                 unsigned hbar, int parity, int wg) {
+                                                 unsigned hbar, int parity, int wg, uint32_t* next) {
     const int tid = threadIdx.x;
     const int lane = tid & 31, t = lane & 3, warp = tid / 32;
+    const unsigned bsm = stage + kPanelBytes + 2 * 8192;
+    uint32_t h[16]{};
+    // Two K128 RS groups. Keep the first half's A operands live across
+    // the second commit. Only h accumulates across the two groups.
     uint32_t a[8][4];
     #pragma unroll
-    for (int kc = 0; kc < 8; ++kc) {
-        uint32_t v[2][8];
+    for (int half = 0; half < 2; ++half) {
         #pragma unroll
-        for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+        for (int j = 0; j < 4; ++j) {
+            const int kc = 4 * half + j;
+            uint32_t v[2][8];
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                v[i][jj * 2] = c[kc * 16 + jj * 4 + i * 2] * tpow::Q_MUL + b.x;
-                v[i][jj * 2 + 1] = c[kc * 16 + jj * 4 + i * 2 + 1] * tpow::Q_MUL + b.y;
+            for (int jj = 0; jj < 4; ++jj) {
+                uint2 b = *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    v[i][jj * 2] = c[kc * 16 + jj * 4 + i * 2] * tpow::Q_MUL + b.x;
+                    v[i][jj * 2 + 1] = c[kc * 16 + jj * 4 + i * 2 + 1] * tpow::Q_MUL + b.y;
+                }
             }
+            a[kc][0] = pack_top(v[0][0], v[0][1], v[0][2], v[0][3]);
+            a[kc][1] = pack_top(v[1][0], v[1][1], v[1][2], v[1][3]);
+            a[kc][2] = pack_top(v[0][4], v[0][5], v[0][6], v[0][7]);
+            a[kc][3] = pack_top(v[1][4], v[1][5], v[1][6], v[1][7]);
         }
-        a[kc][0] = pack_top(v[0][0], v[0][1], v[0][2], v[0][3]);
-        a[kc][1] = pack_top(v[1][0], v[1][1], v[1][2], v[1][3]);
-        a[kc][2] = pack_top(v[0][4], v[0][5], v[0][6], v[0][7]);
-        a[kc][3] = pack_top(v[1][4], v[1][5], v[1][6], v[1][7]);
-    }
-    uint32_t h[16];
-    #pragma unroll
-    for (auto& x : h) x = 0;
-    const unsigned bsm = stage + kPanelBytes + 2 * 8192;
-    wait_stage(hbar, parity);
-    #pragma unroll
-    for (auto& x : h) cute::warpgroup_fence_operand(x);
-    cute::warpgroup_arrive();
+        if (half == 0) {
+            wait_stage(hbar, parity);
+            #pragma unroll
+            for (auto& x : h) cute::warpgroup_fence_operand(x);
+        }
+        // The new RS inputs were written by ordinary instructions.
+        cute::warpgroup_arrive();
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
-    #pragma unroll
-    for (int kc = 0; kc < 8; ++kc) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int kc = 4 * half + j;
 #if TPOW_USE_SAT
-        cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
+            cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
 #else
-        cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN::fma(
+            cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN::fma(
 #endif
-            a[kc][0], a[kc][1], a[kc][2], a[kc][3], descriptor(bsm + (kc / 4) * 4096 + (kc % 4) * 32),
-            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
-            h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15],
-            kc == 0 ? cute::SM90::GMMA::ScaleOut::Zero : cute::SM90::GMMA::ScaleOut::One);
+                a[kc][0], a[kc][1], a[kc][2], a[kc][3], descriptor(bsm + (kc / 4) * 4096 + (kc % 4) * 32),
+                h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+                h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15],
+                kc == 0 ? cute::SM90::GMMA::ScaleOut::Zero : cute::SM90::GMMA::ScaleOut::One);
+        }
+#endif
+        cute::warpgroup_commit_batch();
     }
-#endif
-    cute::warpgroup_commit_batch();
+    cute::warpgroup_wait<1>();
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        for (auto& v : a[j]) cute::warpgroup_fence_operand(v);
+    // Refill in two windows: behind projection and behind the bulk read.
+    #pragma unroll
+    for (int j = 0; j < 64; ++j)
+        asm volatile("mov.b32 %0, %1;" : "=r"(next[j]) : "n"(kOffset));
     cute::warpgroup_wait<0>();
+    #pragma unroll
+    for (int j = 4; j < 8; ++j)
+        for (auto& v : a[j]) cute::warpgroup_fence_operand(v);
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
     const unsigned slab = stage + warp * 2048;
@@ -366,10 +385,13 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     if (tid % 128 == 0) {
         uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
         asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.u32 [%0], [%1], 8192;\n"
-                     "cp.async.bulk.commit_group;\n"
-                     "cp.async.bulk.wait_group.read 0;"
+                     "cp.async.bulk.commit_group;"
                      :: "l"(dst), "r"(slab) : "memory");
     }
+    #pragma unroll
+    for (int j = 64; j < 128; ++j)
+        asm volatile("mov.b32 %0, %1;" : "=r"(next[j]) : "n"(kOffset));
+    if (tid % 128 == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
     __syncwarp();
 }
 
@@ -486,6 +508,19 @@ hidden(const int8_t* __restrict__ x,
     };
     issue(0, 0);
 
+    // In all M=2 clusters col is invariant across the whole launch.
+    // WG2 keeps its four pre-swizzled vectors per lane across row tiles.
+    constexpr bool keep_w5 = HEAD && TPOW_HEAD_WGMMA && TPOW_STATIONARY_W && TPOW_SIDE_TOPO && M == 2;
+    uint4 resident[4];
+    if constexpr (keep_w5) {
+        if (tid >= 256) {
+            const unsigned bid = blockIdx.x + ((N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
+            const unsigned block_col = tile_at<M, N>(bid, 0, steps).col;
+            #pragma unroll
+            for (int n = 0; n < 4; ++n)
+                resident[n] = __ldg(reinterpret_cast<const uint4*>(w5p) + block_col * 512 + n * 128 + (tid & 127));
+        }
+    }
     // Repopulate each group of offset registers as the epilogue consumes it.
     uint32_t next[128];
     #pragma unroll
@@ -503,7 +538,7 @@ hidden(const int8_t* __restrict__ x,
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
         #pragma unroll
-        for (int i = 0; i < 128; ++i) c[i] = HEAD ? kOffset : next[i];
+        for (int i = 0; i < 128; ++i) c[i] = HEAD && !TPOW_HEAD_WGMMA ? kOffset : next[i];
         const auto* tile_bias = cached + tile.bank * 256;
         uint2 first_bias[4]{};
 #if TPOW_K_UNROLL == 2
@@ -543,17 +578,21 @@ hidden(const int8_t* __restrict__ x,
             if (HEAD && t == 15 && wg == 2) {
                 cute::warpgroup_wait<1>();
                 asm volatile("barrier.sync 3, 128;" ::: "memory");
-                // Use the L1-prefetched projection and distribute exactly 8 KiB
+                // Distribute the resident or L1-prefetched projection (8 KiB)
                 // over the 128 lanes that retired this A slab.
                 const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
                 const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
                 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
                     const unsigned off = n * 2048 + (tid & 127) * 16;
-                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
+                    if constexpr (keep_w5) {
+                        const uint4 v = resident[n];
+                        asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                                     :: "r"(dst5 + off), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+                    } else asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
                                  :: "r"(dst5 + off), "l"(src5 + off) : "memory");
                 }
-                asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+                if constexpr (!keep_w5) asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync 3, 128;" ::: "memory");
                 if (tid == 256)
@@ -575,7 +614,7 @@ hidden(const int8_t* __restrict__ x,
             // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
             if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(release, s);
 #if TPOW_W5_PREFETCH
-            if (HEAD && t == 12 && tile.load_bias) {
+            if (HEAD && !keep_w5 && t == 12 && tile.load_bias) {
                 const char* pf = reinterpret_cast<const char*>(w5p + size_t(col / 32) * 128) + (tid % 64) * 128;
                 if (tid < 64) asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
             }
@@ -584,7 +623,7 @@ hidden(const int8_t* __restrict__ x,
         if constexpr (HEAD) {
 #if TPOW_HEAD_WGMMA
             head_epilogue_wg(c, row, col, tile_bias, part, base + kStageBytes,
-                             base + kHeadBarOffset, iter & 1, wg);
+                             base + kHeadBarOffset, iter & 1, wg, next);
 #else
             head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes);
             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
@@ -1296,19 +1335,21 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     SeedWords sw = tpow::seed_words(warm);
     DigestMidstate dmid = tpow::make_digest_midstate(sw);
     if (make_model(sw, S.stream, false)) return -1;
-    for (int buf = 0; buf < kBuffers; ++buf) {
-        if (prepare_batch(sw, 0, kBatchUnits, buf, S.stream)) return -1;
-    }
-    if (run_grids(0, kBatchUnits, false) != 0 || cudaStreamSynchronize(S.stream) != cudaSuccess) {
+    // One short warm-up covers the AMX self-test prefix; the graph probe
+    // below still exercises the full-size kernel on a freshly cleared slot.
+    constexpr unsigned warm_units = TPOW_EMBED_V4 ? 792 : kRows / 16;
+    if (prepare_batch(sw, 0, warm_units, 0, S.stream)) return -1;
+    if (run_grids(0, warm_units, false) != 0 || cudaStreamSynchronize(S.stream) != cudaSuccess) {
         if (!S.use_cluster16) return -1;
         (void)cudaGetLastError();
         S.use_cluster16 = false;
-        if (prepare_batch(sw, 0, kBatchUnits, 0, S.stream) || run_grids(0, kBatchUnits, false)) return -1;
+        if (prepare_batch(sw, 0, warm_units, 0, S.stream) || run_grids(0, warm_units, false)) return -1;
     }
-    if (digest_batch(dmid, 0, kBatchUnits, 0, S.stream)) return -1;
+    if (digest_batch(dmid, 0, warm_units, 0, S.stream)) return -1;
     CK(cudaStreamSynchronize(S.stream));
 #if TPOW_GRID_GRAPHS
     try_capture_grid_graphs();
+    if (S.has_grid_graphs && prepare_batch(sw, 0, kRows / 16, 0, S.stream)) return -1;
     if (S.has_grid_graphs && (cudaGraphLaunch(S.grid_graph[0][0], S.stream) != cudaSuccess ||
                               cudaStreamSynchronize(S.stream) != cudaSuccess)) {
         (void)cudaGetLastError();
