@@ -81,11 +81,13 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         // Main assigns both halves of bands 0..2 and the low half of 3.
         // Splitting an octet into two portable clusters changes no coordinates.
         if constexpr (M == 2) {
+            // Pair bands 0/2 and 1/3. The two pairs start one K512 group apart.
             unsigned band = block / 32;
+            const unsigned phase = TPOW_SIDE_TOPO == 2 ? (band & 1u) * 4 : band * 8;
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
             bool evict_x = (band < 3 && half == 1);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
+            return {8 * it + 2 * band + block % 2, block / 2 % 16, phase, 0,
                     it == 0, it != 0, false, evict_x};
         } else if constexpr (N == 8) {
             // Mid 1x8 is the second & final reader of band 3's even row.
@@ -96,7 +98,7 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
             if (block < tail) {
                 // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
                 if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
+                    return {8 * it + 6 + block / 4, 12 + block % 4, 4, 0,
                             it == 0, it != 0, false, block % 4 >= 2};
                 bool evict_x = ((block % 8) >= 6);
                 return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,

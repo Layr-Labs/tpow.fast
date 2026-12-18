@@ -250,3 +250,15 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-18 · Alternating K rotations
+
+Parent 7bc77a09. The four row bands use K128 panel rotations 0, 4, 0, 4, testing weight locality between pairs of bands. Earlier aligned-phase comparisons include 8f3cba46 and 7e634061. Each CTA rotates X and W together by a fixed even number of panels. Both reused slots keep their K identities at each tile transition. The nominal four-stage working set shrinks from 16 to 6 MiB during steady transfers. Total requests and delivery bytes are unchanged. CPU checks passed on 64 grid cases including portable fallback and on the host digest vectors.
+
+Unranked verification on H100 NVL, 400 W, driver 620.70.06, CUDA 13.4.92, sm_90a, CUTLASS 3.9.2. Stock local-gpu without overrides or sandbox. All 512 known answers and 1032 audit units passed. Median 1273.295 TOPS (76.22% of peak), 0.479% spread, 1527.3 MHz, 220.0 W, 61.94 °C maximum, throttle 0x4, 0.0449 cores maximum.
+
+    tools/build-solver.sh /workspace/variants/staggerphase/solvers/h100-nvl sm_90a build/verified-staggerphase
+    target/release/tpow-bench --leaderboard leaderboards/local-gpu.json --solver "$PWD/build/verified-staggerphase" --out-dir /workspace/reports/final/staggerphase --note "Development verification"
+
+Separate shared-input checks used 27 full-length measurements per version with identical digest streams. Session medians against the parent were +0.087%, +0.004%, +0.034%. Verdict inconclusive given execution order, temperature and run variation.
+The last group gave -0.059% after accounting for position and omitting a set with separate CUDA initialization.
