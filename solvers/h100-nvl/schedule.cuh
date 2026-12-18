@@ -91,9 +91,8 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
-            bool evict_x = (band < 3 && half == 1);
             return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
-                    it == 0, it != 0, false, evict_x};
+                    it == 0, it != 0, false, (band < 3 && half == 1)};
         } else if constexpr (N == 8) {
             // Mid 1x8 is the second & final reader of band 3's even row.
             return {8 * it + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
@@ -107,9 +106,8 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it) {
                             it == 0, it != 0, false, (block % 4) >= 2};
             } else if (block < tail) {
                 // Four 1x2 pairs read the same band-3 row; only the last pair (col 14..15) evicts first.
-                bool evict_x = ((block % 8) >= 6);
                 return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
-                        it == 0, it != 0, false, evict_x};
+                        it == 0, it != 0, false, (block % 8) >= 6};
             }
             unsigned ph = it / 32, u = it % 32;
             return {1024 + ((ph & 1) ? 31 - u : u), 4 * ph + block - tail, 0, ph & 1,
