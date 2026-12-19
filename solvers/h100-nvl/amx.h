@@ -39,9 +39,12 @@
 #ifndef TPOW_AMX_SERP_J
 #define TPOW_AMX_SERP_J 0
 #endif
+#ifndef TPOW_ENABLE_VNNI
+#define TPOW_ENABLE_VNNI 0
+#endif
 namespace amx {
 constexpr unsigned drain=1;
-constexpr int threads=TPOW_AMX_THREADS, target=177;
+constexpr int threads=TPOW_AMX_THREADS, target=186;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;
@@ -65,7 +68,9 @@ constexpr int biases = 5 * width + 32;
 // 32x64 panel contains two 16x16 tiles of 32-bit words.
 struct alignas(64) Model {
     int8_t w[weights];
-    uint32_t b[biases]; // natural b * Q_MUL modulo 2^32
+    uint32_t b[biases];      // natural b * Q_MUL modulo 2^32
+    uint32_t b_vnni[biases]; // optional GPU-precomputed VNNI bias: b*Q_MUL - 128*S_w*Q_MUL + (l<5 ? 0x80000000 : 0)
+    uint32_t has_b_vnni;     // 1 when b_vnni[] is already populated by GPU repack; 0 -> CPU computes bias_vnni[]
 };
 
 constexpr int in_width(int l) { return l == 0 ? 64 : width; }
