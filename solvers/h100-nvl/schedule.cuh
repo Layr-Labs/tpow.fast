@@ -75,49 +75,35 @@ struct Tile {
     bool load_bias, reuse_w, reuse_x, x_evict_first;
 };
 
-template<int M, int N>
-SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
-    if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
-        // Main assigns both halves of bands 0..2 and the low half of 3.
-        // Splitting an octet into two portable clusters changes no coordinates.
-        if constexpr (M == 2) {
-            unsigned band = block / 32;
-            unsigned half = (block / 16) & 1;
-            // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
-            bool evict_x = (band < 3 && half == 1);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
-                    it == 0, it != 0, false, evict_x};
-        } else if constexpr (N == 8) {
-            // Mid 1x8 is the second & final reader of band 3's even row.
-            return {8 * it + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
-        } else {
-            // With no mid grid the first eight side CTAs take its even row.
-            constexpr unsigned tail = kSideBlocks - 4;
-            if (block < tail) {
-                // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
-                if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
-                            it == 0, it != 0, false, block % 4 >= 2};
-                bool evict_x = ((block % 8) >= 6);
-                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
-                        it == 0, it != 0, false, evict_x};
-            }
-            // The same four column groups cover steps/4 supplemental
-            // row tiles for any positive multiple of eight steps.
-            const unsigned n=steps/4;
-            unsigned ph = it / n, u = it % n;
-            return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
-                    u == 0, u != 0, u == 0 && it != 0, ph == 3};
-        }
+// Lintel. The full eight-page image is too large for unsigned byte offsets.
+// A service band is at most 1536 MiB. Assign its base once per CTA, sharing
+// it with every co-reader, and do the entire walk in local 384-row pairs.
+constexpr unsigned kPages = 8;
+constexpr unsigned kTurns = kTilesPerBlock*kPages;
+static_assert(TPOW_BLOCK384 && TPOW_SIDE_TOPO==2 && TPOW_STATIONARY_W);
+static_assert(kTurns*384ull*4096 < (1ull<<32));
+SCHED_HD constexpr unsigned turns(unsigned units) { return (units+791)/792*8; }
+template<int M>
+SCHED_HD constexpr unsigned band_of(unsigned bid) {
+    if constexpr (M==2) return bid/32;
+    return bid<8 ? 3 : 4;
+}
+SCHED_HD constexpr unsigned first_row(unsigned band,unsigned steps) {
+    return band*steps*384;
+}
+template<int M,int N>
+SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTurns) {
+    if constexpr (M==2) {
+        unsigned band=band_of<M>(block);
+        return {2*it+block%2, block/2%16, band*8, 0, it==0, it!=0, false, false};
     } else {
-        // Linear comparison schedule. Each grid owns a disjoint row range.
-        constexpr bool main = M == 2 && N != 1;
-        constexpr bool mid = (M == 1 && N == 8);
-        constexpr unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
-        constexpr unsigned first = main ? 0 : (kMainBlocks + (mid ? 0 : kMidBlocks)) * kTilesPerBlock / 16;
-        unsigned tile = block + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
-        return {first + strip * M + tile % M, col, (strip * 8) & 31,
-                main ? col / 8 : (N == 1 ? 0 : it & 1), !main || it < 2, false, false, true};
+        static_assert(M==1 && N==2);
+        if(block<8) return {2*it+block/4, 12+block%4, 24, 0, it==0, it!=0, false, false};
+        // One supplemental band of steps/4 local row tiles. A turn at
+        // an end changes columns, preserving the activation on that row.
+        const unsigned n=steps/4, ph=it/n, u=it%n;
+        return {(ph&1)?n-1-u:u, 4*ph+block-8, 0, ph&1,
+                u==0, u!=0, u==0 && it!=0, true};
     }
 }
 
