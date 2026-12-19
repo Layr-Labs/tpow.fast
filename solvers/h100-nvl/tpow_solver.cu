@@ -371,6 +371,91 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     __syncwarp();
 }
 
+// Load signed A fragments in m64n256k32 register order from the SW64 planes.
+template<size_t... I>
+__device__ __forceinline__ void mma_rs(uint4 a, uint64_t b, uint32_t* c, std::index_sequence<I...>) {
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+    using namespace cute::SM90::GMMA;
+#if TPOW_USE_SAT
+    MMA_64x256x32_S32S8S8_RS_TN_SATURATE::fma(a.x, a.y, a.z, a.w, b, c[I]..., ScaleOut::One);
+#else
+    MMA_64x256x32_S32S8S8_RS_TN::fma(a.x, a.y, a.z, a.w, b, c[I]..., ScaleOut::One);
+#endif
+#endif
+}
+
+template<int Count>
+__device__ __forceinline__ void retired(const uint4* a) {
+    #pragma unroll
+    for (int i = 0; i < Count; ++i)
+        asm volatile("" :: "r"(a[i].x), "r"(a[i].y), "r"(a[i].z), "r"(a[i].w) : "memory");
+}
+
+template<bool Reg, int First, int Count, int Slot, bool Reverse>
+__device__ __forceinline__ void product_group(unsigned x0, unsigned ax, unsigned bw, uint4* a, uint32_t* c) {
+    static_assert(First + Count <= 8);
+    if constexpr (Reg) {
+        #pragma unroll
+        for (int i = 0; i < Count; ++i) {
+            const int q = First + i;
+            unsigned slab = Slot * kStageBytes + ((q / 4) ^ int(Reverse)) * kPanelBytes;
+            unsigned src = (x0 ^ ((q % 2) * 32)) + slab + (q % 4 / 2) * 4096;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(a[i].x), "=r"(a[i].y), "=r"(a[i].z), "=r"(a[i].w)
+                         : "r"(src) : "memory");
+        }
+        cute::warpgroup_arrive();
+    }
+    #pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        const int q = First + i, j = q % 4;
+        unsigned slab = (Slot * kStageBytes + ((q / 4) ^ int(Reverse)) * kPanelBytes) / 16;
+        uint64_t b = wire::descriptor_high<TPOW_W_SWIZZLE>() | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j));
+        if constexpr (Reg)
+            mma_rs(a[i], b, c, std::make_index_sequence<128>{});
+        else
+            mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), b, c, true,
+                std::make_index_sequence<128>{});
+    }
+    cute::warpgroup_commit_batch();
+}
+
+template<int Slot, bool Reverse, int M, int N, int Run>
+__device__ __forceinline__ void mixed_stage(unsigned x0, unsigned ax, unsigned bw, uint4* a,
+                                            uint32_t* c, unsigned release, unsigned wg) {
+    static_assert(Run == 2 || Run == 3);
+    if constexpr (Slot == 0) {
+        product_group<true, 0, Run, Slot, Reverse>(x0, ax, bw, a, c);
+        product_group<false, Run, Run-1, Slot, Reverse>(x0, ax, bw, a, c);
+        cute::warpgroup_wait<1>();
+        retired<Run>(a);
+        if constexpr (Run == 2) {
+            product_group<true, 3, 2, Slot, Reverse>(x0, ax, bw, a, c);
+            product_group<false, 5, 1, Slot, Reverse>(x0, ax, bw, a, c);
+            cute::warpgroup_wait<1>();
+            retired<2>(a);
+        }
+        product_group<true, 8-Run, Run, Slot, Reverse>(x0, ax, bw, a, c);
+    } else {
+        product_group<false, 0, 1, Slot, Reverse>(x0, ax, bw, a, c);
+        cute::warpgroup_wait<1>();
+        retired<Run>(a);
+        // Only this odd shared group can remain in flight. The even slot is free.
+        if (wg == 2) release_stage<M, N>(release, 0);
+        product_group<true, 1, Run, Slot, Reverse>(x0, ax, bw, a, c);
+        product_group<false, 1+Run, 1, Slot, Reverse>(x0, ax, bw, a, c);
+        cute::warpgroup_wait<1>();
+        retired<Run>(a);
+        if constexpr (Run == 2) {
+            product_group<true, 4, 2, Slot, Reverse>(x0, ax, bw, a, c);
+            product_group<false, 6, 1, Slot, Reverse>(x0, ax, bw, a, c);
+            cute::warpgroup_wait<1>();
+            retired<2>(a);
+        }
+        product_group<true, Run == 3 ? 5 : 7, Run == 3 ? 3 : 1, Slot, Reverse>(x0, ax, bw, a, c);
+    }
+}
+
 // Flatten M (rows) fastest, then N (columns), inside a contiguous CUDA cluster.
 template<bool Full, int M, int N, bool HEAD = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
@@ -504,6 +589,11 @@ hidden(const int8_t* __restrict__ x,
         for (int i = 0; i < 128; ++i) c[i] = HEAD ? kOffset : next[i];
         const auto* tile_bias = cached + tile.bank * 256;
         uint2 first_bias[4]{};
+        constexpr bool mixed = Full && TPOW_X_SWIZZLE == 64;
+        constexpr bool reverse = HEAD && TPOW_HEAD_WGMMA;
+        constexpr int run = M == 1 && !HEAD ? 2 : 3;
+        uint4 a[run];
+        const unsigned x0 = base + wire::xvec<64>(16 * (tid >> 5) + (tid & 15), (tid >> 4) & 1);
 #if TPOW_K_UNROLL == 2
         #pragma unroll 2
 #else
@@ -517,25 +607,33 @@ hidden(const int8_t* __restrict__ x,
             if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
-            cute::warpgroup_arrive();
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                constexpr bool reversed = HEAD && TPOW_HEAD_WGMMA;
-                unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
+            // The even register group fences after loading A. Shared groups fence here.
+            if (!mixed || s != 0) cute::warpgroup_arrive();
+            if constexpr (mixed) {
+                if (s == 0) mixed_stage<0, reverse, M, N, run>(x0, ax, bw, a, c, release, wg);
+                else        mixed_stage<1, reverse, M, N, run>(x0, ax, bw, a, c, release, wg);
+            } else {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
-                        std::make_index_sequence<128>{});
+                for (int i = 0; i < 2; ++i) {
+                    constexpr bool reversed = HEAD && TPOW_HEAD_WGMMA;
+                    unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                            std::make_index_sequence<128>{});
+                    }
+                    cute::warpgroup_commit_batch();
                 }
-                cute::warpgroup_commit_batch();
             }
             if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
-            // WG0 issues both stages. The other groups may retire an even
-            // stage once the immediately following odd stage has been submitted.
+            // WG2 already released the even slot during the mixed odd stage.
+            // Shared-only pairs retire it here after both odd commits.
             if ((wg==2) && true) {
                 if (!(t & 1)) continue;
-                cute::warpgroup_wait<2>();
-                release_stage<M,N>(release,0);
+                if constexpr (!mixed) {
+                    cute::warpgroup_wait<2>();
+                    release_stage<M,N>(release,0);
+                }
             }
 #if TPOW_HEAD_WGMMA
             if (HEAD && t == 15 && wg == 2) {
@@ -568,6 +666,7 @@ hidden(const int8_t* __restrict__ x,
                 }
             }
             cute::warpgroup_wait<0>();
+            if constexpr (mixed) retired<run>(a);
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
