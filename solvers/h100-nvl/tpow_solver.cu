@@ -301,55 +301,82 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
     __syncwarp();
 }
 
-// wgmma variant: the WG's own consumed panel-1 A rows (8 KiB) hold the tile's pre-swizzled W5
-// slice (two 32x128 B SW128 K-major panels, same virtual-K order as w5p); 8 async RS wgmmas.
-__device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, const uint32_t* bias,
+// Projection pipeline adapted from 0xChqrles, 65a0ee92 and 85fd8461.
+// Each K128 group consumes four K32 fragments. Keep the first A operands
+// live through wait-one, and the second A operands and result through wait-zero.
+__device__ __forceinline__ void head_epilogue_wg(const uint32_t* c, int row, const uint32_t* bias,
                                                  uint32_t* __restrict__ part, unsigned stage,
-                                                 unsigned hbar, int parity, int wg) {
+                                                 unsigned hbar, int parity, int wg,
+                                                 const uint2* first_bias, uint32_t* next) {
     const int tid = threadIdx.x;
     const int lane = tid & 31, t = lane & 3, warp = tid / 32;
-    uint32_t a[8][4];
-    #pragma unroll
-    for (int kc = 0; kc < 8; ++kc) {
-        uint32_t v[2][8];
-        #pragma unroll
-        for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                v[i][jj * 2] = c[kc * 16 + jj * 4 + i * 2] * tpow::Q_MUL + b.x;
-                v[i][jj * 2 + 1] = c[kc * 16 + jj * 4 + i * 2 + 1] * tpow::Q_MUL + b.y;
-            }
-        }
-        a[kc][0] = pack_top(v[0][0], v[0][1], v[0][2], v[0][3]);
-        a[kc][1] = pack_top(v[1][0], v[1][1], v[1][2], v[1][3]);
-        a[kc][2] = pack_top(v[0][4], v[0][5], v[0][6], v[0][7]);
-        a[kc][3] = pack_top(v[1][4], v[1][5], v[1][6], v[1][7]);
-    }
-    uint32_t h[16];
-    #pragma unroll
-    for (auto& x : h) x = 0;
     const unsigned bsm = stage + kPanelBytes + 2 * 8192;
-    wait_stage(hbar, parity);
+    uint32_t a[8][4], h[16]{};
     #pragma unroll
-    for (auto& x : h) cute::warpgroup_fence_operand(x);
-    cute::warpgroup_arrive();
+    for (int half = 0; half < 2; ++half) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int kc = half * 4 + k;
+            uint32_t v[2][8];
+            #pragma unroll
+            for (int jj = 0; jj < 4; ++jj) {
+                uint2 b = kc == 0 ? first_bias[jj]
+                                  : *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    v[i][jj * 2] = c[kc * 16 + jj * 4 + i * 2] * tpow::Q_MUL + b.x;
+                    v[i][jj * 2 + 1] = c[kc * 16 + jj * 4 + i * 2 + 1] * tpow::Q_MUL + b.y;
+                }
+            }
+            a[kc][0] = pack_top(v[0][0], v[0][1], v[0][2], v[0][3]);
+            a[kc][1] = pack_top(v[1][0], v[1][1], v[1][2], v[1][3]);
+            a[kc][2] = pack_top(v[0][4], v[0][5], v[0][6], v[0][7]);
+            a[kc][3] = pack_top(v[1][4], v[1][5], v[1][6], v[1][7]);
+        }
+        if (half == 0) {
+            wait_stage(hbar, parity);
+            #pragma unroll
+            for (auto& x : h) cute::warpgroup_fence_operand(x);
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            #pragma unroll
+            for (auto& x : a[half * 4 + k]) cute::warpgroup_fence_operand(x);
+        }
+        cute::warpgroup_arrive();
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
-    #pragma unroll
-    for (int kc = 0; kc < 8; ++kc) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int kc = half * 4 + k;
 #if TPOW_USE_SAT
-        cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
+            cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
 #else
-        cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN::fma(
+            cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN::fma(
 #endif
-            a[kc][0], a[kc][1], a[kc][2], a[kc][3], descriptor(bsm + (kc / 4) * 4096 + (kc % 4) * 32),
-            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
-            h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15],
-            kc == 0 ? cute::SM90::GMMA::ScaleOut::Zero : cute::SM90::GMMA::ScaleOut::One);
+                a[kc][0], a[kc][1], a[kc][2], a[kc][3], descriptor(bsm + (kc / 4) * 4096 + (kc % 4) * 32),
+                h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+                h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15],
+                kc == 0 ? cute::SM90::GMMA::ScaleOut::Zero : cute::SM90::GMMA::ScaleOut::One);
+        }
+#endif
+        cute::warpgroup_commit_batch();
     }
-#endif
-    cute::warpgroup_commit_batch();
+    cute::warpgroup_wait<1>();
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        #pragma unroll
+        for (auto& x : a[k]) cute::warpgroup_fence_operand(x);
+    }
+    #pragma unroll
+    for (int i = 64; i < 128; ++i)
+        asm volatile("mov.b32 %0, %1;" : "=r"(next[i]) : "n"(kOffset));
+
     cute::warpgroup_wait<0>();
+    #pragma unroll
+    for (int k = 4; k < 8; ++k) {
+        #pragma unroll
+        for (auto& x : a[k]) cute::warpgroup_fence_operand(x);
+    }
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
     const unsigned slab = stage + warp * 2048;
@@ -364,10 +391,14 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     if (tid % 128 == 0) {
         uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
         asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.u32 [%0], [%1], 8192;\n"
-                     "cp.async.bulk.commit_group;\n"
-                     "cp.async.bulk.wait_group.read 0;"
+                     "cp.async.bulk.commit_group;"
                      :: "l"(dst), "r"(slab) : "memory");
     }
+    #pragma unroll
+    for (int i = 0; i < 64; ++i)
+        asm volatile("mov.b32 %0, %1;" : "=r"(next[i]) : "n"(kOffset));
+    if (tid % 128 == 0)
+        asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
     __syncwarp();
 }
 
@@ -501,7 +532,7 @@ hidden(const int8_t* __restrict__ x,
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
         #pragma unroll
-        for (int i = 0; i < 128; ++i) c[i] = HEAD ? kOffset : next[i];
+        for (int i = 0; i < 128; ++i) c[i] = (HEAD && !TPOW_HEAD_WGMMA) ? kOffset : next[i];
         const auto* tile_bias = cached + tile.bank * 256;
         uint2 first_bias[4]{};
 #if TPOW_K_UNROLL == 2
@@ -559,7 +590,7 @@ hidden(const int8_t* __restrict__ x,
                                  :: "r"(base + kHeadBarOffset) : "memory");
             }
 #endif
-            if (!HEAD && t == 15) {
+            if ((!HEAD || TPOW_HEAD_WGMMA) && t == 15) {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
@@ -581,8 +612,8 @@ hidden(const int8_t* __restrict__ x,
         }
         if constexpr (HEAD) {
 #if TPOW_HEAD_WGMMA
-            head_epilogue_wg(c, row, col, tile_bias, part, base + kStageBytes,
-                             base + kHeadBarOffset, iter & 1, wg);
+            head_epilogue_wg(c, row, tile_bias, part, base + kStageBytes,
+                             base + kHeadBarOffset, iter & 1, wg, first_bias, next);
 #else
             head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes);
             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
