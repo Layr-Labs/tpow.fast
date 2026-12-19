@@ -414,11 +414,12 @@ hidden(const int8_t* __restrict__ x,
             const unsigned s = t % kStages;
             const unsigned dst = base + s * kStageBytes;
             const unsigned bar = ready + 8 * s;
-            // Keep every slot's arrival/empty protocol intact even when a
-            // resident operand survives. Each tile advances each parity 8 times.
+            // WG0 has retired the local slot. M=2 always owes a self X copy after the empty wait.
+            auto arm = [&] { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                                         :: "r"(bar), "r"(tx.bytes) : "memory"); };
+            if constexpr (M == 2) arm();
             if (it != 0 || t >= kStages) wait_empty(empty + 8 * s, 1 ^ ((t / kStages) & 1));
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                         :: "r"(bar), "r"(tx.bytes) : "memory");
+            if constexpr (M != 2) arm();
             if (tx.bias) {
                 asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
                              "[%0], [%1], %3, [%2];"
@@ -483,7 +484,6 @@ hidden(const int8_t* __restrict__ x,
         }
     };
     issue(0, 0);
-
     // Repopulate each group of offset registers as the epilogue consumes it.
     uint32_t next[128];
     #pragma unroll
