@@ -18,7 +18,7 @@ inline unsigned capacity(uint64_t n) {
 inline int pause_ns(uint64_t w0, uint64_t p0, uint64_t w, uint64_t p) {
     if (!w0 || !p0 || w<w0 || p<p0) return -1;
     const Wide elapsed=w-w0, used=p-p0;
-    if (elapsed>=50000000 && used*100>=elapsed*179) return -1;
+    if (elapsed>=50000000 && used*100>=elapsed*198) return -1;
     const Wide wake=((used+reserve)*100+target-1)/target;
     if (elapsed>=wake) return 0;
     const Wide dt=wake-elapsed;
@@ -43,9 +43,12 @@ inline bool same(Core a, Core b) {
 // Prefer nonzero, even CPUs in the lower half if topology is masked.
 // Workers additionally compare CPUID physical IDs after binding.
 inline bool select(const Core* cpus, int count, int* ids,int wanted=threads) {
+    if (wanted<=0 || wanted>4 || count<wanted) return false;
     Core selected[4];
     int n=0;
-    for (int pass=0;pass<5;++pass) for (int i=0;i<count;++i) {
+    // Pass 5 relaxes only the masked-topology sibling heuristic when a
+    // small VM (e.g., 2 vCPUs with -1/-1 sysfs) has no other distinct pair.
+    for (int pass=0;pass<6;++pass) for (int i=0;i<count;++i) {
         Core a=cpus[i];
         if ((!a.cpu && pass<4) || ((a.cpu&1) && pass<2)) continue;
         if ((pass==0 || pass==2) && i>count/2) continue;
@@ -53,7 +56,7 @@ inline bool select(const Core* cpus, int count, int* ids,int wanted=threads) {
         for (int j=0;j<n;++j) {
             Core b=selected[j];
             if (same(a,b)) distinct=false;
-            if ((a.id<0 || a.package<0 || b.id<0 || b.package<0) &&
+            if (pass<5 && (a.id<0 || a.package<0 || b.id<0 || b.package<0) &&
                 (a.cpu/2==b.cpu/2 || (count%2==0 &&
                  (a.cpu-b.cpu==count/2 || b.cpu-a.cpu==count/2)))) distinct=false;
         }
