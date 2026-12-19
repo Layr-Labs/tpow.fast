@@ -149,9 +149,9 @@ SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
 __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
     asm volatile("{ .reg .pred p;\n"
 #if TPOW_READY_SLEEP
-                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 10000000;\n"
+                 "again: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n"
 #else
-                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                 "again: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n"
 #endif
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
 }
