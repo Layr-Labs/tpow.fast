@@ -1,14 +1,7 @@
-#define TPOW_AMX_BATCH 2
-#define TPOW_AMX_CHUNK 16
-#define TPOW_AMX_STREAM_A 1
-#define TPOW_AMX_STREAM_B 1
-#define TPOW_AMX_SERP_J 1
 #pragma once
 
 #include <stdint.h>
 
-// The optional wirepair adapter uses pre-scaled canonical biases.
-#define TPOW_AMX11 1
 #ifndef TPOW_AMX_OVERLAP_REQ
 #define TPOW_AMX_OVERLAP_REQ 1
 #endif
@@ -34,10 +27,10 @@
 #define TPOW_AMX_INNER 0
 #endif
 #ifndef TPOW_AMX_BATCH
-#define TPOW_AMX_BATCH 4
+#define TPOW_AMX_BATCH 2
 #endif
 #ifndef TPOW_AMX_SERP_J
-#define TPOW_AMX_SERP_J 0
+#define TPOW_AMX_SERP_J 1
 #endif
 namespace amx {
 constexpr unsigned drain=1;
