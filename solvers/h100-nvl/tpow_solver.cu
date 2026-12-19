@@ -42,6 +42,12 @@
 #if TPOW_EMBED_V4
 #include "embed_panel_v4.cuh"
 #endif
+#ifndef TPOW_FUSED_L0_L1
+#define TPOW_FUSED_L0_L1 1    // 1: warp-specialized 2+1 WG fused L0 (embed) + L1 (hidden 1)
+#endif
+#if TPOW_FUSED_L0_L1
+#include "fused_l0_l1.cuh"
+#endif
 
 #ifndef TPOW_HEAD_RED
 #define TPOW_HEAD_RED 0       // 1: per-element red.global.add (no smem staging, no deferred release)
@@ -894,6 +900,9 @@ struct State {
     LayerDev layers[6];
     int8_t* raw_w = nullptr;      // 4 x 16 MiB scratch for canonical W1..W4
     uint32_t* raw_b = nullptr;    // 4 x 16 KiB scratch for canonical folded b1..b4
+#if TPOW_FUSED_L0_L1
+    int8_t* w0_sw64 = nullptr;    // 256 KiB SW64-packed W0 slices for fused L0+L1
+#endif
     uint8_t* dist = nullptr;      // 16 x 1024 x 1024 clipped distances
     uint16_t* perm = nullptr;     // 4 x 8 KiB P1..P4 permutations
     uint32_t* part[kBuffers] = {};   // [kBatchUnits][512] reduced L5 int32 partials
@@ -917,6 +926,10 @@ int prg_fill(const SeedWords& sw, uint32_t stream_id, uint64_t first_block,
 int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
     if (prg_fill(sw, tpow::stream_w(0), 0, uint64_t(S.layers[0].out) * S.layers[0].in, S.layers[0].w, st)) return -1;
     if (prg_fill(sw, tpow::stream_b(0), 0, uint64_t(S.layers[0].out) * 4,              S.layers[0].b, st)) return -1;
+#if TPOW_FUSED_L0_L1
+    tpow_fused_l0_l1::pack_w0_sw64_kernel<<<64, 256, 0, st>>>(S.layers[0].w, S.w0_sw64);
+    CK(cudaGetLastError());
+#endif
     if (record_events) CK(cudaEventRecord(S.w_ready[0], st));
     for (unsigned idx = 0; idx < 4; ++idx) {
         const LayerDev& L = S.layers[idx + 1];
@@ -950,6 +963,56 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
 template<bool Full>
 int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock) {
     const unsigned off = unsigned(g) * (kRows / 16);
+#if TPOW_FUSED_L0_L1
+    if (wait_weights && g == 0) {
+        CK(cudaStreamWaitEvent(S.stream, S.w_ready[0], 0));
+        CK(cudaStreamWaitEvent(S.stream, S.w_ready[1], 0));
+    }
+    {
+        const auto* einp = reinterpret_cast<const tpow_embed_v4::EmbedInput*>(S.x0[buf]);
+        const unsigned grid_row0 = unsigned(g) * kRows;
+        CK(cudaEventRecord(S.input_ready, S.stream));
+        CK(cudaStreamWaitEvent(S.side, S.input_ready, 0));
+        CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeLaunchCompletionEvent;
+        attr.val.launchCompletionEvent.event = S.launched;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = kMainBlocks;
+        cfg.blockDim = 384;
+        cfg.dynamicSmemBytes = tpow_fused_l0_l1::kSmem;
+        cfg.stream = S.stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        auto l1MainK = S.use_cluster16 ? tpow_fused_l0_l1::fused_l0_l1_kernel<Full, 0, 2, 8>
+                                       : tpow_fused_l0_l1::fused_l0_l1_kernel<Full, 0, 2, 4>;
+        CK(cudaLaunchKernelEx(&cfg, l1MainK, einp, S.w0_sw64, S.layers[0].b,
+                              S.layers[1].w, S.layers[1].b, S.act[1], grid_row0, steps));
+        CK(cudaStreamWaitEvent(S.side_mid, S.launched, 0));
+        cudaLaunchAttribute mattr{};
+        mattr.id = cudaLaunchAttributeLaunchCompletionEvent;
+        mattr.val.launchCompletionEvent.event = S.mid_launched;
+        cudaLaunchConfig_t mcfg{};
+        mcfg.gridDim = kMidBlocks;
+        mcfg.blockDim = 384;
+        mcfg.dynamicSmemBytes = tpow_fused_l0_l1::kSmem;
+        mcfg.stream = S.side_mid;
+        mcfg.attrs = &mattr;
+        mcfg.numAttrs = 1;
+        CK(cudaLaunchKernelEx(&mcfg, tpow_fused_l0_l1::fused_l0_l1_kernel<Full, 1, 1, 8>,
+                              einp, S.w0_sw64, S.layers[0].b,
+                              S.layers[1].w, S.layers[1].b, S.act[1], grid_row0, steps));
+        CK(cudaEventRecord(S.mid_done, S.side_mid));
+        CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
+        tpow_fused_l0_l1::fused_l0_l1_kernel<Full, 2, 1, 2><<<kSideBlocks, 384, tpow_fused_l0_l1::kSmem, S.side>>>(
+            einp, S.w0_sw64, S.layers[0].b, S.layers[1].w, S.layers[1].b, S.act[1], grid_row0, steps);
+        CK(cudaGetLastError());
+        CK(cudaEventRecord(S.side_done, S.side));
+        CK(cudaStreamWaitEvent(S.stream, S.mid_done, 0));
+        CK(cudaStreamWaitEvent(S.stream, S.side_done, 0));
+    }
+    for (int j = 1; j < 4; ++j) {
+#else
     if (wait_weights && g == 0) {
         CK(cudaStreamWaitEvent(S.stream, S.w_ready[0], 0));
     }
@@ -961,6 +1024,7 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
     CK(cudaGetLastError());
 #endif
     for (int j = 0; j < 4; ++j) {
+#endif
         if (wait_weights && g == 0) {
             CK(cudaStreamWaitEvent(S.stream, S.w_ready[j + 1], 0));
             if (j == 3) CK(cudaStreamWaitEvent(S.stream, S.w_ready[5], 0));
@@ -1199,6 +1263,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     }
     CK(cudaMalloc(&S.raw_w, size_t(4) * 4096 * 4096));
     CK(cudaMalloc(&S.raw_b, size_t(4) * 4096 * sizeof(uint32_t)));
+#if TPOW_FUSED_L0_L1
+    CK(cudaMalloc(&S.w0_sw64, size_t(4096) * 64));
+#endif
     CK(cudaMalloc(&S.dist,size_t(16)*1024*1024*sizeof(uint8_t)));
     CK(cudaMalloc(&S.perm,  size_t(4) * 4096 * sizeof(uint16_t)));
     CK(cudaFuncSetAttribute(head_digest_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDigestSmem));
@@ -1239,6 +1306,14 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaFuncSetAttribute(hidden<false, 2, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
 
     CK(cudaFuncSetAttribute(hidden<true, 2, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+#if TPOW_FUSED_L0_L1
+    CK(cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<false, 0, 2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fused_l0_l1::kSmem));
+    CK(cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<true,  0, 2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fused_l0_l1::kSmem));
+    CK(cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<false, 1, 1, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fused_l0_l1::kSmem));
+    CK(cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<true,  1, 1, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fused_l0_l1::kSmem));
+    CK(cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<false, 2, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fused_l0_l1::kSmem));
+    CK(cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<true,  2, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fused_l0_l1::kSmem));
+#endif
 
     // Probe non-portable 16-CTA cluster support; cleanly fall back to portable 8-CTA Cluster<2,4,1> if rejected.
     S.use_cluster16 = false;
@@ -1250,7 +1325,14 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         cudaFuncSetAttribute(hidden<false, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<false, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
+        cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess
+#if TPOW_FUSED_L0_L1
+        && cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<true,  0, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess
+        && cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<true,  0, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fused_l0_l1::kSmem) == cudaSuccess
+        && cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<false, 0, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess
+        && cudaFuncSetAttribute(tpow_fused_l0_l1::fused_l0_l1_kernel<false, 0, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fused_l0_l1::kSmem) == cudaSuccess
+#endif
+    ) {
         cudaLaunchConfig_t probe_cfg{};
         probe_cfg.gridDim = kMainBlocks;
         probe_cfg.blockDim = 384;
@@ -1261,8 +1343,18 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         probe_cfg.attrs = &probe_attr;
         probe_cfg.numAttrs = 1;
         int num_clusters = 0;
+        int num_l1_clusters = 0;
+        cudaLaunchConfig_t l1_probe_cfg = probe_cfg;
+#if TPOW_FUSED_L0_L1
+        l1_probe_cfg.dynamicSmemBytes = tpow_fused_l0_l1::kSmem;
+#endif
         if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<true, 2, 8>, &probe_cfg) == cudaSuccess &&
-            num_clusters >= (kMainBlocks / 16)) {
+            num_clusters >= (kMainBlocks / 16)
+#if TPOW_FUSED_L0_L1
+            && cudaOccupancyMaxActiveClusters(&num_l1_clusters, tpow_fused_l0_l1::fused_l0_l1_kernel<true, 0, 2, 8>, &l1_probe_cfg) == cudaSuccess
+            && num_l1_clusters >= (kMainBlocks / 16)
+#endif
+        ) {
             S.use_cluster16 = true;
         }
     }
@@ -1271,7 +1363,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 
     // Warm up kernels and initialize padding rows with a disposable seed.
     // A failed 16-block launch falls back to the portable 8-block cluster.
-#if TPOW_EMBED_V4
+#if TPOW_EMBED_V4 && !TPOW_FUSED_L0_L1
     {
         int sm_count = 132;
         (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0);
