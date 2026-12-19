@@ -252,3 +252,34 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 2026-12-19 · Fixed side pairs share weight panels
+
+Base `696c6031`. Verdict before native evaluation is inconclusive.
+The first eight side blocks form four vertical pairs on columns 12 through 15.
+Each member loads both X halves and multicasts one W half to both ranks.
+Side blocks 8 through 11 retain the original horizontal traversal. The main and
+middle grids, launch order, head scratch lifetime and release protocol are unchanged.
+
+Estimated steady operand requests per fixed block fall from 1,280 to 1,216 KiB.
+Remote operand payload rises from 384 to 448 KiB, with 46 copy instructions
+instead of 44. The full 128-step layer saves 64.5 MiB in issued source bytes
+across those eight blocks. Cache traffic and elapsed time need separate measurement.
+
+Two host vectors passed with GCC. A separate host replay of the candidate header
+checked 574,464 tiles and 9,191,424 stage visits over 16 lengths, two primary
+cluster shapes and two projection modes. A negative control which allowed ordinary
+X reuse after projection exposed 384 stale reads despite unique output ownership.
+These checks leave device visibility, synchronization and runtime output unverified.
+
+```sh
+CXX=/usr/bin/g++ TPOW_HOST_CXX=1 TPOW_BUILD_SANDBOX=required tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2
+TPOW_BUILD_SANDBOX=required tools/build-solver.sh solvers/h100-nvl sm_90a build/check-sm90a
+```
+
+CUDA 13.3 compiled the candidate for Hopper with pinned CUTLASS 3.9.2. The four
+side variants gained 160 to 168 static instructions each. Their reported stack
+sizes and counts of local loads and stores remained zero. The available RTX
+5090 cannot execute this kernel. Throughput, clocks, watts, temperature, spread
+and CPU usage for this candidate remain unknown. Test against the unmodified
+parent on one H100 NVL and check the three grid completion times before keeping.

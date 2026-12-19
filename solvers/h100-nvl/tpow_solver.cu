@@ -426,6 +426,7 @@ hidden(const int8_t* __restrict__ x,
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
             }
             const unsigned r = blockIdx.x % M, c = blockIdx.x / M % N;
+            const bool share_w = fixed_w_pair<M, N>(blockIdx.x);
             if (tx.x) {
                 uint64_t activation;
                 if constexpr (TPOW_X_HINT) {
@@ -437,7 +438,7 @@ hidden(const int8_t* __restrict__ x,
                     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
                 }
                 const int8_t* input = x + act_offset_tile(tx.panel, tile.row);
-                if constexpr (N == 1) {
+                if (N == 1 || share_w) {
                     #pragma unroll
                     for (int p = 0; p < 2; ++p) {
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
@@ -465,6 +466,15 @@ hidden(const int8_t* __restrict__ x,
             if (tx.w) {
                 uint64_t policy;
                 asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+                if (share_w) {
+                    // c is the physical pair rank. Both ranks still release both peers.
+                    const int8_t* src = w + ((tx.panel + c) * 4096 + col) * 128;
+                    unsigned b = dst + c * kPanelBytes + kXBytes;
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                 "[%0], [%1], 32768, [%2], %3, %4;"
+                                 :: "r"(b), "l"(src), "r"(bar), "h"(uint16_t(3)), "l"(policy) : "memory");
+                    return;
+                }
                 #pragma unroll
                 for (unsigned p = r; p < 2; p += M) {
                     const int8_t* src = w + ((tx.panel + p) * 4096 + col) * 128;
@@ -991,7 +1001,7 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         // Both branches fork from launch admission, not main completion or
         // each other. The next layer consumes all three grids' outputs.
 #if TPOW_SIDE_TOPO == 2
-        // Admit 2x4 into GPC 7 before 6x(1x2) claims remaining pairs (prevents GPC-7 fragmentation).
+        // Admit 2x4 into GPC 7 before the six side pairs (prevents GPC-7 fragmentation).
         CK(cudaStreamWaitEvent(S.side_mid, S.launched, 0));
         cudaLaunchAttribute mattr{};
         mattr.id = cudaLaunchAttributeLaunchCompletionEvent;

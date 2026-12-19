@@ -1,7 +1,7 @@
 #pragma once
 
 // 0: original 2x1 side (linear schedule); 1: ten 1x2 pairs;
-// 2: one 2x4 mid cluster and six 1x2 pairs.
+// 2: one 2x4 mid cluster, four 2x1 fixed pairs and two 1x2 snake pairs.
 #ifndef TPOW_SIDE_TOPO
 #define TPOW_SIDE_TOPO 2
 #endif
@@ -75,6 +75,12 @@ struct Tile {
     bool load_bias, reuse_w, reuse_x, x_evict_first;
 };
 
+// Both ranks of each physical two-CTA cluster select the same multicast axis.
+template<int M, int N>
+SCHED_HD constexpr bool fixed_w_pair(unsigned block) {
+    return TPOW_STATIONARY_W && TPOW_SIDE_TOPO == 2 && M == 1 && N == 2 && block / 2 < 4;
+}
+
 template<int M, int N>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
@@ -94,10 +100,10 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
             // With no mid grid the first eight side CTAs take its even row.
             constexpr unsigned tail = kSideBlocks - 4;
             if (block < tail) {
-                // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
-                if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
-                            it == 0, it != 0, false, block % 4 >= 2};
+                // Mid covers columns 8..11. Each fixed pair owns one remaining column.
+                if (fixed_w_pair<M, N>(block))
+                    return {8 * it + 6 + (block & 1), 12 + block / 2, 24, 0,
+                            it == 0, it != 0, false, block / 2 >= 2};
                 bool evict_x = ((block % 8) >= 6);
                 return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
                         it == 0, it != 0, false, evict_x};
