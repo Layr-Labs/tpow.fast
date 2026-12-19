@@ -22,9 +22,13 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+// Pair adjacent K128 slabs in each column, leaving SW32 unchanged.
+WIRE_HD constexpr unsigned wbase(unsigned col,unsigned panel) {
+    return (((panel/2)*16+col)*2+(panel&1))*32768;
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return wbase(row/256,packed_k/128) + panel_byte<W>(row%256,packed_k%128);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
