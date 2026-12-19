@@ -198,7 +198,8 @@ embed_panel_v4_kernel(
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
 
             // Keep the public parent's adjacent 128-channel panels within each strip.
-            int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(nt * 2, r0&~63);
+            // 64-bit byte offset supports contiguous multi-grid layer-batched buffers (> 4 GiB).
+            int8_t* p0_r0 = y_panel + tpow_schedule::act_offset_64(unsigned(nt * 2), unsigned(r0 & ~63));
             int8_t* p1_r0 = p0_r0 + tpow_schedule::kActStride;
 
             #pragma unroll
