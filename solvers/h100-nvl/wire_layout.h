@@ -1,4 +1,5 @@
 #pragma once
+#include "swellfront.cuh"
 #include <stdint.h>
 #ifndef TPOW_X_SWIZZLE
 #define TPOW_X_SWIZZLE 64
@@ -24,7 +25,7 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return swellfront::w(packed_k/128,row/256) + panel_byte<W>(row%256,packed_k%128);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {

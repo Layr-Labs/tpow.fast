@@ -1,4 +1,5 @@
 #pragma once
+#include "swellfront.cuh"
 
 // 0: original 2x1 side (linear schedule); 1: ten 1x2 pairs;
 // 2: one 2x4 mid cluster and six 1x2 pairs.
@@ -51,23 +52,13 @@ constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
-constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
-constexpr unsigned kActStride = kActRows * 128;
-static_assert(kRows == 202752 && kRows % kActRows == 0);
-
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
-SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
-    return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
-}
-
-// Fast division-free offset when row == tile_row * 192 (since 384 == 2 * 192).
+constexpr unsigned kActStride=swellfront::slab;
+static_assert(kRows==202752 && kRows%(8*192)==0);
 SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        return ((((tile_row >> 1) * 32 + panel) * 384) + ((tile_row & 1) * 192)) * 128;
-    } else {
-        return (panel * kRows + tile_row * 192) * 128;
-    }
+    return swellfront::x(panel,tile_row);
+}
+SCHED_HD constexpr unsigned act_offset(unsigned panel,unsigned row) {
+    return act_offset_tile(panel,row/192)+(row%192)*128;
 }
 
 struct Tile {
@@ -83,23 +74,23 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         if constexpr (M == 2) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
-            // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
+            // Band is now only a row placement, not a different K phase.
             bool evict_x = (band < 3 && half == 1);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
+            return {8 * it + 2 * band + block % 2, block / 2 % 16, 0, 0,
                     it == 0, it != 0, false, evict_x};
         } else if constexpr (N == 8) {
             // Mid 1x8 is the second & final reader of band 3's even row.
-            return {8 * it + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
+            return {8 * it + 6, 8 + block, 0, 0, it == 0, it != 0, false, true};
         } else {
             // With no mid grid the first eight side CTAs take its even row.
             constexpr unsigned tail = kSideBlocks - 4;
             if (block < tail) {
                 // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
                 if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
+                    return {8 * it + 6 + block / 4, 12 + block % 4, 0, 0,
                             it == 0, it != 0, false, block % 4 >= 2};
                 bool evict_x = ((block % 8) >= 6);
-                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
+                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 0, 0,
                         it == 0, it != 0, false, evict_x};
             }
             // The same four column groups cover steps/4 supplemental
@@ -134,12 +125,12 @@ struct Transfer {
 template<bool Head>
 SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
     // XOR preserves slot parity and swaps 14,15 with 0,1 at each turn.
-    unsigned kt = TPOW_KREUSE && (it & 1) ? t ^ 14 : t;
+    unsigned pair = swellfront::panel(TPOW_KREUSE ? it : 0,t);
     bool reuse = TPOW_KREUSE && t < 2;
     bool x = !(reuse && tile.reuse_x && (!Head || t == 0));
     bool w = !(reuse && tile.reuse_w);
     bool bias = t == 2 && tile.load_bias;
-    return {(2 * kt + tile.phase) & 31,
+    return {(pair + tile.phase) & 31,
             (x ? 2 * kXBytes : 0) + (w ? 2 * kWBytes : 0) + (bias ? kBiasBytes : 0),
             x, w, bias};
 }
