@@ -39,9 +39,22 @@
 #ifndef TPOW_AMX_SERP_J
 #define TPOW_AMX_SERP_J 0
 #endif
+#ifndef TPOW_VNNI_SUFFIX
+#define TPOW_VNNI_SUFFIX 1
+#endif
+#ifndef TPOW_FORCE_VNNI
+#define TPOW_FORCE_VNNI 0
+#endif
+#ifndef TPOW_VNNI_TARGET_PCT
+#define TPOW_VNNI_TARGET_PCT 197
+#endif
+#ifndef TPOW_VNNI_CAP_PCT
+#define TPOW_VNNI_CAP_PCT 199
+#endif
 namespace amx {
 constexpr unsigned drain=1;
 constexpr int threads=TPOW_AMX_THREADS, target=177;
+constexpr int vnni_target=TPOW_VNNI_TARGET_PCT, vnni_cap=TPOW_VNNI_CAP_PCT;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;
@@ -73,6 +86,7 @@ constexpr int out_width(int l) { return l == 5 ? 32 : width; }
 constexpr int start(int l) { return l == 0 ? 0 : 64 * width + (l - 1) * width * width; }
 
 bool supported();
+bool wide_image();
 bool check(const Model* model, const uint8_t* seed, const uint8_t* reference);
 void begin(const uint8_t* seed, uint64_t end, uint64_t units);
 void launch(const Model* model);
