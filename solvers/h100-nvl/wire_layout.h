@@ -14,7 +14,8 @@
 namespace wire {
 static_assert(TPOW_X_SWIZZLE==128 || TPOW_X_SWIZZLE==64 || TPOW_X_SWIZZLE==32);
 static_assert(TPOW_W_SWIZZLE==128 || TPOW_W_SWIZZLE==64 || TPOW_W_SWIZZLE==32);
-// One 32 KiB tile remains a single linear multicast. Planes start on
+// Pair the two 32 KiB panels of a K256 so a single producer can
+// cross the panel boundary with its weight multicast. Planes start on
 // 8 KiB boundaries. The K-major swizzle XORs byte bits starting at 4
 // with the corresponding bits starting at 7 (PTX Swizzle<B,4,3>).
 template<unsigned W>
@@ -22,9 +23,12 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+WIRE_HD constexpr unsigned weight_pair(unsigned col,unsigned panel) {
+    return ((panel>>1)*16+col)*65536;
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return weight_pair(row>>8,packed_k>>7)+(packed_k>>7&1)*32768 + panel_byte<W>(row%256,packed_k%128);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {

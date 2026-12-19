@@ -126,6 +126,27 @@ constexpr unsigned kWBytes = 256 * 128;
 constexpr unsigned kPanelBytes = kXBytes + kWBytes;
 constexpr unsigned kStageBytes = 2 * kPanelBytes;
 constexpr unsigned kBiasBytes = 256 * 4;
+// Spindlebank: two row publishers per octet on each stage. They also
+// supply the smaller end of a column packet to their vertical pair.
+// The complement supplies 44 KiB across the old 32 KiB boundary.
+// Eight remaining ranks only serve a vertical pair, half a packet each.
+struct Spindle {
+    unsigned rank,slot;
+    SCHED_HD constexpr bool active_pair() const { return ((rank>>1)&1)==slot; }
+    SCHED_HD constexpr bool row_owner() const {
+        return active_pair() && ((rank^(rank>>2))&1)==0;
+    }
+    SCHED_HD constexpr unsigned half() const { return rank>>3; }
+    SCHED_HD constexpr unsigned cut() const {
+        return active_pair() ? ((rank&4) ? 44 : 20)*1024 : kWBytes;
+    }
+    SCHED_HD constexpr unsigned start() const { return rank&1 ? cut() : 0; }
+    SCHED_HD constexpr unsigned bytes() const { return rank&1 ? 2*kWBytes-cut() : cut(); }
+    SCHED_HD constexpr bool needs(unsigned reader) const {
+        return rank/2==reader/2 || (row_owner() && !((rank^reader)&1));
+    }
+    SCHED_HD constexpr unsigned readers() const { return row_owner() ? 9 : 2; }
+};
 struct Transfer {
     unsigned panel, bytes;
     bool x, w, bias;
