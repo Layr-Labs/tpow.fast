@@ -77,6 +77,22 @@ struct Tile {
 
 template<int M, int N>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
+    if constexpr (M == 2 && N == 4) {
+        if (block >= 88 && block < 96)
+            return {8 * it + 6 + block % 2, 8 + block % 8 / 2, 24, 0,
+                    it == 0, it != 0, false, true};
+        if (block >= kMainBlocks && block < kMainBlocks + kMidBlocks)
+            return {8 * it + 4 + block % 2, 12 + block % 8 / 2, 16, 0,
+                    it == 0, it != 0, false, true};
+    }
+    // Four clusters span each four-row band. The last cluster is split
+    // into 2x4 + four 1x2 pairs; these are the same coordinates as on
+    // the portable path, so both paths can share the residual work.
+    if constexpr (M == 4 && N == 4) {
+        unsigned band = block / 64;
+        return {8 * it + 4 * band + block % 4, block / 4 % 16, band * 16, 0,
+                it == 0, it != 0, false, block / 16 % 4 == 3};
+    }
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
         // Main assigns both halves of bands 0..2 and the low half of 3.
         // Splitting an octet into two portable clusters changes no coordinates.
