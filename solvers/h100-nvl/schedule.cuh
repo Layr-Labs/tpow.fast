@@ -51,23 +51,18 @@ constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
-constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
-constexpr unsigned kActStride = kActRows * 128;
-static_assert(kRows == 202752 && kRows % kActRows == 0);
-
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
-SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
-    return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
+// Loomgate. Fold the four simultaneous band phases into a single time
+// stripe. Each dispatch reads one 384 KiB extent, including both halves
+// of all eight X tiles. Keep a 24 KiB K128 slab contiguous for multicast.
+constexpr unsigned kActStride = 192 * 128;
+constexpr unsigned kWaveBytes = 8 * 192 * 4096;
+static_assert(kRows == 202752 && !(kRows % (8 * 192)));
+SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile) {
+    unsigned slot = (panel - 8*((tile>>1)&3)) & 31;
+    return (tile>>3)*kWaveBytes + ((slot>>1)*16+(tile&7)*2+(slot&1))*kActStride;
 }
-
-// Fast division-free offset when row == tile_row * 192 (since 384 == 2 * 192).
-SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        return ((((tile_row >> 1) * 32 + panel) * 384) + ((tile_row & 1) * 192)) * 128;
-    } else {
-        return (panel * kRows + tile_row * 192) * 128;
-    }
+SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
+    return act_offset_tile(panel,row/192)+(row%192)*128;
 }
 
 struct Tile {

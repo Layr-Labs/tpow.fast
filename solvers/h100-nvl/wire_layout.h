@@ -22,9 +22,15 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+// Counterpart of the X time stripe. All four rotations of a K256
+// pair occupy the same 256 KiB column region. The two rank owners
+// issue adjacent 32 KiB W requests; SW32 within each slab is unchanged.
+WIRE_HD constexpr unsigned weight_offset(unsigned panel,unsigned col) {
+    return (((panel>>1&3)*16+col)*8+(panel>>3)*2+(panel&1))*32768;
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return weight_offset(packed_k/128,row/256) + panel_byte<W>(row%256,packed_k%128);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
