@@ -513,8 +513,14 @@ hidden(const int8_t* __restrict__ x,
             int s = t % kStages;
             issue(iter + (t + 1) / 16, (t + 1) % 16);
             wait_stage(ready + 8 * s, (t / kStages) & 1);
-            // Give group 2 a head start on the epilogue while group 1 finishes K.
-            if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
+            // Full ordinary stages let WG2 commit both halves before WG1 issues.
+            // Gate reuse follows slot reuse, which requires the previous WG1 release.
+            if constexpr (Full && !HEAD) {
+                // The predicate is identical in every lane of each warp.
+                asm volatile("{ .reg .pred skip; setp.ne.s32 skip, %0, 1;"
+                             " @skip bra.uni done; barrier.sync %1, 256; done: }"
+                             :: "r"(wg), "r"(4 + s) : "memory");
+            } else if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             cute::warpgroup_arrive();
@@ -529,7 +535,12 @@ hidden(const int8_t* __restrict__ x,
                 }
                 cute::warpgroup_commit_batch();
             }
-            if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
+            if constexpr (Full && !HEAD) {
+                // The predicate is identical in every lane of each warp.
+                asm volatile("{ .reg .pred skip; setp.ne.s32 skip, %0, 2;"
+                             " @skip bra.uni done; barrier.arrive %1, 256; done: }"
+                             :: "r"(wg), "r"(4 + s) : "memory");
+            } else if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
             // WG0 issues both stages. The other groups may retire an even
             // stage once the immediately following odd stage has been submitted.
             if ((wg==2) && true) {
