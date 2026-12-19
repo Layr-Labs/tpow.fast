@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <utility>
 #include "schedule.cuh"
+#include "weight_map.cuh"
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -29,36 +30,6 @@ constexpr uint32_t kQMul             = 0x9E3779B1u;
 constexpr uint32_t kDefaultAccOffset = 0x00555555u;
 
 namespace detail {
-
-inline int make_tmap_sw64(CUtensorMap* out_tmap, const void* ptr,
-                          uint64_t dim0_k, uint64_t dim1_rows,
-                          uint32_t box0, uint32_t box1,
-                          CUtensorMapL2promotion l2p = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
-    void* fn = nullptr;
-    cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
-    cudaError_t err = cudaGetDriverEntryPointByVersion(
-        "cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status);
-    if (err != cudaSuccess || !fn || status != cudaDriverEntryPointSuccess) {
-        std::fprintf(stderr, "embed_panel_v4: cuTensorMapEncodeTiled v12000 unavailable (%s)\n",
-                     cudaGetErrorString(err));
-        return -1;
-    }
-    auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
-    cuuint64_t gdim[2] = {dim0_k, dim1_rows};
-    cuuint64_t gstr[1] = {dim0_k};
-    cuuint32_t bdim[2] = {box0, box1};
-    cuuint32_t estr[2] = {1, 1};
-    CUresult r = encode(
-        out_tmap, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(ptr),
-        gdim, gstr, bdim, estr,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
-        l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    if (r != CUDA_SUCCESS) {
-        std::fprintf(stderr, "embed_panel_v4: cuTensorMapEncodeTiled failed (%d)\n", int(r));
-        return -1;
-    }
-    return 0;
-}
 
 __device__ __forceinline__ void wait_parity(uint32_t bar, uint32_t parity) {
     tpow_schedule::wait_stage(bar, parity);
@@ -256,7 +227,9 @@ struct CachedEmbedPanelV4Op {
         b0_adj = b0_adj_ptr;
         y_panel = y_panel_ptr;
         input = reinterpret_cast<const EmbedInput*>(x0_ptr);
-        if (detail::make_tmap_sw64(&tmap_w0, w0_ptr, 64, 4096,                    64, 256) != 0) return -1;
+        const cuuint64_t shape[] = {64, 4096};
+        const cuuint32_t box[] = {64, 256};
+        if (tpow::make_weight_map(&tmap_w0, w0_ptr, shape, box, CU_TENSOR_MAP_SWIZZLE_64B)) return -1;
 
         auto kern = embed_panel_v4_kernel<CN, ACC_OFFSET>;
         if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {

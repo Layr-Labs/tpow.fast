@@ -126,6 +126,26 @@ constexpr unsigned kWBytes = 256 * 128;
 constexpr unsigned kPanelBytes = kXBytes + kWBytes;
 constexpr unsigned kStageBytes = 2 * kPanelBytes;
 constexpr unsigned kBiasBytes = 256 * 4;
+// A 1x2 side pair shares activations but each CTA loads both W panels.
+// Put those private panels together for a single strided TMA load.
+struct SideWeightMap {
+    static constexpr unsigned width = 128, rows = 4096, panels = rows / width;
+    static constexpr unsigned box_rows = kWBytes / width, box_panels = 2;
+};
+
+template<int M, int N>
+struct StageLayout {
+    static constexpr bool gather = M == 1 && N == 2;
+    SCHED_HD static constexpr unsigned x(unsigned p) {
+        return p * (gather ? kXBytes : kPanelBytes);
+    }
+    SCHED_HD static constexpr unsigned w(unsigned p) {
+        return gather ? 2 * kXBytes + p * kWBytes : p * kPanelBytes + kXBytes;
+    }
+    // WG2 retires its 64 rows from the second X panel before loading W5.
+    static constexpr unsigned w5 = x(1) + 2 * (kXBytes / 3);
+};
+
 struct Transfer {
     unsigned panel, bytes;
     bool x, w, bias;
