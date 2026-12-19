@@ -1,8 +1,5 @@
 #pragma once
 #include <stdint.h>
-#ifndef TPOW_X_SWIZZLE
-#define TPOW_X_SWIZZLE 64
-#endif
 #ifndef TPOW_W_SWIZZLE
 #define TPOW_W_SWIZZLE 32
 #endif
@@ -12,7 +9,15 @@
 #define WIRE_HD
 #endif
 namespace wire {
-static_assert(TPOW_X_SWIZZLE==128 || TPOW_X_SWIZZLE==64 || TPOW_X_SWIZZLE==32);
+constexpr unsigned kDistanceTiles = 16;
+struct DistanceTile { unsigned row, col; };
+
+// Pair the short row y of the lower triangle with long row 15-y.
+WIRE_HD constexpr DistanceTile distance_tile(unsigned x, unsigned y) {
+    return x <= y ? DistanceTile{y, x}
+                  : DistanceTile{kDistanceTiles - 1 - y, kDistanceTiles - x};
+}
+
 static_assert(TPOW_W_SWIZZLE==128 || TPOW_W_SWIZZLE==64 || TPOW_W_SWIZZLE==32);
 // One 32 KiB tile remains a single linear multicast. Planes start on
 // 8 KiB boundaries. The K-major swizzle XORs byte bits starting at 4
@@ -25,11 +30,6 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
     return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
-}
-template<unsigned W>
-WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
-    if constexpr(W==128) return ((off&~63u)+16*i)^((off>>3)&112);
-    return (off&~32767u)+panel_byte<W>((off>>7)&255,(off&64)+16*i);
 }
 template<unsigned W>
 WIRE_HD constexpr uint64_t descriptor_high() {
@@ -47,9 +47,6 @@ template<unsigned X>
 WIRE_HD constexpr unsigned xvec(unsigned r,unsigned v) {
     const unsigned x=r/64*8192+(v*16/X)*64*X+(r%64)*X+(v*16%X);
     return x ^ ((x>>3)&(X-16));
-}
-WIRE_HD constexpr unsigned packed(unsigned k) {
-    return (k&~63u)+(k&6)*8+((k>>2)&14)+(k&1);
 }
 WIRE_HD constexpr unsigned logical(unsigned k) {
     return (k&~63u)+(k&14)*4+((k>>3)&6)+(k&1);
