@@ -27,6 +27,9 @@ __global__ void init_input(EmbedInput* out, tpow::PrgMidstate mid, uint64_t firs
 
 constexpr uint32_t kQMul             = 0x9E3779B1u;
 constexpr uint32_t kDefaultAccOffset = 0x00555555u;
+#ifndef TPOW_EMBED_FAST
+#define TPOW_EMBED_FAST 1
+#endif
 
 namespace detail {
 
@@ -131,9 +134,13 @@ embed_panel_v4_kernel(
         cached[j] = b0_adj[(j / BN * CN + col) * BN + ((j & 240) | ((j & 12) >> 1) | ((j & 2) << 2) | (j & 1))];
     }
     if (tid == 0) {
+#if TPOW_EMBED_FAST
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(weights) : "memory");
+#else
         #pragma unroll
         for (int j = 0; j < 3; ++j)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(full + j * 8) : "memory");
+#endif
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                      :: "r"(weights), "r"(NC * B) : "memory");
@@ -175,21 +182,86 @@ embed_panel_v4_kernel(
         } else {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         uint64_t da = desc_sw64(base + slot * A + wg * 4096);
+#if TPOW_EMBED_FAST
+        const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
+        int8_t* y_cur = y_panel + tpow_schedule::act_offset(col * 2, r0 & ~63)
+                                + wire::xvec<64>(r0 & 63, t);
+#endif
         #pragma unroll 1
         for (int p = 0; p < NC; ++p) {
             uint64_t db = desc_sw64(base + 2 * A + p * B);
             int nt = p * CN + col;
+#if TPOW_EMBED_FAST
+            uint32_t c[128];
+            (void)nt;
+            if constexpr (ACC_OFFSET != 0u) {
+                #pragma unroll
+                for (auto& v : c) v = ACC_OFFSET;
+            } else {
+#ifdef __CUDA_ARCH__
+                #pragma unroll
+                for (auto& v : c) asm volatile("" : "=r"(v));
+#else
+                #pragma unroll
+                for (auto& v : c) v = 0;
+#endif
+            }
+#else
             uint32_t c[128]{};
             if constexpr (ACC_OFFSET != 0u) {
                 #pragma unroll
                 for (auto& v : c) v = ACC_OFFSET;
             }
+#endif
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             cute::warpgroup_arrive();
             mma_64x256x32(da + 0, db + 0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
             mma_64x256x32(da + 2, db + 2, c, true,             std::make_index_sequence<128>{});
             cute::warpgroup_commit_batch();
+#if TPOW_EMBED_FAST
+            const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + p * 256;
+            uint2 bp[8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint4 z = reinterpret_cast<const uint4*>(b_tile)[j * 4 + t];
+                bp[2 * j]     = make_uint2(z.x, z.y);
+                bp[2 * j + 1] = make_uint2(z.z, z.w);
+            }
+            cute::warpgroup_wait<0>();
+            #pragma unroll
+            for (auto& v : c) cute::warpgroup_fence_operand(v);
+
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                if (g > 0) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint4 z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
+                        bp[2 * j]     = make_uint2(z.x, z.y);
+                        bp[2 * j + 1] = make_uint2(z.z, z.w);
+                    }
+                }
+                int8_t* base_r0 = y_cur + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    uint32_t pv[16];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        int a = g * 32 + j * 4 + i * 2;
+                        pv[j * 2]     = c[a]     * kQMul + bp[j].x;
+                        pv[j * 2 + 1] = c[a + 1] * kQMul + bp[j].y;
+                    }
+                    uint32_t o0 = pack_top(pv[0],  pv[1],  pv[2],  pv[3]);
+                    uint32_t o1 = pack_top(pv[4],  pv[5],  pv[6],  pv[7]);
+                    uint32_t o2 = pack_top(pv[8],  pv[9],  pv[10], pv[11]);
+                    uint32_t o3 = pack_top(pv[12], pv[13], pv[14], pv[15]);
+                    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                                 :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+                }
+            }
+            y_cur += size_t(CN * 2) * tpow_schedule::kActStride;
+#else
             cute::warpgroup_wait<0>();
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
@@ -230,6 +302,7 @@ embed_panel_v4_kernel(
                     }
                 }
             }
+#endif
         }
         }
         // Consumers finish the old slot and the producer publishes the other.
