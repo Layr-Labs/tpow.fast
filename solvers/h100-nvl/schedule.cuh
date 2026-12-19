@@ -1,13 +1,5 @@
 #pragma once
 
-// 0: original 2x1 side (linear schedule); 1: ten 1x2 pairs;
-// 2: one 2x4 mid cluster and six 1x2 pairs.
-#ifndef TPOW_SIDE_TOPO
-#define TPOW_SIDE_TOPO 2
-#endif
-#ifndef TPOW_STATIONARY_W
-#define TPOW_STATIONARY_W 1
-#endif
 #ifndef TPOW_KREUSE
 #define TPOW_KREUSE 1
 #endif
@@ -26,9 +18,6 @@
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
 #endif
-#ifndef TPOW_EMBED_CLEAN
-#define TPOW_EMBED_CLEAN 1
-#endif
 #ifndef TPOW_X_HINT
 #define TPOW_X_HINT 0
 #endif
@@ -44,13 +33,26 @@
 
 namespace tpow_schedule {
 
-static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 2);
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 constexpr unsigned kMainBlocks = 112;
-constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
+constexpr unsigned kMidBlocks = 8;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
+constexpr unsigned kGridUnits = kRows / 16;
+constexpr unsigned kRowsPerStep = kRows / kTilesPerBlock;
+constexpr unsigned kUnitsPerStep = kRowsPerStep / 16;
+constexpr unsigned kStepGroup = 8;
+static_assert(kGridUnits == kUnitsPerStep * kTilesPerBlock && kTilesPerBlock % kStepGroup == 0);
+static_assert((kStepGroup * kRowsPerStep) % 128 == 0);
+
+// The side pairs finish a strip every eight steps. Clear exactly the
+// projection rows that can receive an additive reduction, including padding.
+constexpr unsigned padded_units(unsigned valid) {
+    constexpr unsigned quantum = kStepGroup * kUnitsPerStep;
+    return (valid + quantum - 1) / quantum * quantum;
+}
+
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
@@ -77,55 +79,79 @@ struct Tile {
 
 template<int M, int N>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
-    if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
-        // Main assigns both halves of bands 0..2 and the low half of 3.
-        // Splitting an octet into two portable clusters changes no coordinates.
-        if constexpr (M == 2) {
-            unsigned band = block / 32;
-            unsigned half = (block / 16) & 1;
-            // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
-            bool evict_x = (band < 3 && half == 1);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
-                    it == 0, it != 0, false, evict_x};
-        } else if constexpr (N == 8) {
-            // Mid 1x8 is the second & final reader of band 3's even row.
-            return {8 * it + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
-        } else {
-            // With no mid grid the first eight side CTAs take its even row.
-            constexpr unsigned tail = kSideBlocks - 4;
-            if (block < tail) {
-                // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
-                if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
-                            it == 0, it != 0, false, block % 4 >= 2};
-                bool evict_x = ((block % 8) >= 6);
-                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
-                        it == 0, it != 0, false, evict_x};
-            }
-            // The same four column groups cover steps/4 supplemental
-            // row tiles for any positive multiple of eight steps.
-            const unsigned n=steps/4;
-            unsigned ph = it / n, u = it % n;
-            return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
-                    u == 0, u != 0, u == 0 && it != 0, ph == 3};
-        }
+    static_assert((M == 2 && (N == 4 || N == 8)) || (M == 1 && N == 2));
+    if constexpr (M == 2) {
+        // Both main cluster sizes use the same coordinates. The middle
+        // cluster continues the main grid at block 112 in the fourth band.
+        unsigned band = block / 32;
+        bool evict_x = band < 3 && (block / 16) % 2 == 1;
+        return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
+                it == 0, it != 0, false, evict_x};
     } else {
-        // Linear comparison schedule. Each grid owns a disjoint row range.
-        constexpr bool main = M == 2 && N != 1;
-        constexpr bool mid = (M == 1 && N == 8);
-        constexpr unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
-        constexpr unsigned first = main ? 0 : (kMainBlocks + (mid ? 0 : kMidBlocks)) * kTilesPerBlock / 16;
-        unsigned tile = block + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
-        return {first + strip * M + tile % M, col, (strip * 8) & 31,
-                main ? col / 8 : (N == 1 ? 0 : it & 1), !main || it < 2, false, false, true};
+        constexpr unsigned tail = kSideBlocks - 4;
+        if (block < tail) {
+            // Complete columns 12..15 of both rows in the fourth band.
+            return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
+                    it == 0, it != 0, false, block % 4 >= 2};
+        }
+        // The last four CTAs traverse the remaining rows in alternating directions.
+        const unsigned n = steps / 4;
+        unsigned ph = it / n, u = it % n;
+        return {8 * steps + ((ph & 1) ? n - 1 - u : u), 4 * ph + block - tail, 0, ph & 1,
+                u == 0, u != 0, u == 0 && it != 0, ph == 3};
     }
 }
+
+// The producer stays one K256 stage ahead. Only stage zero crosses a
+// tile boundary, including the first prefetch before the outer loop.
+template<int M, int N>
+SCHED_HD constexpr Tile issue_tile(const Tile& active, unsigned block, unsigned it,
+                                   unsigned t, unsigned steps) {
+    return t == 0 ? tile_at<M, N>(block, it, steps) : active;
+}
+
+// Four K32 products per commit. The projection always requires two groups.
+constexpr int kRegularGroups = 2;
+static_assert(kRegularGroups == 1 || kRegularGroups == 2);
+template<bool Head>
+constexpr int kGroupsPerStage = Head ? 2 : kRegularGroups;
 
 constexpr unsigned kXBytes = 192 * 128;
 constexpr unsigned kWBytes = 256 * 128;
 constexpr unsigned kPanelBytes = kXBytes + kWBytes;
 constexpr unsigned kStageBytes = 2 * kPanelBytes;
 constexpr unsigned kBiasBytes = 256 * 4;
+
+// Either all columns issue one X slice, or alternate the two halves
+// of the sender set between the two independent pipeline slots.
+template<int M, int N, int Senders = N>
+struct Multicast {
+    static_assert((Senders == N || 2 * Senders == N) && M*N <= 16);
+    static_assert(Senders % 2 == 0 && (2*kXBytes) % Senders == 0);
+    static constexpr unsigned bytes = 2*kXBytes / Senders;
+
+    SCHED_HD static constexpr bool sends_x(unsigned rank, unsigned slot) {
+        return Senders == N || rank / (M * Senders) == slot;
+    }
+    SCHED_HD static constexpr unsigned panel(unsigned rank) {
+        return (rank / M % Senders) / (Senders / 2);
+    }
+    SCHED_HD static constexpr unsigned offset(unsigned rank) {
+        return rank / M % (Senders / 2) * bytes;
+    }
+    SCHED_HD static constexpr unsigned x_mask(unsigned rank) {
+        constexpr unsigned row = ((1u << (M * N)) - 1) / ((1u << M) - 1);
+        return row << (rank % M);
+    }
+    SCHED_HD static constexpr bool release_to(unsigned reader, unsigned sender, unsigned slot) {
+        return sender < M * N && (reader / M == sender / M ||
+               (sends_x(sender, slot) && reader % M == sender % M));
+    }
+    SCHED_HD static constexpr unsigned readers(unsigned sender, unsigned slot) {
+        return M + (sends_x(sender, slot) ? N - 1 : 0);
+    }
+};
+
 struct Transfer {
     unsigned panel, bytes;
     bool x, w, bias;
@@ -149,9 +175,9 @@ SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
 __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
     asm volatile("{ .reg .pred p;\n"
 #if TPOW_READY_SLEEP
-                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 10000000;\n"
+                 "again: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n"
 #else
-                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                 "again: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n"
 #endif
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
 }

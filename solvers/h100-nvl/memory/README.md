@@ -251,4 +251,409 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
-**Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+## 2026-12-18 · Generate the GPU and AMX models in one pass
+
+Base `fdb2f20`. [Method, provenance, exact commands and limitations](dual-model.md).
+The assisted path removes 2,112,004 duplicate model PRG evaluations and 12 launches
+per seed by writing two layouts from each result. The host copy can overlap
+channel ordering. Strided canonical writes and the new copy dependency could
+offset the savings. **Inconclusive for H100 performance.**
+
+[measured] Apple M2 Max, macOS, Apple Clang 21, Rust 1.97.0. All 18 layer
+comparisons passed on the host and with the model kernel translated to Metal.
+The emulated AMX path and a portable Metal matrix reader matched seven V1
+digests including the last legal unit. The first Metal compile required an
+explicit device address space for the vector store pointer. Both host KAT
+sets passed 8/8. The Rust tiny harness passed 64 conformance units and
+1,032 audits (0.315 TOPS, 5.779% spread, 8.464 max cores, unofficial CPU only).
+No NVIDIA device, CUDA toolkit, driver or bubblewrap was available. Ranked
+setup stopped at bwrap and the build and run stopped at nvcc. Ranked TOPS,
+power, clocks, CPU usage and spread remain unmeasured locally.
+
+## 2026-12-18 · Remove duplicate work from the active GPU path
+
+Local candidate on `fdb2f20` plus the dual model work above. Apple M2 Max,
+macOS, Apple Clang 21 and Rust 1.97.0. **Inconclusive for H100 performance.**
+The ranked build stopped at missing nvcc. No NVIDIA driver, CUDA, bubblewrap,
+ranked TOPS, peak fraction, spread, clocks, power or CPU accounting were available.
+
+The hypothesis is that shorter model setup and less work on the auxiliary
+digest stream can reduce waits on the main stream. Static counts follow.
+
+* GPU-only model generation uses six launches per seed in place of twelve.
+  The same writer supports the optional VNNI mirror. Only mirrored calls
+  transpose the PRG counter assignment. Input descriptors reuse one midstate
+  per seed. The two buffers share a weight tensor map.
+* The distance grid pairs triangular rows y and 15-y. Across 16 groups this
+  launches 2,176 useful blocks in place of 4,096 total blocks. The previous
+  1,920 excess blocks immediately returned. The diagonal reuses the loaded
+  operand and writes each cell once. The useful BMMA count is unchanged.
+* The digest producer exchanges halfwords and reverses the two high bytes
+  in each pair. The SHA reader skips 128 word swaps per GPU unit. Loading
+  bias pairs directly removes one block barrier but may cost more cache
+  requests. These are source counts. Generated instructions and overlap
+  require native profiling.
+* Tail clears use the same eight-step rounding as the hidden grid. For one
+  unit the clear covers 792 units instead of 12,672. Both round a full
+  GPU-only ranked trial to 4,194,432 units. Shorter clears give no benefit
+  on that workload.
+* Retired the unused embedding, projection and linear scheduling alternatives.
+  Kept the portable cluster, direct launch and CPU fallbacks. Shared the
+  multiply, byte packing, vector store, panel addressing and weight gather
+  code. The active hidden dot products and reduction protocol are unchanged.
+
+[measured] Both host vector sets passed 8/8 and 71 Rust tests passed. The
+host and translated Metal model kernels matched all layers for three seeds
+in both modes. The portable Metal reader using GPU-only parameters and the
+emulated CPU reader matched seven reference digests. The schedule check
+covered 50,688 lengths, both main cluster sizes, stage reuse, all 4,096
+gather indices and all 1,048,576 distance cells in a group. The first
+digest test missed the halfword exchange and was replaced. The new test
+executes the actual producer and consumer bodies serially with an emulated
+byte permutation. All 32,896 digests across lengths 1 through 256 matched
+Python hashlib, ending at the last legal unit. It cannot test CUDA
+synchronization, register pressure or Hopper execution.
+
+Reused the host vector and Metal commands in [dual-model.md](dual-model.md)
+with temporary executables under `/private/tmp`. Additional checks from the
+checkout root follow.
+
+```sh
+clang++ -O3 -Wall -Wextra -std=c++17 solvers/h100-nvl/tests/schedule.cpp -o /private/tmp/tpow-schedule
+/private/tmp/tpow-schedule
+python3 solvers/h100-nvl/tests/digest_order.py
+cargo test --offline --release --quiet
+python3 tools/check-repo.py
+git diff --check
+TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl
+```
+
+## 2026-12-18 · Screen for a 10% gain on the hidden layers
+
+Base `fdb2f20` with the local cleanup above. The comparison target from
+1,269.331 TOPS is 1,396.2641 TOPS. For 2^22 units this requires 7.1376 s
+to fall to 6.4887 s, or 9.09% fewer joules per unit at unchanged power.
+A single 192 × 256 × 4096 tile needs at least 49,152 dense INT8 cycles at
+8,192 ops/SM/cycle. Historical SXM experiment x18 in [campaign.md](campaign.md)
+reported 50,601 and 51,291 cycles. With a 3:1 mix only 3.19% of those
+cycles lie above the hidden-only floor, including the mandatory projection.
+This is context from a different build and board. It motivated checking
+operand energy and exact arithmetic instead of repeating 4×4 clusters.
+
+[measured on host] Apple M2 Max, macOS, Clang 21. From the repository root run
+
+```sh
+clang++ -O3 -mcpu=native -std=c++17 -Wall -Wextra solvers/h100-nvl/tests/channel_order.cpp -o /private/tmp/tpow-channel
+/private/tmp/tpow-channel
+```
+
+The test uses the complete V1 weight matrices for three seeds with byte i
+equal to i + 17 × sample, for samples 0, 1, 2. All permutations were
+bijective. Both the current and joint ordering gave the published unit 0
+digest on seed 0. No GPU measurements or ranked submission. The host lacks
+NVIDIA hardware, driver, CUDA and bubblewrap. TOPS, peak fraction, spread,
+SM clock, power and CPU-core usage for these experiments are unavailable.
+
+### Joint channel ordering
+
+The existing chain uses clipped row distances within four groups of 1,024.
+The prototype picks from all unused rows, charging a new edge on the current
+output axis and assigned neighbors on the next hidden layer's packed input
+axis. The proxy sums XOR popcounts on adjacent rows inside each 256-row
+weight panel and adjacent packed bytes inside each K32 group. W1 input and
+W5 are excluded. The latter three hidden input orders use `wire::logical`.
+
+| Sample | Current bits | Joint bits | Reduction | Optimistic maximum reduction |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 458106656 | 456002732 | 0.45927% | 1.08348% |
+| 1 | 458082864 | 455997375 | 0.45526% | 1.08082% |
+| 2 | 458102296 | 455993879 | 0.46025% | 1.08467% |
+
+Each length-B path has B−1 distinct sources. Give each source its cheapest
+distinct neighbor, permit repeated destinations, then discard the largest
+4096/B source costs to allow free tails. Independent minima on both axes
+lower-bound the proxy for every joint permutation. **Dead end for this
+target under this proxy.** The joint order also worsens the row-only score
+and increases preprocessing. Actual Hopper wire transitions are unknown.
+
+### Accumulator offset
+
+For seed 0, unit 0, the checker recorded all 33,554,432 K32 accumulator
+updates under the current order, including reversed halves in L4. It
+counts changed bits between successive values of each partial sum. For a
+fixed pair of values and offset x, bit j of their XOR after adding x to
+both repeats every 2^j. Accumulating the two change points per period
+allows an exhaustive scan of bits 0 through 20 over 2^20 offsets. Dropping
+bits 21 through 31 and selecting the best offset separately per layer
+can only decrease the minimum. The scan matched direct popcounts on 4,096
+small test offsets and four offsets per measured layer.
+
+| Layer | Current bits | Low 21-bit minimum | Maximum reduction |
+| --- | ---: | ---: | ---: |
+| 1 | 72925311 | 72876523 | 0.06690% |
+| 2 | 72920609 | 72874773 | 0.06286% |
+| 3 | 72931191 | 72877609 | 0.07347% |
+| 4 | 72943405 | 72887863 | 0.07614% |
+
+**Dead end for constant offset tuning on this trace.** The existing offset
+already cuts the proxy by 7.28% versus zero. These counts exclude internal
+adder paths, register routing and other sources of board power.
+
+### Exact one-product sparse recoding
+
+All twelve sampled matrices had full rank and 65,211–66,245 zero entries
+out of 16,777,216. The rank check uses modular elimination with odd pivots.
+When the entire remaining square is even, dividing it by two preserves
+rational rank and loses one bit of precision. Exhausted precision yields
+an inconclusive result. The checker also compares all 2,401 small 2×2 cases
+with direct determinants.
+
+For a full-rank W, suppose W x + b = V f(x) + c for every full-width byte
+vector x, with one square product and f returning the same number of bytes.
+Differences span the output space, so V is invertible. Thus f is affine and
+injective. Equal finite domain and codomain sizes make it a bijection. It
+maps the byte cube's convex hull onto a congruent cube, preserving edges.
+Its linear part must be a signed permutation. V therefore retains W's
+zero count, far short of the half required by 2:4 sparsity. **Dead end
+under those assumptions.** This does not exclude wider encodings, multiple
+products, value-dependent corrections, or methods exploiting a restricted
+set of reachable activations. None of the three results bounds H100 speed.
+
+## 2026-12-18 · Remove repeated K256 stage work
+
+Local candidate on the cleanup above, base `fdb2f20`. The
+regular layers pay for separate commit groups even though nobody consumes
+a single K128 half. Combine the two groups without moving any K32 multiply,
+barrier or shared-memory release. The projection still reuses the first
+retired half for W5, so it retains the split. See the NVIDIA PTX rules for
+[commit](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#asynchronous-multiply-and-accumulate-instruction-wgmma-commit-group)
+and [wait](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#asynchronous-multiply-and-accumulate-instruction-wgmma-wait-group).
+
+WG0 and WG1 drain their work before releasing each slot. WG2 issues an
+even/odd pair, then waits until at most the groups of the odd stage remain.
+That limit changes from two to one in L1–L3. In L4 the limit stays at two
+and the additional final wait for one group protects the first half used
+by W5. Every pair still ends with a full drain.
+
+The producer reuses the current tile coordinates for stages 1–15. Stage 0
+retains a separate lookup because it runs ahead of the consumer. The elected
+lane constructs the two default cache policies once per block.
+
+[Counted in source] A 2^22 GPU-only trial rounds to 331 grids, each with
+132 blocks × 128 tiles per hidden layer. Each regular tile drops 16 commits
+per warpgroup, 48 per block. The following counts exclude the embedding
+and the separate narrow projection product.
+
+| Work | Before | After |
+| --- | ---: | ---: |
+| Hidden warpgroup commits | 2,147,549,184 | 1,342,218,240 |
+| Producer-only tile lookups | 357,924,864 | 22,370,304 |
+| Default cache policy constructions | 671,462,628 | 349,536 |
+
+[Host checks] M2 Max, Apple Clang 21. The schedule test passed all 50,688
+lengths, both cluster sizes, transfer flags, transaction bytes and slot
+retirement. A temporary host simulation of the actual K loop replaced
+hardware operations with a pending-group counter and checked the descriptor
+sequence, 128 products and 16 releases for all six paths. Restoring the old
+wait limit in that simulation caused an early slot release as expected.
+Digest lengths 1–256 and all eight V1 host vectors passed.
+
+```sh
+clang++ -O2 -std=c++17 -Wall -Wextra -fsanitize=address,undefined solvers/h100-nvl/tests/schedule.cpp -o /private/tmp/tpow-schedule-san
+/private/tmp/tpow-schedule-san
+python3 solvers/h100-nvl/tests/digest_order.py
+TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8
+TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl
+```
+
+**Inconclusive on H100.** Missing nvcc stopped the build. No CUDA driver,
+NVIDIA GPU or bubblewrap was available. TOPS, peak fraction, spread, power,
+clocks and CPU usage are unmeasured. Check generated instructions and
+register spills first. The compiler may already fold address or policy
+work, and longer register lifetimes or larger groups may cost throughput.
+The dense arithmetic count is unchanged. No submission.
+
+## 2026-12-18 · Wider sparse encodings and adaptive Strassen pairings
+
+Host research on `fdb2f20` with the local changes described above. No ranked
+code change in this experiment. [Detailed assumptions and bounds](recoding.md).
+The three-to-four sparse encoder failed on all 49,152 tested adjacent triples.
+Across the four hidden matrices for the public seed, at least 22.40% of
+entries in two Strassen operand sums still needed correction with adaptive
+column pairing under the shared-window model. Charging only their direct
+correction terms at one MAC equivalent each leaves an ideal 7.36% gain for
+the whole operation count. This is a cost model, not measured speed.
+
+**Dead ends for the 10% target under the specified models.** M2 Max, macOS,
+Apple Clang 21. The earlier order and unit-0 digest checks passed with the
+shared weight generator. No NVIDIA GPU, CUDA toolkit, driver or bubblewrap.
+Ranked throughput, peak fraction, spread, clock, power and CPU use remain
+unmeasured. No submission.
+
+## 2026-12-18 · Sharing adaptive Strassen corrections
+
+**Dead end for full product savings.** On fdb2f20 with prior local edits,
+folding the double carry eliminated three of thirteen corrections. Keeping
+all seven wrapped products still needs ten separate repairs in the
+one-lane model. Across 192 groups of 128 paired K positions on twelve
+real hidden matrices, the lower bound with cross-position sharing is
+896 main plus 1238 repair products per quartet versus 1024 dense.
+See [derivation, limits and exact commands](recoding.md#can-the-seven-wrapped-products-share-repairs).
+
+Host and Metal tests only, Apple M2 Max, macOS, Apple Clang 21. All
+1,835,008 sums and seven digests passed. The broken carry control failed
+in layer one. No ranked code change or submission. No NVIDIA GPU, CUDA
+toolkit, driver or bubblewrap here. TOPS, peak fraction, spread, SM clock,
+power and CPU cores remain unmeasured.
+
+## 2026-12-18 · Whole activation panels and smaller release sets
+
+Base fdb2f20 with prior local edits. **Local candidate, inconclusive on
+H100.** The previous 2×8 schedule had all eight CTAs in a row send 6 KiB
+each per K256 stage. Every reader therefore signaled all eight plus its
+other weight sender. The 2×4 path sent two 6 KiB slices per CTA. Prior
+t2 and t3 in campaign.md varied the slice senders. Here the producer and
+release schedules change together. Two senders each multicast one complete
+24 KiB activation panel and the other columns only handle weights. The
+1×2 side keeps its existing mapping. No change to weight traffic, accumulation,
+quantization, projection scratch or the number of receiving bytes.
+
+For cluster dimensions M×N, column c < 2 sends panel c to the entire row.
+Its empty barrier needs N+M−1 arrivals, counting itself once. Every other
+sender needs M arrivals from its column. Each reader signals exactly those
+senders. This reduces 144 lane arrivals to 60 in a 2×8 cluster per stage.
+The first warp still executes one predicated arrival instruction. These
+counts measure participating lanes, not a 58% reduction in warp issue.
+
+A sender waits before reusing its slot even when retaining a panel. For a
+transmitted panel, the reader observes completion before releasing. If a
+panel is retained, the relevant edge is reciprocal (paired weights or
+side-pair activations). Before releasing stage t, WG0 issues t+1 and waits
+for the partner to release t−1. That release follows the partner issuing t,
+including its own wait for the prior empty phase. This matters at t=0 and
+t=1 across tile boundaries. The very last stage transmits both operands.
+The empty release and acquire now explicitly specify cluster scope. The
+address space alone does not set synchronization scope. See the PTX
+[phase rule](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-phase)
+and [arrival semantics](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-arrive).
+
+### Source counts from the host schedule model
+
+GPU-only 2^22 units, 331 grids, all four hidden layers. Copies count
+issued cp.async.bulk operations for X, W and bias. Arrivals count
+individual empty-barrier signals including local ones.
+
+| Main cluster | Work | Prior | Candidate |
+|---|---|---:|---:|
+| 2×8 | X copies | 379,589,476 | 119,280,484 |
+| 2×8 | All three copy types | 721,880,548 | 461,571,556 |
+| 2×8 | Empty arrivals | 2,906,783,744 | 1,279,852,544 |
+| 2×4 | X copies | 683,283,300 | 195,203,940 |
+| 2×4 | All three copy types | 1,025,574,372 | 537,495,012 |
+| 2×4 | Empty arrivals | 1,692,008,448 | 1,203,929,088 |
+
+The 2×8 path still requests 14,141,578,838,016 source bytes. Its busiest
+main CTA issues 57 KiB instead of 39 KiB including bias. The hypothesis
+is that fewer transfer commands and remote arrivals save energy. A slower
+sender can stall its entire row. At fixed clock the earlier cycle data leave
+little headroom. There is no evidence for a 10% throughput increase.
+Compare same-clock stalls, SM clocks, register use and complete sustained
+runs against the previous eight-sender version before promotion.
+
+### Reproduce
+
+From solvers/h100-nvl on macOS, Apple M2 Max, Apple Clang 21
+
+```sh
+clang++ -O2 -std=c++17 -Wall -Wextra -fsanitize=address,undefined tests/multicast.cpp -o /private/tmp/tpow-multicast
+/private/tmp/tpow-multicast
+clang++ -O2 -DTPOW_KREUSE=0 -DTPOW_BLOCK384=0 -std=c++17 -Wall -Wextra -fsanitize=address,undefined tests/multicast.cpp -o /private/tmp/tpow-multicast-noreuse
+/private/tmp/tpow-multicast-noreuse
+clang++ -O2 -std=c++17 -Wall -Wextra -fsanitize=address,undefined tests/schedule.cpp -o /private/tmp/tpow-schedule-san
+/private/tmp/tpow-schedule-san
+python3 tests/digest_order.py
+```
+
+All grid sizes passed the host model, including retained panels, projection
+and both cluster sizes. Negative controls removing lookahead, omitting
+panel 1 or shortening the received count by 16 bytes each tripped an
+assertion. Both eight-unit host vector sets and the seven Metal digests
+passed. For the latter use the plain reader in [the Metal commands](recoding.md#reproduce-from-solversh100-nvl).
+Metal tests the translated expansion and arithmetic only. From the repo root
+
+```sh
+TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8
+TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-tiny.json 8
+TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a build/check-h100-nvl
+```
+
+The native build stopped at missing nvcc. No NVIDIA GPU, CUDA driver or
+bubblewrap here. PTX assembly, hardware barrier timing, ranked TOPS, peak
+fraction, spread, clock, power and CPU use remain unverified. No submission.
+
+## Retry after worker readiness timeout
+
+[PR 230](https://github.com/Layr-Labs/tpow.fast/pull/230) built on the
+ranked host but [run 50405436636](https://github.com/Layr-Labs/tpow.fast/actions/runs/50405436636)
+failed at the 15-second READY deadline. No score or trial telemetry.
+The original checkout specified 300 seconds, and the newer main-branch
+configuration checked before retry specifies 30 seconds. Removed the
+inherited 175-second sleep completely. This supersedes the original
+initialization description in dual-model.md. Kept dummy warmup, CPU
+eligibility checks and graph setup. See [combined candidate](combined.md)
+for exact reproduction, overlap notes and limitations. The repeated host
+and Metal checks passed. The local setup and run still stop at missing
+bubblewrap and nvcc respectively. No local H100 result.
+
+## 2026-12-19 · Ranked combined result and load distribution experiment
+
+[PR 272](https://github.com/Layr-Labs/tpow.fast/pull/272), commit d976fe9e,
+[run 50420980088](https://github.com/Layr-Labs/tpow.fast/actions/runs/50420980088).
+NVIDIA H100 NVL 94 GB, 400 W, driver 595.112.07, CUDA 13.4. Standard remote
+benchmark.sh --track h100-nvl, no overrides. Worker initialization took
+0.415–0.504 s. All 512 conformance checks and 7182 audits passed.
+The score was rejected at 1176.956 TOPS, 70.455% peak, spread 0.470%,
+median 1402.05 MHz and 365.23 W, maximum 66 C and 0.01043 CPU cores.
+Clock event mask 0x4 in all measured trials. Measured times in seconds
+were 7.69456, 7.67165, 7.69780, 7.70630 and 7.70773.
+The promoted [control](https://github.com/Layr-Labs/tpow.fast/actions/runs/50204044327)
+reported 1269.331 TOPS, 1397.81 MHz, 353.42 W and a peak temperature of
+46 C after 175-second pauses. This protocol difference and the bundled
+changes prevent attributing the full gap to a particular kernel. No Nsight
+trace was in the benchmark-run artifact. No more startup delay.
+
+Next contrast on the PR 272 code uses one equal activation slice per
+column with unchanged total X bytes. In 2×8 this reduces the worst sender
+load including bias from 57 to 39 KiB. In 2×4 it falls to 45 KiB. Extra
+arrivals and copy issue are the cost. The 1×2 path is unchanged. Check
+the whole job before inferring an effect from these source counts.
+
+### Equal distribution result and commit interval contrast
+
+[PR 274](https://github.com/Layr-Labs/tpow.fast/pull/274), commit 5a344916,
+[run 50422125141](https://github.com/Layr-Labs/tpow.fast/actions/runs/50422125141).
+Official H100 NVL, standard benchmark.sh --track h100-nvl, no overrides.
+1191.712 TOPS, 71.339% peak, spread 0.368%, median 1404.22 MHz and
+361.79 W, maximum 66 C and 0.01056 CPU cores, mask 0x4. 512 conformance
+units and 7182 audits passed. Times 7.57547, 7.60256, 7.60338, 7.60170
+and 7.60249 seconds. The candidate recovered 1.25% over PR 272 while
+increasing activation copy count. Keep as the intermediate control.
+The next experiment restores two K128 groups per ordinary stage, with
+the early wait adjusted in lockstep. All transfer decisions stay fixed.
+
+### Two K128 commits and cache hint lifetime
+
+[PR 277](https://github.com/Layr-Labs/tpow.fast/pull/277), commit c3033d57,
+[run 50423244667](https://github.com/Layr-Labs/tpow.fast/actions/runs/50423244667).
+Official H100 NVL 400 W, benchmark.sh --track h100-nvl, no overrides.
+1191.457 TOPS, 71.323% peak, spread 0.307%, median 1404.40 MHz and
+360.52 W, maximum 66 C and 0.01184 CPU cores, mask 0x4. 512 conformance
+units and 7182 audit units passed. Times 7.61419, 7.59085, 7.60411,
+7.60493 and 7.60084 s. A 0.021% difference from 274 is inconclusive.
+Keep the original two-commit interval for the next measurement.
+
+The next contrast rebuilds the two L2 hints where used in the producer.
+Keeping two 64-bit values live across all stages may affect register
+allocation and scheduling. Test for a material recovery at equal payload.
+The channel-order test again reproduced the three counts after widening
+test-only index arithmetic. See memory/traffic.md for the control data.
