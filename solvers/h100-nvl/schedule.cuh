@@ -133,8 +133,8 @@ struct Transfer {
 
 template<bool Head>
 SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
-    // XOR preserves slot parity and swaps 14,15 with 0,1 at each turn.
-    unsigned kt = TPOW_KREUSE && (it & 1) ? t ^ 14 : t;
+    // Unsigned wrap keeps the previous tile's last two pairs in slots 0 and 1.
+    unsigned kt = TPOW_KREUSE ? t - 2u * it : t;
     bool reuse = TPOW_KREUSE && t < 2;
     bool x = !(reuse && tile.reuse_x && (!Head || t == 0));
     bool w = !(reuse && tile.reuse_w);
