@@ -603,6 +603,8 @@ hidden(const int8_t* __restrict__ x,
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
 }
 
+#include "triplet.cuh"
+
 // Pack natural row-major W5[32][4096] into m16n8k32 B fragments matching head_epilogue's A
 // packing: w5p[k32][n8][lane] = {W5[8n8+g][32k32 + {2t, 2t+1, 8+2t, 9+2t}],
 //                                W5[8n8+g][32k32 + 16 + {2t, 2t+1, 8+2t, 9+2t}]}.
@@ -886,6 +888,7 @@ struct State {
     cudaEvent_t prepared[2] = {}, partials_ready[2] = {};
 #endif
     bool use_cluster16 = false;
+    bool use_triplet = false;
 #if TPOW_EMBED_V4
     tpow_embed_v4::CachedEmbedPanelV4Op<2, 0u> embed_op[kBuffers]{};
 #endif
@@ -972,6 +975,8 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
 #endif
         const bool head = j == 3;
+        const bool narrow = kTripletSupported && Full && !head && S.use_cluster16 && S.use_triplet;
+        const unsigned threads = narrow ? 256 : 384;
         int8_t* y = S.act[1 - (j & 1)];
         uint32_t* part = S.part[buf] + size_t(off) * 512u;
         cudaLaunchAttribute attr{};
@@ -979,13 +984,14 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         attr.val.launchCompletionEvent.event = S.launched;
         cudaLaunchConfig_t cfg{};
         cfg.gridDim = kMainBlocks;
-        cfg.blockDim = 384;
+        cfg.blockDim = threads;
         cfg.dynamicSmemBytes = kSmem;
         cfg.stream = S.stream;
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
         auto mainK = S.use_cluster16 ? (head ? hidden<Full, 2, 8, true> : hidden<Full, 2, 8, false>)
                                      : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
+        if (narrow) mainK = triplet<2, 8>;
         CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
         // Both branches fork from launch admission, not main completion or
@@ -998,12 +1004,13 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         mattr.val.launchCompletionEvent.event = S.mid_launched;
         cudaLaunchConfig_t mcfg{};
         mcfg.gridDim = kMidBlocks;
-        mcfg.blockDim = 384;
+        mcfg.blockDim = threads;
         mcfg.dynamicSmemBytes = kSmem;
         mcfg.stream = S.side_mid;
         mcfg.attrs = &mattr;
         mcfg.numAttrs = 1;
         auto midK = head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>;
+        if (narrow) midK = triplet<2, 4>;
         CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
         CK(cudaEventRecord(S.mid_done, S.side_mid));
@@ -1012,7 +1019,8 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         CK(cudaStreamWaitEvent(S.side, S.launched, 0));
 #endif
         auto sideK = head ? hidden<Full, kSideM, kSideN, true> : hidden<Full, kSideM, kSideN, false>;
-        sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
+        if (narrow) sideK = triplet<1, 2>;
+        sideK<<<kSideBlocks, threads, kSmem, S.side>>>(
             S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps);
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
@@ -1242,6 +1250,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 
     // Probe non-portable 16-CTA cluster support; cleanly fall back to portable 8-CTA Cluster<2,4,1> if rejected.
     S.use_cluster16 = false;
+    S.use_triplet = false;
 #if !TPOW_FORCE_PORTABLE_CLUSTER
     if (cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
@@ -1264,6 +1273,17 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<true, 2, 8>, &probe_cfg) == cudaSuccess &&
             num_clusters >= (kMainBlocks / 16)) {
             S.use_cluster16 = true;
+            if constexpr (kTripletSupported) {
+                probe_cfg.blockDim = 256;
+                int active = 0;
+                S.use_triplet =
+                    cudaFuncSetAttribute(triplet<2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+                    cudaFuncSetAttribute(triplet<2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+                    cudaFuncSetAttribute(triplet<2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+                    cudaFuncSetAttribute(triplet<1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+                    cudaOccupancyMaxActiveClusters(&active, triplet<2, 8>, &probe_cfg) == cudaSuccess &&
+                    active >= kMainBlocks / 16;
+            }
         }
     }
     (void)cudaGetLastError();
