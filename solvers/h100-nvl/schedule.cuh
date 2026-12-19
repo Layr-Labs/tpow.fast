@@ -52,23 +52,26 @@ constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
-constexpr unsigned kActStride = kActRows * 128;
+constexpr unsigned kActStride = 192 * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
-SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
-    return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
+// Helical wire format: [K256 strip][WG][K128 half][64x128].
+// Both halves consumed by one group now fit a single X packet.
+SCHED_HD constexpr unsigned act_offset_tile(unsigned panel,unsigned tile) {
+    return (tile/2*32+(panel&~1u)+tile%2)*49152+(panel%2)*8192;
 }
+SCHED_HD constexpr unsigned act_offset(unsigned panel,unsigned row) {
+    return act_offset_tile(panel,row/192)+row%192/64*16384+row%64*128;
+}
+static_assert(act_offset(31,kRows-1)+128==kRows*4096);
 
-// Fast division-free offset when row == tile_row * 192 (since 384 == 2 * 192).
-SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        return ((((tile_row >> 1) * 32 + panel) * 384) + ((tile_row & 1) * 192)) * 128;
-    } else {
-        return (panel * kRows + tile_row * 192) * 128;
-    }
+constexpr bool check_strip() {
+    for (unsigned t=0;t<2;++t) for (unsigned k=0;k<32;k+=2)
+        for (unsigned g=0;g<3;++g) for (unsigned h=0;h<2;++h)
+            if (act_offset(k+h,192*t+64*g) != (k+t)*49152+g*16384+h*8192) return false;
+    return true;
 }
+static_assert(check_strip());
 
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank

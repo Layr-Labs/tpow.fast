@@ -24,7 +24,7 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return (packed_k/256*16+row/256)*65536+((packed_k>>7)&1)*32768 + panel_byte<W>(row%256,packed_k%128);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
