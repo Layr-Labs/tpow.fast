@@ -1,6 +1,6 @@
 // Two 64-row consumers per CTA. A third warpgroup expands X during the previous tile.
 // Double-buffer the K=64 input rows. The output uses the same permutation
-// and SW128 vector addresses as the hidden layers. ACC_OFFSET must match
+// and SW64 vector addresses as the hidden layers. ACC_OFFSET must match
 // the input-layer bias adjustment in the solver (currently zero).
 #pragma once
 
@@ -100,6 +100,76 @@ constexpr int embed_panel_v4_smem_bytes() {
     return 2 * 128 * 64 + (16 / CN) * 256 * 64 + 256 + (16 / CN) * 1024;
 }
 
+// Used by the standalone embedding and the cooperative first product.
+// The caller has made the selected 128 rows and the weight panels visible.
+template <int CN, uint32_t ACC_OFFSET>
+__device__ __forceinline__ void write_panel(
+    uint8_t* smem, int8_t* y_panel, int col, int mt, unsigned slot) {
+    using namespace detail;
+    constexpr int BM = 128, BN = 256, NC = 16 / CN;
+    constexpr uint32_t A = BM * 64, B = BN * 64, BIAS_OFF = 2 * A + NC * B + 256;
+    const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const int tid = threadIdx.x, wg = tid / 128, warp_in_wg = tid / 32 % 4;
+    const int gid = tid % 32 / 4, t = tid % 4;
+    uint64_t da = desc_sw64(base + slot * A + wg * 4096);
+    #pragma unroll 1
+    for (int p = 0; p < NC; ++p) {
+        uint64_t db = desc_sw64(base + 2 * A + p * B);
+        int nt = p * CN + col;
+        uint32_t c[128];
+        if constexpr (ACC_OFFSET != 0u) {
+            #pragma unroll
+            for (auto& v : c) v = ACC_OFFSET;
+        } else {
+            #pragma unroll
+            for (auto& v : c) asm volatile("" : "=r"(v));
+        }
+        #pragma unroll
+        for (auto& v : c) cute::warpgroup_fence_operand(v);
+        cute::warpgroup_arrive();
+        mma_64x256x32(da + 0, db + 0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
+        mma_64x256x32(da + 2, db + 2, c, true,             std::make_index_sequence<128>{});
+        cute::warpgroup_commit_batch();
+        cute::warpgroup_wait<0>();
+        #pragma unroll
+        for (auto& v : c) cute::warpgroup_fence_operand(v);
+
+        const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
+        const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
+
+        // Keep the public parent's adjacent 128-channel panels within each strip.
+        int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(nt * 2, r0&~63);
+        int8_t* p1_r0 = p0_r0 + tpow_schedule::kActStride;
+
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<64>(r0&63,(g%2)*4+t);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                uint32_t p[16];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
+                    const int a0 = g * 32 + (2 * j) * 4 + i * 2;
+                    const int a1 = g * 32 + (2 * j + 1) * 4 + i * 2;
+                    p[4 * j + 0] = c[a0]     * kQMul + z.x;
+                    p[4 * j + 1] = c[a0 + 1] * kQMul + z.y;
+                    p[4 * j + 2] = c[a1]     * kQMul + z.z;
+                    p[4 * j + 3] = c[a1 + 1] * kQMul + z.w;
+                }
+                uint32_t o0 = pack_top(p[0],  p[1],  p[2],  p[3]);
+                uint32_t o1 = pack_top(p[4],  p[5],  p[6],  p[7]);
+                uint32_t o2 = pack_top(p[8],  p[9],  p[10], p[11]);
+                uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
+                {
+                    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                                 :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+                }
+            }
+        }
+    }
+}
+
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
 template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset>
 __global__ void __launch_bounds__(384, 1) __cluster_dims__(2, 1, 1)
@@ -124,12 +194,12 @@ embed_panel_v4_kernel(
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     const uint32_t full = base + BAR, weights = full + 16;
-    const int tid = threadIdx.x, wg = tid / 128, warp_in_wg = tid / 32 % 4;
-    const int gid = tid % 32 / 4, t = tid % 4;
+    const int tid = threadIdx.x, wg = tid / 128;
     auto* cached = reinterpret_cast<uint32_t*>(smem + BIAS_OFF);
     for (int j = tid; j < NC * BN; j += 384) {
         cached[j] = b0_adj[(j / BN * CN + col) * BN + ((j & 240) | ((j & 12) >> 1) | ((j & 2) << 2) | (j & 1))];
     }
+    __syncthreads();
     if (tid == 0) {
         #pragma unroll
         for (int j = 0; j < 3; ++j)
@@ -174,63 +244,7 @@ embed_panel_v4_kernel(
             wait_parity(weights, 0);
         } else {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        uint64_t da = desc_sw64(base + slot * A + wg * 4096);
-        #pragma unroll 1
-        for (int p = 0; p < NC; ++p) {
-            uint64_t db = desc_sw64(base + 2 * A + p * B);
-            int nt = p * CN + col;
-            uint32_t c[128]{};
-            if constexpr (ACC_OFFSET != 0u) {
-                #pragma unroll
-                for (auto& v : c) v = ACC_OFFSET;
-            }
-            #pragma unroll
-            for (auto& v : c) cute::warpgroup_fence_operand(v);
-            cute::warpgroup_arrive();
-            mma_64x256x32(da + 0, db + 0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
-            mma_64x256x32(da + 2, db + 2, c, true,             std::make_index_sequence<128>{});
-            cute::warpgroup_commit_batch();
-            cute::warpgroup_wait<0>();
-            #pragma unroll
-            for (auto& v : c) cute::warpgroup_fence_operand(v);
-
-            const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
-            const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
-
-            // Keep the public parent's adjacent 128-channel panels within each strip.
-            int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(nt * 2, r0&~63);
-            int8_t* p1_r0 = p0_r0 + tpow_schedule::kActStride;
-
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                uint2 bp[8];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    uint4 z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
-                    bp[2*j] = make_uint2(z.x, z.y);
-                    bp[2*j+1] = make_uint2(z.z, z.w);
-                }
-                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<64>(r0&63,(g%2)*4+t);
-                #pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    uint32_t p[16];
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        int a = g * 32 + j * 4 + i * 2;
-                        p[j * 2]     = c[a]     * kQMul + bp[j].x;
-                        p[j * 2 + 1] = c[a + 1] * kQMul + bp[j].y;
-                    }
-                    uint32_t o0 = pack_top(p[0],  p[1],  p[2],  p[3]);
-                    uint32_t o1 = pack_top(p[4],  p[5],  p[6],  p[7]);
-                    uint32_t o2 = pack_top(p[8],  p[9],  p[10], p[11]);
-                    uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
-                    {
-                        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                     :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
-                    }
-                }
-            }
-        }
+            write_panel<CN, ACC_OFFSET>(smem, y_panel, col, mt, slot);
         }
         // Consumers finish the old slot and the producer publishes the other.
         asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
