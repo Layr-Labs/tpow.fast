@@ -35,6 +35,18 @@
 #ifndef TPOW_K_UNROLL
 #define TPOW_K_UNROLL 4
 #endif
+#ifndef TPOW_TILES_PER_BLOCK
+#define TPOW_TILES_PER_BLOCK 256
+#endif
+#ifndef TPOW_FAST_WARMUP
+#define TPOW_FAST_WARMUP 1
+#endif
+#ifndef TPOW_PHASE_0404
+#define TPOW_PHASE_0404 0
+#endif
+#ifndef TPOW_KREUSE_MONOTONIC
+#define TPOW_KREUSE_MONOTONIC 0
+#endif
 
 #ifdef __CUDACC__
 #define SCHED_HD __host__ __device__ __forceinline__
@@ -46,14 +58,16 @@ namespace tpow_schedule {
 
 static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 2);
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
+static_assert(TPOW_TILES_PER_BLOCK == 128 || TPOW_TILES_PER_BLOCK == 256 || TPOW_TILES_PER_BLOCK == 512);
 constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
-constexpr unsigned kTilesPerBlock = 128;
+constexpr unsigned kTilesPerBlock = TPOW_TILES_PER_BLOCK;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
-static_assert(kRows == 202752 && kRows % kActRows == 0);
+static_assert(kRows == kTilesPerBlock * 1584u && kRows % kActRows == 0 && kRows % 128 == 0);
+static_assert(static_cast<unsigned long long>(kRows) * 4096ull < (1ull << 32));
 
 // SW128 stays entirely within a row. All 192-row transfers start on a
 // multiple of 192, so even a two-panel copy needs no boundary fixup.
@@ -85,21 +99,22 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
             bool evict_x = (band < 3 && half == 1);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
+            unsigned ph = TPOW_PHASE_0404 ? ((band & 1u) * 4u) : (band * 8u);
+            return {8 * it + 2 * band + block % 2, block / 2 % 16, ph, 0,
                     it == 0, it != 0, false, evict_x};
         } else if constexpr (N == 8) {
             // Mid 1x8 is the second & final reader of band 3's even row.
-            return {8 * it + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
+            return {8 * it + 6, 8 + block, TPOW_PHASE_0404 ? 4u : 24u, 0, it == 0, it != 0, false, true};
         } else {
             // With no mid grid the first eight side CTAs take its even row.
             constexpr unsigned tail = kSideBlocks - 4;
             if (block < tail) {
                 // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
                 if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
+                    return {8 * it + 6 + block / 4, 12 + block % 4, TPOW_PHASE_0404 ? 4u : 24u, 0,
                             it == 0, it != 0, false, block % 4 >= 2};
                 bool evict_x = ((block % 8) >= 6);
-                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
+                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, TPOW_PHASE_0404 ? 4u : 24u, 0,
                         it == 0, it != 0, false, evict_x};
             }
             // The same four column groups cover steps/4 supplemental
@@ -134,7 +149,7 @@ struct Transfer {
 template<bool Head>
 SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
     // XOR preserves slot parity and swaps 14,15 with 0,1 at each turn.
-    unsigned kt = TPOW_KREUSE && (it & 1) ? t ^ 14 : t;
+    unsigned kt = TPOW_KREUSE ? (TPOW_KREUSE_MONOTONIC ? ((t - 2u * it) & 15u) : ((it & 1u) ? (t ^ 14u) : t)) : t;
     bool reuse = TPOW_KREUSE && t < 2;
     bool x = !(reuse && tile.reuse_x && (!Head || t == 0));
     bool w = !(reuse && tile.reuse_w);
