@@ -1,6 +1,6 @@
 // Two 64-row consumers per CTA. A third warpgroup expands X during the previous tile.
 // Double-buffer the K=64 input rows. The output uses the same permutation
-// and SW128 vector addresses as the hidden layers. ACC_OFFSET must match
+// and activation swizzle as the hidden layers. ACC_OFFSET must match
 // the input-layer bias adjustment in the solver (currently zero).
 #pragma once
 
@@ -101,7 +101,7 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, bool Expand = false>
 __global__ void __launch_bounds__(384, 1) __cluster_dims__(2, 1, 1)
 embed_panel_v4_kernel(
     const EmbedInput* __restrict__ input,
@@ -110,7 +110,7 @@ embed_panel_v4_kernel(
     int8_t* __restrict__ y_panel,
     int M_rows,
     int M_tiles,
-    int x0_row_base)
+    int x0_row_base, int8_t* __restrict__ future)
 {
     using namespace detail;
     static_assert(CN == 2);
@@ -169,6 +169,23 @@ embed_panel_v4_kernel(
                 asm volatile("st.shared::cluster.v4.u32 [%0], {%1,%2,%3,%4};"
                              :: "r"(remote ^ 16u), "r"(w[4]), "r"(w[5]), "r"(w[6]), "r"(w[7]) : "memory");
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                if constexpr (Expand) {
+                    // The initial embedding uses the same rows as the next
+                    // three grids. Form each raw PRG block once, in the
+                    // exact SW64 layout consumed by the later TMA loads.
+                    constexpr unsigned rows = tpow_schedule::kRows;
+                    const unsigned offset = (local * 32u) ^ ((local * 4u) & 48u);
+                    #pragma unroll 1
+                    for (unsigned g = 1; g < 4; ++g) {
+                        uint32_t a[8];
+                        tpow::prg_block_mid(input->mid, input->first + local + g * rows * 2u, a);
+                        #pragma unroll
+                        for (auto& v : a) v = tpow::bswap32(v);
+                        int8_t* x = future + (g - 1) * rows * 64;
+                        *reinterpret_cast<uint4*>(x + offset) = make_uint4(a[0], a[1], a[2], a[3]);
+                        *reinterpret_cast<uint4*>(x + (offset ^ 16u)) = make_uint4(a[4], a[5], a[6], a[7]);
+                    }
+                }
             }
         } else if (step < 0) {
             wait_parity(weights, 0);
@@ -210,7 +227,7 @@ embed_panel_v4_kernel(
                     bp[2*j] = make_uint2(z.x, z.y);
                     bp[2*j+1] = make_uint2(z.z, z.w);
                 }
-                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<64>(r0&63,(g%2)*4+t);
+                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<TPOW_X_SWIZZLE>(r0 & 63, (g % 2) * 4 + t);
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     uint32_t p[16];
@@ -226,7 +243,7 @@ embed_panel_v4_kernel(
                     uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
                     {
                         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                     :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+                                     :: "l"(base_r0 + i * 8 * TPOW_X_SWIZZLE), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
                     }
                 }
             }
@@ -258,7 +275,7 @@ struct CachedEmbedPanelV4Op {
         input = reinterpret_cast<const EmbedInput*>(x0_ptr);
         if (detail::make_tmap_sw64(&tmap_w0, w0_ptr, 64, 4096,                    64, 256) != 0) return -1;
 
-        auto kern = embed_panel_v4_kernel<CN, ACC_OFFSET>;
+        auto kern = embed_panel_v4_kernel<CN, ACC_OFFSET, false>;
         if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {
             return -1;
         }
@@ -266,13 +283,14 @@ struct CachedEmbedPanelV4Op {
         return (n_pairs > 0) ? 0 : -1;
     }
 
-    int run(cudaStream_t stream, int x0_row_base = 0, int active_rows = -1) const {
+    int run(cudaStream_t stream, int x0_row_base = 0, int active_rows = -1, int8_t* future = nullptr) const {
         const int mr = (active_rows > 0) ? active_rows : M_rows;
         if (mr % 128) return -1;
         const int mt = mr / 128;
-        embed_panel_v4_kernel<CN, ACC_OFFSET>
-            <<<dim3(unsigned(n_pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
-                input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base);
+        auto kern = future ? embed_panel_v4_kernel<CN, ACC_OFFSET, true>
+                           : embed_panel_v4_kernel<CN, ACC_OFFSET, false>;
+        kern<<<dim3(unsigned(n_pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
+              input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base, future);
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
 };
