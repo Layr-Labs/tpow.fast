@@ -251,4 +251,92 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
-**Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+## 2026-12-18 · Immediate initialization and stationary TMA senders
+
+[Experiment, controls, command lines and checks](stationary-senders.md). The current solver removes the pre-READY idle described above. The main and middle grids reuse per-block source origins, the hidden bias layout pairs consecutive fragments, and the projection orders group one's next K block after group zero's W5 commit. The full 2 by 8 regular kernel dropped from 1,496 to 1,328 static instructions on CUDA 13.4.92. All hidden kernels compiled without spills. The local GTX 1070 Ti failed the H100 model gate after a successful sandboxed build. The ranked result appears below.
+
+## 2026-12-18 · PTX cache and scheduling experiments
+
+[Experiments and negative controls](ptx-cache.md) cover projection register reuse, L1 embedding loads, L2 replacement priorities, mixed-width products, cluster-private activation reuse and the startup selector. The measurements in that section distinguish generated machine code and host or Pascal component checks from H100 throughput.
+
+## 2026-12-18 · Ranked stationary-sender result
+
+[Official measurements for 9c090c2b](stationary-senders.md#official-h100-nvl-result-2026-12-18) give 1,250.430 TOPS with 512 conformance cases, 7,182 audits and zero failures. The 0.195% deficit against the no-delay control is smaller than the run's 0.5464% spread. No promotion. The next worker compares the extra projection wait directly with independent warpgroup progress.
+
+## 2026-12-18 · Hopper capacity and historical controls
+
+[Architecture limits and matched measurements](hopper-nvl.md) cover the 185 official scores through PR 201 and a follow-up check against PR 202. The five immediate-start controls with the same GPU source span 1,249.219–1,252.878 TOPS. Three separate source comparisons found that the per-tile activation priority switch lost about 0.5%. The simulator and the measured scores do not establish the actual L2 hit rate. The new experiments keep activation and weight multicast and test smaller live sets.
+
+## 2026-12-18 · Block-owned intermediate activations
+
+[Scratch reuse, input generation and checks](owner-rings.md) describes the one- and two-hidden-layer embedding alternatives, the L3 and L4 pair, the split K128 senders, the scope of the PTX discards and the fallback if host inputs arrive late. Both toolchains compiled 67 functions without spills. The stock local run built successfully but stopped at the required H100 NVL model check. Treat the traffic sweep as a model until hardware measurements are available.
+
+A follow-up check of the actual allocations caught a missing double allocation for L3 and L4. The revised solver groups both pairs, protects scratch reuse with a separate cluster-scope arrival and waits for every bias reader. The updated checker rejected eleven deliberately broken versions. The initial local build mentioned above preceded this correction.
+
+## 2026-12-18 · Block compression and digest checks
+
+[Block compression measurements](block-compression.md) cover the Local Inference Lab CSF layouts, lossless integer packing, exact sparse products and a small-matrix search. The 32 × 2 CSF checkpoint format expanded the hidden bytes to 213–239% of their original size. The head sums compressed but were already reduced in place. No software codec was added to the hot path. The [updated scratch and digest log](owner-rings.md) records the allocation fix, multicast acknowledgments and the 68-function build. The digest measurements are for a Pascal component only.
+
+## 2026-12-18 · Hopper shared-memory transfers
+
+[Main-grid experiments and verification](owner-rings.md) add direct input generation and two pairs using distributed shared memory. The original controller can retain the conventional kernels. The new main kernels passed the transfer and arithmetic replays and compiled without spills on both toolchains. A register-based variant caused serialization or stack traffic, and a four-matrix design increased median traffic in the model. The actual host selector matched 800,000 randomized decisions. The local H100 NVL run linked with a longer build timeout and then stopped at the GPU model check.
+
+## 2026-12-18 · Ranked adaptive PTX result
+
+[PR 211](https://github.com/Layr-Labs/tpow.fast/pull/211) scored 1,248.750 TOPS with zero failures over 512 conformance units and 7,182 audits. It missed promotion. The [full trial and telemetry record](ptx-cache.md) shows a 0.6083% spread and a 0.302% deficit to the five-run immediate-start median. This does not isolate a particular cache policy. The subsequent on-chip candidate passed 46,340,640 host dispatch traces covering all 864 plan combinations before submission.
+
+## 2026-12-18 · Unsigned products and column corrections
+
+[Exact encoding checks](unsigned-blocks.md) extend the alternating-column test to two complete packed models and compare two ways to compute the unsigned row correction within a Hopper cluster. The 1,816-digest arithmetic replay passed. The unsigned path has no local Hopper timing and the grouped correction adds extra dot products. Neither change is enabled.
+
+## 2026-12-18 · Three products in cluster memory
+
+[The K64 input and three-layer experiment](cluster-chain.md) retains most of the hidden activations on chip. Each thread defers eight registers to protect a shared panel until the old readers finish. The edge grids use a separate allocation. CUDA 12.8 and 13.4 compiled the 75-function worker without stack or local allocations. The combined DP4A replay passed 1,816 digests and the host simulator passed 46,447,910 requests. Hardware performance remains open.
+
+## 2026-12-18 · Four hidden products on one cluster
+
+[The distributed implementation](resident.md) holds a 128 × 1,024 activation slice in each primary or middle block. Two peer visit orders and three sender limits share the same direct weight packer. Both ordinary and prepared routes must reproduce the full reference. Compared with the stationary schedule, the equal partition requests 23.37% fewer global bytes for the four hidden products and projection, while extra multicast destinations plus remote input bytes increase by 41.89%. Those are request counts. The local GPU cannot measure H100 throughput. The CUDA 12.8 and 13.4 builds had zero spills. The DP4A check matched 14,528 distributed cases and the launch tests rejected all 19,152 deliberately incorrect first bundles.
+
+## 2026-12-18 · Prepared sender selection and shorter products
+
+The [revised startup search](resident.md) measures both peer orders with one, two and four senders directly on prepared rows. It reuses a single upload and measures six equal-work grids. Full-bundle verification and repeated timing comparisons remain mandatory before selection. The fitted cost agreed with exhaustive search for 600 profiles. In the [five-operation experiment](five-issues.md), two versions passed both compiler checks without spills, but needed either fewer in-flight weights or later input reads. Encoding earlier results in the accumulator's high four bits was exact and still spilled. These shorter products remain outside the selected implementation.
+
+## 2026-12-18 · Sparse corrections and asynchronous ordering
+
+[The sparse correction study](sparse-correction.md) restricts an exact weight shift to two of every four K positions. At G = 16 the weighted bit changes decreased 12.44% and the ideal extra tensor work is 3.125%. The CUDA DP4A replay matched 30,146,560 signed sums. Two isolated warp-based kernels compiled without spills on CUDA 12.8 and 13.4. The increased shared-memory reads and issue cost leave the energy benefit uncertain, so neither is active in the worker.
+
+The [distributed solver checks](resident.md) now include 336 asynchronous schedules with 13,381,632 transfers. They exercise completions before the local byte expectation, two successive strips and skew between the two edge blocks. Eight injected ordering and transfer errors were detected.
+
+## 2026-12-18 · Release ordering and alternate tiles
+
+The [release-counter study](release-order.md) identifies an ordering gap in an optional independent producer when a transfer is omitted. Two sets of acknowledgment counters separate successive uses of the same slot. The updated tests cover 18,694,144 release edges, 1,120 randomized schedules and both implementations of the peer address mapping. The [four-product log](resident.md) describes the candidate and the distinction between the release rule and actual multicast throughput.
+
+I also tried two [alternative tile geometries](alternate-tiles.md). The 256 × 512 hybrid reduces weight delivery but increases global traffic relative to the 128-row resident layout. The 384 × 128 alternative reduces global requests while increasing peer traffic. The variable-sender experiment on this second tile exposed a release arriving too early. These probes are outside the ranked solver.
+
+## 2026-12-18 · Shared-panel result
+
+[PR 220](https://github.com/Layr-Labs/tpow.fast/pull/220) completed at 1,249.966 TOPS with zero failures across 512 conformance units and 7,182 audits. Yukon rejected it below the promotion threshold. [Measurements and interpretation](owner-rings.md) include all five durations, the 0.2266% spread and the comparison with the immediate-start median of 1,252.532 TOPS.
+
+## 2026-12-18 · Four-product result and updated initialization rule
+
+[PR 229](https://github.com/Layr-Labs/tpow.fast/pull/229) scored 1,250.767 TOPS with 512 conformance units and 7,182 audits correct. [The measurement record](resident.md) includes all five trial durations and the comparison against earlier workers. The [384-row projection and peer reads](projection-check.md) passed additional arithmetic checks. Their performance assumptions were too optimistic to rely on for promotion.
+
+[Organizer PR 237](https://github.com/Layr-Labs/tpow.fast/pull/237) removed the old idle period and changed the H100 NVL startup allowance from 300 seconds to 15. [PR 241](https://github.com/Layr-Labs/tpow.fast/pull/241) raised it to 30 seconds. The 1,269.331 TOPS promoted score and 1% required improvement remain unchanged. There is no deliberate startup wait in the workers in this series. The [bounded calibration experiment](bounded-calibration.md) shortens the search and tests complete plans against the original control.
+
+## 2026-12-18 · Bounded search and rectangular main tiles
+
+[PR 246](https://github.com/Layr-Labs/tpow.fast/pull/246) passed all 512 conformance cases and 7,182 audits at 1,249.601 TOPS. The [full record](bounded-calibration.md) includes the trial spread, exhaustive cutoff tests and a sensitivity test of the six-sample order. The search did less optional work but showed no sustained improvement over PR 229.
+
+[Rectangular main tiles](rectangular.md) test 384 rows by 128 channels with two or three activation slots against the original 192 by 256 control. The middle and side streams retain their ordinary kernels. Only the main grid can use a second weight layout in the recycled generation buffer.
+
+## 2026-12-18 · Rectangular result and fixed on-chip execution
+
+[PR 255](https://github.com/Layr-Labs/tpow.fast/pull/255) scored 1,251.656 TOPS with all 512 public checks and 7,182 audits correct. Its [five trials](rectangular.md) do not identify which shape the worker chose. A separate [256 × 192 probe](width192.md) passed arithmetic and packing checks, but the optimistic transfer estimate stayed below 1% in all 405 scenarios.
+
+The next worker [uses the on-chip chain directly](fixed-chain.md). The startup checks retain a reference for validation. A timed comparison no longer determines whether full bundles use the chain.
+
+## 2026-12-19 · Fixed three-product result and separate register-source test
+
+[PR 259](https://github.com/Layr-Labs/tpow.fast/pull/259) passed every check at 875.478 TOPS. Its [fixed three-product schedule](fixed-chain.md) lost 30.05% relative to PR 255 despite a higher reported SM clock. The current minimum improvement is [0.5%](https://github.com/Layr-Labs/tpow.fast/pull/260) over 1,269.331 TOPS, or 1,275.678 at the displayed precision.
+
+The [four-product test](fixed-four.md) selects the independent register-source kernel with direct remote reads, a dedicated producer and a fixed partition. It does not run the three-product kernel.
