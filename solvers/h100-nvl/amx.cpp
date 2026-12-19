@@ -150,6 +150,7 @@ struct alignas(64) Scratch {
     int8_t buf[max_batch+1][rows*width];
     uint32_t head[max_job * 128];
     int32_t sums[2][32*32];
+    alignas(64) uint32_t stave[32*64];
 };
 struct alignas(64) Args {
     bool reverse;
@@ -222,7 +223,7 @@ bool synchronize(Args& arg) {
 }
 
 #if T8_NATIVE
-bool sha_ni;
+bool sha_ni, vnni;
 struct alignas(64) TileConfig {
     uint8_t palette=1, start=0, reserved[14]={};
     uint16_t cols[16]={64,64,64,64,64,64,64,64};
@@ -302,8 +303,66 @@ struct Pending {const int32_t* sums;const uint32_t* bias;int8_t* dst;};
 #endif
 #include "engine.cuh"
 #endif
+#if T8_NATIVE
+#include "vnni64.h"
+// VNNI uses unsigned A, signed B. Keep A biased between hidden
+// layers. For a 16-channel weight vector the correction is independent
+// of the row, so compute it once across the entire M slab.
+// Existing K64-major panels hold two 16-channel quartets per K step.
+template<int K,int N>
+__attribute__((target("avx512f,avx512bw,avx512vnni")))
+bool dot_panel(Args& arg,int count,const int8_t* a,const int8_t* w,const uint32_t* bias,int8_t* y) {
+    constexpr int stride=N==32?32:64;
+    const auto sign=_mm512_set1_epi8(-128);
+    const auto mul=_mm512_set1_epi32(int(tpow::Q_MUL));
+    for(int z=0;z<N;z+=32) {
+        if (!budget()) return false;
+        int j=arg.reverse ? N-32-z : z;
+        const auto* right=w+j*K;
+        __m512i adjust[2]={};
+        for(int k=0;k<K/64;++k) for(int q=0;q<16;++q) {
+            const auto* b=right+k*2048+q*64;
+            adjust[0]=_mm512_dpbusd_epi32(adjust[0],sign,_mm512_load_si512(b));
+            adjust[1]=_mm512_dpbusd_epi32(adjust[1],sign,_mm512_load_si512(b+1024));
+        }
+        for(int l=0;l<2;++l) adjust[l]=_mm512_sub_epi32(_mm512_loadu_si512(bias+j+16*l),_mm512_mullo_epi32(adjust[l],mul));
+        for(int i=0;i<count;i+=8) {
+            const auto* left=a+(i/32)*32*K+(i%32)*64;
+            __m512i t[8][2]={};
+            for(int k=0;k<K/64;++k) for(int q=0;q<16;++q) {
+                const auto* b=right+k*2048+q*64;
+                auto lo=_mm512_load_si512(b), hi=_mm512_load_si512(b+1024);
+                #pragma GCC unroll 8
+                for(int r=0;r<8;++r) {
+                    int word;
+                    __builtin_memcpy(&word,left+k*2048+r*64+q*4,4);
+                    if constexpr(K==64) word^=int(0x80808080u);
+                    auto x=_mm512_set1_epi32(word);
+                    t[r][0]=_mm512_dpbusd_epi32(t[r][0],x,lo);
+                    t[r][1]=_mm512_dpbusd_epi32(t[r][1],x,hi);
+                }
+            }
+            auto* dst=y+(i/32)*32*N+(i%32)*stride+(j/64)*2048+j%64;
+            #pragma GCC unroll 8
+            for(int r=0;r<8;++r) for(int l=0;l<2;++l) {
+                auto v=_mm512_add_epi32(_mm512_mullo_epi32(t[r][l],mul),adjust[l]);
+                auto p=_mm512_maskz_cvtepi32_epi8(0xffff,_mm512_maskz_srli_epi32(0xffff,v,24));
+                if constexpr(N!=32) p=_mm_xor_si128(p,_mm_set1_epi8(-128));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+r*stride+16*l),p);
+            }
+        }
+    }
+    return true;
+}
+#endif
 template<int K,int N,bool profile=false>
 bool layer(Args& arg,int count,const int8_t* a,const int8_t* w,const uint32_t* bias,int8_t* y) {
+#if T8_NATIVE
+    if(vnni) {
+        if constexpr(K==width && N==width) return hidden64(arg,count,a,w,bias,y);
+        return dot_panel<K,N>(arg,count,a,w,bias,y);
+    }
+#endif
 #if TPOW_AMX_REQ_AVX2
     return narrow::dispatch<K,N,profile>(arg,count,a,w,bias,y);
 #else
@@ -441,7 +500,8 @@ int open_cycles() {
 void* worker(void* p) {
     auto& arg=*static_cast<Args*>(p);
 #if T8_NATIVE
-    if (!bind(arg)) { cancel(); return nullptr; }
+    if (vnni) arg.physical=arg.id;
+    else if (!bind(arg)) { cancel(); return nullptr; }
 #else
     arg.physical=arg.id;
 #endif
@@ -513,6 +573,14 @@ unsigned cpu_run(const Model* weights,const uint8_t* seed,uint64_t end,unsigned 
 }
 } // namespace
 
+bool wide_image() {
+#if T8_NATIVE
+    return vnni;
+#else
+    return false;
+#endif
+}
+
 bool supported() {
 #if T8_NATIVE
     unsigned a,b,c,d;
@@ -520,6 +588,15 @@ bool supported() {
     if (!__get_cpuid_count(7,0,&a,&b,&c,&d)) return false;
     sha_ni=(b&(1u<<29))!=0;
     if(!(b&(1u<<5))) return false;
+    unsigned xlo,xhi;
+    asm volatile("xgetbv" : "=a"(xlo),"=d"(xhi) : "c"(0));
+    vnni=(xlo&0xe6)==0xe6 && (c&(1u<<11)) && (b&(1u<<16)) && (b&(1u<<30));
+    if (vnni) {
+#ifdef TPOW_AMX_BENCH
+        allowed=max_threads;
+#endif
+        return true;
+    }
 #if TPOW_AMX_REQ_AVX2
     constexpr unsigned zmm=0;
 #else
@@ -576,6 +653,7 @@ void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
     if (n-confirmed<=uint64_t(2)*batch+done+grid+2*plan.big*plan.batch*threads) approaching.store(true);
 }
 unsigned join() {
+    stop.store(true);
     closing.store(true);
     return wait_pool();
 }
@@ -624,6 +702,7 @@ const int8_t* panel_output(int i,unsigned b) { return args[i].batch.buf[b ? b-1 
 } // namespace amx
 #else
 namespace amx {
+bool wide_image() { return false; }
 bool supported() { return false; }
 bool check(const Model*,const uint8_t*,const uint8_t*) { return false; }
 void begin(const uint8_t*,uint64_t,uint64_t) {}
