@@ -195,6 +195,12 @@ __device__ __forceinline__ unsigned map_peer(unsigned bar, unsigned lane) {
     return peer;
 }
 
+// Relative to the first W panel. The physical W starts in KiB are
+// 24, 192 for slot zero and 80, 136 for slot one. X stays in place.
+__device__ __forceinline__ unsigned weight_offset(unsigned slot, unsigned half) {
+    return slot * kPanelBytes + half * (slot ? kPanelBytes : 3 * kPanelBytes);
+}
+
 template<int M, int N>
 __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     int lane = threadIdx.x % 128;
@@ -468,7 +474,7 @@ hidden(const int8_t* __restrict__ x,
                 #pragma unroll
                 for (unsigned p = r; p < 2; p += M) {
                     const int8_t* src = w + ((tx.panel + p) * 4096 + col) * 128;
-                    unsigned b = dst + p * kPanelBytes + kXBytes;
+                    unsigned b = base + kXBytes + weight_offset(s, p);
                     if constexpr (M == 1) {
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
                                      "[%0], [%1], 32768, [%2], %3;"
@@ -521,10 +527,12 @@ hidden(const int8_t* __restrict__ x,
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 constexpr bool reversed = HEAD && TPOW_HEAD_WGMMA;
-                unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
+                const unsigned h = i ^ int(reversed);
+                const unsigned slab = (s * kStageBytes + h * kPanelBytes) / 16;
+                const unsigned wslab = weight_offset(s, h) / 16;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + wslab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
                         std::make_index_sequence<128>{});
                 }
                 cute::warpgroup_commit_batch();
