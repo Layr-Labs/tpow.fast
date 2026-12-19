@@ -12,6 +12,14 @@
 #define WIRE_HD
 #endif
 namespace wire {
+// Store two consecutive m64n8 fragment pairs next to one another per
+// lane. A single vector broadcast now supplies four column biases.
+WIRE_HD constexpr unsigned bias_column(unsigned word) {
+    return (word & ~15u) | ((word & 12u) >> 1) | ((word & 2u) << 2) | (word & 1u);
+}
+WIRE_HD constexpr unsigned bias_line(unsigned lane,unsigned pair) {
+    return (pair >> 1)*16 + (lane & 3)*4;
+}
 static_assert(TPOW_X_SWIZZLE==128 || TPOW_X_SWIZZLE==64 || TPOW_X_SWIZZLE==32);
 static_assert(TPOW_W_SWIZZLE==128 || TPOW_W_SWIZZLE==64 || TPOW_W_SWIZZLE==32);
 // One 32 KiB tile remains a single linear multicast. Planes start on
