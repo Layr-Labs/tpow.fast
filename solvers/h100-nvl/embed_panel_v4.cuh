@@ -75,14 +75,14 @@ __device__ __forceinline__ uint64_t desc_sw64(uint32_t smem_addr) {
 }
 
 template <size_t... I>
-__device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+__device__ __forceinline__ void mma_64x128x32(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
     using namespace cute::SM90::GMMA;
     auto scale = add ? ScaleOut::One : ScaleOut::Zero;
 #if TPOW_USE_SAT
-    MMA_64x256x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+    MMA_64x128x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
 #else
-    MMA_64x256x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+    MMA_64x128x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
 #endif
 #else
     (void)a; (void)b; (void)c; (void)add;
@@ -179,20 +179,26 @@ embed_panel_v4_kernel(
         for (int p = 0; p < NC; ++p) {
             uint64_t db = desc_sw64(base + 2 * A + p * B);
             int nt = p * CN + col;
-            uint32_t c[128]{};
+            uint32_t c0[64]{}, c1[64]{};
             if constexpr (ACC_OFFSET != 0u) {
                 #pragma unroll
-                for (auto& v : c) v = ACC_OFFSET;
+                for (auto& v : c0) v = ACC_OFFSET;
+                #pragma unroll
+                for (auto& v : c1) v = ACC_OFFSET;
             }
             #pragma unroll
-            for (auto& v : c) cute::warpgroup_fence_operand(v);
+            for (auto& v : c0) cute::warpgroup_fence_operand(v);
             cute::warpgroup_arrive();
-            mma_64x256x32(da + 0, db + 0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
-            mma_64x256x32(da + 2, db + 2, c, true,             std::make_index_sequence<128>{});
+            mma_64x128x32(da + 0, db + 0, c0, ACC_OFFSET != 0u, std::make_index_sequence<64>{});
+            mma_64x128x32(da + 2, db + 2, c0, true,             std::make_index_sequence<64>{});
             cute::warpgroup_commit_batch();
-            cute::warpgroup_wait<0>();
+
             #pragma unroll
-            for (auto& v : c) cute::warpgroup_fence_operand(v);
+            for (auto& v : c1) cute::warpgroup_fence_operand(v);
+            cute::warpgroup_arrive();
+            mma_64x128x32(da + 0, db + 512, c1, ACC_OFFSET != 0u, std::make_index_sequence<64>{});
+            mma_64x128x32(da + 2, db + 514, c1, true,             std::make_index_sequence<64>{});
+            cute::warpgroup_commit_batch();
 
             const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
@@ -201,35 +207,47 @@ embed_panel_v4_kernel(
             int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(nt * 2, r0&~63);
             int8_t* p1_r0 = p0_r0 + tpow_schedule::kActStride;
 
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                uint2 bp[8];
+            auto emit_half = [&](const uint32_t* ch, int8_t* dst_panel, int g_base) {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    uint4 z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
-                    bp[2*j] = make_uint2(z.x, z.y);
-                    bp[2*j+1] = make_uint2(z.z, z.w);
-                }
-                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<64>(r0&63,(g%2)*4+t);
-                #pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    uint32_t p[16];
+                for (int gg = 0; gg < 2; ++gg) {
+                    int g = g_base + gg;
+                    uint2 bp[8];
                     #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        int a = g * 32 + j * 4 + i * 2;
-                        p[j * 2]     = c[a]     * kQMul + bp[j].x;
-                        p[j * 2 + 1] = c[a + 1] * kQMul + bp[j].y;
+                    for (int j = 0; j < 4; ++j) {
+                        uint4 z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
+                        bp[2*j] = make_uint2(z.x, z.y);
+                        bp[2*j+1] = make_uint2(z.z, z.w);
                     }
-                    uint32_t o0 = pack_top(p[0],  p[1],  p[2],  p[3]);
-                    uint32_t o1 = pack_top(p[4],  p[5],  p[6],  p[7]);
-                    uint32_t o2 = pack_top(p[8],  p[9],  p[10], p[11]);
-                    uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
-                    {
+                    int8_t* base_r0 = dst_panel + wire::xvec<64>(r0&63, gg*4+t);
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        uint32_t qv[16];
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            int a = gg * 32 + j * 4 + i * 2;
+                            qv[j * 2]     = ch[a]     * kQMul + bp[j].x;
+                            qv[j * 2 + 1] = ch[a + 1] * kQMul + bp[j].y;
+                        }
+                        uint32_t o0 = pack_top(qv[0],  qv[1],  qv[2],  qv[3]);
+                        uint32_t o1 = pack_top(qv[4],  qv[5],  qv[6],  qv[7]);
+                        uint32_t o2 = pack_top(qv[8],  qv[9],  qv[10], qv[11]);
+                        uint32_t o3 = pack_top(qv[12], qv[13], qv[14], qv[15]);
                         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                                      :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
                     }
                 }
-            }
+            };
+
+            // en1: drain and quantize the first N=128 half while the second N=128 half runs on Tensor Cores.
+            cute::warpgroup_wait<1>();
+            #pragma unroll
+            for (auto& v : c0) cute::warpgroup_fence_operand(v);
+            emit_half(c0, p0_r0, 0);
+
+            cute::warpgroup_wait<0>();
+            #pragma unroll
+            for (auto& v : c1) cute::warpgroup_fence_operand(v);
+            emit_half(c1, p1_r0, 2);
         }
         }
         // Consumers finish the old slot and the producer publishes the other.
@@ -266,13 +284,13 @@ struct CachedEmbedPanelV4Op {
         return (n_pairs > 0) ? 0 : -1;
     }
 
-    int run(cudaStream_t stream, int x0_row_base = 0, int active_rows = -1) const {
+    int run(cudaStream_t stream, int x0_row_base = 0, int active_rows = -1, int8_t* y_dst = nullptr) const {
         const int mr = (active_rows > 0) ? active_rows : M_rows;
         if (mr % 128) return -1;
         const int mt = mr / 128;
         embed_panel_v4_kernel<CN, ACC_OFFSET>
             <<<dim3(unsigned(n_pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
-                input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base);
+                input, tmap_w0, b0_adj, y_dst ? y_dst : y_panel, mr, mt, x0_row_base);
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
 };
