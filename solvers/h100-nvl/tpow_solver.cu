@@ -1,3 +1,4 @@
+// Based on Meganpark980320 7bc77a09 + 821e222; integrate Quasar cdccb00 and a VNNI suffix.
 // Adapted from akki-rock05 b0c27db4 (4730f27c098) and dadon dadd2447.
 // Parent jd29i with dadon dadd2447 N ordering in parallel.
 // Based on our 40c1092c-fcce-46cb-8f6f-16e1210fe09f.
@@ -77,7 +78,7 @@ using tpow::SeedWords;
 using namespace tpow_schedule;
 constexpr int kSideM = TPOW_SIDE_TOPO == 0 ? 2 : 1;
 constexpr int kSideN = TPOW_SIDE_TOPO == 0 ? 1 : 2;
-// Bundle 4 grids (50,688 units) per host emit/SHA batch.
+// Bundle 4 grids (102,960 units) per host emit/SHA batch.
 constexpr int kBundle = 4;
 constexpr int kBatchUnits = kBundle * (kRows / 16);
 constexpr int kBuffers = TPOW_AUX_OVERLAP ? 2 : 1;
@@ -118,9 +119,9 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 // Fold -kOffset into the bias before multiplying by Q_MUL. This keeps most
 // intermediate dot products positive without changing any output bit.
 constexpr uint32_t kOffset = 1376256;
-template<bool Preload = false>
+template<bool Preload = false, bool Parcel = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
-                                         const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr) {
+                                         const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr, unsigned scratch = 0) {
     int tid = threadIdx.x;
     int r = (Preload ? 0 : row) + tid / 32 * 16 + (tid & 31) / 4;
     int lane = tid & 3;
@@ -149,11 +150,33 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                  pack_top(p[4], p[5], p[6], p[7]),
                                  pack_top(p[8], p[9], p[10], p[11]),
                                  pack_top(p[12], p[13], p[14], p[15]));
-            int channel = col + g * 64;
-            int8_t* dst = y + (Preload ? act_offset_tile(unsigned(channel)>>7,row)+(r&~63)*128u : act_offset(channel/128,r&~63))
-                + wire::xvec<64>(r&63,(g%2)*4+lane)+i*512;
-            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+            const unsigned off=wire::xvec<64>(r&63,(g%2)*4+lane)+i*512+(g/2)*8192;
+            if constexpr (Parcel) {
+                asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                    :: "r"(scratch+off),"r"(z.x),"r"(z.y),"r"(z.z),"r"(z.w):"memory");
+            } else {
+                auto* dst=y+(Preload ? act_offset_tile(col/128,row)+(r>>6)*16384 : act_offset(col/128,r&~63));
+                asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                    :: "l"(dst+off),"r"(z.x),"r"(z.y),"r"(z.z),"r"(z.w):"memory");
+            }
+        }
+    }
+    if constexpr (Parcel) {
+        // Join only the three issuer warps. WG1 sends the entire
+        // 48 KiB parcel while WG0 and WG2 may already start the next K0.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        asm volatile("barrier.sync %0,128;" :: "r"(tid/128+1):"memory");
+        if((tid&127)<32) {
+            if((tid>>7)!=1) asm volatile("barrier.arrive 5,96;" ::: "memory");
+            else {
+                asm volatile("barrier.sync 5,96;" ::: "memory");
+                if(tid==128) {
+                    auto* dst=y+act_offset_tile(col/128,row);
+                    asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], 49152;\n"
+                                 "cp.async.bulk.commit_group;" :: "l"(dst),"r"(scratch-16384):"memory");
+                }
+                __syncwarp();
+            }
         }
     }
 }
@@ -195,7 +218,7 @@ __device__ __forceinline__ unsigned map_peer(unsigned bar, unsigned lane) {
     return peer;
 }
 
-template<int M, int N>
+template<int M, int N, bool Planes>
 __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
@@ -208,7 +231,10 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
+    const bool row=((lane ^ (lane>>2)) & 1)==0;
+    const bool owns=Planes ? (row ? lane%M==rank%M : lane/M==rank/M)
+                           : (lane%M==rank%M || lane/M==rank/M);
+    if (lane < M*N && owns) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -217,9 +243,10 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
 // Offset each partial sum to suppress high-bit toggling power on random INT8 data.
 static_assert((1u << 26) + kOffset < (1u << 31));
 constexpr int kStages = 2;
-constexpr int kBiasOffset = kStages * (kStageBytes + 16);
+constexpr int kBiasOffset = kStages*kStageBytes + 64;
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
-constexpr int kSmem = kHeadBarOffset + 32;
+constexpr int kSmem = kHeadBarOffset + 32 + 32*sizeof(unsigned);
+static_assert(kSmem<=227*1024);
 
 
 __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -282,7 +309,7 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
     }
     return;
 #endif
-    const unsigned slab = stage + warp * 2048;
+    const unsigned slab = stage + (warp / 4) * 16384 + (warp % 4) * 2048;
     #pragma unroll
     for (int n = 0; n < 4; ++n) {
         asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
@@ -303,6 +330,7 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
 
 // wgmma variant: the WG's own consumed panel-1 A rows (8 KiB) hold the tile's pre-swizzled W5
 // slice (two 32x128 B SW128 K-major panels, same virtual-K order as w5p); 8 async RS wgmmas.
+template<bool Carry=false,bool Private=false>
 __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, const uint32_t* bias,
                                                  uint32_t* __restrict__ part, unsigned stage,
                                                  unsigned hbar, int parity, int wg) {
@@ -329,8 +357,11 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     uint32_t h[16];
     #pragma unroll
     for (auto& x : h) x = 0;
-    const unsigned bsm = stage + kPanelBytes + 2 * 8192;
-    wait_stage(hbar, parity);
+    const unsigned bsm = stage + (Private ? 2*wg+1 : 5) * 8192;
+    if constexpr (Private) {
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        asm volatile("barrier.sync %0, 128;" :: "r"(wg+1) : "memory");
+    } else wait_stage(hbar, parity);
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
     cute::warpgroup_arrive();
@@ -352,7 +383,7 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     cute::warpgroup_wait<0>();
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
-    const unsigned slab = stage + warp * 2048;
+    const unsigned slab = stage + (warp / 4) * 16384 + (warp % 4) * 2048;
     #pragma unroll
     for (int n = 0; n < 4; ++n) {
         asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
@@ -364,31 +395,48 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     if (tid % 128 == 0) {
         uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
         asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.u32 [%0], [%1], 8192;\n"
-                     "cp.async.bulk.commit_group;\n"
-                     "cp.async.bulk.wait_group.read 0;"
-                     :: "l"(dst), "r"(slab) : "memory");
+                     "cp.async.bulk.commit_group;" :: "l"(dst),"r"(slab):"memory");
+        if constexpr (!Carry) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
     }
     __syncwarp();
 }
 
+
+
+// Spindle: the two input mailboxes now support a third, cyclic
+// dependency, a token passed at *dispatch* rather than completion.
+// This keeps the final two K256 strips and the next two on the same
+// wheel. WG2 leads across the join, with 2048 clocks to retire the
+// output and re-form accumulators while 1 and 0 finish their strips.
+// Every edge has a private CTA barrier with 128 senders + 128 receivers.
+
+
 // Flatten M (rows) fastest, then N (columns), inside a contiguous CUDA cluster.
-template<bool Full, int M, int N, bool HEAD = false>
+template<bool Full, int M, int N, bool HEAD = false, bool Scout = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const int8_t* __restrict__ x,
        const int8_t* __restrict__ w,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y,
        const uint2* __restrict__ w5p, uint32_t* __restrict__ part, unsigned length) {
-    const unsigned steps=Full ? kTilesPerBlock : length;
+    const unsigned steps=Scout ? kScoutSteps : Full ? kTilesPerBlock : length;
     extern __shared__ __align__(1024) unsigned char storage[];
-    static_assert((M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)));
+    static_assert((M == 4 && N == 4) || (M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)));
     const unsigned base = __cvta_generic_to_shared(storage);
-    const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
+    constexpr bool carry=Full && HEAD;
+    constexpr unsigned slots=kStages;
+    const unsigned ready=base+kStages*kStageBytes, empty=ready+8*slots;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr int consumers = M + N - 1;
+    // Two balanced producer planes. A sender multicasts across the row,
+    // B down the column. Each rank owns just one TMA, and requires
+    // returns from only four consumers, not the whole rook graph.
+    constexpr bool planes = Full && M==4 && N==4;
+    const unsigned rank = blockIdx.x % (M*N);
+    const bool sends_a = ((rank ^ (rank>>2)) & 1)==0;
+    constexpr int consumers = planes ? 4 : M + N - 1;
     if (tid == 0) {
         #pragma unroll
-        for (int s = 0; s < kStages; ++s) {
+        for (int s = 0; s < slots; ++s) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(ready + s * 8));
             asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
                          :: "r"(empty + s * 8), "r"(consumers));
@@ -405,11 +453,53 @@ hidden(const int8_t* __restrict__ x,
     // Only lanes 0..M*N-1 of warp zero send remote releases. Never map
     // an out-of-cluster rank, even on the other lanes.
     const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, tid % (M * N)) : empty;
+    // Fathom: compile the entire two-turn TMA program cooperatively
+    // during admission. Each CTA is permanently a row or column
+    // publisher. K reversal, multicast offset and first-use policy
+    // are invariant except for a 6 MiB row increment on A senders.
+    constexpr unsigned program_at=kHeadBarOffset+32;
+    auto* program=reinterpret_cast<unsigned*>(storage+program_at);
+    constexpr unsigned extent=8*4096*192;
+    const unsigned band=blockIdx.x/64;
+    const unsigned row0=4*band+(rank&3), col0=(blockIdx.x/4)%16;
+    const unsigned off=sends_a ? (rank/8)*24576 : ((rank&3)/2)*32768;
+    const int8_t* stream0=(sends_a ? x+act_offset_tile(0,row0) : w+col0*65536)+off;
+    const uint16_t mask=sends_a ? uint16_t(0x1111u<<(rank&3)) : uint16_t(15u<<(rank&12));
+    const unsigned receive=base+off+(sends_a?0:kParcel);
+    if constexpr (planes) {
+        if (tid<32) {
+            const unsigned k=((tid&15)^((tid&16)?14:0))^(band*8);
+            program[tid]=k*(sends_a?2*kParcel:16*65536);
+        }
+        if(tid<256) cached[tid]=bias[col0*256+tid];
+        __syncthreads();
+    }
+    auto publish = [&](unsigned it,unsigned t) {
+        if(tid>=32 || !elected || it>=steps) return;
+        const unsigned slot=t&1,bar=ready+slot*8;
+        const int8_t* source=stream0+(sends_a?it*extent:0)+program[(it&1)*16+t];
+        bool resident=it && t<2;
+        if (it || t>=2) wait_empty(empty+slot*8,1^((t>>1)&1));
+        unsigned expected=resident?kParcel:kStageBytes;
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                      :: "r"(bar),"r"(expected):"memory");
+        uint64_t policy;
+        if(sends_a) {
+            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+        } else {
+            if(resident) return;
+            asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+        }
+        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+            "[%0], [%1], %5, [%2], %3, %4;" :: "r"(receive+slot*kStageBytes),"l"(source),
+            "r"(bar),"h"(mask),"l"(policy),"r"(sends_a?24576u:32768u):"memory");
+    };
     auto issue = [&](unsigned it, unsigned t) {
+        if constexpr (planes) return publish(it,t);
         if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-            const auto tile = tile_at<M, N>(bid, it, steps);
-            const auto tx = transfer<HEAD>(tile, it, t);
+            const auto tile = Scout?sweep<M,N>(bid,it):Full?hybrid<M,N>(bid,it,steps):tile_at<M,N>(bid,it,steps);
+            const auto tx = transfer<HEAD || carry>(tile, it, t);
             const unsigned col = tile.col * 256;
             const unsigned s = t % kStages;
             const unsigned dst = base + s * kStageBytes;
@@ -426,7 +516,8 @@ hidden(const int8_t* __restrict__ x,
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
             }
             const unsigned r = blockIdx.x % M, c = blockIdx.x / M % N;
-            if (tx.x) {
+            const bool vertical=Full && M==1 && N==2 && bid<8;
+            if (tx.x && (!planes || sends_a)) {
                 uint64_t activation;
                 if constexpr (TPOW_X_HINT) {
                     if (tile.x_evict_first)
@@ -437,52 +528,55 @@ hidden(const int8_t* __restrict__ x,
                     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
                 }
                 const int8_t* input = x + act_offset_tile(tx.panel, tile.row);
-                if constexpr (N == 1) {
-                    #pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-                                     "[%0], [%1], 24576, [%2], %3;"
-                                     :: "r"(dst + p * kPanelBytes), "l"(input + p * kActStride),
-                                        "r"(bar), "l"(activation) : "memory");
-                    }
+                if (N==1 || vertical) {
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+                        "[%0], [%1], 49152, [%2], %3;" :: "r"(dst),"l"(input),"r"(bar),"l"(activation):"memory");
                 } else {
-                    // A 1x2 pair shares one row: rank c sends *all* of X panel c
-                    // to mask 3. Larger clusters distribute eight 48-row slices.
-                    constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
-                    constexpr unsigned perPanel = N == 2 ? 1 : 4;
-                    constexpr unsigned bytes = kXBytes / perPanel;
-                    #pragma unroll
-                    for (unsigned slice = c; slice < 2 * perPanel; slice += N) {
-                        unsigned half = slice / perPanel, offset = (slice % perPanel) * bytes;
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                                     "[%0], [%1], %5, [%2], %3, %4;"
-                                     :: "r"(dst + half * kPanelBytes + offset),
-                                        "l"(input + half * kActStride + offset), "r"(bar),
-                                        "h"(uint16_t(rowMask << r)), "l"(activation), "n"(bytes) : "memory");
-                    }
+                    constexpr unsigned mask=((1u<<(M*N))-1)/((1u<<M)-1);
+                    constexpr unsigned bytes=planes?kParcel/2:kParcel/N;
+                    const unsigned at=(planes ? c/2 : c)*bytes;
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                        "[%0], [%1], %5, [%2], %3, %4;" :: "r"(dst+at),"l"(input+at),"r"(bar),
+                        "h"(uint16_t(mask<<r)),"l"(activation),"n"(bytes):"memory");
                 }
             }
-            if (tx.w) {
+            if (tx.w && (!planes || !sends_a)) {
                 uint64_t policy;
                 asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-                #pragma unroll
-                for (unsigned p = r; p < 2; p += M) {
-                    const int8_t* src = w + ((tx.panel + p) * 4096 + col) * 128;
-                    unsigned b = dst + p * kPanelBytes + kXBytes;
-                    if constexpr (M == 1) {
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-                                     "[%0], [%1], 32768, [%2], %3;"
-                                     :: "r"(b), "l"(src), "r"(bar), "l"(policy) : "memory");
-                    } else {
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                                     "[%0], [%1], 32768, [%2], %3, %4;"
-                                     :: "r"(b), "l"(src), "r"(bar), "h"(uint16_t(3u << (2 * c))), "l"(policy) : "memory");
-                    }
+                // Exactly one contiguous contribution per rank. W is
+                // now laid out K256 / N256 / K128 / swizzled plane.
+                constexpr unsigned bytes=planes?kWBytes:2*kWBytes/M;
+                const unsigned offset=(planes ? r/2 : r)*bytes;
+                auto* src=w + ((tx.panel>>1)*16+tile.col)*65536+offset;
+                unsigned target=dst+kParcel+offset;
+                if(vertical) {
+                    unsigned off=(bid&1)*32768;
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                        "[%0], [%1], 32768, [%2], %3, %4;" :: "r"(target+off),"l"(src+off),"r"(bar),
+                        "h"(uint16_t(3)),"l"(policy):"memory");
+                } else if constexpr(M==1) {
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+                        "[%0], [%1], 65536, [%2], %3;" :: "r"(target),"l"(src),"r"(bar),"l"(policy):"memory");
+                } else {
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                        "[%0], [%1], %5, [%2], %3, %4;" :: "r"(target),"l"(src),"r"(bar),
+                        "h"(uint16_t(((1u<<M)-1)<<(M*c))),"l"(policy),"n"(bytes):"memory");
                 }
             }
         }
     };
     issue(0, 0);
+
+    // Replicate W5 in registers. Each group independently publishes
+    // its own projection panel into the upper half of its final A
+    // slice. Its 8 KiB reduction still uses the disjoint lower half.
+    constexpr bool pinned=Full && M==4 && HEAD;
+    uint4 stripe[4];
+    if constexpr (pinned) {
+        const auto* src=reinterpret_cast<const uint4*>(w5p)+512*(blockIdx.x/4%16);
+        #pragma unroll
+        for (unsigned q=0;q<4;++q) stripe[q]=src[q*128+(tid&127)];
+    }
 
     // Repopulate each group of offset registers as the epilogue consumes it.
     uint32_t next[128];
@@ -491,13 +585,13 @@ hidden(const int8_t* __restrict__ x,
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
     // Only the low descriptor word changes. Keep all offsets in 16-byte units.
     const uint32_t low = (base >> 4) + (1u << 16);
-    const uint32_t ax = low + wg * (64 * 8);
-    const uint32_t bw = low + 192 * 8;
+    const uint32_t ax = low + wg * (64 * 16);
+    const uint32_t bw = low + kParcel/16;
     constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
         const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-        const auto tile = tile_at<M, N>(bid, iter, steps);
+        const auto tile = Scout?sweep<M,N>(bid,iter):Full?hybrid<M,N>(bid,iter,steps):tile_at<M,N>(bid,iter,steps);
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
         #pragma unroll
@@ -511,40 +605,57 @@ hidden(const int8_t* __restrict__ x,
 #endif
         for (unsigned t = 0; t < 16; ++t) {
             int s = t % kStages;
-            issue(iter + (t + 1) / 16, (t + 1) % 16);
+            if (!(carry && iter && !t)) issue(iter + (t + 1) / 16, (t + 1) % 16);
             wait_stage(ready + 8 * s, (t / kStages) & 1);
-            // Give group 2 a head start on the epilogue while group 1 finishes K.
-            if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
+            if constexpr (Full) {
+                if (wg!=2 || t || iter)
+                    asm volatile("barrier.sync %0, 256;" :: "r"(8+wg):"memory");
+            } else if (t==TPOW_STAGGER_T && wg==1)
+                asm volatile("barrier.sync 4, 256;" ::: "memory");
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             cute::warpgroup_arrive();
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 constexpr bool reversed = HEAD && TPOW_HEAD_WGMMA;
-                unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
+                unsigned ap = (s*kStageBytes+(i^int(reversed))*8192)/16;
+                unsigned bp = (s*kStageBytes+(i^int(reversed))*kWBytes)/16;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                    mma((2ull<<62 | 32ull<<32) | (ax + ap + (j/2)*256 + (j%2)*2), high | (bw + bp + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
                         std::make_index_sequence<128>{});
                 }
                 cute::warpgroup_commit_batch();
             }
-            if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
+            if constexpr (Full) {
+                if (wg || t!=15 || iter+1<steps)
+                    asm volatile("barrier.arrive %0, 256;" :: "r"(wg==0?10:7+wg):"memory");
+            }
+            // Previous K15 is still carrying output messages. It is
+            // disjoint from the two K0 groups now executing. Read-wait
+            // and credit inside that window before publishing K1.
+            if (carry && iter && !t) {
+                if (!(tid&127)) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+                __syncwarp();
+                release_stage<M,N,planes>(release,1);
+                issue(iter,1);
+            }
+            if (!Full && t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
             // WG0 issues both stages. The other groups may retire an even
             // stage once the immediately following odd stage has been submitted.
             if ((wg==2) && true) {
                 if (!(t & 1)) continue;
                 cute::warpgroup_wait<2>();
-                release_stage<M,N>(release,0);
+                release_stage<M,N,planes>(release,0);
             }
 #if TPOW_HEAD_WGMMA
-            if (HEAD && t == 15 && wg == 2) {
+            if (HEAD && !pinned && t == 15 && wg == 2) {
                 cute::warpgroup_wait<1>();
                 asm volatile("barrier.sync 3, 128;" ::: "memory");
                 // Use the L1-prefetched projection and distribute exactly 8 KiB
                 // over the 128 lanes that retired this A slab.
                 const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
-                const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
+                const unsigned dst5 = base + kStageBytes + 5 * 8192;
                 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
                     const unsigned off = n * 2048 + (tid & 127) * 16;
@@ -571,9 +682,9 @@ hidden(const int8_t* __restrict__ x,
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
-            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(release, s);
+            if ((!carry && !HEAD) || t != 15) release_stage<M,N,planes>(release, s);
 #if TPOW_W5_PREFETCH
-            if (HEAD && t == 12 && tile.load_bias) {
+            if (HEAD && !pinned && t == 12 && tile.load_bias) {
                 const char* pf = reinterpret_cast<const char*>(w5p + size_t(col / 32) * 128) + (tid % 64) * 128;
                 if (tid < 64) asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
             }
@@ -581,23 +692,32 @@ hidden(const int8_t* __restrict__ x,
         }
         if constexpr (HEAD) {
 #if TPOW_HEAD_WGMMA
-            head_epilogue_wg(c, row, col, tile_bias, part, base + kStageBytes,
+            if constexpr (pinned) {
+                #pragma unroll
+                for(int n=0;n<4;++n) {
+                    auto v=stripe[n];
+                    unsigned at=base+kStageBytes+wg*16384+8192+n*2048+(tid&127)*16;
+                    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                        :: "r"(at),"r"(v.x),"r"(v.y),"r"(v.z),"r"(v.w):"memory");
+                }
+            }
+            head_epilogue_wg<carry,pinned>(c, row, col, tile_bias, part, base + kStageBytes,
                              base + kHeadBarOffset, iter & 1, wg);
 #else
             head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes);
             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
 #endif
             // Only the first warp releases the stage. Its leader waited for the bulk read.
-            if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
+            if (!TPOW_HEAD_RED && !carry) release_stage<M,N,planes>(release, 1);
         } else {
-            epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
+            epilogue<true,carry>(c,tile.row,col,tile_bias,y,first_bias,next,base+kStageBytes+wg*16384);
             if constexpr (N == 1) {
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
             }
         }
     }
-    if constexpr (HEAD) {
+    if constexpr (HEAD || carry) {
         if ((tid & 31) == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
     }
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
@@ -621,115 +741,7 @@ __global__ void __launch_bounds__(128) pack_w5_kernel(const int8_t* __restrict__
 // Ordering from dadon dadd2447-6a39-4f0b-a4e6-25a09dc3a398.
 // Batch all 16 independent groups. Read canonical PRG rows directly.
 // Applying a common K permutation to both operands leaves Hamming invariant.
-__global__ void __launch_bounds__(128)
-bmma_dist1024_u8(const int8_t* __restrict__ packed, uint8_t* __restrict__ dist_u8) {
-    if (blockIdx.x > blockIdx.y) return;
-    __shared__ __align__(16) uint32_t sA[64][36];
-    __shared__ __align__(16) uint32_t sB[64][36];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int wy = warp >> 1, wx = warp & 1;
-    const int grp = blockIdx.z; // 4 layers x 4 independent groups
-    const int g0 = grp * 1024;
-    const int row0 = blockIdx.y * 64, col0 = blockIdx.x * 64;
-    int acc[2][4][4] = {};
-    const int g = lane >> 2, t = lane & 3;
-    const uint4* wp = reinterpret_cast<const uint4*>(packed);
-    for (int p = 0; p < 32; ++p) {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int idx = tid + i * 128;
-            int r = idx >> 3, c = idx & 7;
-            reinterpret_cast<uint4*>(sA[r])[c] = wp[size_t(g0+row0+r)*256u+p*8+c];
-            reinterpret_cast<uint4*>(sB[r])[c] = wp[size_t(g0+col0+r)*256u+p*8+c];
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            int kw = k * 8 + t;
-            uint32_t b0[4], b1[4];
-            #pragma unroll
-            for (int nj = 0; nj < 4; ++nj) {
-                int br = wx * 32 + nj * 8 + g;
-                b0[nj] = sB[br][kw];
-                b1[nj] = sB[br][kw + 4];
-            }
-            #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                int ar = wy * 32 + mi * 16 + g;
-                uint32_t a0 = sA[ar][kw], a1 = sA[ar + 8][kw], a2 = sA[ar][kw + 4], a3 = sA[ar + 8][kw + 4];
-                #pragma unroll
-                for (int nj = 0; nj < 4; ++nj) {
-                    int* d = acc[mi][nj];
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-                    asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc "
-                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[nj]), "r"(b1[nj]));
-#else
-                    (void)d; (void)a0; (void)a1; (void)a2; (void)a3;
-#endif
-                }
-            }
-        }
-        __syncthreads();
-    }
-    auto q8 = [](int v) -> uint8_t {
-        int q = (v - 15744) >> 2;
-        return uint8_t(q < 0 ? 0 : (q > 255 ? 255 : q));
-    };
-    uint8_t* dst = dist_u8 + size_t(grp) * 1024u * 1024u;
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-        #pragma unroll
-        for (int nj = 0; nj < 4; ++nj) {
-            int r0 = row0 + wy * 32 + mi * 16 + g;
-            int c0 = col0 + wx * 32 + nj * 8 + t * 2;
-            uint8_t v0 = q8(acc[mi][nj][0]), v1 = q8(acc[mi][nj][1]);
-            uint8_t v2 = q8(acc[mi][nj][2]), v3 = q8(acc[mi][nj][3]);
-            if (r0 >= c0) { dst[size_t(r0)*1024+c0] = v0; dst[size_t(c0)*1024+r0] = v0; }
-            if (r0 >= c0+1) { dst[size_t(r0)*1024+c0+1] = v1; dst[size_t(c0+1)*1024+r0] = v1; }
-            if (r0+8 >= c0) { dst[size_t(r0+8)*1024+c0] = v2; dst[size_t(c0)*1024+r0+8] = v2; }
-            if (r0+8 >= c0+1) { dst[size_t(r0+8)*1024+c0+1] = v3; dst[size_t(c0+1)*1024+r0+8] = v3; }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(64)
-chain1024_u8(const uint8_t* __restrict__ dist_u8, uint16_t* __restrict__ perm) {
-    __shared__ uint32_t s_best[2][2];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int grp = blockIdx.x, g0 = grp * 1024;
-    const uint8_t* dgrp = dist_u8 + size_t(grp) * 1024u * 1024u;
-    uint16_t used = 0;
-    int cur = 0;
-    for (int t = 0; t < 1024; ++t) {
-        if ((cur >> 4) == tid) {
-            perm[g0 + t] = uint16_t((g0 & 4095) + cur);
-            used |= uint16_t(1u << (cur & 15));
-        }
-        uint4 v = reinterpret_cast<const uint4*>(dgrp + size_t(cur) * 1024u)[tid];
-        uint32_t words[4] = {v.x, v.y, v.z, v.w};
-        uint32_t best = 0xffffffffu;
-        if (used != 0xffffu) {
-            #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                uint32_t ww = words[w];
-                #pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    int bit = w * 4 + b;
-                    if (!(used & (1u << bit))) {
-                        uint32_t d = (ww >> (b * 8)) & 255u;
-                        best = min(best, (d << 10) | uint32_t(tid * 16 + bit));
-                    }
-                }
-            }
-        }
-        best = __reduce_min_sync(0xffffffffu, best);
-        if (lane == 0) s_best[t & 1][warp] = best;
-        __syncthreads();
-        cur = int(min(s_best[t & 1][0], s_best[t & 1][1]) & 1023u);
-    }
-}
+#include "quartz.cuh"
 
 // Batched 4-layer coalesced SMEM-staged repack of canonical W_l[4096][4096] into preswizzled SW128 32-panel 64-col-permuted W_l.
 __global__ void __launch_bounds__(256)
@@ -746,7 +758,7 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
     const int8_t* raw_w   = raw_w_all + size_t(layer) * 4096u * 4096u;
     const uint32_t* raw_b = raw_b_all + size_t(layer) * 4096u;
     const uint16_t* P_out = perm_all  + size_t(layer) * 4096u;
-    const uint16_t* P_in  = (layer == 0) ? nullptr : (perm_all + size_t(layer - 1) * 4096u);
+    const uint16_t* P_in  = P_out - 4096;
     int8_t* dst_w         = (layer == 0) ? w1 : ((layer == 1) ? w2 : ((layer == 2) ? w3 : w4));
     uint32_t* dst_b       = (layer == 0) ? b1 : ((layer == 1) ? b2 : ((layer == 2) ? b3 : b4));
 
@@ -763,17 +775,7 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
     const int base_k = (panel << 7) | (half64 << 6) | (lane4 << 1);
 
     uint32_t out_words[4];
-    if (P_in == nullptr) {
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const int u0 = w * 4;
-            const uint32_t b0 = s_row[base_k | (((u0 + 0) >> 1) << 3) | ((u0 + 0) & 1)];
-            const uint32_t b1 = s_row[base_k | (((u0 + 1) >> 1) << 3) | ((u0 + 1) & 1)];
-            const uint32_t b2 = s_row[base_k | (((u0 + 2) >> 1) << 3) | ((u0 + 2) & 1)];
-            const uint32_t b3 = s_row[base_k | (((u0 + 3) >> 1) << 3) | ((u0 + 3) & 1)];
-            out_words[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-        }
-    } else {
+    {
         #pragma unroll
         for (int w = 0; w < 4; ++w) {
             const int u0 = w * 4;
@@ -880,6 +882,10 @@ struct State {
     cudaEvent_t mid_launched = nullptr, mid_done = nullptr;
 #endif
     cudaStream_t aux = nullptr;
+    cudaStream_t prefill = nullptr;
+    cudaEvent_t embed_ready = nullptr;
+    int8_t* extra = nullptr;
+    tpow_embed_v4::CachedEmbedPanelV4Op<2, 0u> scout[kBuffers][2]{};
     cudaEvent_t input_ready = nullptr, side_done = nullptr, launched = nullptr;
     cudaEvent_t w_ready[6] = {};
 #if TPOW_AUX_OVERLAP
@@ -894,7 +900,8 @@ struct State {
     LayerDev layers[6];
     int8_t* raw_w = nullptr;      // 4 x 16 MiB scratch for canonical W1..W4
     uint32_t* raw_b = nullptr;    // 4 x 16 KiB scratch for canonical folded b1..b4
-    uint8_t* dist = nullptr;      // 16 x 1024 x 1024 clipped distances
+    uint8_t* dist = nullptr;      // 4 N and 4 K tables over all 4096 channels
+    uint16_t* chains=nullptr;
     uint16_t* perm = nullptr;     // 4 x 8 KiB P1..P4 permutations
     uint32_t* part[kBuffers] = {};   // [kBatchUnits][512] reduced L5 int32 partials
     uint2* w5p = nullptr;       // packed W5 m16n8k32 B fragments (128 KiB)
@@ -915,9 +922,8 @@ int prg_fill(const SeedWords& sw, uint32_t stream_id, uint64_t first_block,
 }
 
 int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
-    if (prg_fill(sw, tpow::stream_w(0), 0, uint64_t(S.layers[0].out) * S.layers[0].in, S.layers[0].w, st)) return -1;
-    if (prg_fill(sw, tpow::stream_b(0), 0, uint64_t(S.layers[0].out) * 4,              S.layers[0].b, st)) return -1;
-    if (record_events) CK(cudaEventRecord(S.w_ready[0], st));
+    if (prg_fill(sw, tpow::stream_w(0), 0, uint64_t(S.layers[0].out) * S.layers[0].in, S.raw_w+12*plane, st)) return -1;
+    if (prg_fill(sw, tpow::stream_b(0), 0, uint64_t(S.layers[0].out) * 4,              S.raw_b+4*4096, st)) return -1;
     for (unsigned idx = 0; idx < 4; ++idx) {
         const LayerDev& L = S.layers[idx + 1];
         if (prg_fill(sw, tpow::stream_w(idx + 1), 0, uint64_t(L.out) * L.in, S.raw_w + size_t(idx) * 4096u * 4096u, st)) return -1;
@@ -926,10 +932,29 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
     if (prg_fill(sw, tpow::stream_w(5), 0, uint64_t(S.layers[5].out) * S.layers[5].in, S.layers[5].w, st)) return -1;
     if (prg_fill(sw, tpow::stream_b(5), 0, uint64_t(S.layers[5].out) * 4,              S.layers[5].b, st)) return -1;
 
-    bmma_dist1024_u8<<<dim3(16,16,16),128,0,st>>>(S.raw_w,S.dist);
-    chain1024_u8<<<16,64,0,st>>>(S.dist,S.perm);
+    graph_views<<<dim3(128,128,4),dim3(32,8),0,st>>>(S.raw_w,S.raw_w+4*plane);
+    edge_bmma<<<dim3(4,64,8),128,0,st>>>(S.raw_w+4*plane,S.dist);
+    // Assign channels in parallel, then build a hierarchy of paths by
+    // matching entire segments at increasing granularity.
+    segments<<<dim3(16,5),256,0,st>>>(S.dist,S.chains);
+    for(unsigned span=256;span<4096;span*=2)
+        fuse_paths<<<dim3(4096/(2*span),5),256,0,st>>>(S.raw_w+4*plane,S.chains,span);
+    align_k16<<<16,256,0,st>>>(S.chains,S.perm);
+    CK(cudaMemcpyAsync(S.perm+4096,S.chains+4096,16384*sizeof(uint16_t),cudaMemcpyDeviceToDevice,st));
+    weave8<<<dim3(256,4),128,0,st>>>(S.dist,S.perm,0);
+    weave8<<<dim3(256,4),128,0,st>>>(S.dist,S.perm,1);
+    reorder_embed<<<64,256,0,st>>>(S.raw_w+12*plane,S.raw_b+4*4096,S.perm,
+                                    S.layers[0].w,S.layers[0].b);
+    CK(cudaGetLastError());
+    // Once the embed permutation is ready, the initial embed and
+    // hidden repack are independent. Publish repacks from the aux queue.
+    if (record_events) {
+        CK(cudaEventRecord(S.w_ready[0],st));
+        CK(cudaStreamWaitEvent(S.aux,S.w_ready[0],0));
+        st=S.aux;
+    }
     repack_hidden_sw128_4_kernel<<<dim3(4096, 4), 256, 0, st>>>(
-        S.raw_w, S.raw_b, S.perm,
+        S.raw_w, S.raw_b, S.perm+4096,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
         S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
     CK(cudaGetLastError());
@@ -937,24 +962,31 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
         for (int l = 1; l <= 4; ++l) CK(cudaEventRecord(S.w_ready[l], st));
     }
 #if TPOW_HEAD_WGMMA
-    pack_w5s_perm_kernel<<<512, 256, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, reinterpret_cast<uint8_t*>(S.w5p));
+    pack_w5s_perm_kernel<<<512, 256, 0, st>>>(S.layers[5].w, S.perm + 4 * 4096u, reinterpret_cast<uint8_t*>(S.w5p));
 #else
-    pack_w5_kernel<<<128, 128, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, S.w5p);
+    pack_w5_kernel<<<128, 128, 0, st>>>(S.layers[5].w, S.perm + 4 * 4096u, S.w5p);
 #endif
     CK(cudaGetLastError());
     if (record_events) CK(cudaEventRecord(S.w_ready[5], st));
     return 0;
 }
 
-// One 202,752-row grid: embed, L1..L3, fused L4+L5 head partials into part[g * kGridUnits ...].
+// One 405,504-row grid: embed, L1..L3, fused L4+L5 head partials into part[g * kGridUnits ...].
 template<bool Full>
-int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock) {
+int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock, bool pipeline=false,
+                     bool carry_in=false, bool carry_out=false) {
+    const bool overlap = Full && pipeline && S.use_cluster16;
+    const unsigned bank = overlap ? g&1 : 0;
+    int8_t* even = bank ? S.extra : S.act[0];
+    const bool wrap = carry_out && g+1==kBundle;
+    const bool future = overlap && (g+1<kBundle || wrap);
+    static_assert(kBundle%2==0);  // cross-bundle edge writes bank zero
     const unsigned off = unsigned(g) * (kRows / 16);
     if (wait_weights && g == 0) {
         CK(cudaStreamWaitEvent(S.stream, S.w_ready[0], 0));
     }
 #if TPOW_EMBED_V4
-    if (S.embed_op[buf].run(S.stream, g * kRows, steps * 1584) != 0) return -1;
+    if ((!overlap || (!g && !carry_in)) && S.embed_op[buf].run(S.stream, g * kRows, embed_rows(steps * 1584)) != 0) return -1;
 #else
     embed<<<kRows / 64 * 16, 128, 0, S.stream>>>(
         S.x0[buf] + size_t(off) * 1024u, S.layers[0].w, S.layers[0].b, S.act[0]);
@@ -972,7 +1004,9 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
 #endif
         const bool head = j == 3;
-        int8_t* y = S.act[1 - (j & 1)];
+        const bool scouting = future && j<3;
+        int8_t* x = (j&1) ? S.act[1] : even;
+        int8_t* y = (j&1) ? even : S.act[1];
         uint32_t* part = S.part[buf] + size_t(off) * 512u;
         cudaLaunchAttribute attr{};
         attr.id = cudaLaunchAttributeLaunchCompletionEvent;
@@ -984,9 +1018,10 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         cfg.stream = S.stream;
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
-        auto mainK = S.use_cluster16 ? (head ? hidden<Full, 2, 8, true> : hidden<Full, 2, 8, false>)
+        auto mainK = S.use_cluster16 ? (head ? hidden<Full, 4, 4, true> : hidden<Full, 4, 4, false>)
                                      : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
-        CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
+        if (scouting) mainK=hidden<true,4,4,false,true>;
+        CK(cudaLaunchKernelEx(&cfg, mainK, x, S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
         // Both branches fork from launch admission, not main completion or
         // each other. The next layer consumes all three grids' outputs.
@@ -1004,7 +1039,8 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         mcfg.attrs = &mattr;
         mcfg.numAttrs = 1;
         auto midK = head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>;
-        CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
+        if (scouting) midK=hidden<true,2,4,false,true>;
+        CK(cudaLaunchKernelEx(&mcfg, midK, x, S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
         CK(cudaEventRecord(S.mid_done, S.side_mid));
         CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
@@ -1012,10 +1048,20 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         CK(cudaStreamWaitEvent(S.side, S.launched, 0));
 #endif
         auto sideK = head ? hidden<Full, kSideM, kSideN, true> : hidden<Full, kSideM, kSideN, false>;
-        sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
-            S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps);
+        if (scouting) sideK=hidden<true,1,2,false,true>;
+        sideK<<<scouting ? kSideBlocks-2 : kSideBlocks, 384, kSmem, S.side>>>(
+            x, S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps);
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
+        // One persistent producer cohort spans three complete products.
+        // No retirement, refill or DSM initialization at the L1/L2 seam.
+        if (scouting && !j) {
+            CK(cudaStreamWaitEvent(S.prefill,S.mid_launched,0));
+            auto& scout=S.scout[buf ^ int(wrap)][bank^1];
+            if (scout.run(S.prefill,((g+1)%kBundle)*kRows,embed_rows(kRows))) return -1;
+            CK(cudaEventRecord(S.embed_ready,S.prefill));
+        }
+        if (scouting && j==2) CK(cudaStreamWaitEvent(S.stream,S.embed_ready,0));
 #if TPOW_SIDE_TOPO == 2
         CK(cudaStreamWaitEvent(S.stream, S.mid_done, 0));
 #endif
@@ -1043,7 +1089,9 @@ void destroy_grid_graphs() {
 bool capture_grid(int buf, int g) {
     cudaGraph_t graph = nullptr;
     if (cudaStreamBeginCapture(S.stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
-    bool ok = run_grid(buf, g, false) == 0;
+    // Captured steady state is a directed cycle, including the
+    // transition from the last row group to the opposite descriptor.
+    bool ok = specialized_grid<true>(buf,g,false,kTilesPerBlock,true,true,true) == 0;
     cudaError_t end = cudaStreamEndCapture(S.stream, &graph);
     auto& ge = S.grid_graph[buf][g];
     ok = ok && end == cudaSuccess && graph &&
@@ -1069,46 +1117,27 @@ void try_capture_grid_graphs() {
 }
 #endif
 
-// Generate AMX panels on the auxiliary stream. A half warp writes 16
-// neighboring output channels of one 4-byte K group. This second PRG
-// pass keeps the main GPU kernels and the non-AMX path unchanged.
-__global__ void __launch_bounds__(256)
-pack_amx(PrgMidstate mw, PrgMidstate mb, unsigned stripes, unsigned blocks, unsigned out,
-         uint32_t* packed, uint32_t* bias) {
-    const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t words[8];
-    if (index < blocks) {
-        const unsigned lane = index % 32;
-        const unsigned tile = index / 32;
-        const unsigned row = tile / stripes * 32 + lane;
-        const unsigned counter = row * stripes + tile % stripes;
-        tpow::prg_block_mid(mw, counter, words);
-        const unsigned base = (tile / 2) * 512 + (lane / 16) * 256 +
-                              (tile % 2) * 128 + lane % 16;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) packed[base + i * 16] = tpow::bswap32(words[i]);
-    } else if (index - blocks < out / 8) {
-        const unsigned counter = index - blocks;
-        tpow::prg_block_mid(mb, counter, words);
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            uint32_t b=tpow::bswap32(words[i]);
-            b*=tpow::Q_MUL;
-            bias[counter*8+i]=b;
-        }
-    }
+// Reuse the current seed's canonical GPU image. Reformat the K64
+// panels and undo the GPU accumulator offset on hidden biases only.
+__global__ void host_panels(const uint32_t* w,const uint32_t* b,unsigned K,unsigned N,
+                            uint32_t adjust,uint32_t* dst,uint32_t* bias) {
+    unsigned idx=blockIdx.x*blockDim.x+threadIdx.x;
+    unsigned q=idx%512, group=idx/512;
+    unsigned row=group/(K/64)*32+(q/256)*16+q%16;
+    unsigned k=(group%(K/64))*16+(q/16)%16;
+    if(idx<K*N/4) dst[idx]=w[row*(K/4)+k];
+    if(idx<N) bias[idx]=b[idx]+adjust;
 }
 
-int prepare_host(const SeedWords& sw) {
-    for (int l = 0; l < 6; ++l) {
-        const unsigned in = amx::in_width(l), out = amx::out_width(l);
-        const unsigned blocks = in * out / 32;
-        pack_amx<<<(blocks + out / 8 + 255) / 256, 256, 0, S.aux>>>(
-            tpow::make_prg_midstate(sw, tpow::stream_w(l)),
-            tpow::make_prg_midstate(sw, tpow::stream_b(l)),
-            in / 32, blocks, out,
-            reinterpret_cast<uint32_t*>(S.device_model->w + amx::start(l)),
-            S.device_model->b + l * amx::width);
+int prepare_host(const SeedWords&) {
+    for(int l=0;l<6;++l) {
+        unsigned K=amx::in_width(l),N=amx::out_width(l);
+        unsigned layer=l?l-1:12;
+        auto* raw=l==5?S.layers[5].w:S.raw_w+size_t(layer)*plane;
+        auto* bias=l==5?S.layers[5].b:S.raw_b+(l?l-1:4)*4096;
+        host_panels<<<K*N/1024,256,0,S.aux>>>(reinterpret_cast<const uint32_t*>(raw),bias,K,N,
+            l && l<5?kOffset*tpow::Q_MUL:0u,reinterpret_cast<uint32_t*>(S.device_model->w+amx::start(l)),
+            S.device_model->b+l*amx::width);
         CK(cudaGetLastError());
     }
     CK(cudaMemcpyAsync(S.host_model, S.device_model, sizeof(amx::Model),
@@ -1146,22 +1175,30 @@ int prepare_batch(const SeedWords& sw, uint64_t first, unsigned valid, int buf, 
     return 0;
 }
 
-int run_grids(int buf, unsigned valid, bool wait_weights) {
+int run_grids(int buf, unsigned valid, bool wait_weights, bool incoming=false, bool outgoing=false) {
     for (int g = 0; unsigned(g) * (kRows / 16) < valid; ++g) {
         const unsigned left=valid-unsigned(g)*(kRows/16);
         if (left<kRows/16 && TPOW_EMBED_V4) {
-            static_assert(kTilesPerBlock==128 && kRows==202752);
-            if (run_grid(buf,g,wait_weights,8*((left+791)/792))) return -1;
+            static_assert(kTilesPerBlock==260 && kRows==411840);
+            if (run_grid(buf,g,wait_weights,4*((left+395)/396))) return -1;
             continue;
         }
 #if TPOW_GRID_GRAPHS
         // The first grid alone consumes per-layer model readiness events.
-        if (S.has_grid_graphs && !(wait_weights && g == 0)) {
+        if (outgoing && g+1==kBundle) {
+#if TPOW_AUX_OVERLAP
+            CK(cudaStreamWaitEvent(S.stream,S.prepared[buf^1],0));
+#endif
+        }
+        if (S.has_grid_graphs && valid==kBatchUnits && (g || incoming) &&
+            (g+1<kBundle || outgoing) && !(wait_weights && g == 0)) {
             CK(cudaGraphLaunch(S.grid_graph[buf][g], S.stream));
             continue;
         }
 #endif
-        if (run_grid(buf, g, wait_weights)) return -1;
+        if (valid==kBatchUnits) {
+            if (specialized_grid<true>(buf,g,wait_weights,kTilesPerBlock,true,incoming,outgoing)) return -1;
+        } else if (run_grid(buf,g,wait_weights)) return -1;
     }
     return 0;
 }
@@ -1187,6 +1224,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaStreamCreateWithPriority(&S.stream, cudaStreamNonBlocking, greatest_prio));
     CK(cudaStreamCreateWithPriority(&S.side, cudaStreamNonBlocking, greatest_prio));
     CK(cudaStreamCreateWithPriority(&S.aux, cudaStreamNonBlocking, least_prio));
+    CK(cudaStreamCreateWithPriority(&S.prefill,cudaStreamNonBlocking,greatest_prio));
+    CK(cudaEventCreateWithFlags(&S.embed_ready,cudaEventDisableTiming));
+    CK(cudaMalloc(&S.extra,size_t(kStorageRows)*p.d));
 
     const int nl = int(p.hidden_layers) + 2;
     for (int l = 0; l < nl; ++l) {
@@ -1197,10 +1237,11 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         CK(cudaMalloc(&L.b, size_t(L.out) * 4));
         CK(cudaEventCreateWithFlags(&S.w_ready[l], cudaEventDisableTiming));
     }
-    CK(cudaMalloc(&S.raw_w, size_t(4) * 4096 * 4096));
-    CK(cudaMalloc(&S.raw_b, size_t(4) * 4096 * sizeof(uint32_t)));
-    CK(cudaMalloc(&S.dist,size_t(16)*1024*1024*sizeof(uint8_t)));
-    CK(cudaMalloc(&S.perm,  size_t(4) * 4096 * sizeof(uint16_t)));
+    CK(cudaMalloc(&S.raw_w, size_t(12)*plane+4096*64));
+    CK(cudaMalloc(&S.raw_b, size_t(5) * 4096 * sizeof(uint32_t)));
+    CK(cudaMalloc(&S.dist,size_t(8)*plane));
+    CK(cudaMalloc(&S.chains,size_t(5)*4096*sizeof(uint16_t)));
+    CK(cudaMalloc(&S.perm,  size_t(5) * 4096 * sizeof(uint16_t)));
     CK(cudaFuncSetAttribute(head_digest_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDigestSmem));
     for (int buf = 0; buf < kBuffers; ++buf) {
 #if TPOW_EMBED_V4
@@ -1215,8 +1256,8 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
     }
     CK(cudaMalloc(&S.w5p, size_t(128) * 4 * 32 * sizeof(uint2)));
-    CK(cudaMalloc(&S.act[0], size_t(kRows) * p.d));
-    CK(cudaMalloc(&S.act[1], size_t(kRows) * p.d));
+    CK(cudaMalloc(&S.act[0], size_t(kStorageRows) * p.d));
+    CK(cudaMalloc(&S.act[1], size_t(kStorageRows) * p.d));
     for (int i = 0; i < 2; ++i) {
         CK(cudaMallocHost(&S.hdig[i], size_t(kBatchUnits) * 16));
         CK(cudaEventCreateWithFlags(&S.done[i], cudaEventDisableTiming | cudaEventBlockingSync));
@@ -1243,14 +1284,18 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     // Probe non-portable 16-CTA cluster support; cleanly fall back to portable 8-CTA Cluster<2,4,1> if rejected.
     S.use_cluster16 = false;
 #if !TPOW_FORCE_PORTABLE_CLUSTER
-    if (cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<true, 2, 8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<true, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<false, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<false, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
+    if (cudaFuncSetAttribute(hidden<true,4,4,false,true>,cudaFuncAttributeNonPortableClusterSizeAllowed,1)==cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true,4,4,false,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem)==cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true,2,4,false,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem)==cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true,1,2,false,true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kSmem)==cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 4, 4>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 4, 4, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 4, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<false, 4, 4>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<false, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<false, 4, 4, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<false, 4, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
         cudaLaunchConfig_t probe_cfg{};
         probe_cfg.gridDim = kMainBlocks;
         probe_cfg.blockDim = 384;
@@ -1261,7 +1306,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         probe_cfg.attrs = &probe_attr;
         probe_cfg.numAttrs = 1;
         int num_clusters = 0;
-        if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<true, 2, 8>, &probe_cfg) == cudaSuccess &&
+        if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<true, 4, 4>, &probe_cfg) == cudaSuccess &&
             num_clusters >= (kMainBlocks / 16)) {
             S.use_cluster16 = true;
         }
@@ -1275,7 +1320,11 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     {
         int sm_count = 132;
         (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0);
+        if (sm_count>132) sm_count=132;
         for (int buf = 0; buf < kBuffers; ++buf) {
+            for (unsigned parity=0;parity<2;++parity)
+                if (S.scout[buf][parity].init(kRows,kBatchUnits*16,S.x0[buf],S.layers[0].w,
+                        S.layers[0].b,parity ? S.extra : S.act[0],2)) return -1;
             if (S.embed_op[buf].init(kRows, kBatchUnits * 16, S.x0[buf], S.layers[0].w,
                                     S.layers[0].b, S.act[0], sm_count) != 0) return -1;
         }
@@ -1285,43 +1334,22 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     SeedWords sw = tpow::seed_words(warm);
     DigestMidstate dmid = tpow::make_digest_midstate(sw);
     if (make_model(sw, S.stream, false)) return -1;
-    for (int buf = 0; buf < kBuffers; ++buf) {
-        if (prepare_batch(sw, 0, kBatchUnits, buf, S.stream)) return -1;
-    }
-    if (run_grids(0, kBatchUnits, false) != 0 || cudaStreamSynchronize(S.stream) != cudaSuccess) {
+    constexpr unsigned warm_units=792;
+    if (prepare_batch(sw,0,warm_units,0,S.stream)) return -1;
+    if (run_grids(0,warm_units,false) || cudaStreamSynchronize(S.stream)!=cudaSuccess) {
         if (!S.use_cluster16) return -1;
         (void)cudaGetLastError();
-        S.use_cluster16 = false;
-        if (prepare_batch(sw, 0, kBatchUnits, 0, S.stream) || run_grids(0, kBatchUnits, false)) return -1;
+        S.use_cluster16=false;
+        if (prepare_batch(sw,0,warm_units,0,S.stream) || run_grids(0,warm_units,false)) return -1;
     }
-    if (digest_batch(dmid, 0, kBatchUnits, 0, S.stream)) return -1;
+    if (digest_batch(dmid,0,warm_units,0,S.stream)) return -1;
     CK(cudaStreamSynchronize(S.stream));
 #if TPOW_GRID_GRAPHS
     try_capture_grid_graphs();
-    if (S.has_grid_graphs && (cudaGraphLaunch(S.grid_graph[0][0], S.stream) != cudaSuccess ||
-                              cudaStreamSynchronize(S.stream) != cudaSuccess)) {
-        (void)cudaGetLastError();
-        destroy_grid_graphs();
-    }
+    CK(cudaStreamSynchronize(S.stream));
 #endif
-    if (amx::supported()) {
-        // The untimed dummy model checks both the packing path and the
-        // two-thread arithmetic before either is trusted for a real seed.
-        if (cudaMalloc(&S.device_model, sizeof(amx::Model)) == cudaSuccess &&
-            cudaMallocHost(&S.host_model, sizeof(amx::Model)) == cudaSuccess &&
-            cudaEventCreateWithFlags(&S.host_ready, cudaEventDisableTiming | cudaEventBlockingSync)
-                == cudaSuccess) {
-            if (prepare_host(sw)) return -1;
-            CK(cudaEventSynchronize(S.host_ready));
-            S.use_host = amx::check(S.host_model, warm, S.hdig[0]);
-        }
-        if (!S.use_host) {
-            (void)cudaGetLastError();
-            if (S.host_ready) (void)cudaEventDestroy(S.host_ready);
-            if (S.host_model) (void)cudaFreeHost(S.host_model);
-            if (S.device_model) (void)cudaFree(S.device_model);
-        }
-    }
+    // Pure GPU ownership: retain the entire last batch on device.
+    // No suffix reservation, canonical repack, or worker startup.
     return 0;
 }
 
@@ -1334,7 +1362,7 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     DigestMidstate dmid = tpow::make_digest_midstate(sw);
 
     HostTail host;
-    const bool assist=S.use_host && n_units>=4*kBatchUnits;
+    constexpr bool assist=false;
     if (assist) amx::begin(seed,first_unit+n_units,n_units);
     unsigned suffix=0;
     uint64_t gpu_units=n_units;
@@ -1350,6 +1378,7 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (make_model(sw, S.stream, true)) return -1;
     if (assist && prepare_host(sw)) return -1;
 
+    bool carried=false;
     for (uint64_t b = 0; b <= n_batches; ++b) {
         // A prepared but unlaunched last batch may shrink. Launches that
         // already own GPU output are never shortened retrospectively.
@@ -1371,7 +1400,21 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
 #else
             if (prepare_batch(sw, first, valid, buf, S.stream)) return -1;
 #endif
-            if (run_grids(buf, valid, b == 0)) return -1;
+            bool incoming=false, outgoing=false;
+#if TPOW_AUX_OVERLAP && TPOW_GRID_GRAPHS
+            // FIFO on aux: digest(b-1) -> prepare(b+1) -> digest(b).
+            // Never read across a revocable (AMX-assisted) boundary.
+            if (b+1<n_batches && prepare_batch(sw,first+kBatchUnits,count(b+1),buf^1,S.aux)) return -1;
+            if (valid==kBatchUnits && S.use_cluster16) {
+                incoming=carried;
+                // Never speculate into the suffix reservation. Even a
+                // maximum claim must leave the next full batch intact.
+                outgoing=b+1<n_batches && count(b+1)==kBatchUnits &&
+                         (!assist || gpu_units-(b+2)*kBatchUnits>=amx::max_units);
+                carried=outgoing;
+            }
+#endif
+            if (run_grids(buf,valid,b==0,incoming,outgoing)) return -1;
             if (assist && !b) {
                 CK(cudaEventSynchronize(S.host_ready));
                 amx::launch(S.host_model);
@@ -1379,11 +1422,9 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
             }
 #if TPOW_AUX_OVERLAP
             CK(cudaEventRecord(S.partials_ready[buf], S.stream));
-            // FIFO on aux: digest(b-1) -> prepare(b+1) -> digest(b).
-            // Publish the next input BEFORE waiting on this bundle's head.
-            // This also protects slot reuse without an extra host sync.
-            if (b + 1 < n_batches && prepare_batch(sw, first + kBatchUnits, count(b + 1), buf ^ 1, S.aux))
-                return -1;
+#if !TPOW_GRID_GRAPHS
+            if (b+1<n_batches && prepare_batch(sw,first+kBatchUnits,count(b+1),buf^1,S.aux)) return -1;
+#endif
             CK(cudaStreamWaitEvent(S.aux, S.partials_ready[buf], 0));
             if (digest_batch(dmid, first, valid, slot, S.aux)) return -1;
 #else
