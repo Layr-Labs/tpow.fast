@@ -493,6 +493,13 @@ hidden(const int8_t* __restrict__ x,
     const uint32_t low = (base >> 4) + (1u << 16);
     const uint32_t ax = low + wg * (64 * 8);
     const uint32_t bw = low + 192 * 8;
+    // Full grids exchange adjacent K32 products only in WG1. Broadcast
+    // the four descriptor bases once so they stay uniform in the loop.
+    const uint32_t first = unsigned(wg) & 1u;
+    const uint32_t ax0 = Full ? __shfl_sync(0xffffffff, ax + first * 2, 0) : ax;
+    const uint32_t ax1 = Full ? __shfl_sync(0xffffffff, ax + (1u - first) * 2, 0) : ax + 2;
+    const uint32_t bw0 = Full ? __shfl_sync(0xffffffff, bw + first * wire::mma_step<TPOW_W_SWIZZLE>(1), 0) : bw;
+    const uint32_t bw1 = Full ? __shfl_sync(0xffffffff, bw + (1u - first) * wire::mma_step<TPOW_W_SWIZZLE>(1), 0) : bw + wire::mma_step<TPOW_W_SWIZZLE>(1);
     constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
@@ -524,7 +531,10 @@ hidden(const int8_t* __restrict__ x,
                 unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                    const uint32_t a = j & 1 ? ax1 : ax0;
+                    const uint32_t b = j & 1 ? bw1 : bw0;
+                    mma((2ull<<62 | 32ull<<32) | (a + slab + (j/2)*256),
+                        high | (b + slab + wire::mma_step<TPOW_W_SWIZZLE>(j & 2)), c, true,
                         std::make_index_sequence<128>{});
                 }
                 cute::warpgroup_commit_batch();
