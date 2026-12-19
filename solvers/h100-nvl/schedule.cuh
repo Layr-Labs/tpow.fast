@@ -70,6 +70,27 @@ SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
     }
 }
 
+// A short grid need not be padded to eight complete turns. The 128
+// stationary ranks cover eight row tiles per turn. Two mobile pairs
+// accept only whole four-turn tours of a ninth row tile.
+SCHED_HD constexpr unsigned row_tiles(unsigned turns) {
+    return turns*8+turns/4;
+}
+SCHED_HD constexpr unsigned drain_turns(unsigned units) {
+    unsigned q=(units+98)/99;
+    return q+(row_tiles(q)*12<units);
+}
+SCHED_HD constexpr unsigned embed_rows(unsigned turns) {
+    return (row_tiles(turns)+1)/2*384;
+}
+template<int M,int N>
+SCHED_HD constexpr unsigned active_turns(unsigned block,unsigned turns) {
+    if constexpr (M==1 && N==2)
+        if (block>=kSideBlocks-4) return turns/4*4;
+    return turns;
+}
+static_assert(drain_turns(kRows/16)==kTilesPerBlock && embed_rows(kTilesPerBlock)==kRows);
+
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
     bool load_bias, reuse_w, reuse_x, x_evict_first;
@@ -103,7 +124,8 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
                         it == 0, it != 0, false, evict_x};
             }
             // The same four column groups cover steps/4 supplemental
-            // row tiles for any positive multiple of eight steps.
+            // row tiles. steps is the stationary count, not the
+            // rounded-down local loop bound. Never called here for steps<4.
             const unsigned n=steps/4;
             unsigned ph = it / n, u = it % n;
             return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
