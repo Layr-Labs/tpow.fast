@@ -619,17 +619,17 @@ __global__ void __launch_bounds__(128) pack_w5_kernel(const int8_t* __restrict__
 // The following permutation, repacking kernels and model preprocessing come from
 // 0x471 754938a1-adc3-40a6-beee-67c9b91812ac, with per-layer event publication.
 // Ordering from dadon dadd2447-6a39-4f0b-a4e6-25a09dc3a398.
-// Batch all 16 independent groups. Read canonical PRG rows directly.
+// Batch one full distance matrix per layer. Read canonical PRG rows directly.
 // Applying a common K permutation to both operands leaves Hamming invariant.
 __global__ void __launch_bounds__(128)
-bmma_dist1024_u8(const int8_t* __restrict__ packed, uint8_t* __restrict__ dist_u8) {
+bmma_dist4096_u8(const int8_t* __restrict__ packed, uint8_t* __restrict__ dist_u8) {
     if (blockIdx.x > blockIdx.y) return;
     __shared__ __align__(16) uint32_t sA[64][36];
     __shared__ __align__(16) uint32_t sB[64][36];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int wy = warp >> 1, wx = warp & 1;
-    const int grp = blockIdx.z; // 4 layers x 4 independent groups
-    const int g0 = grp * 1024;
+    const int grp = blockIdx.z;
+    const int g0 = grp * 4096;
     const int row0 = blockIdx.y * 64, col0 = blockIdx.x * 64;
     int acc[2][4][4] = {};
     const int g = lane >> 2, t = lane & 3;
@@ -677,7 +677,7 @@ bmma_dist1024_u8(const int8_t* __restrict__ packed, uint8_t* __restrict__ dist_u
         int q = (v - 15744) >> 2;
         return uint8_t(q < 0 ? 0 : (q > 255 ? 255 : q));
     };
-    uint8_t* dst = dist_u8 + size_t(grp) * 1024u * 1024u;
+    uint8_t* dst = dist_u8 + size_t(grp) * 4096u * 4096u;
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
         #pragma unroll
@@ -686,48 +686,64 @@ bmma_dist1024_u8(const int8_t* __restrict__ packed, uint8_t* __restrict__ dist_u
             int c0 = col0 + wx * 32 + nj * 8 + t * 2;
             uint8_t v0 = q8(acc[mi][nj][0]), v1 = q8(acc[mi][nj][1]);
             uint8_t v2 = q8(acc[mi][nj][2]), v3 = q8(acc[mi][nj][3]);
-            if (r0 >= c0) { dst[size_t(r0)*1024+c0] = v0; dst[size_t(c0)*1024+r0] = v0; }
-            if (r0 >= c0+1) { dst[size_t(r0)*1024+c0+1] = v1; dst[size_t(c0+1)*1024+r0] = v1; }
-            if (r0+8 >= c0) { dst[size_t(r0+8)*1024+c0] = v2; dst[size_t(c0)*1024+r0+8] = v2; }
-            if (r0+8 >= c0+1) { dst[size_t(r0+8)*1024+c0+1] = v3; dst[size_t(c0+1)*1024+r0+8] = v3; }
+            if (r0 >= c0) { dst[size_t(r0)*4096+c0] = v0; dst[size_t(c0)*4096+r0] = v0; }
+            if (r0 >= c0+1) { dst[size_t(r0)*4096+c0+1] = v1; dst[size_t(c0+1)*4096+r0] = v1; }
+            if (r0+8 >= c0) { dst[size_t(r0+8)*4096+c0] = v2; dst[size_t(c0)*4096+r0+8] = v2; }
+            if (r0+8 >= c0+1) { dst[size_t(r0+8)*4096+c0+1] = v3; dst[size_t(c0+1)*4096+r0+8] = v3; }
         }
     }
 }
 
-__global__ void __launch_bounds__(64)
-chain1024_u8(const uint8_t* __restrict__ dist_u8, uint16_t* __restrict__ perm) {
-    __shared__ uint32_t s_best[2][2];
+// One CTA per layer. Each thread owns sixteen candidate rows for the whole walk.
+__global__ void __launch_bounds__(256)
+rowgrid4096_u8(const uint8_t* __restrict__ dist_u8, uint16_t* __restrict__ perm) {
+    __shared__ uint32_t s_best[2][8];
+    __shared__ int first[4];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int grp = blockIdx.x, g0 = grp * 1024;
-    const uint8_t* dgrp = dist_u8 + size_t(grp) * 1024u * 1024u;
-    uint16_t used = 0;
-    int cur = 0;
-    for (int t = 0; t < 1024; ++t) {
-        if ((cur >> 4) == tid) {
-            perm[g0 + t] = uint16_t((g0 & 4095) + cur);
-            used |= uint16_t(1u << (cur & 15));
-        }
-        uint4 v = reinterpret_cast<const uint4*>(dgrp + size_t(cur) * 1024u)[tid];
-        uint32_t words[4] = {v.x, v.y, v.z, v.w};
+    const int layer = blockIdx.x;
+    const uint4* table = reinterpret_cast<const uint4*>(dist_u8 + size_t(layer) * 4096u * 4096u);
+    uint32_t used = 0;
+    int last1 = 0, last2 = 0, last3 = 0, last4 = 0;
+    for (int t = 0; t < 4096; ++t) {
+        const int c = t & 3, slot = (t >> 2) & 31;
+        // Close each quad at its fourth row and the stride-eight ring at its last quad.
+        const uint4 a = c ? table[last1 * 256 + tid] : uint4{};
+        const uint4 b = c == 3 ? table[last3 * 256 + tid] : uint4{};
+        const uint4 x = slot ? table[last4 * 256 + tid] : uint4{};
+        const uint4 y = slot == 31 ? table[first[c] * 256 + tid] : uint4{};
         uint32_t best = 0xffffffffu;
-        if (used != 0xffffu) {
+        auto score = [&](uint32_t u, uint32_t v, uint32_t w, uint32_t z, int base) {
             #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                uint32_t ww = words[w];
-                #pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    int bit = w * 4 + b;
-                    if (!(used & (1u << bit))) {
-                        uint32_t d = (ww >> (b * 8)) & 255u;
-                        best = min(best, (d << 10) | uint32_t(tid * 16 + bit));
-                    }
-                }
+            for (int j = 0; j < 4; ++j) {
+                int bit = base + j;
+                int shift = j * 8;
+                uint32_t quad = ((u >> shift) & 255u) + ((v >> shift) & 255u);
+                uint32_t ring = ((w >> shift) & 255u) + ((z >> shift) & 255u);
+                uint32_t key = ((2 * quad + 3 * ring) << 12) | uint32_t(tid * 16 + bit);
+                if (!(used & (1u << bit))) best = min(best, key);
             }
-        }
+        };
+        score(a.x, b.x, x.x, y.x, 0);
+        score(a.y, b.y, x.y, y.y, 4);
+        score(a.z, b.z, x.z, y.z, 8);
+        score(a.w, b.w, x.w, y.w, 12);
         best = __reduce_min_sync(0xffffffffu, best);
         if (lane == 0) s_best[t & 1][warp] = best;
         __syncthreads();
-        cur = int(min(s_best[t & 1][0], s_best[t & 1][1]) & 1023u);
+        // The intervening opposite-bank barrier protects these reads from the next write.
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) best = min(best, s_best[t & 1][i]);
+        const int pick = int(best & 4095u);
+        if ((pick >> 4) == tid) used |= 1u << (pick & 15);
+        if (tid == 0) {
+            if (slot == 0) first[c] = pick;
+            const int row = (t & ~255) + 4 * ((t >> 7) & 1) + 8 * slot + c;
+            perm[layer * 4096 + row] = uint16_t(pick);
+        }
+        last4 = last3;
+        last3 = last2;
+        last2 = last1;
+        last1 = pick;
     }
 }
 
@@ -894,7 +910,7 @@ struct State {
     LayerDev layers[6];
     int8_t* raw_w = nullptr;      // 4 x 16 MiB scratch for canonical W1..W4
     uint32_t* raw_b = nullptr;    // 4 x 16 KiB scratch for canonical folded b1..b4
-    uint8_t* dist = nullptr;      // 16 x 1024 x 1024 clipped distances
+    uint8_t* dist = nullptr;      // 4 x 4096 x 4096 clipped distances
     uint16_t* perm = nullptr;     // 4 x 8 KiB P1..P4 permutations
     uint32_t* part[kBuffers] = {};   // [kBatchUnits][512] reduced L5 int32 partials
     uint2* w5p = nullptr;       // packed W5 m16n8k32 B fragments (128 KiB)
@@ -926,8 +942,8 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
     if (prg_fill(sw, tpow::stream_w(5), 0, uint64_t(S.layers[5].out) * S.layers[5].in, S.layers[5].w, st)) return -1;
     if (prg_fill(sw, tpow::stream_b(5), 0, uint64_t(S.layers[5].out) * 4,              S.layers[5].b, st)) return -1;
 
-    bmma_dist1024_u8<<<dim3(16,16,16),128,0,st>>>(S.raw_w,S.dist);
-    chain1024_u8<<<16,64,0,st>>>(S.dist,S.perm);
+    bmma_dist4096_u8<<<dim3(64,64,4),128,0,st>>>(S.raw_w,S.dist);
+    rowgrid4096_u8<<<4,256,0,st>>>(S.dist,S.perm);
     repack_hidden_sw128_4_kernel<<<dim3(4096, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
@@ -1199,7 +1215,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     }
     CK(cudaMalloc(&S.raw_w, size_t(4) * 4096 * 4096));
     CK(cudaMalloc(&S.raw_b, size_t(4) * 4096 * sizeof(uint32_t)));
-    CK(cudaMalloc(&S.dist,size_t(16)*1024*1024*sizeof(uint8_t)));
+    CK(cudaMalloc(&S.dist,size_t(4)*4096*4096*sizeof(uint8_t)));
     CK(cudaMalloc(&S.perm,  size_t(4) * 4096 * sizeof(uint16_t)));
     CK(cudaFuncSetAttribute(head_digest_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDigestSmem));
     for (int buf = 0; buf < kBuffers; ++buf) {
