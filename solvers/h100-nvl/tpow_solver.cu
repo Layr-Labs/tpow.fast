@@ -118,7 +118,32 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 // Fold -kOffset into the bias before multiplying by Q_MUL. This keeps most
 // intermediate dot products positive without changing any output bit.
 constexpr uint32_t kOffset = 1376256;
-template<bool Preload = false>
+// Match each channel with the one 128 columns later in the same stationary tile.
+// For folded biases P, choose offsets so P_B - Q*(O_B - kOffset) = O_A.
+__device__ __forceinline__ void prepare_pair(uint32_t* cache, const uint32_t* folded, unsigned x) {
+    constexpr uint32_t Q = tpow::Q_MUL;
+    static_assert(Q * 10946u == 82466u && Q * (0u - 50549u) == 11547u);
+    static_assert(50549ull * 82466 + 10946ull * 11547 == (1ull << 32));
+    const uint32_t t = folded[x + 128] - kOffset;
+    const uint32_t n = (uint64_t(t) * 50549u + 0x80000000ull) >> 32;
+    const uint32_t m = (uint64_t(t) * 10946u + 0x80000000ull) >> 32;
+    const uint32_t d = 10946u * n - 50549u * m;
+    // Rounding bounds the two offsets to within 47007 and 30748 of kOffset.
+    const uint32_t a = folded[x + 128] - Q * d, b = kOffset + d;
+    const unsigned index = (x >> 1) * 4 + (x & 1);
+    cache[index] = cache[index + 2] = a;
+    cache[256 + index] = cache[258 + index] = b;
+    const unsigned j = x / 8, lane = (x / 2) & 3;
+    cache[512 + (j / 2) * 16 + lane * 4 + (j & 1) * 2 + (x & 1)] = folded[x] - Q * (a - kOffset);
+}
+
+__device__ __forceinline__ void pair_read(const uint32_t* p, uint32_t& x, uint32_t& y, uint32_t& z, uint32_t& w) {
+    const unsigned src = __cvta_generic_to_shared(p);
+    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(src) : "memory");
+}
+
+template<bool Preload = false, bool Paired = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr) {
     int tid = threadIdx.x;
@@ -127,19 +152,38 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         uint32_t v[2][16];
+        uint4 pair{};
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            uint2 b = (Preload && g == 0 && j < 4) ? prefetched[j] :
-                *reinterpret_cast<const uint2*>(bias + g * 64 + j * 8 + lane * 2);
+            uint2 b;
+            if constexpr (Paired) {
+                if (g >= 2) {
+                    const int i = (g - 2) * 32 + j * 4;
+                    b = make_uint2(next[i], next[i + 1]);
+                } else if (g == 0 && j < 4) {
+                    b = prefetched[j];
+                } else {
+                    if (!(j & 1))
+                        pair_read(bias + 512 + (g * 4 + j / 2) * 16 + lane * 4, pair.x, pair.y, pair.z, pair.w);
+                    b = j & 1 ? make_uint2(pair.z, pair.w) : make_uint2(pair.x, pair.y);
+                }
+            } else {
+                b = (Preload && g == 0 && j < 4) ? prefetched[j] :
+                    *reinterpret_cast<const uint2*>(bias + g * 64 + j * 8 + lane * 2);
+            }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 int a = g * 32 + j * 4 + i * 2;
                 v[i][j * 2] = c[a] * tpow::Q_MUL + b.x;
                 v[i][j * 2 + 1] = c[a + 1] * tpow::Q_MUL + b.y;
-                if constexpr (Preload) {
+                if constexpr (Preload && !Paired) {
                     asm volatile("mov.b32 %0, %1;" : "=r"(next[a]) : "n"(kOffset));
                     asm volatile("mov.b32 %0, %1;" : "=r"(next[a + 1]) : "n"(kOffset));
                 }
+            }
+            if constexpr (Paired) {
+                const int i = g * 32 + j * 4;
+                pair_read(bias + i * 4 + lane * 4, next[i], next[i+1], next[i+2], next[i+3]);
             }
         }
         #pragma unroll
@@ -219,7 +263,9 @@ static_assert((1u << 26) + kOffset < (1u << 31));
 constexpr int kStages = 2;
 constexpr int kBiasOffset = kStages * (kStageBytes + 16);
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
-constexpr int kSmem = kHeadBarOffset + 32;
+// Only ordinary stationary tiles use the 640-word cache. HEAD keeps its own barrier.
+constexpr int kSmem = kBiasOffset + 640 * 4 + 32;
+static_assert(kSmem <= 227 * 1024 && kHeadBarOffset + 32 <= kSmem);
 
 
 __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -385,6 +431,7 @@ hidden(const int8_t* __restrict__ x,
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
+    constexpr bool paired = !HEAD && M == 2 && N >= 4 && TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0;
     constexpr int consumers = M + N - 1;
     if (tid == 0) {
         #pragma unroll
@@ -409,7 +456,11 @@ hidden(const int8_t* __restrict__ x,
         if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
             const auto tile = tile_at<M, N>(bid, it, steps);
-            const auto tx = transfer<HEAD>(tile, it, t);
+            auto tx = transfer<HEAD>(tile, it, t);
+            if constexpr (paired) {
+                tx.bytes -= tx.bias ? kBiasBytes : 0u;
+                tx.bias = false;
+            }
             const unsigned col = tile.col * 256;
             const unsigned s = t % kStages;
             const unsigned dst = base + s * kStageBytes;
@@ -486,8 +537,20 @@ hidden(const int8_t* __restrict__ x,
 
     // Repopulate each group of offset registers as the epilogue consumes it.
     uint32_t next[128];
-    #pragma unroll
-    for (auto& v : next) v = kOffset;
+    if constexpr (paired) {
+        if (tid < 128) {
+            const unsigned bid = blockIdx.x + ((N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
+            const unsigned col = tile_at<M, N>(bid, 0, steps).col * 256;
+            prepare_pair(cached, bias + col, tid);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 128; i += 4)
+            pair_read(cached + i * 4 + (tid & 3) * 4, next[i], next[i+1], next[i+2], next[i+3]);
+    } else {
+        #pragma unroll
+        for (auto& v : next) v = kOffset;
+    }
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
     // Only the low descriptor word changes. Keep all offsets in 16-byte units.
     const uint32_t low = (base >> 4) + (1u << 16);
@@ -560,11 +623,18 @@ hidden(const int8_t* __restrict__ x,
             }
 #endif
             if (!HEAD && t == 15) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
-                    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];"
-                                 : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory");
+                if constexpr (paired) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; j += 2)
+                        pair_read(tile_bias + 512 + j * 8 + (tid & 3) * 4, first_bias[j].x, first_bias[j].y,
+                                  first_bias[j+1].x, first_bias[j+1].y);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
+                        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];"
+                                     : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory");
+                    }
                 }
             }
             cute::warpgroup_wait<0>();
@@ -590,7 +660,7 @@ hidden(const int8_t* __restrict__ x,
             // Only the first warp releases the stage. Its leader waited for the bulk read.
             if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
         } else {
-            epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
+            epilogue<true, paired>(c, tile.row, col, tile_bias, y, first_bias, next);
             if constexpr (N == 1) {
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
