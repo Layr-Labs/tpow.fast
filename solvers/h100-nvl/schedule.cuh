@@ -125,7 +125,8 @@ constexpr unsigned kXBytes = 192 * 128;
 constexpr unsigned kWBytes = 256 * 128;
 constexpr unsigned kPanelBytes = kXBytes + kWBytes;
 constexpr unsigned kStageBytes = 2 * kPanelBytes;
-constexpr unsigned kBiasBytes = 256 * 4;
+constexpr unsigned kBiasWords = 256 + 16; // payload and one inverse packet route per store
+constexpr unsigned kBiasBytes = kBiasWords * 4;
 struct Transfer {
     unsigned panel, bytes;
     bool x, w, bias;

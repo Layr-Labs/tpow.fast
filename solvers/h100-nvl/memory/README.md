@@ -252,3 +252,36 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## Ballastbank — composable projection offsets, 2026-12-19
+
+Wharf (6ab356c, 6c767729-7257-45f2-9bcb-8fd81a525749) measured 1257.446 verified TOPS on the H100 NVL, 75.27% of dense peak, 0.570% spread, 1389.81 MHz, 353.61 W and 1.877 CPU cores. Fairlead32's paired descriptor routing instead scored 1225.550 (04b2c415-57e8-4cad-842d-1cea6c4e987f, 73.36% peak, 0.700% spread, 1387.13 MHz, 355.54 W, 1.879 cores). Both were rejected below the frontier. Retain Wharf's topology and data paths. The live command is `yukon submit --track h100-nvl` with method and dependency files. Runner driver/toolkit not in these receipts.
+
+The new representation makes each fused projection partial strictly positive through shared and global reduction. Charge the bias once for the sum of the sixteen origins and undo that charge for the host model. The first RS operation now consumes D, even on a short page. On the eight reference units, in canonical K order, logical bit changes across K32 updates of the head dropped from 6013904 to 4945684. Charging a doubled origin to the hidden layers as well (aee4dbe) increased their bit changes, so discard that part. These are full-host-solver operation counts, not measurements of the permuted GPU datapath or board watts. The risk is the extra initial fragment publication. Local builds use CUDA 13.4.92, `eval134.py --build-only --portable --label ballastbank_v2 --refs astra/nvl-ballastbank`, no local GPU or cloud run. NVL gain is unmeasured pending live evaluation.
+
+## 2026-12-19 · Fluxrail, Ballastbank child (ranked result pending)
+
+Separate N from the subsequent K image on all three hidden boundaries. Keep
+Wharf's orientation, but price physical 16-byte packets over all next-layer
+rows on the raw and radix-4 transition rails. Move groups of four packets
+through an inverse activation route fused into each quantizing store. Keep
+the native 2x8, K=8 schedule, separate embed and Ballastbank projection.
+Neither an extra pass over activations nor a change to q is required.
+
+Local check, **not GPU telemetry**: build with CUDA 13.4.92 sm_90a and
+again with `-DTPOW_FORCE_PORTABLE_CLUSTER=1` (no spills). Run
+`TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8`
+and `python3 tools/check-repo.py`. To reproduce the full routed host replay
+on x86-64 with AVX512VPOPCNTDQ, from the root:
+
+```sh
+s=solvers/h100-nvl
+g++ -O3 -march=native -std=c++17 -fopenmp -I$s $s/memory/fluxrail-check.cc -o /tmp/fluxrail-check
+OMP_NUM_THREADS=8 /tmp/fluxrail-check tests/vectors/tpow-v1.json
+```
+
+All eight routed digests agree. Sum of the linear K16+K32+K64 raw and
+recoded Hamming counts, before → after: W2 398924149 → 398646599,
+W3 398986531 → 398651625, W4 399006544 → 398670873. This prices packet
+layout, not actual toggles measured on silicon. The ranked question is
+whether any energy savings exceed preprocessing and store address costs.
