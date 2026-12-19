@@ -195,7 +195,7 @@ __device__ __forceinline__ unsigned map_peer(unsigned bar, unsigned lane) {
     return peer;
 }
 
-template<int M, int N>
+template<int M, int N, bool Square = false>
 __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
@@ -204,13 +204,19 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     // Count their first warps independently per slot, then signal peers once.
     const unsigned gate = 6 + slot;
     if (threadIdx.x >= 128) {
-        asm volatile("barrier.arrive %0, 96;" :: "r"(gate) : "memory");
+        if constexpr (Square) asm volatile("barrier.arrive %0, 192;" :: "r"(gate) : "memory");
+        else asm volatile("barrier.arrive %0, 96;" :: "r"(gate) : "memory");
         return;
     }
-    asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
+    if constexpr (Square) asm volatile("barrier.sync %0, 192;" :: "r"(gate) : "memory");
+    else asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
     if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
-        asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
+        if constexpr (Square)
+            asm volatile("fence.release.sync_restrict::shared::cta.cluster; "
+                         "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];"
+                         :: "r"(peer) : "memory");
+        else asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
 }
 
@@ -371,6 +377,8 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     __syncwarp();
 }
 
+#include "squarewarp.cuh"
+
 // Flatten M (rows) fastest, then N (columns), inside a contiguous CUDA cluster.
 template<bool Full, int M, int N, bool HEAD = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
@@ -378,6 +386,9 @@ hidden(const int8_t* __restrict__ x,
        const int8_t* __restrict__ w,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y,
        const uint2* __restrict__ w5p, uint32_t* __restrict__ part, unsigned length) {
+    constexpr bool square = Full && !HEAD && TPOW_STATIONARY_W && TPOW_SIDE_TOPO == 2 &&
+                            TPOW_X_SWIZZLE == 64 && TPOW_W_SWIZZLE == 32 && TPOW_READY_SLEEP &&
+                            __CUDACC_VER_MAJOR__ >= 13;
     const unsigned steps=Full ? kTilesPerBlock : length;
     extern __shared__ __align__(1024) unsigned char storage[];
     static_assert((M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)));
@@ -416,7 +427,10 @@ hidden(const int8_t* __restrict__ x,
             const unsigned bar = ready + 8 * s;
             // Keep every slot's arrival/empty protocol intact even when a
             // resident operand survives. Each tile advances each parity 8 times.
-            if (it != 0 || t >= kStages) wait_empty(empty + 8 * s, 1 ^ ((t / kStages) & 1));
+            if (it != 0 || t >= kStages) {
+                if constexpr (square) square_empty(empty + 8 * s, 1 ^ ((t / kStages) & 1));
+                else wait_empty(empty + 8 * s, 1 ^ ((t / kStages) & 1));
+            }
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                          :: "r"(bar), "r"(tx.bytes) : "memory");
             if (tx.bias) {
@@ -489,116 +503,139 @@ hidden(const int8_t* __restrict__ x,
     #pragma unroll
     for (auto& v : next) v = kOffset;
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
-    // Only the low descriptor word changes. Keep all offsets in 16-byte units.
-    const uint32_t low = (base >> 4) + (1u << 16);
-    const uint32_t ax = low + wg * (64 * 8);
-    const uint32_t bw = low + 192 * 8;
-    constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
-    #pragma unroll 1
-    for (unsigned iter = 0; iter < steps; ++iter) {
-        const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-        const auto tile = tile_at<M, N>(bid, iter, steps);
-        const int row = tile.row * 192, col = tile.col * 256;
-        uint32_t c[128];
-        #pragma unroll
-        for (int i = 0; i < 128; ++i) c[i] = HEAD ? kOffset : next[i];
-        const auto* tile_bias = cached + tile.bank * 256;
-        uint2 first_bias[4]{};
-#if TPOW_K_UNROLL == 2
-        #pragma unroll 2
-#else
-        #pragma unroll 4
-#endif
-        for (unsigned t = 0; t < 16; ++t) {
-            int s = t % kStages;
-            issue(iter + (t + 1) / 16, (t + 1) % 16);
-            wait_stage(ready + 8 * s, (t / kStages) & 1);
-            // Give group 2 a head start on the epilogue while group 1 finishes K.
-            if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
+    if (square && wg == 1) {
+        #pragma unroll 1
+        for (unsigned iter = 0; iter < steps; ++iter) {
+            const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
+            const auto tile = tile_at<M, N>(bid, iter, steps);
+            uint32_t c[128];
             #pragma unroll
-            for (auto& v : c) cute::warpgroup_fence_operand(v);
-            cute::warpgroup_arrive();
+            for (int i = 0; i < 128; ++i) c[i] = next[i];
+            #pragma unroll 1
+            for (unsigned t = 0; t < 16; ++t) {
+                unsigned slot = t & 1;
+                square_ready(ready + slot * 8, (t / 2) & 1);
+                if (t == TPOW_STAGGER_T) asm volatile("barrier.sync 4, 256;" ::: "memory");
+                square_stage(base, tid, c, slot);
+                asm volatile("fence.proxy.async.shared::cta; barrier.arrive %0, 192;"
+                             :: "r"(6 + slot) : "memory");
+            }
+            square_output(c, tile.row, tile.col * 256, cached + tile.bank * 256, y, next);
+            if constexpr (M == 1) square_bias_join(iter);
+        }
+    } else {
+        // Only the low descriptor word changes. Keep all offsets in 16-byte units.
+        const uint32_t low = (base >> 4) + (1u << 16);
+        const uint32_t ax = low + wg * (64 * 8);
+        const uint32_t bw = low + 192 * 8;
+        constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
+        #pragma unroll 1
+        for (unsigned iter = 0; iter < steps; ++iter) {
+            const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
+            const auto tile = tile_at<M, N>(bid, iter, steps);
+            const int row = tile.row * 192, col = tile.col * 256;
+            uint32_t c[128];
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                constexpr bool reversed = HEAD && TPOW_HEAD_WGMMA;
-                unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
+            for (int i = 0; i < 128; ++i) c[i] = HEAD ? kOffset : next[i];
+            const auto* tile_bias = cached + tile.bank * 256;
+            uint2 first_bias[4]{};
+    #if TPOW_K_UNROLL == 2
+            #pragma unroll 2
+    #else
+            #pragma unroll 4
+    #endif
+            for (unsigned t = 0; t < 16; ++t) {
+                int s = t % kStages;
+                issue(iter + (t + 1) / 16, (t + 1) % 16);
+                wait_stage(ready + 8 * s, (t / kStages) & 1);
+                // Give group 2 a head start on the epilogue while group 1 finishes K.
+                if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
-                        std::make_index_sequence<128>{});
-                }
-                cute::warpgroup_commit_batch();
-            }
-            if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
-            // WG0 issues both stages. The other groups may retire an even
-            // stage once the immediately following odd stage has been submitted.
-            if ((wg==2) && true) {
-                if (!(t & 1)) continue;
-                cute::warpgroup_wait<2>();
-                release_stage<M,N>(release,0);
-            }
-#if TPOW_HEAD_WGMMA
-            if (HEAD && t == 15 && wg == 2) {
-                cute::warpgroup_wait<1>();
-                asm volatile("barrier.sync 3, 128;" ::: "memory");
-                // Use the L1-prefetched projection and distribute exactly 8 KiB
-                // over the 128 lanes that retired this A slab.
-                const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
-                const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                cute::warpgroup_arrive();
                 #pragma unroll
-                for (int n = 0; n < 4; ++n) {
-                    const unsigned off = n * 2048 + (tid & 127) * 16;
-                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
-                                 :: "r"(dst5 + off), "l"(src5 + off) : "memory");
+                for (int i = 0; i < 2; ++i) {
+                    constexpr bool reversed = HEAD && TPOW_HEAD_WGMMA;
+                    unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                            std::make_index_sequence<128>{});
+                    }
+                    cute::warpgroup_commit_batch();
                 }
-                asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
-                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                asm volatile("barrier.sync 3, 128;" ::: "memory");
-                if (tid == 256)
-                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
-                                 :: "r"(base + kHeadBarOffset) : "memory");
-            }
-#endif
-            if (!HEAD && t == 15) {
+                if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
+                // WG0 issues both stages. The other groups may retire an even
+                // stage once the immediately following odd stage has been submitted.
+                if ((wg==2) && true) {
+                    if (!(t & 1)) continue;
+                    cute::warpgroup_wait<2>();
+                    release_stage<M,N,square>(release,0);
+                }
+    #if TPOW_HEAD_WGMMA
+                if (HEAD && t == 15 && wg == 2) {
+                    cute::warpgroup_wait<1>();
+                    asm volatile("barrier.sync 3, 128;" ::: "memory");
+                    // Use the L1-prefetched projection and distribute exactly 8 KiB
+                    // over the 128 lanes that retired this A slab.
+                    const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
+                    const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
+                    #pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+                        const unsigned off = n * 2048 + (tid & 127) * 16;
+                        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
+                                     :: "r"(dst5 + off), "l"(src5 + off) : "memory");
+                    }
+                    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    asm volatile("barrier.sync 3, 128;" ::: "memory");
+                    if (tid == 256)
+                        asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
+                                     :: "r"(base + kHeadBarOffset) : "memory");
+                }
+    #endif
+                if (!HEAD && t == 15) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
+                        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];"
+                                     : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory");
+                    }
+                }
+                cute::warpgroup_wait<0>();
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
-                    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];"
-                                 : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory");
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
+                if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N, square>(release, s);
+    #if TPOW_W5_PREFETCH
+                if (HEAD && t == 12 && tile.load_bias) {
+                    const char* pf = reinterpret_cast<const char*>(w5p + size_t(col / 32) * 128) + (tid % 64) * 128;
+                    if (tid < 64) asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
+                }
+    #endif
+            }
+            if constexpr (HEAD) {
+    #if TPOW_HEAD_WGMMA
+                head_epilogue_wg(c, row, col, tile_bias, part, base + kStageBytes,
+                                 base + kHeadBarOffset, iter & 1, wg);
+    #else
+                head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes);
+                asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
+    #endif
+                // Only the first warp releases the stage. Its leader waited for the bulk read.
+                if (!TPOW_HEAD_RED) release_stage<M, N, square>(release, 1);
+            } else {
+                epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
+                if constexpr (square && M == 1) square_bias_join(iter);
+                if constexpr (N == 1) {
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
                 }
             }
-            cute::warpgroup_wait<0>();
-            #pragma unroll
-            for (auto& v : c) cute::warpgroup_fence_operand(v);
-            // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
-            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(release, s);
-#if TPOW_W5_PREFETCH
-            if (HEAD && t == 12 && tile.load_bias) {
-                const char* pf = reinterpret_cast<const char*>(w5p + size_t(col / 32) * 128) + (tid % 64) * 128;
-                if (tid < 64) asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
-            }
-#endif
         }
         if constexpr (HEAD) {
-#if TPOW_HEAD_WGMMA
-            head_epilogue_wg(c, row, col, tile_bias, part, base + kStageBytes,
-                             base + kHeadBarOffset, iter & 1, wg);
-#else
-            head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes);
-            asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
-#endif
-            // Only the first warp releases the stage. Its leader waited for the bulk read.
-            if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
-        } else {
-            epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
-            if constexpr (N == 1) {
-                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
-            }
+            if ((tid & 31) == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
         }
-    }
-    if constexpr (HEAD) {
-        if ((tid & 31) == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
     }
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
 }
