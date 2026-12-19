@@ -159,3 +159,34 @@ __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
 
 } // namespace tpow_schedule
 #undef SCHED_HD
+
+// Tandem: a warp is a 16 x 2 table. Even lanes own a horizontal
+// activation stripe and odd lanes the vertical weight panel. Only the
+// activation pointer walks as the CTA crosses the page.
+namespace tpow_schedule {
+#ifdef __CUDACC__
+#define TANDEM_HD __host__ __device__ __forceinline__
+#else
+#define TANDEM_HD inline
+#endif
+constexpr unsigned walk_bytes=8*192*4096;
+struct Packet {
+    unsigned src, dst, mask, bytes, stride;
+};
+TANDEM_HD constexpr Packet packet(unsigned block, unsigned lane) {
+    static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_STATIONARY_W);
+    const auto start = tile_at<2,8>(block,0);
+    const unsigned r=block%2, c=block/2%8, q=lane/2;
+    const unsigned panel=(2*q+start.phase)&31;
+    const unsigned slot=(q&1)*kStageBytes;
+    constexpr unsigned chunk=kXBytes/4;
+    if (lane&1) return {((panel+r)*4096+start.col*256)*128,
+                        slot+r*kPanelBytes+kXBytes, 3u<<(2*c), kWBytes, 0};
+    return {act_offset_tile(panel+c/4,start.row)+(c%4)*chunk,
+            slot+(c/4)*kPanelBytes+(c%4)*chunk, 0x5555u<<r, chunk, walk_bytes};
+}
+TANDEM_HD constexpr unsigned owner(unsigned it,unsigned t) {
+    return t ^ ((it&1) ? 14u : 0u);
+}
+#undef TANDEM_HD
+}
