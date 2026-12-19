@@ -252,3 +252,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 696c6031 · retained activation panels
+
+On native full grids, two warpgroups compute a 128-row tile with 416 or 384 columns. Reversing the K32 traversal between visits keeps 48 activation planes resident. The 48-stage schedule uses shorter transfers at the turns. Both groups retire reads before a slot is released, and the issuer consumes both terminal empty phases before the cluster rendezvous. The original path handles short grids and unavailable cluster configurations.
+
+Offline H100 NVL target, CUDA 13.4.92 on Linux ARM64. Both the 44-stage and 48-stage builds used 250 registers per thread without spills in all six new dense kernels. Built with `TPOW_CUTLASS_DIR=/cutlass TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh solvers/h100-nvl sm_90a /out/solver.stock`. The 48-stage kernel restricts empty-slot handoffs to cluster shared memory. Each reader retains its proxy fence. The sender acquires both generic and asynchronous access after the empty wait. Performance is inconclusive pending GPU measurement.

@@ -101,7 +101,7 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, bool Wide = false>
 __global__ void __launch_bounds__(384, 1) __cluster_dims__(2, 1, 1)
 embed_panel_v4_kernel(
     const EmbedInput* __restrict__ input,
@@ -197,6 +197,33 @@ embed_panel_v4_kernel(
             const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
 
+            if constexpr (Wide) {
+                // One vector per lane and K32, ordered for the two RS row fragments.
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    uint32_t z[16];
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        uint4 b = reinterpret_cast<const uint4*>(b_tile + g * 32)[j * 4 + t];
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i) {
+                            int a = j * 8 + i * 2;
+                            z[a]     = c[g * 16 + a]     * kQMul + b.x;
+                            z[a + 1] = c[g * 16 + a + 1] * kQMul + b.y;
+                            z[a + 4] = c[g * 16 + a + 4] * kQMul + b.z;
+                            z[a + 5] = c[g * 16 + a + 5] * kQMul + b.w;
+                        }
+                    }
+                    auto dst = y_panel + (mt * 128 + nt * 8 + g) * 4096 + 16 * tid;
+                    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                                 :: "l"(dst), "r"(pack_top(z[0], z[1], z[4], z[5])),
+                                    "r"(pack_top(z[2], z[3], z[6], z[7])),
+                                    "r"(pack_top(z[8], z[9], z[12], z[13])),
+                                    "r"(pack_top(z[10], z[11], z[14], z[15])) : "memory");
+                }
+                continue;
+            }
+
             // Keep the public parent's adjacent 128-channel panels within each strip.
             int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(nt * 2, r0&~63);
             int8_t* p1_r0 = p0_r0 + tpow_schedule::kActStride;
@@ -264,6 +291,31 @@ struct CachedEmbedPanelV4Op {
         }
         n_pairs = sm_count / CN;
         return (n_pairs > 0) ? 0 : -1;
+    }
+
+    int init_wide() const {
+        auto kern = embed_panel_v4_kernel<CN, ACC_OFFSET, true>;
+        if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess)
+            return -1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = n_pairs * CN;
+        cfg.blockDim = 384;
+        cfg.dynamicSmemBytes = kSmemBytes;
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeClusterDimension;
+        attr.val.clusterDim = {CN, 1, 1};
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        int clusters = 0;
+        return cudaOccupancyMaxActiveClusters(&clusters, kern, &cfg) == cudaSuccess && clusters > 0 ? 0 : -1;
+    }
+
+    int run_wide(cudaStream_t stream, int x0_row_base, int active_rows) const {
+        if (active_rows != tpow_schedule::kRows || active_rows != M_rows) return -1;
+        embed_panel_v4_kernel<CN, ACC_OFFSET, true>
+            <<<dim3(unsigned(n_pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
+                input, tmap_w0, b0_adj, y_panel, active_rows, active_rows / 128, x0_row_base);
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
 
     int run(cudaStream_t stream, int x0_row_base = 0, int active_rows = -1) const {
