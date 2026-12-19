@@ -18,7 +18,11 @@ inline unsigned capacity(uint64_t n) {
 inline int pause_ns(uint64_t w0, uint64_t p0, uint64_t w, uint64_t p) {
     if (!w0 || !p0 || w<w0 || p<p0) return -1;
     const Wide elapsed=w-w0, used=p-p0;
-    if (elapsed>=50000000 && used*100>=elapsed*179) return -1;
+    // Process CPU accounting can jump on a runtime-thread wakeup.
+    // The debit belongs to the entire process. Do not abandon all
+    // remaining claims after one short spike: pay down that debit
+    // before either worker resumes, or cancel when the GPU closes.
+    if (elapsed>=50000000 && used*100>=elapsed*176) return 800000;
     const Wide wake=((used+reserve)*100+target-1)/target;
     if (elapsed>=wake) return 0;
     const Wide dt=wake-elapsed;
