@@ -41,7 +41,7 @@
 #endif
 namespace amx {
 constexpr unsigned drain=1;
-constexpr int threads=TPOW_AMX_THREADS, target=177;
+constexpr int threads=TPOW_AMX_THREADS, target=185;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;
@@ -74,8 +74,10 @@ constexpr int start(int l) { return l == 0 ? 0 : 64 * width + (l - 1) * width * 
 
 bool supported();
 bool check(const Model* model, const uint8_t* seed, const uint8_t* reference);
+bool check_cpu(const uint8_t* seed, const uint8_t* reference);
 void begin(const uint8_t* seed, uint64_t end, uint64_t units);
 void launch(const Model* model);
+void launch_cpu();
 unsigned completed();
 void observe(uint64_t n, uint64_t gpu_progress, unsigned batch, unsigned grid);
 unsigned join();

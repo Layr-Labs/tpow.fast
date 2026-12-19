@@ -127,8 +127,8 @@ embed_panel_v4_kernel(
     const int tid = threadIdx.x, wg = tid / 128, warp_in_wg = tid / 32 % 4;
     const int gid = tid % 32 / 4, t = tid % 4;
     auto* cached = reinterpret_cast<uint32_t*>(smem + BIAS_OFF);
-    for (int j = tid; j < NC * BN; j += 384) {
-        cached[j] = b0_adj[(j / BN * CN + col) * BN + ((j & 240) | ((j & 12) >> 1) | ((j & 2) << 2) | (j & 1))];
+    for (unsigned j = unsigned(tid); j < unsigned(NC * BN); j += 384u) {
+        cached[j] = b0_adj[(j / BN * CN + unsigned(col)) * BN + ((j & 240u) | ((j & 12u) >> 1) | ((j & 2u) << 2) | (j & 1u))];
     }
     if (tid == 0) {
         #pragma unroll
@@ -175,10 +175,13 @@ embed_panel_v4_kernel(
         } else {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         uint64_t da = desc_sw64(base + slot * A + wg * 4096);
+        const unsigned r63 = unsigned(warp_in_wg * 16 + gid);
+        const unsigned r_hi = unsigned(mt * BM + wg * 64);
+        int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(unsigned(col) * 2u, r_hi)
+                                + wire::xvec<64>(r63, unsigned(t));
         #pragma unroll 1
         for (int p = 0; p < NC; ++p) {
             uint64_t db = desc_sw64(base + 2 * A + p * B);
-            int nt = p * CN + col;
             uint32_t c[128]{};
             if constexpr (ACC_OFFSET != 0u) {
                 #pragma unroll
@@ -194,12 +197,7 @@ embed_panel_v4_kernel(
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
 
-            const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
-            const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + (nt / CN) * 256;
-
-            // Keep the public parent's adjacent 128-channel panels within each strip.
-            int8_t* p0_r0 = y_panel + tpow_schedule::act_offset(nt * 2, r0&~63);
-            int8_t* p1_r0 = p0_r0 + tpow_schedule::kActStride;
+            const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + p * 256;
 
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
@@ -210,7 +208,7 @@ embed_panel_v4_kernel(
                     bp[2*j] = make_uint2(z.x, z.y);
                     bp[2*j+1] = make_uint2(z.z, z.w);
                 }
-                int8_t* base_r0 = (g < 2 ? p0_r0 : p1_r0) + wire::xvec<64>(r0&63,(g%2)*4+t);
+                int8_t* base_r0 = p0_r0 + ((unsigned(g) >> 1) * tpow_schedule::kActStride + (unsigned(g) & 1u) * 4096u);
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     uint32_t p[16];
@@ -230,6 +228,7 @@ embed_panel_v4_kernel(
                     }
                 }
             }
+            p0_r0 += 4u * tpow_schedule::kActStride;
         }
         }
         // Consumers finish the old slot and the producer publishes the other.
