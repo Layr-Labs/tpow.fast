@@ -208,7 +208,13 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
+    bool notify = (lane % M == rank % M || lane / M == rank / M);
+    if constexpr (M == 2 && N == 8) {
+        // Notify the current slot's four X owners in our row and one W owner in our column.
+        bool xown = ((lane ^ (lane >> 1) ^ slot) & 1) == 0;
+        notify = xown ? ((lane ^ rank) & 1) == 0 : (lane >> 1) == (rank >> 1);
+    }
+    if (lane < M * N && notify) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -329,7 +335,7 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     uint32_t h[16];
     #pragma unroll
     for (auto& x : h) x = 0;
-    const unsigned bsm = stage + kPanelBytes + 2 * 8192;
+    const unsigned bsm = stage + kXBytes + 2 * 8192;
     wait_stage(hbar, parity);
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
@@ -391,7 +397,8 @@ hidden(const int8_t* __restrict__ x,
         for (int s = 0; s < kStages; ++s) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(ready + s * 8));
             asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
-                         :: "r"(empty + s * 8), "r"(consumers));
+                         :: "r"(empty + s * 8), "r"((M == 2 && N == 8) ?
+                              (((blockIdx.x ^ (blockIdx.x >> 1) ^ s) & 1) ? 2 : 8) : consumers));
         }
         if constexpr (HEAD && TPOW_HEAD_WGMMA)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset));
@@ -426,57 +433,77 @@ hidden(const int8_t* __restrict__ x,
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
             }
             const unsigned r = blockIdx.x % M, c = blockIdx.x / M % N;
-            if (tx.x) {
-                uint64_t activation;
-                if constexpr (TPOW_X_HINT) {
-                    if (tile.x_evict_first)
-                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
-                    else
-                        asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(activation));
-                } else {
-                    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
-                }
-                const int8_t* input = x + act_offset_tile(tx.panel, tile.row);
-                if constexpr (N == 1) {
-                    #pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-                                     "[%0], [%1], 24576, [%2], %3;"
-                                     :: "r"(dst + p * kPanelBytes), "l"(input + p * kActStride),
-                                        "r"(bar), "l"(activation) : "memory");
-                    }
-                } else {
-                    // A 1x2 pair shares one row: rank c sends *all* of X panel c
-                    // to mask 3. Larger clusters distribute eight 48-row slices.
-                    constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
-                    constexpr unsigned perPanel = N == 2 ? 1 : 4;
-                    constexpr unsigned bytes = kXBytes / perPanel;
-                    #pragma unroll
-                    for (unsigned slice = c; slice < 2 * perPanel; slice += N) {
-                        unsigned half = slice / perPanel, offset = (slice % perPanel) * bytes;
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                                     "[%0], [%1], %5, [%2], %3, %4;"
-                                     :: "r"(dst + half * kPanelBytes + offset),
-                                        "l"(input + half * kActStride + offset), "r"(bar),
-                                        "h"(uint16_t(rowMask << r)), "l"(activation), "n"(bytes) : "memory");
-                    }
-                }
-            }
-            if (tx.w) {
-                uint64_t policy;
-                asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-                #pragma unroll
-                for (unsigned p = r; p < 2; p += M) {
-                    const int8_t* src = w + ((tx.panel + p) * 4096 + col) * 128;
-                    unsigned b = dst + p * kPanelBytes + kXBytes;
-                    if constexpr (M == 1) {
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-                                     "[%0], [%1], 32768, [%2], %3;"
-                                     :: "r"(b), "l"(src), "r"(bar), "l"(policy) : "memory");
+            if constexpr (M == 2 && N == 8) {
+                // Rotate owners so the partner must observe the previous W release
+                // even on turns where the pair stays resident in this slot.
+                const bool xown = ((r ^ c ^ s) & 1) == 0;
+                const unsigned slice = c >> 1;
+                const unsigned half = slice >> 1, offset = (slice & 1) * 12288;
+                const auto* xp = x + act_offset_tile(tx.panel, tile.row) + half * kActStride + offset;
+                const auto* wp = w + (tx.panel * 16 + tile.col * 2) * 32768;
+                const unsigned xd = dst + half * kXBytes + offset, wd = dst + 2 * kXBytes;
+                uint64_t xf, wf;
+                asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(xf));
+                asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(wf));
+                const uint16_t xm = uint16_t(0x5555u << r), wm = uint16_t(3u << (2 * c));
+                if (xown ? tx.x : tx.w)
+                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                 "[%0], [%1], %5, [%2], %3, %4;"
+                                 :: "r"(xown ? xd : wd), "l"(xown ? xp : wp), "r"(bar), "h"(xown ? xm : wm),
+                                    "l"(xown ? xf : wf), "r"(xown ? 12288 : 65536) : "memory");
+            } else {
+                if (tx.x) {
+                    uint64_t activation;
+                    if constexpr (TPOW_X_HINT) {
+                        if (tile.x_evict_first)
+                            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
+                        else
+                            asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(activation));
                     } else {
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                                     "[%0], [%1], 32768, [%2], %3, %4;"
-                                     :: "r"(b), "l"(src), "r"(bar), "h"(uint16_t(3u << (2 * c))), "l"(policy) : "memory");
+                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
+                    }
+                    const int8_t* input = x + act_offset_tile(tx.panel, tile.row);
+                    if constexpr (N == 1) {
+                        #pragma unroll
+                        for (int p = 0; p < 2; ++p) {
+                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+                                         "[%0], [%1], 24576, [%2], %3;"
+                                         :: "r"(dst + p * kXBytes), "l"(input + p * kActStride),
+                                            "r"(bar), "l"(activation) : "memory");
+                        }
+                    } else {
+                        // A 1x2 pair shares one row: rank c sends *all* of X panel c
+                        // to mask 3. Larger clusters distribute eight 48-row slices.
+                        constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
+                        constexpr unsigned perPanel = N == 2 ? 1 : 4;
+                        constexpr unsigned bytes = kXBytes / perPanel;
+                        #pragma unroll
+                        for (unsigned slice = c; slice < 2 * perPanel; slice += N) {
+                            unsigned half = slice / perPanel, offset = (slice % perPanel) * bytes;
+                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                         "[%0], [%1], %5, [%2], %3, %4;"
+                                         :: "r"(dst + half * kXBytes + offset),
+                                            "l"(input + half * kActStride + offset), "r"(bar),
+                                            "h"(uint16_t(rowMask << r)), "l"(activation), "n"(bytes) : "memory");
+                        }
+                    }
+                }
+                if (tx.w) {
+                    uint64_t policy;
+                    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+                    #pragma unroll
+                    for (unsigned p = r; p < 2; p += M) {
+                        const int8_t* src = w + (tx.panel * 16 + tile.col * 2 + p) * 32768;
+                        unsigned b = dst + 2 * kXBytes + p * kWBytes;
+                        if constexpr (M == 1) {
+                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+                                         "[%0], [%1], 32768, [%2], %3;"
+                                         :: "r"(b), "l"(src), "r"(bar), "l"(policy) : "memory");
+                        } else {
+                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                         "[%0], [%1], 32768, [%2], %3, %4;"
+                                         :: "r"(b), "l"(src), "r"(bar), "h"(uint16_t(3u << (2 * c))), "l"(policy) : "memory");
+                        }
                     }
                 }
             }
@@ -492,7 +519,8 @@ hidden(const int8_t* __restrict__ x,
     // Only the low descriptor word changes. Keep all offsets in 16-byte units.
     const uint32_t low = (base >> 4) + (1u << 16);
     const uint32_t ax = low + wg * (64 * 8);
-    const uint32_t bw = low + 192 * 8;
+    // Two X halves precede both W halves in each stage.
+    const uint32_t bw = low + 384 * 8;
     constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
@@ -521,10 +549,12 @@ hidden(const int8_t* __restrict__ x,
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 constexpr bool reversed = HEAD && TPOW_HEAD_WGMMA;
-                unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
+                unsigned half = i ^ int(reversed);
+                unsigned slab = (s * kStageBytes + half * kXBytes) / 16;
+                unsigned sw = (s * kStageBytes + half * kWBytes) / 16;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + sw + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
                         std::make_index_sequence<128>{});
                 }
                 cute::warpgroup_commit_batch();
@@ -544,7 +574,7 @@ hidden(const int8_t* __restrict__ x,
                 // Use the L1-prefetched projection and distribute exactly 8 KiB
                 // over the 128 lanes that retired this A slab.
                 const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
-                const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
+                const unsigned dst5 = base + kStageBytes + kXBytes + 2 * 8192;
                 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
                     const unsigned off = n * 2048 + (tid & 127) * 16;
@@ -784,7 +814,7 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
             out_words[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
         }
     }
-    *reinterpret_cast<uint4*>(dst_w + wire::address<TPOW_W_SWIZZLE>(t,panel*128+vec*16)) =
+    *reinterpret_cast<uint4*>(dst_w + wire::paired_address<TPOW_W_SWIZZLE>(t, panel * 128 + vec * 16)) =
         make_uint4(out_words[0], out_words[1], out_words[2], out_words[3]);
 }
 

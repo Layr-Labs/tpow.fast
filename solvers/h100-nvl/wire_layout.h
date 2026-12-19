@@ -26,6 +26,12 @@ template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
     return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
 }
+// Store a column's two K128 halves contiguously for a single multicast.
+template<unsigned W>
+WIRE_HD constexpr unsigned paired_address(unsigned row, unsigned packed_k) {
+    unsigned pair = (packed_k / 256) * 16 + row / 256;
+    return (2 * pair + (packed_k / 128) % 2) * 32768u + panel_byte<W>(row % 256, packed_k % 128);
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
     if constexpr(W==128) return ((off&~63u)+16*i)^((off>>3)&112);
