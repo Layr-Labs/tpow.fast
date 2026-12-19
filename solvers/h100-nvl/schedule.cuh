@@ -49,25 +49,31 @@ static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
-constexpr unsigned kTilesPerBlock = 128;
+// The same number of rows admits two complete spatial partitions:
+// 130 math + 2 embedding CTAs for 264 steps, or 132 math for 260.
+constexpr unsigned kTilesPerBlock = 260;
+constexpr unsigned kScoutSteps = 264;
+static_assert(kScoutSteps*130==kTilesPerBlock*132);
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
-static_assert(kRows == 202752 && kRows % kActRows == 0);
+// An odd 192-row tile is live at the end. Do not round the unit
+// stride; only pad physical storage and the 128-row embed launch.
+// Complete four 128-row tiles per pair even on the final page.
+// sm90a H100 has at most 66 pairs. All padded writes are private.
+constexpr unsigned kStorageRows=(kRows+383)/384*384 + 66*384;
+constexpr unsigned embed_rows(unsigned rows) { return (rows+127)&~127u; }
+static_assert(kRows==411840 && kRows%384==192 && kScoutSteps%8==0);
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
-SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
-    return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
-}
-
-// Fast division-free offset when row == tile_row * 192 (since 384 == 2 * 192).
+// One extent per K256 x M192 parcel. Every warpgroup owns its own
+// contiguous K256 slab. The first two dimensions are interleaved in
+// 384-row pairs, including the ordinary and supplemental tail grids.
+constexpr unsigned kParcel=192*256;
 SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        return ((((tile_row >> 1) * 32 + panel) * 384) + ((tile_row & 1) * 192)) * 128;
-    } else {
-        return (panel * kRows + tile_row * 192) * 128;
-    }
+    return (((tile_row>>1)*32+(panel&~1u)+(tile_row&1))*kParcel)+(panel&1)*8192;
+}
+SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
+    return act_offset_tile(panel,row/192)+(row%192)/64*16384;
 }
 
 struct Tile {
@@ -77,6 +83,22 @@ struct Tile {
 
 template<int M, int N>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
+    if constexpr (M == 2 && N == 4) {
+        if (block >= 88 && block < 96)
+            return {8 * it + 6 + block % 2, 8 + block % 8 / 2, 24, 0,
+                    it == 0, it != 0, false, true};
+        if (block >= kMainBlocks && block < kMainBlocks + kMidBlocks)
+            return {8 * it + 4 + block % 2, 12 + block % 8 / 2, 16, 0,
+                    it == 0, it != 0, false, true};
+    }
+    // Four clusters span each four-row band. The last cluster is split
+    // into 2x4 + four 1x2 pairs; these are the same coordinates as on
+    // the portable path, so both paths can share the residual work.
+    if constexpr (M == 4 && N == 4) {
+        unsigned band = block / 64;
+        return {8 * it + 4 * band + block % 4, block / 4 % 16, band * 16, 0,
+                it == 0, it != 0, false, block / 16 % 4 == 3};
+    }
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
         // Main assigns both halves of bands 0..2 and the low half of 3.
         // Splitting an octet into two portable clusters changes no coordinates.
@@ -119,6 +141,31 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         return {first + strip * M + tile % M, col, (strip * 8) & 31,
                 main ? col / 8 : (N == 1 ? 0 : it & 1), !main || it < 2, false, false, true};
     }
+}
+
+// Eight fringe CTAs share W across rows. The supplemental pair(s)
+// share X across columns, so an odd number of rows requires no padding.
+template<int M,int N>
+SCHED_HD constexpr Tile hybrid(unsigned block,unsigned it,unsigned steps) {
+    if constexpr(M==1 && N==2) {
+        if(block<8) return {8*it+6+block%2,12+block/2,16,0,it==0,it!=0,false,true};
+    }
+    return tile_at<M,N>(block,it,steps);
+}
+
+template<int M,int N>
+SCHED_HD constexpr Tile sweep(unsigned block,unsigned it) {
+    if constexpr (M==1 && N==2) {
+        // A single pair supplies 33 full-width row tiles in eight
+        // channel stripes. Snake so the turn always reuses the same X.
+        if (block>=8) {
+            constexpr unsigned span=kScoutSteps/8;
+            const unsigned stripe=it/span, u=it%span;
+            return {8*kScoutSteps+((stripe&1)?span-1-u:u),2*stripe+block-8,0,
+                    stripe&1,u==0,u!=0,u==0&&it!=0,stripe==7};
+        }
+    }
+    return hybrid<M,N>(block,it,kScoutSteps);
 }
 
 constexpr unsigned kXBytes = 192 * 128;
