@@ -52,23 +52,18 @@ constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
-constexpr unsigned kActStride = kActRows * 128;
+constexpr unsigned kActStride = 192 * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
-SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
-    return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
+// One adjacent K256 strip per row tile. Keep K128 halves separate
+// in the consumer view: each half still has three consecutive WGs.
+SCHED_HD constexpr unsigned act_offset_tile(unsigned panel,unsigned tile) {
+    return ((tile/2*32+(panel&~1u)+tile%2)*2+panel%2)*24576;
 }
-
-// Fast division-free offset when row == tile_row * 192 (since 384 == 2 * 192).
-SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        return ((((tile_row >> 1) * 32 + panel) * 384) + ((tile_row & 1) * 192)) * 128;
-    } else {
-        return (panel * kRows + tile_row * 192) * 128;
-    }
+SCHED_HD constexpr unsigned act_offset(unsigned panel,unsigned row) {
+    return act_offset_tile(panel,row/192)+row%192*128;
 }
+static_assert(act_offset(31,kRows-1)+128==kRows*4096);
 
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
