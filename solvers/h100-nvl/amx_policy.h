@@ -43,9 +43,12 @@ inline bool same(Core a, Core b) {
 // Prefer nonzero, even CPUs in the lower half if topology is masked.
 // Workers additionally compare CPUID physical IDs after binding.
 inline bool select(const Core* cpus, int count, int* ids,int wanted=threads) {
+    if (wanted<=0 || wanted>4 || count<wanted) return false;
     Core selected[4];
     int n=0;
-    for (int pass=0;pass<5;++pass) for (int i=0;i<count;++i) {
+    // Pass 5 relaxes only the masked-topology sibling heuristic when a
+    // small VM (e.g., 2 vCPUs with -1/-1 sysfs) has no other distinct pair.
+    for (int pass=0;pass<6;++pass) for (int i=0;i<count;++i) {
         Core a=cpus[i];
         if ((!a.cpu && pass<4) || ((a.cpu&1) && pass<2)) continue;
         if ((pass==0 || pass==2) && i>count/2) continue;
@@ -53,7 +56,7 @@ inline bool select(const Core* cpus, int count, int* ids,int wanted=threads) {
         for (int j=0;j<n;++j) {
             Core b=selected[j];
             if (same(a,b)) distinct=false;
-            if ((a.id<0 || a.package<0 || b.id<0 || b.package<0) &&
+            if (pass<5 && (a.id<0 || a.package<0 || b.id<0 || b.package<0) &&
                 (a.cpu/2==b.cpu/2 || (count%2==0 &&
                  (a.cpu-b.cpu==count/2 || b.cpu-a.cpu==count/2)))) distinct=false;
         }

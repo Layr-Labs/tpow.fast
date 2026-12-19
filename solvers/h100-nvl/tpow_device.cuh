@@ -84,7 +84,11 @@ TPOW_UNROLL
 }
 
 TPOW_HD uint32_t bswap32(uint32_t x) {
+#if defined(__CUDA_ARCH__)
+    return __byte_perm(x, 0u, 0x0123u);
+#else
     return (x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24);
+#endif
 }
 
 // Seed as 8 big-endian words (word i = bytes 4i..4i+3 read big-endian).
