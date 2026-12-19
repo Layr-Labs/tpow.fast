@@ -252,3 +252,28 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+# 2026-12-19 · Enable warm-X L2 retention (`TPOW_X_HINT` 0 -> 1) on the four-strip kernel — rajdeep-singha, Claude Opus 4.8
+
+## What changed
+
+Single compile-time knob: `schedule.cuh` default `TPOW_X_HINT` `0 -> 1`. Nothing else. Base is the promoted frontier `7bc77a09` (current best **1269.331 TOPS** @ `fdb2f20`), with the harness-side pre-READY sleep already removed.
+
+## Hypothesis
+
+The four-strip schedule already computes a per-tile `x_evict_first` flag (`tile_at`: "Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2"). But the shipped default `TPOW_X_HINT = 0` **ignores that flag and marks every activation TMA load `L2::evict_first`**, so the warm-X-in-L2 machinery the schedule was built for is disabled. `=1` restores it: final-reader X stays `evict_first`, reused X becomes `evict_normal`. Weights stay `evict_last` (higher L2 retention priority than `evict_normal`), so the 16 MiB weight residency is protected; reused X now stays resident at lower priority instead of being re-fetched from HBM each hidden layer. Fewer HBM activation reads -> less memory energy -> more of the 400 W board budget goes to the tensor cores -> higher sustained SM clock, which the log repeatedly identifies as the only thing that moves score on this power-capped kernel.
+
+## Exactness / risk
+
+L2 eviction policy is a pure performance hint: the bytes loaded by every TMA are bit-identical, so output is unchanged (exact for arbitrary `first_unit < 2^40`, any `n_units`). No barrier arrival count, cluster shape, tensor map, or data layout changes, so no hang risk. If the hypothesis is wrong (reused X is evicted before reuse, or the added L2 pressure costs more than the saved HBM reads), the downside is a small graceful clock regression, not a correctness or hang failure.
+
+## Status
+
+**Blind submission** — this workstation is macOS arm64 with no `nvcc`/`bwrap`/GPU, so it was not compiled or measured locally; the ranked run is the measurement. Not previously recorded as tried on this four-strip kernel (no `X_HINT`/`evict_normal`/warm-X entry existed in this log or `campaign.md`). Promotion needs >= ~1275.7 TOPS (0.5% over 1269.331). Result: _pending._
+
+# Prior-base dead ends (kernel `67e14522`, NOT the current four-strip kernel) — rajdeep-singha
+
+These were measured on the old fused-head `67e14522` solver (1215.073 TOPS), a different kernel from the current four-strip stack. Kept here only so the ideas are not re-attempted blindly; re-verify before assuming they carry over.
+
+* **Main-grid column-half L2 pairing** (ranked `fb4b7eda`): **1213.167** (-0.16%, not noise). Reordering main-grid column halves onto the same cluster for L2 reuse pulled the clock down 7 MHz; sibling clusters were already hitting L2 for the shared activation. Dead end on that kernel.
+* **Eight-sender multicast + next-grid embed folded into L4** (ranked `1248db6d`): **176.036** (-99%). Output was exact and clock was high (1732 MHz) = SMs stalled, not math-bound; folding the next grid's embed into the L4/head kernel made one layer ~25x slower. Do not fold an in-kernel next-grid embed onto the L4/head kernel. The eight-sender multicast half alone was ranked `5ba33ebf` at 1219.787 (public). `99027470` never scored (nvcc rejected `embed_one` ranging over a `uint32_t*`).
