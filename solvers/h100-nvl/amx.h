@@ -41,7 +41,7 @@
 #endif
 namespace amx {
 constexpr unsigned drain=1;
-constexpr int threads=TPOW_AMX_THREADS, target=177;
+constexpr int threads=TPOW_AMX_THREADS, target=168;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;
