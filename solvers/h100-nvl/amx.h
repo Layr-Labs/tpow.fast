@@ -1,5 +1,5 @@
 #define TPOW_AMX_BATCH 2
-#define TPOW_AMX_CHUNK 16
+#define TPOW_AMX_CHUNK 12
 #define TPOW_AMX_STREAM_A 1
 #define TPOW_AMX_STREAM_B 1
 #define TPOW_AMX_SERP_J 1
@@ -22,7 +22,7 @@
 #define TPOW_AMX_STREAM_B 1
 #endif
 #ifndef TPOW_AMX_CHUNK
-#define TPOW_AMX_CHUNK 16
+#define TPOW_AMX_CHUNK 12
 #endif
 #ifndef TPOW_AMX_THREADS
 #define TPOW_AMX_THREADS 2
@@ -34,14 +34,14 @@
 #define TPOW_AMX_INNER 0
 #endif
 #ifndef TPOW_AMX_BATCH
-#define TPOW_AMX_BATCH 4
+#define TPOW_AMX_BATCH 2
 #endif
 #ifndef TPOW_AMX_SERP_J
 #define TPOW_AMX_SERP_J 0
 #endif
 namespace amx {
 constexpr unsigned drain=1;
-constexpr int threads=TPOW_AMX_THREADS, target=177;
+constexpr int threads=TPOW_AMX_THREADS, target=194;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;
@@ -58,14 +58,16 @@ constexpr Plan defaults{};
 static_assert(defaults.valid());
 constexpr int width = 4096;
 constexpr int max_units = 65536;
+constexpr int vnni_max_units = 8192;
 constexpr int weights = width * (64 + 4 * width + 32);
 constexpr int biases = 5 * width + 32;
 
 // TDPBSSD needs four consecutive K bytes per output channel. Each
 // 32x64 panel contains two 16x16 tiles of 32-bit words.
+// In VNNI 6x64 mode, L0..L4 use [out/64][in/4][4][16] panels and L5 uses [in/4][2][16].
 struct alignas(64) Model {
     int8_t w[weights];
-    uint32_t b[biases]; // natural b * Q_MUL modulo 2^32
+    uint32_t b[biases];
 };
 
 constexpr int in_width(int l) { return l == 0 ? 64 : width; }
@@ -73,9 +75,12 @@ constexpr int out_width(int l) { return l == 5 ? 32 : width; }
 constexpr int start(int l) { return l == 0 ? 0 : 64 * width + (l - 1) * width * width; }
 
 bool supported();
-bool check(const Model* model, const uint8_t* seed, const uint8_t* reference);
+bool is_vnni();
+Model* alloc_vnni_model();
+void free_vnni_model(Model* m);
+bool check(Model* model, const uint8_t* seed, const uint8_t* reference);
 void begin(const uint8_t* seed, uint64_t end, uint64_t units);
-void launch(const Model* model);
+void launch(Model* model);
 unsigned completed();
 void observe(uint64_t n, uint64_t gpu_progress, unsigned batch, unsigned grid);
 unsigned join();
@@ -87,7 +92,7 @@ struct Profile {
     uint64_t part[5]{}, total=0, cycles=0, thread_ns=0;
 };
 bool configure(Plan);
-unsigned run(const Model*,const uint8_t*,uint64_t end,unsigned n,Mode,uint64_t ns=0);
+unsigned run(Model*,const uint8_t*,uint64_t end,unsigned n,Mode,uint64_t ns=0);
 Profile profile();
 int available();
 void prepare_panel(const Model*);
