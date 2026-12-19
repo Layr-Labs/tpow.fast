@@ -252,3 +252,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 696c6031 · overlapping ordinary transfers
+
+On full stationary grids, warpgroup 2 posts stages 2, 4, …, 14 after retiring the preceding even stage and arriving at its release gate. Warpgroup 0 still publishes both slot releases and posts the first two stages of each tile. This lets it start the odd product without issuing the next transfer. Following `5e27435a` (`triplet.cuh`), the final four side blocks fence shared bias reads and synchronize after tiles 31 and 63 before reusing the same banks. Projections and short grids keep the original schedule.
+
+Offline H100 NVL target, CUDA 13.4.92 on Linux ARM64. Built with `TPOW_CUTLASS_DIR=/cutlass TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh solvers/h100-nvl sm_90a /out/solver.stock`. Full ordinary 2×8, 2×4 and 1×2 use 160, 159 and 163 registers without spills. Performance is inconclusive without GPU measurements.

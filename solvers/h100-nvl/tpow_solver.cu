@@ -405,8 +405,9 @@ hidden(const int8_t* __restrict__ x,
     // Only lanes 0..M*N-1 of warp zero send remote releases. Never map
     // an out-of-cluster rank, even on the other lanes.
     const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, tid % (M * N)) : empty;
-    auto issue = [&](unsigned it, unsigned t) {
-        if (tid < 32 && elected && it < steps) {
+    constexpr bool split = Full && !HEAD && TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0;
+    auto issue = [&](unsigned it, unsigned t, unsigned owner = 0) {
+        if ((split ? (tid >> 5) == owner : tid < 32) && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
             const auto tile = tile_at<M, N>(bid, it, steps);
             const auto tx = transfer<HEAD>(tile, it, t);
@@ -511,7 +512,8 @@ hidden(const int8_t* __restrict__ x,
 #endif
         for (unsigned t = 0; t < 16; ++t) {
             int s = t % kStages;
-            issue(iter + (t + 1) / 16, (t + 1) % 16);
+            if (!(split && (t & 1) && t != 15))
+                issue(iter + (t + 1) / 16, (t + 1) % 16);
             wait_stage(ready + 8 * s, (t / kStages) & 1);
             // Give group 2 a head start on the epilogue while group 1 finishes K.
             if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
@@ -530,12 +532,13 @@ hidden(const int8_t* __restrict__ x,
                 cute::warpgroup_commit_batch();
             }
             if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
-            // WG0 issues both stages. The other groups may retire an even
-            // stage once the immediately following odd stage has been submitted.
+            // WG0 publishes both releases. WG2 must arrive at the even gate
+            // before its first warp can wait for that slot to refill it.
             if ((wg==2) && true) {
                 if (!(t & 1)) continue;
                 cute::warpgroup_wait<2>();
                 release_stage<M,N>(release,0);
+                if (split && t != 15) issue(iter, t + 1, 8);
             }
 #if TPOW_HEAD_WGMMA
             if (HEAD && t == 15 && wg == 2) {
@@ -591,6 +594,13 @@ hidden(const int8_t* __restrict__ x,
             if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
         } else {
             epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
+            if constexpr (split && M == 1 && N == 2) {
+                // Finish generic reads before WG2 reloads the same bias bank.
+                if (blockIdx.x >= kSideBlocks - 4 && (iter == 31 || iter == 63)) {
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncthreads();
+                }
+            }
             if constexpr (N == 1) {
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
