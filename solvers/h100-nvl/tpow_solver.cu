@@ -29,6 +29,7 @@
 #include "tpow_device.cuh"
 #include "wire_layout.h"
 #include "schedule.cuh"
+#include "relay_map.cuh"
 
 #ifndef TPOW_AUX_OVERLAP
 #define TPOW_AUX_OVERLAP 1
@@ -118,7 +119,7 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 // Fold -kOffset into the bias before multiplying by Q_MUL. This keeps most
 // intermediate dot products positive without changing any output bit.
 constexpr uint32_t kOffset = 1376256;
-template<bool Preload = false>
+template<bool Preload = false, bool WriteBack = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr) {
     int tid = threadIdx.x;
@@ -152,8 +153,13 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
             int channel = col + g * 64;
             int8_t* dst = y + (Preload ? act_offset_tile(unsigned(channel)>>7,row)+(r&~63)*128u : act_offset(channel/128,r&~63))
                 + wire::xvec<64>(r&63,(g%2)*4+lane)+i*512;
-            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+            if constexpr (WriteBack) {
+                asm volatile("st.global.wb.v4.u32 [%0], {%1,%2,%3,%4};"
+                             :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+            } else {
+                asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                             :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+            }
         }
     }
 }
@@ -603,6 +609,14 @@ hidden(const int8_t* __restrict__ x,
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
 }
 
+struct RelayWeights {
+    const int8_t* w[4];
+    const uint32_t* b[4];
+};
+#if TPOW_HEAD_WGMMA && !TPOW_HEAD_RED
+#include "relay.cuh"
+#endif
+
 // Pack natural row-major W5[32][4096] into m16n8k32 B fragments matching head_epilogue's A
 // packing: w5p[k32][n8][lane] = {W5[8n8+g][32k32 + {2t, 2t+1, 8+2t, 9+2t}],
 //                                W5[8n8+g][32k32 + 16 + {2t, 2t+1, 8+2t, 9+2t}]}.
@@ -886,6 +900,7 @@ struct State {
     cudaEvent_t prepared[2] = {}, partials_ready[2] = {};
 #endif
     bool use_cluster16 = false;
+    int8_t* relay_storage = nullptr;
 #if TPOW_EMBED_V4
     tpow_embed_v4::CachedEmbedPanelV4Op<2, 0u> embed_op[kBuffers]{};
 #endif
@@ -946,6 +961,41 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
     return 0;
 }
 
+#if TPOW_SIDE_TOPO == 2 && TPOW_HEAD_WGMMA && !TPOW_HEAD_RED
+// The stream joins protect cluster-private scratch across consecutive grids.
+int relay_grid(uint32_t* part) {
+    const RelayWeights weights{{S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w},
+                               {S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b}};
+    CK(cudaEventRecord(S.input_ready, S.stream));
+    CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
+    CK(cudaStreamWaitEvent(S.side, S.input_ready, 0));
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeLaunchCompletionEvent;
+    attr.val.launchCompletionEvent.event = S.launched;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = kMainBlocks;
+    cfg.blockDim = 384;
+    cfg.dynamicSmemBytes = kSmem;
+    cfg.stream = S.stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    CK(cudaLaunchKernelEx(&cfg, relay<2, 8>, S.act[0], S.relay_storage, weights, (const uint2*)S.w5p, part));
+    CK(cudaStreamWaitEvent(S.side_mid, S.launched, 0));
+    attr.val.launchCompletionEvent.event = S.mid_launched;
+    cfg.gridDim = kMidBlocks;
+    cfg.stream = S.side_mid;
+    CK(cudaLaunchKernelEx(&cfg, relay<2, 4>, S.act[0], S.relay_storage, weights, (const uint2*)S.w5p, part));
+    CK(cudaEventRecord(S.mid_done, S.side_mid));
+    CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
+    relay<1, 2><<<kSideBlocks, 384, kSmem, S.side>>>(S.act[0], S.relay_storage, weights, (const uint2*)S.w5p, part);
+    CK(cudaGetLastError());
+    CK(cudaEventRecord(S.side_done, S.side));
+    CK(cudaStreamWaitEvent(S.stream, S.mid_done, 0));
+    CK(cudaStreamWaitEvent(S.stream, S.side_done, 0));
+    return 0;
+}
+#endif
+
 // One 202,752-row grid: embed, L1..L3, fused L4+L5 head partials into part[g * kGridUnits ...].
 template<bool Full>
 int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock) {
@@ -959,6 +1009,16 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
     embed<<<kRows / 64 * 16, 128, 0, S.stream>>>(
         S.x0[buf] + size_t(off) * 1024u, S.layers[0].w, S.layers[0].b, S.act[0]);
     CK(cudaGetLastError());
+#endif
+#if TPOW_SIDE_TOPO == 2 && TPOW_HEAD_WGMMA && !TPOW_HEAD_RED
+    if constexpr (Full) {
+        if (S.use_cluster16) {
+            if (wait_weights && g == 0) {
+                for (int l = 1; l <= 5; ++l) CK(cudaStreamWaitEvent(S.stream, S.w_ready[l], 0));
+            }
+            return relay_grid(S.part[buf] + size_t(off) * 512u);
+        }
+    }
 #endif
     for (int j = 0; j < 4; ++j) {
         if (wait_weights && g == 0) {
@@ -1267,6 +1327,16 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         }
     }
     (void)cudaGetLastError();
+#endif
+
+#if TPOW_SIDE_TOPO == 2 && TPOW_HEAD_WGMMA && !TPOW_HEAD_RED
+    if (S.use_cluster16) {
+        CK(cudaFuncSetAttribute(relay<2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        CK(cudaFuncSetAttribute(relay<2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+        CK(cudaFuncSetAttribute(relay<2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+        CK(cudaFuncSetAttribute(relay<1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+        CK(cudaMalloc(&S.relay_storage, relay_bytes));
+    }
 #endif
 
     // Warm up kernels and initialize padding rows with a disposable seed.
