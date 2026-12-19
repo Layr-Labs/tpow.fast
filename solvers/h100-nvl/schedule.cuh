@@ -35,6 +35,9 @@
 #ifndef TPOW_K_UNROLL
 #define TPOW_K_UNROLL 4
 #endif
+#ifndef TPOW_TILES_PER_BLOCK
+#define TPOW_TILES_PER_BLOCK 256
+#endif
 
 #ifdef __CUDACC__
 #define SCHED_HD __host__ __device__ __forceinline__
@@ -46,14 +49,16 @@ namespace tpow_schedule {
 
 static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 2);
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
+static_assert(TPOW_TILES_PER_BLOCK == 128 || TPOW_TILES_PER_BLOCK == 256 || TPOW_TILES_PER_BLOCK == 512);
 constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
-constexpr unsigned kTilesPerBlock = 128;
+constexpr unsigned kTilesPerBlock = TPOW_TILES_PER_BLOCK;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
-static_assert(kRows == 202752 && kRows % kActRows == 0);
+static_assert(kRows == kTilesPerBlock * 1584u && kRows % kActRows == 0 && kRows % 128 == 0);
+static_assert(static_cast<unsigned long long>(kRows) * 4096ull < (1ull << 32));
 
 // SW128 stays entirely within a row. All 192-row transfers start on a
 // multiple of 192, so even a two-panel copy needs no boundary fixup.
@@ -69,6 +74,19 @@ SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
         return (panel * kRows + tile_row * 192) * 128;
     }
 }
+
+// Exact 1-step partial-grid sizing (96 units/step + 12 units per 4 steps).
+constexpr bool trim_tail = TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0;
+SCHED_HD constexpr unsigned grid_units(unsigned steps) {
+    return 96 * steps + 12 * (steps / 4);
+}
+SCHED_HD constexpr unsigned grid_steps(unsigned units) {
+    if constexpr (!trim_tail) return 8 * ((units + 791) / 792);
+    unsigned s = (units + 98) / 99;
+    return s + (grid_units(s) < units);
+}
+static_assert(grid_units(kTilesPerBlock) == kRows / 16);
+static_assert(!trim_tail || (grid_steps(1) == 1 && grid_steps(397) == 5));
 
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
@@ -103,10 +121,11 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
                         it == 0, it != 0, false, evict_x};
             }
             // The same four column groups cover steps/4 supplemental
-            // row tiles for any positive multiple of eight steps.
-            const unsigned n=steps/4;
+            // row tiles. Only complete 4-step groups run on these four CTAs.
+            const unsigned n = steps / 4;
+            if (n == 0) return {0, 0, 0, 0, false, false, false, false};
             unsigned ph = it / n, u = it % n;
-            return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
+            return {8 * steps + ((ph & 1) ? n - 1 - u : u), 4 * ph + block - tail, 0, ph & 1,
                     u == 0, u != 0, u == 0 && it != 0, ph == 3};
         }
     } else {
