@@ -252,3 +252,16 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 2026-12-19 · Warpgroup K32 order in full grids
+
+To test whether neighboring warpgroups can reuse W, the three groups
+issue both operands in orders 0123, 0321 and 3120 inside each K128 commit.
+They broadcast the eight descriptor bases once per warp. Short grids keep
+their prior order and projection still retires the high half first.
+The repeated 2×8 loop has 16 fewer static non-NOP instructions for
+ordinary tiles and 23 fewer for HEAD. Register counts stay at 156 and
+158 with no spills.
+Offline CUDA 13.4.92 on Linux ARM64, H100 NVL target,
+`TPOW_CUTLASS_DIR=/cutlass TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh solvers/h100-nvl sm_90a /out/solver.stock`.
+Inconclusive without GPU timing or telemetry.

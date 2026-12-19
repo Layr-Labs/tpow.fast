@@ -493,6 +493,21 @@ hidden(const int8_t* __restrict__ x,
     const uint32_t low = (base >> 4) + (1u << 16);
     const uint32_t ax = low + wg * (64 * 8);
     const uint32_t bw = low + 192 * 8;
+    // Full grids use 0123, 0321 and 3120 within each K128 commit.
+    // The same position selects both operands. Half order stays unchanged.
+    uint32_t axq[4], bwq[4];
+    #pragma unroll
+    for (unsigned q = 0; q < 4; ++q) {
+        unsigned k = q;
+        if constexpr (Full) {
+            if (wg == 1 && (q & 1)) k = 4 - q;
+            if (wg == 2 && (q == 0 || q == 3)) k = 3 - q;
+        }
+        const unsigned a = ax + (k / 2) * 256 + (k % 2) * 2;
+        const unsigned b = bw + wire::mma_step<TPOW_W_SWIZZLE>(k);
+        axq[q] = Full ? __shfl_sync(0xffffffff, a, 0) : a;
+        bwq[q] = Full ? __shfl_sync(0xffffffff, b, 0) : b;
+    }
     constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
@@ -524,7 +539,8 @@ hidden(const int8_t* __restrict__ x,
                 unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                    const uint32_t a = axq[j], b = bwq[j];
+                    mma((2ull<<62 | 32ull<<32) | (a + slab), high | (b + slab), c, true,
                         std::make_index_sequence<128>{});
                 }
                 cute::warpgroup_commit_batch();
