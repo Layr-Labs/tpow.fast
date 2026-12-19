@@ -41,7 +41,7 @@
 #endif
 namespace amx {
 constexpr unsigned drain=1;
-constexpr int threads=TPOW_AMX_THREADS, target=177;
+constexpr int threads=TPOW_AMX_THREADS;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;
@@ -72,6 +72,7 @@ constexpr int in_width(int l) { return l == 0 ? 64 : width; }
 constexpr int out_width(int l) { return l == 5 ? 32 : width; }
 constexpr int start(int l) { return l == 0 ? 0 : 64 * width + (l - 1) * width * width; }
 
+bool wide_image();
 bool supported();
 bool check(const Model* model, const uint8_t* seed, const uint8_t* reference);
 void begin(const uint8_t* seed, uint64_t end, uint64_t units);
