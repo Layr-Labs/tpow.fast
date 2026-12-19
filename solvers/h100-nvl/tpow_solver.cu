@@ -208,7 +208,15 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
+    if constexpr (M == 4) {
+        // Return to the two X publishers in this row and both W publishers
+        // in this column. A held W slot still needs all four returns.
+        const bool x_owner = !((lane ^ (lane >> 1) ^ slot) & 1);
+        if (lane < 16 && !((lane ^ rank) & (x_owner ? 5 : 10))) {
+            unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
+            asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
+        }
+    } else if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -371,8 +379,8 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     __syncwarp();
 }
 
-// Flatten M (rows) fastest, then N (columns), inside a contiguous CUDA cluster.
-template<bool Full, int M, int N, bool HEAD = false>
+// Only the full native 4x4 cluster uses interleaved rank bits.
+template<bool Full, int M, int N, bool HEAD = false, bool CrossMid = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const int8_t* __restrict__ x,
        const int8_t* __restrict__ w,
@@ -380,12 +388,14 @@ hidden(const int8_t* __restrict__ x,
        const uint2* __restrict__ w5p, uint32_t* __restrict__ part, unsigned length) {
     const unsigned steps=Full ? kTilesPerBlock : length;
     extern __shared__ __align__(1024) unsigned char storage[];
-    static_assert((M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)));
+    static_assert((Full && kCrossed && M == 4 && N == 4) ||
+                  (M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)));
+    static_assert(!CrossMid || (Full && kCrossed && M == 2 && N == 4));
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr int consumers = M + N - 1;
+    constexpr int consumers = M == 4 ? 4 : M + N - 1;
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -405,10 +415,14 @@ hidden(const int8_t* __restrict__ x,
     // Only lanes 0..M*N-1 of warp zero send remote releases. Never map
     // an out-of-cluster rank, even on the other lanes.
     const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, tid % (M * N)) : empty;
+    // Precompute the two possible half-panel origins outside the K loop.
+    const auto home = tile_at<M, N, CrossMid>(blockIdx.x, 0);
+    const auto* x0 = M == 4 ? x + act_offset_tile((home.col >> 1) & 1, home.row) : x;
+    const auto* w0 = M == 4 ? w + ((home.row >> 1) & 1) * (4096 * 128) + home.col * kWBytes : w;
     auto issue = [&](unsigned it, unsigned t) {
         if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-            const auto tile = tile_at<M, N>(bid, it, steps);
+            const auto tile = tile_at<M, N, CrossMid>(bid, it, steps);
             const auto tx = transfer<HEAD>(tile, it, t);
             const unsigned col = tile.col * 256;
             const unsigned s = t % kStages;
@@ -417,13 +431,43 @@ hidden(const int8_t* __restrict__ x,
             // Keep every slot's arrival/empty protocol intact even when a
             // resident operand survives. Each tile advances each parity 8 times.
             if (it != 0 || t >= kStages) wait_empty(empty + 8 * s, 1 ^ ((t / kStages) & 1));
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                         :: "r"(bar), "r"(tx.bytes) : "memory");
+            const unsigned rank = bid & 15;
+            const unsigned row4 = home.row & 3, col4 = home.col & 3;
+            const bool send_x = !((row4 ^ col4 ^ s) & 1);
+            const bool held = M == 4 && !send_x && !tx.w;
+            if (held) {
+                // The two W publishers exchange the sole ready arrival after
+                // acquiring empty. Neither can return before its partner posts.
+                unsigned remote = map_peer(bar, rank ^ 4);
+                asm volatile("mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%0], %1;"
+                             :: "r"(remote), "r"(tx.bytes) : "memory");
+            } else {
+                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                             :: "r"(bar), "r"(tx.bytes) : "memory");
+            }
             if (tx.bias) {
                 asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
                              "[%0], [%1], %3, [%2];"
                              :: "r"(base + kBiasOffset + tile.bank * kBiasBytes),
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
+            }
+            if constexpr (M == 4) {
+                if (held) return;
+                const auto* xp = x0 + it * (8 * 192 * 4096) + tx.panel * kActStride;
+                const auto* wp = w0 + tx.panel * (4096 * 128);
+                const unsigned xd = dst + (col4 >> 1) * kPanelBytes;
+                const unsigned wd = dst + (row4 >> 1) * kPanelBytes + kXBytes;
+                uint64_t xf, wf;
+                asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(xf));
+                asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(wf));
+                const uint16_t xm = uint16_t(0x0505u << (rank & 5));
+                const uint16_t wm = uint16_t(0x0033u << (rank & 10));
+                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                             "[%0], [%1], %5, [%2], %3, %4;"
+                             :: "r"(send_x ? xd : wd), "l"(send_x ? xp : wp), "r"(bar),
+                                "h"(send_x ? xm : wm), "l"(send_x ? xf : wf),
+                                "r"(send_x ? kXBytes : kWBytes) : "memory");
+                return;
             }
             const unsigned r = blockIdx.x % M, c = blockIdx.x / M % N;
             if (tx.x) {
@@ -497,7 +541,7 @@ hidden(const int8_t* __restrict__ x,
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
         const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-        const auto tile = tile_at<M, N>(bid, iter, steps);
+        const auto tile = tile_at<M, N, CrossMid>(bid, iter, steps);
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
         #pragma unroll
@@ -984,7 +1028,8 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         cfg.stream = S.stream;
         cfg.attrs = &attr;
         cfg.numAttrs = 1;
-        auto mainK = S.use_cluster16 ? (head ? hidden<Full, 2, 8, true> : hidden<Full, 2, 8, false>)
+        constexpr int mainM = Full ? kNativeM : 2, mainN = 16 / mainM;
+        auto mainK = S.use_cluster16 ? (head ? hidden<Full, mainM, mainN, true> : hidden<Full, mainM, mainN, false>)
                                      : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
         CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
@@ -1003,7 +1048,9 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         mcfg.stream = S.side_mid;
         mcfg.attrs = &mattr;
         mcfg.numAttrs = 1;
-        auto midK = head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>;
+        auto midK = S.use_cluster16 ? (head ? hidden<Full, 2, 4, true, Full && kCrossed>
+                                             : hidden<Full, 2, 4, false, Full && kCrossed>)
+                                    : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
         CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
                               (const uint2*)S.w5p, part, steps));
         CK(cudaEventRecord(S.mid_done, S.side_mid));
@@ -1243,14 +1290,16 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     // Probe non-portable 16-CTA cluster support; cleanly fall back to portable 8-CTA Cluster<2,4,1> if rejected.
     S.use_cluster16 = false;
 #if !TPOW_FORCE_PORTABLE_CLUSTER
-    if (cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<true, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<true, 2, 8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<true, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+    if (cudaFuncSetAttribute(hidden<true, kNativeM, kNativeN>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, kNativeM, kNativeN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, kNativeM, kNativeN, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, kNativeM, kNativeN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<false, 2, 8>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<false, 2, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
+        cudaFuncSetAttribute(hidden<false, 2, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 2, 4, false, kCrossed>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        cudaFuncSetAttribute(hidden<true, 2, 4, true, kCrossed>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
         cudaLaunchConfig_t probe_cfg{};
         probe_cfg.gridDim = kMainBlocks;
         probe_cfg.blockDim = 384;
@@ -1261,9 +1310,20 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         probe_cfg.attrs = &probe_attr;
         probe_cfg.numAttrs = 1;
         int num_clusters = 0;
-        if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<true, 2, 8>, &probe_cfg) == cudaSuccess &&
+        if (cudaOccupancyMaxActiveClusters(&num_clusters, hidden<true, kNativeM, kNativeN>, &probe_cfg) == cudaSuccess &&
             num_clusters >= (kMainBlocks / 16)) {
             S.use_cluster16 = true;
+            if constexpr (kCrossed) {
+                auto fits = [&](auto kernel, unsigned blocks, unsigned cluster) {
+                    probe_cfg.gridDim = blocks;
+                    probe_attr.val.clusterDim = {cluster, 1, 1};
+                    return cudaOccupancyMaxActiveClusters(&num_clusters, kernel, &probe_cfg) == cudaSuccess &&
+                           num_clusters >= int(blocks / cluster);
+                };
+                S.use_cluster16 = fits(hidden<true, kNativeM, kNativeN, true>, kMainBlocks, 16) &&
+                                  fits(hidden<true, 2, 4, false, kCrossed>, kMidBlocks, 8) &&
+                                  fits(hidden<true, 2, 4, true, kCrossed>, kMidBlocks, 8);
+            }
         }
     }
     (void)cudaGetLastError();

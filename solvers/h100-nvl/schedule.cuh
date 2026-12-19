@@ -75,9 +75,26 @@ struct Tile {
     bool load_bias, reuse_w, reuse_x, x_evict_first;
 };
 
-template<int M, int N>
+// The native 16-CTA main and its companion middle change together.
+constexpr bool kCrossed = TPOW_SIDE_TOPO == 2 && TPOW_STATIONARY_W && TPOW_BLOCK384 && !TPOW_X_HINT;
+constexpr int kNativeM = kCrossed ? 4 : 2;
+constexpr int kNativeN = 16 / kNativeM;
+
+template<int M, int N, bool CrossMid = false>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
-    if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
+    if constexpr (M == 4) {
+        static_assert(N == 4 && !CrossMid);
+        // Rank bits 0,2 specify row. Bits 1,3 specify column.
+        const unsigned r = (block & 1) + ((block >> 1) & 2);
+        const unsigned c = ((block >> 1) & 1) + ((block >> 2) & 2);
+        return {8 * it + 4 * (block / 64) + r, 4 * (block / 16 % 4) + c,
+                24 * (block / 64), 0, it == 0, it != 0, false, true};
+    } else if constexpr (CrossMid) {
+        static_assert(M == 2 && N == 4);
+        // The original side pairs cover the last four columns on rows 6,7.
+        return {8 * it + 4 + block % 2, 12 + block / 2 % 4,
+                24, 0, it == 0, it != 0, false, true};
+    } else if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
         // Main assigns both halves of bands 0..2 and the low half of 3.
         // Splitting an octet into two portable clusters changes no coordinates.
         if constexpr (M == 2) {
