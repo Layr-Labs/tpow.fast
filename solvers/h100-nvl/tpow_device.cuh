@@ -74,7 +74,8 @@ TPOW_UNROLL
         }
         uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
         uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
+        const uint32_t hkw = (h + sha_k(i)) + wi;
+        const uint32_t t1 = (hkw + ch) + S1;
         uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
         uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
         uint32_t t2 = S0 + mj;
@@ -131,7 +132,8 @@ TPOW_HD PrgMidstate make_prg_midstate(const SeedWords& s, uint32_t stream) {
         uint32_t wi = mid.w[i];
         uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
         uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
+        const uint32_t hkw = (h + sha_k(i)) + wi;
+        const uint32_t t1 = (hkw + ch) + S1;
         uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
         uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
         uint32_t t2 = S0 + mj;
@@ -174,7 +176,8 @@ TPOW_UNROLL
         }
         uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
         uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
+        const uint32_t hkw = (h + sha_k(i)) + wi;
+        const uint32_t t1 = (hkw + ch) + S1;
         uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
         uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
         uint32_t t2 = S0 + mj;
@@ -244,7 +247,8 @@ TPOW_HD DigestMidstate make_digest_midstate(const SeedWords& sw) {
         uint32_t wi = mid.w[i];
         uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
         uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
+        const uint32_t hkw = (h + sha_k(i)) + wi;
+        const uint32_t t1 = (hkw + ch) + S1;
         uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
         uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
         uint32_t t2 = S0 + mj;
@@ -299,7 +303,8 @@ TPOW_UNROLL
             }
             uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
             uint32_t ch = (e & f) ^ (~e & g);
-            uint32_t t1 = h + S1 + ch + sha_k(i) + wi;
+            const uint32_t hkw = (h + sha_k(i)) + wi;
+            const uint32_t t1 = (hkw + ch) + S1;
             uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
             uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
             uint32_t t2 = S0 + mj;
