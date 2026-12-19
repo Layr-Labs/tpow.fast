@@ -1,13 +1,8 @@
 #pragma once
 
-// 0: original 2x1 side (linear schedule); 1: ten 1x2 pairs;
-// 2: one 2x4 mid cluster and six 1x2 pairs.
-#ifndef TPOW_SIDE_TOPO
-#define TPOW_SIDE_TOPO 2
-#endif
-#ifndef TPOW_STATIONARY_W
-#define TPOW_STATIONARY_W 1
-#endif
+// Keystone uses the full 128-CTA rectangle whenever admission allows.
+// A seven-cluster device fills the last 16 ranks with one 2x4 and
+// four loose 2x1 pairs, without requiring another contiguous GPC.
 #ifndef TPOW_KREUSE
 #define TPOW_KREUSE 1
 #endif
@@ -44,13 +39,15 @@
 
 namespace tpow_schedule {
 
-static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 2);
+
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 constexpr unsigned kMainBlocks = 112;
-constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
-constexpr unsigned kSideBlocks = 20 - kMidBlocks;
+constexpr unsigned kMidBlocks = 8;
+constexpr unsigned kRectBlocks = 128;
+constexpr unsigned kSideBlocks = 4;
+constexpr unsigned kSplitPairs = kRectBlocks - kMainBlocks - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
-constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
+constexpr unsigned kRows = (kRectBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
@@ -77,47 +74,27 @@ struct Tile {
 
 template<int M, int N>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
-    if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
-        // Main assigns both halves of bands 0..2 and the low half of 3.
-        // Splitting an octet into two portable clusters changes no coordinates.
-        if constexpr (M == 2) {
-            unsigned band = block / 32;
-            unsigned half = (block / 16) & 1;
-            // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
-            bool evict_x = (band < 3 && half == 1);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
-                    it == 0, it != 0, false, evict_x};
-        } else if constexpr (N == 8) {
-            // Mid 1x8 is the second & final reader of band 3's even row.
-            return {8 * it + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
-        } else {
-            // With no mid grid the first eight side CTAs take its even row.
-            constexpr unsigned tail = kSideBlocks - 4;
-            if (block < tail) {
-                // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
-                if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
-                            it == 0, it != 0, false, block % 4 >= 2};
-                bool evict_x = ((block % 8) >= 6);
-                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
-                        it == 0, it != 0, false, evict_x};
-            }
-            // The same four column groups cover steps/4 supplemental
-            // row tiles for any positive multiple of eight steps.
-            const unsigned n=steps/4;
-            unsigned ph = it / n, u = it % n;
-            return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
-                    u == 0, u != 0, u == 0 && it != 0, ph == 3};
-        }
+    static_assert(M == 2 && (N == 1 || N == 4 || N == 8));
+    if constexpr (N != 1) {
+        // A pair of clusters takes each 384-row band. Portable clusters
+        // split the same bands, with two more publishers but no remap.
+        const unsigned band = block / 32;
+        return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
+                it == 0, it != 0, false, (block & 16) != 0};
     } else {
-        // Linear comparison schedule. Each grid owns a disjoint row range.
-        constexpr bool main = M == 2 && N != 1;
-        constexpr bool mid = (M == 1 && N == 8);
-        constexpr unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
-        constexpr unsigned first = main ? 0 : (kMainBlocks + (mid ? 0 : kMidBlocks)) * kTilesPerBlock / 16;
-        unsigned tile = block + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
-        return {first + strip * M + tile % M, col, (strip * 8) & 31,
-                main ? col / 8 : (N == 1 ? 0 : it & 1), !main || it < 2, false, false, true};
+        // Use absolute block numbers on the side too. Ranks 120..127
+        // complete band three when admission is limited to seven clusters.
+        if (block < kRectBlocks)
+            return {8 * it + 6 + block % 2, block / 2 % 16, 24, 0,
+                    it == 0, it != 0, false, true};
+        block -= kRectBlocks;
+        // Every pair now has a vertical W multicast. Between columns
+        // reverse the walk so each CTA can keep its last X panels. The
+        // same two rows survive; reversing individual rows would swap them.
+        const unsigned n = steps / 8, ph = it / n, u = it % n;
+        const unsigned pair = (ph & 1) ? n - 1 - u : u;
+        return {8 * steps + 2 * pair + block % 2, 2 * ph + block / 2,
+                0, ph & 1, u == 0, u != 0, u == 0 && it != 0, ph == 7};
     }
 }
 
