@@ -56,6 +56,14 @@
 #define TPOW_FORCE_PORTABLE_CLUSTER 0
 #endif
 
+#if TPOW_EMBED_V4 && TPOW_SIDE_TOPO == 2 && TPOW_HEAD_WGMMA && !TPOW_HEAD_RED && \
+    !TPOW_FORCE_PORTABLE_CLUSTER && TPOW_X_SWIZZLE == 64 && TPOW_W_SWIZZLE == 32 && \
+    TPOW_STATIONARY_W && TPOW_KREUSE && TPOW_BLOCK384
+#define TPOW_HALFSTRIP 1
+#else
+#define TPOW_HALFSTRIP 0
+#endif
+
 #define CK(call)                                                                       \
     do {                                                                               \
         cudaError_t e_ = (call);                                                       \
@@ -371,13 +379,21 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     __syncwarp();
 }
 
+// Each side pair traverses 16 local row tiles for each of eight column pairs.
+__device__ __forceinline__ Tile half_side_tile(unsigned bid, unsigned it) {
+    const unsigned sweep = it >> 4, u = it & 15;
+    return {16 * (bid >> 1) + ((sweep & 1) ? 15 - u : u), 2 * sweep + (bid & 1),
+            0, sweep & 1, u == 0, u != 0, u == 0 && it != 0, sweep == 7};
+}
+
 // Flatten M (rows) fastest, then N (columns), inside a contiguous CUDA cluster.
-template<bool Full, int M, int N, bool HEAD = false>
+template<bool Full, int M, int N, bool HEAD = false, bool HalfSide = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const int8_t* __restrict__ x,
        const int8_t* __restrict__ w,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y,
        const uint2* __restrict__ w5p, uint32_t* __restrict__ part, unsigned length) {
+    static_assert(!HalfSide || (Full && M == 1 && N == 2));
     const unsigned steps=Full ? kTilesPerBlock : length;
     extern __shared__ __align__(1024) unsigned char storage[];
     static_assert((M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)));
@@ -408,7 +424,7 @@ hidden(const int8_t* __restrict__ x,
     auto issue = [&](unsigned it, unsigned t) {
         if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-            const auto tile = tile_at<M, N>(bid, it, steps);
+            const auto tile = HalfSide ? half_side_tile(bid, it) : tile_at<M, N>(bid, it, steps);
             const auto tx = transfer<HEAD>(tile, it, t);
             const unsigned col = tile.col * 256;
             const unsigned s = t % kStages;
@@ -497,7 +513,7 @@ hidden(const int8_t* __restrict__ x,
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
         const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-        const auto tile = tile_at<M, N>(bid, iter, steps);
+        const auto tile = HalfSide ? half_side_tile(bid, iter) : tile_at<M, N>(bid, iter, steps);
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
         #pragma unroll
@@ -591,7 +607,7 @@ hidden(const int8_t* __restrict__ x,
             if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
         } else {
             epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
-            if constexpr (N == 1) {
+            if constexpr (N == 1 || HalfSide) {
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
             }
@@ -800,6 +816,32 @@ pack_w5s_perm_kernel(const int8_t* __restrict__ w5, const uint16_t* __restrict__
     w5s[idx] = reinterpret_cast<const uint8_t*>(w5)[size_t(n) * 4096u + P4[k_phys]];
 }
 
+#if TPOW_HALFSTRIP
+#include "halfstrip_weight.cuh"
+#include "halfstrip.cuh"
+
+constexpr unsigned kHalfMainRows = 960 * 192;
+constexpr unsigned kHalfSideRows = kRows - kHalfMainRows;
+static_assert(kHalfSideRows == 96 * 192 && kHalfMainRows * 2 % 256 == 0 && kSideBlocks == 12);
+
+// Canonical X0 for the first 120 CTAs. Use the live per-buffer descriptor
+// in both direct launches and captured grids, including a padded last grid.
+__global__ void __launch_bounds__(256)
+half_raw(const tpow_embed_v4::EmbedInput* input, uint64_t grid_block, int8_t* raw) {
+    const uint64_t block = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t local = grid_block + block;
+    uint32_t w[8]{};
+    if (local < input->blocks) {
+        tpow::prg_block_mid(input->mid, input->first + local, w);
+        #pragma unroll
+        for (auto& word : w) word = tpow::bswap32(word);
+    }
+    auto* dst = reinterpret_cast<uint4*>(raw + block * 32);
+    dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+    dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+}
+#endif
+
 // Head requant (bias5 * Q_MUL pre-folded) + SHA-256 digest over the reduced L5 partials.
 // Four producers per digest for the coalesced partial reads. Only the
 // first kDigestUnits threads continue into the serial SHA compression chain.
@@ -886,6 +928,11 @@ struct State {
     cudaEvent_t prepared[2] = {}, partials_ready[2] = {};
 #endif
     bool use_cluster16 = false;
+#if TPOW_HALFSTRIP
+    bool use_halfstrip = false;
+    int8_t *half_raw = nullptr, *half_scratch = nullptr, *half_weights = nullptr;
+    uint32_t* half_bias = nullptr;
+#endif
 #if TPOW_EMBED_V4
     tpow_embed_v4::CachedEmbedPanelV4Op<2, 0u> embed_op[kBuffers]{};
 #endif
@@ -903,6 +950,54 @@ struct State {
     uint8_t* hdig[2] = {nullptr, nullptr};
     cudaEvent_t done[2] = {nullptr, nullptr};
 } S;
+
+#if TPOW_HALFSTRIP
+void discard_halfstrip() {
+    S.use_halfstrip = false;
+    if (S.half_raw) (void)cudaFree(S.half_raw);
+    if (S.half_scratch) (void)cudaFree(S.half_scratch);
+    if (S.half_weights) (void)cudaFree(S.half_weights);
+    if (S.half_bias) (void)cudaFree(S.half_bias);
+    S.half_raw = S.half_scratch = S.half_weights = nullptr;
+    S.half_bias = nullptr;
+}
+
+template<class Kernel>
+bool half_admits(Kernel fn, unsigned blocks, unsigned cluster, int smem) {
+    if (cluster > 8 && cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess)
+        return false;
+    if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+        return false;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim = {cluster, 1, 1};
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = blocks;
+    cfg.blockDim = 384;
+    cfg.dynamicSmemBytes = smem;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    int count = 0;
+    return cudaOccupancyMaxActiveClusters(&count, fn, &cfg) == cudaSuccess && count >= int(blocks / cluster);
+}
+
+void try_halfstrip() {
+    if (!S.use_cluster16) return;
+    if (half_admits(halfstrip<4>, kMainBlocks, 16, kHalfSmem) &&
+        half_admits(halfstrip<2>, kMidBlocks, 8, kHalfSmem) &&
+        half_admits(hidden<true, 1, 2, false, true>, kSideBlocks, 2, kSmem) &&
+        half_admits(hidden<true, 1, 2, true, true>, kSideBlocks, 2, kSmem) &&
+        cudaMalloc(&S.half_raw, size_t(kHalfMainRows) * 64) == cudaSuccess &&
+        cudaMalloc(&S.half_scratch, size_t(2) * 30 * 8 * 192 * 256) == cudaSuccess &&
+        cudaMalloc(&S.half_weights, size_t(4) * 4096 * 4096) == cudaSuccess &&
+        cudaMalloc(&S.half_bias, size_t(4) * 4096 * sizeof(uint32_t)) == cudaSuccess) {
+        S.use_halfstrip = true;
+    } else {
+        (void)cudaGetLastError();
+        discard_halfstrip();
+    }
+}
+#endif
 
 int prg_fill(const SeedWords& sw, uint32_t stream_id, uint64_t first_block,
              uint64_t n_bytes, void* out, cudaStream_t st) {
@@ -933,6 +1028,12 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
         S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
     CK(cudaGetLastError());
+#if TPOW_HALFSTRIP
+    if (S.use_halfstrip) {
+        halfstrip_pack<<<dim3(4096,4),256,0,st>>>(S.raw_w, S.raw_b, S.perm, S.half_weights, S.half_bias);
+        CK(cudaGetLastError());
+    }
+#endif
     if (record_events) {
         for (int l = 1; l <= 4; ++l) CK(cudaEventRecord(S.w_ready[l], st));
     }
@@ -946,9 +1047,65 @@ int make_model(const SeedWords& sw, cudaStream_t st, bool record_events) {
     return 0;
 }
 
+#if TPOW_HALFSTRIP
+int run_halfstrip(int buf, int g, bool wait_weights) {
+    // W5 readiness follows both packs. Descriptor and part reset are already
+    // ordered through prepared[buf] or prepared in this stream.
+    if (wait_weights && g == 0) CK(cudaStreamWaitEvent(S.stream, S.w_ready[5], 0));
+    const uint64_t grid_row = uint64_t(g) * kRows;
+    uint32_t* part = S.part[buf] + grid_row * 32;
+    half_raw<<<kHalfMainRows * 2 / 256, 256, 0, S.stream>>>(
+        reinterpret_cast<const tpow_embed_v4::EmbedInput*>(S.x0[buf]), grid_row * 2, S.half_raw);
+    CK(cudaGetLastError());
+    // V4 uses the base only for input counters. Its output starts at local row zero.
+    if (S.embed_op[buf].run(S.stream, int(grid_row + kHalfMainRows), kHalfSideRows)) return -1;
+
+    CK(cudaEventRecord(S.input_ready, S.stream));
+    CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
+    CK(cudaStreamWaitEvent(S.side, S.input_ready, 0));
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeLaunchCompletionEvent;
+    attr.val.launchCompletionEvent.event = S.launched;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = kMainBlocks;
+    cfg.blockDim = 384;
+    cfg.dynamicSmemBytes = kHalfSmem;
+    cfg.stream = S.stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    CK(cudaLaunchKernelEx(&cfg, halfstrip<4>, S.half_raw, S.layers[0].w, S.layers[0].b,
+                          S.half_scratch, S.half_weights, S.half_bias, (const uint2*)S.w5p, part));
+    CK(cudaStreamWaitEvent(S.side_mid, S.launched, 0));
+    attr.val.launchCompletionEvent.event = S.mid_launched;
+    cfg.gridDim = kMidBlocks;
+    cfg.stream = S.side_mid;
+    CK(cudaLaunchKernelEx(&cfg, halfstrip<2>, S.half_raw, S.layers[0].w, S.layers[0].b,
+                          S.half_scratch, S.half_weights, S.half_bias, (const uint2*)S.w5p, part));
+    CK(cudaEventRecord(S.mid_done, S.side_mid));
+
+    CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
+    for (int j = 0; j < 4; ++j) {
+        auto sideK = j == 3 ? hidden<true, 1, 2, true, true> : hidden<true, 1, 2, false, true>;
+        sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
+            S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, S.act[1 - (j & 1)],
+            S.w5p, part + size_t(kHalfMainRows) * 32, kTilesPerBlock);
+        CK(cudaGetLastError());
+    }
+    CK(cudaEventRecord(S.side_done, S.side));
+    CK(cudaStreamWaitEvent(S.stream, S.mid_done, 0));
+    CK(cudaStreamWaitEvent(S.stream, S.side_done, 0));
+    return 0;
+}
+#endif
+
 // One 202,752-row grid: embed, L1..L3, fused L4+L5 head partials into part[g * kGridUnits ...].
 template<bool Full>
 int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPerBlock) {
+#if TPOW_HALFSTRIP
+    if constexpr (Full) {
+        if (S.use_halfstrip) return run_halfstrip(buf, g, wait_weights);
+    }
+#endif
     const unsigned off = unsigned(g) * (kRows / 16);
     if (wait_weights && g == 0) {
         CK(cudaStreamWaitEvent(S.stream, S.w_ready[0], 0));
@@ -1281,6 +1438,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         }
     }
 #endif
+#if TPOW_HALFSTRIP
+    try_halfstrip();
+#endif
     uint8_t warm[32] = {0};
     SeedWords sw = tpow::seed_words(warm);
     DigestMidstate dmid = tpow::make_digest_midstate(sw);
@@ -1291,6 +1451,12 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     if (run_grids(0, kBatchUnits, false) != 0 || cudaStreamSynchronize(S.stream) != cudaSuccess) {
         if (!S.use_cluster16) return -1;
         (void)cudaGetLastError();
+#if TPOW_HALFSTRIP
+        if (S.use_halfstrip) {
+            CK(cudaDeviceSynchronize());
+            discard_halfstrip();
+        }
+#endif
         S.use_cluster16 = false;
         if (prepare_batch(sw, 0, kBatchUnits, 0, S.stream) || run_grids(0, kBatchUnits, false)) return -1;
     }
