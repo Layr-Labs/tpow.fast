@@ -1,0 +1,72 @@
+[
+  {
+    "submissionId": "ab32e721-6842-4913-8a76-82a80d6cf8ff",
+    "rationale": "Immediate control for the three-row cluster experiment with the one-pass assisted model and uninterrupted startup.",
+    "evidence": "Changes to the compiled worker are in schedule.cuh and tpow_solver.cu relative to 5ce51376, official run 50426566528."
+  },
+  {
+    "submissionId": "c9ada3f3-1665-4798-b0a3-30f897e8586d",
+    "rationale": "Comparison against the strongest balanced trial in this series. Retains the analysis tools only.",
+    "evidence": "The routing experiments now reside in tests/route_models.h and the channel-order and sparse screening tools remain in tests/."
+  },
+  {
+    "submissionId": "2286921b-809e-4979-b1f3-75d1e2ddb68c",
+    "rationale": "Our first candidate generated canonical and VNNI weights from the same PRG expansion. This retry fixes its inherited initialization timeout.",
+    "evidence": "dual_model.cuh expand_block and tpow_solver.cu make_model still generate both layouts in one pass on assisted calls."
+  },
+  {
+    "submissionId": "7bc77a09-ad52-4eb0-89bc-9a99fb38c215",
+    "rationale": "Direct checkout fdb2f20 supplies the Hopper and AMX solver. The inherited pre-READY idle is removed.",
+    "evidence": "tpow_solver.cu retains the main, middle and side stream dispatch, grid graph replay and AMX admission of this checkout."
+  },
+  {
+    "submissionId": "c40422ff-f8c5-4fc6-867c-b2414756ef55",
+    "rationale": "Retains the saturating integer instruction selection on the AMX-assisted tree.",
+    "evidence": "schedule.cuh sets TPOW_USE_SAT to 1. The hidden and embedding paths use the saturating variants."
+  },
+  {
+    "submissionId": "4d8ce0ac-1d87-4061-9f0f-fb1df61350b3",
+    "rationale": "Uses the ordered AMX suffix, panel layout, CPU admission logic, short grids and activation planes. The new dual writer adapts the original pack_amx indexing.",
+    "evidence": "Compare dual_model.cuh expand_block with pack_amx in the base. amx.cpp, engine.cuh, amx_policy.h, wire_layout.h and the suffix drain in tpow_run are retained."
+  },
+  {
+    "submissionId": "b0c27db4-ee9c-4b94-b0f3-e820e404009d",
+    "rationale": "Retains batched four-layer matching and early projection loads.",
+    "evidence": "tpow_solver.cu calls bmma_dist1024_u8 and chain1024_u8 and retains reversed head slab traversal."
+  },
+  {
+    "submissionId": "dadd2447-6a39-4f0b-a4e6-25a09dc3a398",
+    "rationale": "Uses the 1024-channel XOR distance metric and middle cluster placement.",
+    "evidence": "See bmma_dist1024_u8 and the 2 by 4 middle launch before side pairs in specialized_grid."
+  },
+  {
+    "submissionId": "754938a1-adc3-40a6-beee-67c9b91812ac",
+    "rationale": "Retains parallel layer permutations and shared-memory weight repacking.",
+    "evidence": "The dual writer feeds canonical weights into repack_hidden_sw128_4_kernel and the same output mapping into pack_w5s_perm_kernel."
+  },
+  {
+    "submissionId": "ee16ba06-d385-4d04-b1e3-de150a91f384",
+    "rationale": "Retains overlapping reduction stages in the third warpgroup and mapped release addresses.",
+    "evidence": "See hidden and release_stage in tpow_solver.cu."
+  },
+  {
+    "submissionId": "17ca358e-ff6e-4d5c-8283-a888e39f5fab",
+    "rationale": "Uses the main, middle and paired side grid decomposition.",
+    "evidence": "The default topology in schedule.cuh uses 112, 8 and 12 blocks."
+  },
+  {
+    "submissionId": "29e99a41-ccbc-4bf0-b7ba-69a4b1938702",
+    "rationale": "Uses the four-strip schedule, two buffers, per-buffer graphs and auxiliary digest stream.",
+    "evidence": "See tile_at, capture_grid, prepare_batch and digest_batch."
+  },
+  {
+    "submissionId": "40c1092c-fcce-46cb-8f6f-16e1210fe09f",
+    "rationale": "Retains inline input generation in the paired embedding kernel.",
+    "evidence": "embed_panel_v4.cuh still produces input blocks from the batch descriptor."
+  },
+  {
+    "submissionId": "8710f4e7-a9a4-4850-8a7b-2f1fe8145653",
+    "rationale": "Retains the persistent Hopper organization with one elected producer and fused projection.",
+    "evidence": "See hidden, release_stage and head_epilogue_wg in tpow_solver.cu."
+  }
+]

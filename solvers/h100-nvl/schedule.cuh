@@ -70,16 +70,72 @@ SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
     }
 }
 
+constexpr unsigned kXBytes = 192 * 128;
+constexpr unsigned kWBytes = 256 * 128;
+constexpr unsigned kPanelBytes = kXBytes + kWBytes;
+constexpr unsigned kStageBytes = 2 * kPanelBytes;
+constexpr unsigned kBiasBytes = 256 * 4;
+
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
     bool load_bias, reuse_w, reuse_x, x_evict_first;
 };
 
+// The first six clusters fill six complete rows. Each cluster covers
+// 3 x 4 tiles plus a 2 x 2 extension. Ranks 12..15 own the short row.
+constexpr unsigned kThreeRowBlocks = 6 * 16;
+struct Slice {
+    unsigned mask, half, offset, bytes;
+};
+struct MainRoute {
+    Slice x, w;
+    SCHED_HD constexpr unsigned peers() const { return x.mask | w.mask; }
+};
+
+SCHED_HD constexpr MainRoute main_route(unsigned block) {
+    const unsigned rank = block % 16, r = rank % 2, c = rank / 2;
+    constexpr unsigned kib = 1024;
+    if (block >= kThreeRowBlocks)
+        return {{0x5555u << r, c / 4, c % 4 * (kXBytes / 4), kXBytes / 4},
+                {3u << (2 * c), r, 0, kWBytes}};
+
+    // Each long X row sends 1 + 22 + 1 KiB per panel. The paired
+    // columns each send a full W panel. The other four columns split
+    // the second W panel 11 + 21 KiB, balancing every sender at 33 KiB.
+    const bool short_row = rank >= 12;
+    const unsigned col = short_row ? rank - 12 : c;
+    const unsigned wmask = (3u << (2 * col)) | (col < 4 ? 1u << (12 + col) : 0u);
+    if (short_row)
+        return {{0xf000, col / 2, r * (kXBytes / 2), kXBytes / 2},
+                {wmask, 1, 11 * kib, 21 * kib}};
+    const unsigned xmask = 0x555u << r;
+    if (c >= 4)
+        return {{xmask, c - 4, 23 * kib, kib}, {wmask, r, 0, kWBytes}};
+    const unsigned split = (c & 1) ^ r;
+    return {{xmask, c / 2, split * kib, (split ? 22u : 1u) * kib},
+            {wmask, split, 0, split ? 11 * kib : kWBytes}};
+}
+
+SCHED_HD constexpr Tile main_tile(unsigned block, unsigned it) {
+    const unsigned group = block / 16, rank = block % 16;
+    const unsigned pair = group / 2, side = group & 1;
+    // In a quartet the two complementary triples cover all six rows.
+    // The extensions at columns 12..13 and 14..15 each cover three
+    // disjoint row pairs. Cluster 6 remains a rectangular 2 x 8.
+    const unsigned band = (pair + side) % 3;
+    const unsigned row = rank >= 12 ? 2 * ((pair + 2) % 3) + side : 2 * band + rank % 2;
+    const unsigned col = rank >= 8 && rank < 12 ? 12 + 2 * side + (rank / 2 - 4)
+                                                 : 4 * pair + (rank / 2 < 4 ? rank / 2 : rank - 12);
+    const bool last = block >= kThreeRowBlocks;
+    return {8 * it + (last ? 6 + rank % 2 : row), last ? rank / 2 : col,
+            8 * (last ? 3 : band), 0, it == 0, it != 0, false, !last && side != 0};
+}
+
 template<int M, int N>
 SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
-        // Main assigns both halves of bands 0..2 and the low half of 3.
-        // Splitting an octet into two portable clusters changes no coordinates.
+        if constexpr (M == 2 && N == 8) return main_tile(block, it);
+        // Rectangular layout for the portable and mid clusters.
         if constexpr (M == 2) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
@@ -121,11 +177,6 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
     }
 }
 
-constexpr unsigned kXBytes = 192 * 128;
-constexpr unsigned kWBytes = 256 * 128;
-constexpr unsigned kPanelBytes = kXBytes + kWBytes;
-constexpr unsigned kStageBytes = 2 * kPanelBytes;
-constexpr unsigned kBiasBytes = 256 * 4;
 struct Transfer {
     unsigned panel, bytes;
     bool x, w, bias;
