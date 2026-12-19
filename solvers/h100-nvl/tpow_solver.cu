@@ -196,7 +196,7 @@ __device__ __forceinline__ unsigned map_peer(unsigned bar, unsigned lane) {
 }
 
 template<int M, int N>
-__device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
+__device__ __forceinline__ void release_stage(unsigned empty, unsigned slot, unsigned bits) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
     if (lane >= 32) return;
@@ -208,7 +208,8 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
         return;
     }
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
-    if (lane < M * N && (lane % M == rank % M || lane / M == rank / M)) {
+    if ((M == 2 && N == 8) ? ((bits >> lane) & 1)
+                           : (lane < M * N && (lane % M == rank % M || lane / M == rank / M))) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -329,7 +330,7 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     uint32_t h[16];
     #pragma unroll
     for (auto& x : h) x = 0;
-    const unsigned bsm = stage + kPanelBytes + 2 * 8192;
+    const unsigned bsm = stage + kXBytes + 2 * 8192;
     wait_stage(hbar, parity);
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
@@ -371,13 +372,13 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     __syncwarp();
 }
 
-// Flatten M (rows) fastest, then N (columns), inside a contiguous CUDA cluster.
+// Both cluster layouts use shared stages ordered X0, X1, W0, W1.
 template<bool Full, int M, int N, bool HEAD = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden(const int8_t* __restrict__ x,
        const int8_t* __restrict__ w,
        const uint32_t* __restrict__ bias, int8_t* __restrict__ y,
-       const uint2* __restrict__ w5p, uint32_t* __restrict__ part, unsigned length) {
+       const uint2* __restrict__ w5p, uint32_t* __restrict__ part, unsigned length, bool use_cover) {
     const unsigned steps=Full ? kTilesPerBlock : length;
     extern __shared__ __align__(1024) unsigned char storage[];
     static_assert((M == 2 && (N == 1 || N == 4 || N == 8)) || (M == 1 && (N == 2 || N == 8)));
@@ -385,7 +386,9 @@ hidden(const int8_t* __restrict__ x,
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr int consumers = M + N - 1;
+    constexpr bool shaped = M == 2 && N == 8;
+    const auto route = roles[blockIdx.x % 16];
+    const unsigned consumers = shaped ? route.count : M + N - 1;
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -408,7 +411,7 @@ hidden(const int8_t* __restrict__ x,
     auto issue = [&](unsigned it, unsigned t) {
         if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-            const auto tile = tile_at<M, N>(bid, it, steps);
+            const auto tile = cover_tile<M, N>(bid, it, steps, use_cover);
             const auto tx = transfer<HEAD>(tile, it, t);
             const unsigned col = tile.col * 256;
             const unsigned s = t % kStages;
@@ -418,7 +421,7 @@ hidden(const int8_t* __restrict__ x,
             // resident operand survives. Each tile advances each parity 8 times.
             if (it != 0 || t >= kStages) wait_empty(empty + 8 * s, 1 ^ ((t / kStages) & 1));
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                         :: "r"(bar), "r"(tx.bytes) : "memory");
+                         :: "r"(bar), "r"(tx.bytes + (shaped && !tx.w ? 32 : 0)) : "memory");
             if (tx.bias) {
                 asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
                              "[%0], [%1], %3, [%2];"
@@ -426,57 +429,75 @@ hidden(const int8_t* __restrict__ x,
                                 "l"(bias + col), "r"(bar), "n"(kBiasBytes) : "memory");
             }
             const unsigned r = blockIdx.x % M, c = blockIdx.x / M % N;
-            if (tx.x) {
-                uint64_t activation;
-                if constexpr (TPOW_X_HINT) {
-                    if (tile.x_evict_first)
-                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
-                    else
-                        asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(activation));
-                } else {
-                    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
-                }
-                const int8_t* input = x + act_offset_tile(tx.panel, tile.row);
-                if constexpr (N == 1) {
-                    #pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-                                     "[%0], [%1], 24576, [%2], %3;"
-                                     :: "r"(dst + p * kPanelBytes), "l"(input + p * kActStride),
-                                        "r"(bar), "l"(activation) : "memory");
-                    }
-                } else {
-                    // A 1x2 pair shares one row: rank c sends *all* of X panel c
-                    // to mask 3. Larger clusters distribute eight 48-row slices.
-                    constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
-                    constexpr unsigned perPanel = N == 2 ? 1 : 4;
-                    constexpr unsigned bytes = kXBytes / perPanel;
-                    #pragma unroll
-                    for (unsigned slice = c; slice < 2 * perPanel; slice += N) {
-                        unsigned half = slice / perPanel, offset = (slice % perPanel) * bytes;
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                                     "[%0], [%1], %5, [%2], %3, %4;"
-                                     :: "r"(dst + half * kPanelBytes + offset),
-                                        "l"(input + half * kActStride + offset), "r"(bar),
-                                        "h"(uint16_t(rowMask << r)), "l"(activation), "n"(bytes) : "memory");
-                    }
-                }
-            }
-            if (tx.w) {
-                uint64_t policy;
-                asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-                #pragma unroll
-                for (unsigned p = r; p < 2; p += M) {
-                    const int8_t* src = w + ((tx.panel + p) * 4096 + col) * 128;
-                    unsigned b = dst + p * kPanelBytes + kXBytes;
-                    if constexpr (M == 1) {
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-                                     "[%0], [%1], 32768, [%2], %3;"
-                                     :: "r"(b), "l"(src), "r"(bar), "l"(policy) : "memory");
+            if constexpr (shaped) {
+                const bool X = route.x;
+                const unsigned half = route.half;
+                const auto* src = X ? x + act_offset_tile(tx.panel + half, tile.row)
+                                    : w + ((tx.panel + half) * 4096 + col) * 128;
+                const unsigned target = dst + (X ? half * kXBytes : 2 * kXBytes + half * kWBytes);
+                // Refresh each resident W half's first vector so every stage
+                // still depends on both W senders before it can be released.
+                const unsigned bytes = !X && !tx.w ? 16 : route.size;
+                uint64_t xf, wf;
+                asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(xf));
+                asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(wf));
+                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                             "[%0], [%1], %5, [%2], %3, %4;"
+                             :: "r"(target), "l"(src), "r"(bar), "h"(route.mask),
+                                "l"(X ? xf : wf), "r"(bytes) : "memory");
+            } else {
+                if (tx.x) {
+                    uint64_t activation;
+                    if constexpr (TPOW_X_HINT) {
+                        if (tile.x_evict_first)
+                            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
+                        else
+                            asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(activation));
                     } else {
-                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                                     "[%0], [%1], 32768, [%2], %3, %4;"
-                                     :: "r"(b), "l"(src), "r"(bar), "h"(uint16_t(3u << (2 * c))), "l"(policy) : "memory");
+                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(activation));
+                    }
+                    const int8_t* input = x + act_offset_tile(tx.panel, tile.row);
+                    if constexpr (N == 1) {
+                        #pragma unroll
+                        for (int p = 0; p < 2; ++p) {
+                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+                                         "[%0], [%1], 24576, [%2], %3;"
+                                         :: "r"(dst + p * kXBytes), "l"(input + p * kActStride),
+                                            "r"(bar), "l"(activation) : "memory");
+                        }
+                    } else {
+                        // A 1x2 pair shares one row: rank c sends *all* of X panel c
+                        // to mask 3. Larger clusters distribute eight 48-row slices.
+                        constexpr unsigned rowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
+                        constexpr unsigned perPanel = N == 2 ? 1 : 4;
+                        constexpr unsigned bytes = kXBytes / perPanel;
+                        #pragma unroll
+                        for (unsigned slice = c; slice < 2 * perPanel; slice += N) {
+                            unsigned half = slice / perPanel, offset = (slice % perPanel) * bytes;
+                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                         "[%0], [%1], %5, [%2], %3, %4;"
+                                         :: "r"(dst + half * kXBytes + offset),
+                                            "l"(input + half * kActStride + offset), "r"(bar),
+                                            "h"(uint16_t(rowMask << r)), "l"(activation), "n"(bytes) : "memory");
+                        }
+                    }
+                }
+                if (tx.w) {
+                    uint64_t policy;
+                    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+                    #pragma unroll
+                    for (unsigned p = r; p < 2; p += M) {
+                        const int8_t* src = w + ((tx.panel + p) * 4096 + col) * 128;
+                        unsigned b = dst + 2 * kXBytes + p * kWBytes;
+                        if constexpr (M == 1) {
+                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+                                         "[%0], [%1], 32768, [%2], %3;"
+                                         :: "r"(b), "l"(src), "r"(bar), "l"(policy) : "memory");
+                        } else {
+                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                         "[%0], [%1], 32768, [%2], %3, %4;"
+                                         :: "r"(b), "l"(src), "r"(bar), "h"(uint16_t(3u << (2 * c))), "l"(policy) : "memory");
+                        }
                     }
                 }
             }
@@ -492,12 +513,12 @@ hidden(const int8_t* __restrict__ x,
     // Only the low descriptor word changes. Keep all offsets in 16-byte units.
     const uint32_t low = (base >> 4) + (1u << 16);
     const uint32_t ax = low + wg * (64 * 8);
-    const uint32_t bw = low + 192 * 8;
+    const uint32_t bw = low + 384 * 8;
     constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
     #pragma unroll 1
     for (unsigned iter = 0; iter < steps; ++iter) {
         const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
-        const auto tile = tile_at<M, N>(bid, iter, steps);
+        const auto tile = cover_tile<M, N>(bid, iter, steps, use_cover);
         const int row = tile.row * 192, col = tile.col * 256;
         uint32_t c[128];
         #pragma unroll
@@ -521,10 +542,12 @@ hidden(const int8_t* __restrict__ x,
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 constexpr bool reversed = HEAD && TPOW_HEAD_WGMMA;
-                unsigned slab = (s * kStageBytes + (i ^ int(reversed)) * kPanelBytes) / 16;
+                const unsigned half = i ^ int(reversed);
+                const unsigned slab = (s * kStageBytes + half * kXBytes) / 16;
+                const unsigned sw = (s * kStageBytes + half * kWBytes) / 16;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                    mma((2ull<<62 | 32ull<<32) | (ax + slab + (j/2)*256 + (j%2)*2), high | (bw + sw + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
                         std::make_index_sequence<128>{});
                 }
                 cute::warpgroup_commit_batch();
@@ -535,7 +558,7 @@ hidden(const int8_t* __restrict__ x,
             if ((wg==2) && true) {
                 if (!(t & 1)) continue;
                 cute::warpgroup_wait<2>();
-                release_stage<M,N>(release,0);
+                release_stage<M, N>(release, 0, shaped ? route.back : 0);
             }
 #if TPOW_HEAD_WGMMA
             if (HEAD && t == 15 && wg == 2) {
@@ -544,7 +567,7 @@ hidden(const int8_t* __restrict__ x,
                 // Use the L1-prefetched projection and distribute exactly 8 KiB
                 // over the 128 lanes that retired this A slab.
                 const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
-                const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
+                const unsigned dst5 = base + kStageBytes + kXBytes + 2 * 8192;
                 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
                     const unsigned off = n * 2048 + (tid & 127) * 16;
@@ -571,7 +594,7 @@ hidden(const int8_t* __restrict__ x,
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
             // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
-            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(release, s);
+            if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(release, s, shaped ? route.back : 0);
 #if TPOW_W5_PREFETCH
             if (HEAD && t == 12 && tile.load_bias) {
                 const char* pf = reinterpret_cast<const char*>(w5p + size_t(col / 32) * 128) + (tid % 64) * 128;
@@ -588,7 +611,7 @@ hidden(const int8_t* __restrict__ x,
             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
 #endif
             // Only the first warp releases the stage. Its leader waited for the bulk read.
-            if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1);
+            if (!TPOW_HEAD_RED) release_stage<M, N>(release, 1, shaped ? route.back : 0);
         } else {
             epilogue<true>(c, tile.row, col, tile_bias, y, first_bias, next);
             if constexpr (N == 1) {
@@ -987,7 +1010,7 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         auto mainK = S.use_cluster16 ? (head ? hidden<Full, 2, 8, true> : hidden<Full, 2, 8, false>)
                                      : (head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>);
         CK(cudaLaunchKernelEx(&cfg, mainK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
-                              (const uint2*)S.w5p, part, steps));
+                              (const uint2*)S.w5p, part, steps, S.use_cluster16));
         // Both branches fork from launch admission, not main completion or
         // each other. The next layer consumes all three grids' outputs.
 #if TPOW_SIDE_TOPO == 2
@@ -1005,7 +1028,7 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
         mcfg.numAttrs = 1;
         auto midK = head ? hidden<Full, 2, 4, true> : hidden<Full, 2, 4, false>;
         CK(cudaLaunchKernelEx(&mcfg, midK, S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y,
-                              (const uint2*)S.w5p, part, steps));
+                              (const uint2*)S.w5p, part, steps, S.use_cluster16));
         CK(cudaEventRecord(S.mid_done, S.side_mid));
         CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
 #else
@@ -1013,7 +1036,7 @@ int specialized_grid(int buf, int g, bool wait_weights, unsigned steps=kTilesPer
 #endif
         auto sideK = head ? hidden<Full, kSideM, kSideN, true> : hidden<Full, kSideM, kSideN, false>;
         sideK<<<kSideBlocks, 384, kSmem, S.side>>>(
-            S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps);
+            S.act[j & 1], S.layers[j + 1].w, S.layers[j + 1].b, y, S.w5p, part, steps, S.use_cluster16);
         CK(cudaGetLastError());
         CK(cudaEventRecord(S.side_done, S.side));
 #if TPOW_SIDE_TOPO == 2

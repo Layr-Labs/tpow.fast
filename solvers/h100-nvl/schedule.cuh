@@ -11,9 +11,6 @@
 #ifndef TPOW_KREUSE
 #define TPOW_KREUSE 1
 #endif
-#ifndef TPOW_BLOCK384
-#define TPOW_BLOCK384 1
-#endif
 #ifndef TPOW_READY_SLEEP
 #define TPOW_READY_SLEEP 1
 #endif
@@ -51,7 +48,7 @@ constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
-constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
+constexpr unsigned kActRows = 192;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
@@ -61,13 +58,8 @@ SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
     return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
 }
 
-// Fast division-free offset when row == tile_row * 192 (since 384 == 2 * 192).
 SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        return ((((tile_row >> 1) * 32 + panel) * 384) + ((tile_row & 1) * 192)) * 128;
-    } else {
-        return (panel * kRows + tile_row * 192) * 128;
-    }
+    return (tile_row * 32 + panel) * kActStride;
 }
 
 struct Tile {
@@ -83,7 +75,7 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         if constexpr (M == 2) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
-            // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
+            // Band 0..2 half=1 is the final reader of its row pair; half=0 and band 3 keep X warm in L2.
             bool evict_x = (band < 3 && half == 1);
             return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
                     it == 0, it != 0, false, evict_x};
@@ -120,6 +112,74 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
                 main ? col / 8 : (N == 1 ? 0 : it & 1), !main || it < 2, false, false, true};
     }
 }
+
+// Native clusters use the same rank pattern on seven different sets of
+// rows and columns. Each sender waits for all recipients in mask. Each
+// recipient signals the transposed set of senders in back, including self.
+static_assert(TPOW_SIDE_TOPO == 2 && TPOW_STATIONARY_W);
+struct Owner {
+    unsigned short mask, back;
+    unsigned char count, x, half, pad;
+    unsigned size;
+};
+
+#ifdef __CUDACC__
+#define COVER_DATA __device__ __constant__
+#define COVER_FN __device__ __forceinline__
+#else
+#define COVER_DATA inline constexpr
+#define COVER_FN inline constexpr
+#endif
+COVER_DATA Owner roles[16] = {
+    {0x1249, 0x0007, 5, 1, 0, 0, 49152},
+    {0x0007, 0x0016, 3, 0, 0, 0, 32768},
+    {0x0007, 0x0906, 3, 0, 1, 0, 32768},
+    {0x0038, 0x0029, 3, 0, 0, 0, 32768},
+    {0x4492, 0x0038, 5, 1, 0, 0, 49152},
+    {0x0038, 0x0928, 3, 0, 1, 0, 32768},
+    {0x01c0, 0x00c1, 3, 0, 0, 0, 32768},
+    {0x01c0, 0x00d0, 3, 0, 1, 0, 32768},
+    {0xa924, 0x09c0, 6, 1, 0, 0, 24576},
+    {0x0e00, 0x0601, 3, 0, 0, 0, 32768},
+    {0x0e00, 0x0610, 3, 0, 1, 0, 32768},
+    {0xa924, 0x0f00, 6, 1, 1, 0, 24576},
+    {0x3000, 0x3001, 2, 0, 0, 0, 32768},
+    {0x3000, 0x3900, 2, 0, 1, 0, 32768},
+    {0xc000, 0xc010, 2, 0, 0, 0, 32768},
+    {0xc000, 0xc900, 2, 0, 1, 0, 32768},
+};
+
+// High nibble is row, low nibble is column.
+COVER_DATA unsigned char coords[kMainBlocks] = {
+    0x10, 0x20, 0x00, 0x18, 0x28, 0x08, 0x19, 0x29, 0x09, 0x1a, 0x2a, 0x0a, 0x11, 0x01, 0x2c, 0x0c,
+    0x32, 0x42, 0x12, 0x3c, 0x4c, 0x1c, 0x3b, 0x4b, 0x1b, 0x3d, 0x4d, 0x1d, 0x35, 0x15, 0x4e, 0x1e,
+    0x51, 0x61, 0x21, 0x52, 0x62, 0x22, 0x5e, 0x6e, 0x2e, 0x53, 0x63, 0x23, 0x5f, 0x2f, 0x67, 0x27,
+    0x03, 0x13, 0x33, 0x04, 0x14, 0x34, 0x0f, 0x1f, 0x3f, 0x07, 0x17, 0x37, 0x0e, 0x3e, 0x16, 0x36,
+    0x60, 0x50, 0x40, 0x64, 0x54, 0x44, 0x65, 0x55, 0x45, 0x66, 0x56, 0x46, 0x6f, 0x4f, 0x57, 0x47,
+    0x0b, 0x2b, 0x7b, 0x0d, 0x2d, 0x7d, 0x05, 0x25, 0x75, 0x06, 0x26, 0x76, 0x02, 0x72, 0x24, 0x74,
+    0x38, 0x48, 0x78, 0x39, 0x49, 0x79, 0x3a, 0x4a, 0x7a, 0x31, 0x41, 0x71, 0x30, 0x70, 0x43, 0x73,
+};
+
+template<int M, int N>
+COVER_FN Tile cover_tile(unsigned bid, unsigned it, unsigned steps, bool use_cover) {
+    if constexpr (M == 2 && N == 8) {
+        const unsigned cell = coords[bid];
+        return {it * 8 + (cell >> 4), cell & 15, (bid >> 5) * 8, 0, it == 0, it != 0, false, true};
+    }
+    auto tile = tile_at<M, N>(bid, it, steps);
+    // The portable main grid retains the rectangular middle and side grids.
+    if constexpr (M == 2 && N == 4) {
+        if (use_cover && bid >= kMainBlocks) --tile.row;
+    } else if constexpr (M == 1 && N == 2) {
+        if (use_cover && bid < 8) {
+            tile.row = it * 8 + (bid < 4 ? 5 + bid / 2 : 7);
+            tile.col = bid < 4 ? 12 + bid % 2 : ((0xfec7u >> (4 * (bid - 4))) & 15);
+        }
+    }
+    return tile;
+}
+#undef COVER_DATA
+#undef COVER_FN
 
 constexpr unsigned kXBytes = 192 * 128;
 constexpr unsigned kWBytes = 256 * 128;
