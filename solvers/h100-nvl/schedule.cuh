@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 
 // 0: original 2x1 side (linear schedule); 1: ten 1x2 pairs;
 // 2: one 2x4 mid cluster and six 1x2 pairs.
@@ -49,14 +50,18 @@ static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 constexpr unsigned kMainBlocks = 112;
 constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
-constexpr unsigned kTilesPerBlock = 128;
+#ifndef TPOW_TILES_PER_BLOCK
+#define TPOW_TILES_PER_BLOCK 128
+#endif
+static_assert(TPOW_TILES_PER_BLOCK % 8 == 0 && TPOW_TILES_PER_BLOCK <= 256);
+constexpr unsigned kTilesPerBlock = TPOW_TILES_PER_BLOCK;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
 constexpr unsigned kActStride = kActRows * 128;
-static_assert(kRows == 202752 && kRows % kActRows == 0);
+static_assert(kRows == 202752 && kRows % kActRows == 0 && size_t(kRows) * 4096ull < (1ull << 32));
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
-// multiple of 192, so even a two-panel copy needs no boundary fixup.
+// Each 192-row transfer contains three complete 64-row groups. The
+// active SW64 layout stays within a group, including on short grids.
 SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
     return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
 }
@@ -69,6 +74,23 @@ SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
         return (panel * kRows + tile_row * 192) * 128;
     }
 }
+
+// The stationary part covers eight 192-row tiles (96 units) per
+// iteration. Four more CTAs together finish one extra tile per four
+// iterations. Their last incomplete group must not publish partial rows.
+constexpr bool trim_tail = TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0;
+SCHED_HD constexpr unsigned grid_units(unsigned steps) {
+    return 96 * steps + 12 * (steps / 4);
+}
+SCHED_HD constexpr unsigned grid_steps(unsigned units) {
+    if constexpr (!trim_tail) return 8 * ((units + 791) / 792);
+    // 99 is an upper bound on average units/iteration. One more step
+    // always covers the deficit (at most nine units).
+    unsigned s = (units + 98) / 99;
+    return s + (grid_units(s) < units);
+}
+static_assert(grid_units(kTilesPerBlock) == kRows / 16);
+static_assert(!trim_tail || (grid_steps(1) == 1 && grid_steps(397) == 5));
 
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
@@ -83,27 +105,29 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         if constexpr (M == 2) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
+            // Rotate by six K steps per band, preserving both stages at each
+            // turn. Band three wraps from panel 36 to panel 4.
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
             bool evict_x = (band < 3 && half == 1);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, band * 8, 0,
+            return {8 * it + 2 * band + block % 2, block / 2 % 16, (band * 12) & 31, 0,
                     it == 0, it != 0, false, evict_x};
         } else if constexpr (N == 8) {
             // Mid 1x8 is the second & final reader of band 3's even row.
-            return {8 * it + 6, 8 + block, 24, 0, it == 0, it != 0, false, true};
+            return {8 * it + 6, 8 + block, 4, 0, it == 0, it != 0, false, true};
         } else {
             // With no mid grid the first eight side CTAs take its even row.
             constexpr unsigned tail = kSideBlocks - 4;
             if (block < tail) {
                 // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
                 if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
+                    return {8 * it + 6 + block / 4, 12 + block % 4, 4, 0,
                             it == 0, it != 0, false, block % 4 >= 2};
                 bool evict_x = ((block % 8) >= 6);
-                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 24, 0,
+                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, 4, 0,
                         it == 0, it != 0, false, evict_x};
             }
             // The same four column groups cover steps/4 supplemental
-            // row tiles for any positive multiple of eight steps.
+            // row tiles. Only the complete groups run on these four CTAs.
             const unsigned n=steps/4;
             unsigned ph = it / n, u = it % n;
             return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
@@ -118,6 +142,48 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
         unsigned tile = block + it * blocks, strip = tile / (16 * M), col = tile / M % 16;
         return {first + strip * M + tile % M, col, (strip * 8) & 31,
                 main ? col / 8 : (N == 1 ? 0 : it & 1), !main || it < 2, false, false, true};
+    }
+}
+
+
+// Seven physical clusters, each holding sixteen local ranks.
+// A layout packs one logical cluster in each consecutive three bits.
+// The two optional fields above the order hold K increments in pairs
+// of panels. Every allowed order covers the same hidden product.
+SCHED_HD constexpr unsigned four_layout(unsigned order, unsigned increment = 8, unsigned skew = 0) {
+    unsigned code = (increment << 21) | (skew << 25);
+    for (unsigned j = 0; j < 7; ++j) code |= ((order >> (4*j)) & 7u) << (3*j);
+    return code;
+}
+
+SCHED_HD constexpr unsigned four_tail_arg(unsigned order, unsigned steps) {
+    unsigned code = (steps << 21);
+    for (unsigned j = 0; j < 7; ++j) code |= ((order >> (4 * j)) & 7u) << (3 * j);
+    return code;
+}
+
+// The four groups of the first strip each deliver four out of
+// sixteen columns. Only three of the four groups in the next strip
+// fit in the large launch. The last octet takes rows 4 and 5.
+// Four pairs on the side take rows 6 and 7. A further two pairs
+// retain the serpentine traversal of the extra rows from tile_at.
+template<int M, int N>
+SCHED_HD constexpr Tile four_tile(unsigned block, unsigned it, unsigned layout,
+                                  unsigned steps = kTilesPerBlock) {
+    if constexpr (M == 1) {
+        static_assert(N == 2);
+        Tile tile = tile_at<M, N>(block, it, steps);
+        if (block < 8) tile.phase = 16u;
+        return tile;
+    } else {
+        static_assert((M == 4 || M == 2) && N == 4);
+        const unsigned increment = (layout >> 20) & 30u;
+        const unsigned skew = (layout >> 24) & 30u;
+        const unsigned group = M == 4 ? (layout >> (3 * (block / 16))) & 7u : block / 16;
+        const unsigned row = M == 4 ? block % 4 : 2 * ((block / 8) % 2) + block % 2;
+        const unsigned phase = (increment * (group / 4) + skew * (group % 4)) & 31u;
+        return {8 * it + 4 * (group / 4) + row, 4 * (group % 4) + (block / M) % 4,
+                phase, 0, it == 0, it != 0, false, group % 4 == 3};
     }
 }
 
