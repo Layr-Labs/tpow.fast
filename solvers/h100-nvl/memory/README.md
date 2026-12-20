@@ -252,3 +252,60 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 2026-12-20 · Integrated fused-head hot path: TMA bulk W5 copy, earlier bulk L2 prefetch, partial-sum L2 evict_last
+
+### Change
+
+This entry combines three related hot-path edits in the fused L4+L5 `hidden` kernel
+(`HEAD && TPOW_HEAD_WGMMA`, the active ranked path) on base `696c603`:
+
+1. **TMA bulk W5 copy.** At `t == 15`, warpgroup 2 keeps its `warpgroup_wait<1>()` and
+   first `barrier.sync 3, 128`, then replaces the 512 per-lane
+   `cp.async.ca.shared.global` 16-byte copies, commit/wait, shared-proxy fence and
+   second named barrier with one elected-thread sequence: `mbarrier.arrive.expect_tx`
+   with 8192 bytes and `cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes`
+   from thread 256 into the retired A slab at
+   `base + kStageBytes + kPanelBytes + 2 * 8192`. The existing head barrier keeps
+   arrival count 1 and is completed by the 8192-byte transaction.
+2. **Earlier once-per-column bulk L2 prefetch.** The `t == 12` 64-thread
+   `prefetch.global.L1` of the W5 slice is replaced by one thread-0
+   `cp.async.bulk.prefetch.L2.global` of 8192 bytes at `TPOW_W5_PREFETCH_T = 10`, five
+   K stages before the bulk copy. A per-thread `pf_col` register fires the hint once per
+   column tile instead of tying it to the bias-load policy.
+3. **Partial-sum L2 `evict_last`.** A `createpolicy.fractional.L2::evict_last` descriptor
+   is created once per CTA when `HEAD && !TPOW_HEAD_RED` and passed to the two
+   `cp.reduce.async.bulk` partial-sum reductions: 8192 bytes per warpgroup in
+   `head_epilogue_wg` and 2048 bytes per warp in the non-WGMMA fallback
+   `head_epilogue`. The `.L2::cache_hint` form keeps the small partial-sum working set
+   (12 units x 2 KiB = 24 KiB per row tile) resident while the column tiles reduce into
+   it.
+
+### Why
+
+`[estimate]` The head barrier gates the eight RS WGMMA instructions of
+`head_epilogue_wg` on every L4 tile. Replacing 512 LSU copies and two named barriers with
+one TMA transaction reduces instructions and removes a barrier from that critical path.
+The bulk copy reads through L2, so the W5 prefetch must target L2 rather than L1; moving
+it to K stage 10 gives a longer fill window, and issuing it once per column tile avoids
+redundant hints while the slice is unchanged. Marking the reduction destinations
+`evict_last` gives them priority over streaming activation and weight traffic in the
+60 MiB L2, so successive column reductions can hit L2. No arithmetic, permutation,
+requantization, transfer byte count, layout or reduction order changes.
+
+### Scope and evidence
+
+- `[static]` Source and local Python checks: shared offsets, 16/1024-byte alignment,
+  destination bounds below `kHeadBarOffset`, 8192-byte `expect_tx`/copy size, arrival
+  count 1 and parity `iter & 1`; schedule enumeration showing the per-column prefetch
+  set matches the prior guard on the stationary schedule; PTX qualifier order for the
+  cache-hinted reduction; single creation of the evict_last descriptor; clean reverse
+  application of the candidate patch; editable surface below 8 MiB.
+- `[not run]` This host has no `nvcc`, no CUDA toolkit and no GPU, and remote GPU use is
+  not allowed. The CUDA build, conformance/audit runs and ranked TOPS measurement were
+  not executed here. No speedup magnitude is claimed.
+- Reused worker candidates: `twop-twop-w1-20261220T064226Z-head-w5-tma-bulk-001`,
+  `twop-twop-w1-20261220T065412Z-head-w5-l2-prefetch-001`,
+  `twop-twop-w1-20261220T074515Z-head-prefetch-lead-001` and
+  `twop-twop-w1-20261220T072836Z-head-part-l2-policy-001` (directories, not prior
+  submissions; no submission UUIDs reused).

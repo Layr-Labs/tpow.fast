@@ -47,7 +47,10 @@
 #define TPOW_HEAD_RED 0       // 1: per-element red.global.add (no smem staging, no deferred release)
 #endif
 #ifndef TPOW_W5_PREFETCH
-#define TPOW_W5_PREFETCH 1    // 1: prefetch the tile's 8 KiB W5 fragment slice into L1 during the mainloop
+#define TPOW_W5_PREFETCH 1    // 1: prefetch the tile's 8 KiB W5 fragment slice into L2 once per column tile
+#endif
+#ifndef TPOW_W5_PREFETCH_T
+#define TPOW_W5_PREFETCH_T 10 // K stage (0..14) that issues the once-per-column-tile bulk L2 prefetch
 #endif
 #ifndef TPOW_HEAD_WGMMA
 #define TPOW_HEAD_WGMMA (!TPOW_HEAD_RED) // 1: head via async wgmma m64n32k32 RS (B = swizzled W5 slice bulk-copied to smem)
@@ -94,6 +97,14 @@ __device__ __forceinline__ void wait_empty(unsigned bar, int parity) {
 __device__ __forceinline__ uint64_t descriptor(unsigned start) {
     // K-major, 128 B swizzle, eight rows between core matrices. Offsets in units of 16 B.
     return (1ull << 62) | (64ull << 32) | (1ull << 16) | (start >> 4);
+}
+
+// Keep the fused-head partial-sum lines resident in L2 while the column tiles
+// for the same row tile reduce into them. The value is created once per CTA.
+__device__ __forceinline__ uint64_t l2_evict_last_policy() {
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+    return p;
 }
 
 template<size_t... I>
@@ -242,7 +253,7 @@ __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, 
 // uint4 index n8 * 32 + lane = {(g, 8n8+2t), (g, 8n8+2t+1), (g+8, 8n8+2t), (g+8, 8n8+2t+1)}.
 __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, const uint32_t* bias,
                                               const uint2* __restrict__ w5p, uint32_t* __restrict__ part,
-                                              unsigned stage) {
+                                              unsigned stage, uint64_t part_policy) {
     const int tid = threadIdx.x;
     const int lane = tid & 31, t = lane & 3, warp = tid / 32;
     const uint2* wp = w5p + size_t(col / 32) * 128 + lane;
@@ -270,6 +281,7 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
     }
 #if TPOW_HEAD_RED
     (void)stage;
+    (void)part_policy;
     {
         uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
         #pragma unroll
@@ -293,10 +305,10 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
     __syncwarp();
     if (lane == 0) {
         uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
-        asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.u32 [%0], [%1], 2048;\n"
+        asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.L2::cache_hint.add.u32 [%0], [%1], 2048, %2;\n"
                      "cp.async.bulk.commit_group;\n"
                      "cp.async.bulk.wait_group.read 0;"
-                     :: "l"(dst), "r"(slab) : "memory");
+                     :: "l"(dst), "r"(slab), "l"(part_policy) : "memory");
     }
     __syncwarp();
 }
@@ -305,7 +317,7 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
 // slice (two 32x128 B SW128 K-major panels, same virtual-K order as w5p); 8 async RS wgmmas.
 __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, const uint32_t* bias,
                                                  uint32_t* __restrict__ part, unsigned stage,
-                                                 unsigned hbar, int parity, int wg) {
+                                                 unsigned hbar, int parity, int wg, uint64_t part_policy) {
     const int tid = threadIdx.x;
     const int lane = tid & 31, t = lane & 3, warp = tid / 32;
     uint32_t a[8][4];
@@ -363,10 +375,10 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
     if (tid % 128 == 0) {
         uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
-        asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.u32 [%0], [%1], 8192;\n"
+        asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.L2::cache_hint.add.u32 [%0], [%1], 8192, %2;\n"
                      "cp.async.bulk.commit_group;\n"
                      "cp.async.bulk.wait_group.read 0;"
-                     :: "l"(dst), "r"(slab) : "memory");
+                     :: "l"(dst), "r"(slab), "l"(part_policy) : "memory");
     }
     __syncwarp();
 }
@@ -405,6 +417,8 @@ hidden(const int8_t* __restrict__ x,
     // Only lanes 0..M*N-1 of warp zero send remote releases. Never map
     // an out-of-cluster rank, even on the other lanes.
     const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, tid % (M * N)) : empty;
+    uint64_t part_policy = 0;
+    if constexpr (HEAD && !TPOW_HEAD_RED) part_policy = l2_evict_last_policy();
     auto issue = [&](unsigned it, unsigned t) {
         if (tid < 32 && elected && it < steps) {
             const unsigned bid = blockIdx.x + ((M == 2 && N == 4 && gridDim.x < kMainBlocks) ? kMainBlocks : 0u);
@@ -488,6 +502,7 @@ hidden(const int8_t* __restrict__ x,
     uint32_t next[128];
     #pragma unroll
     for (auto& v : next) v = kOffset;
+    [[maybe_unused]] int pf_col = -1;
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
     // Only the low descriptor word changes. Keep all offsets in 16-byte units.
     const uint32_t low = (base >> 4) + (1u << 16);
@@ -541,22 +556,17 @@ hidden(const int8_t* __restrict__ x,
             if (HEAD && t == 15 && wg == 2) {
                 cute::warpgroup_wait<1>();
                 asm volatile("barrier.sync 3, 128;" ::: "memory");
-                // Use the L1-prefetched projection and distribute exactly 8 KiB
-                // over the 128 lanes that retired this A slab.
-                const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
-                const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
-                #pragma unroll
-                for (int n = 0; n < 4; ++n) {
-                    const unsigned off = n * 2048 + (tid & 127) * 16;
-                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
-                                 :: "r"(dst5 + off), "l"(src5 + off) : "memory");
-                }
-                asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
-                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                asm volatile("barrier.sync 3, 128;" ::: "memory");
-                if (tid == 256)
-                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
+                // One TMA bulk copy moves the 8 KiB projection slice into the
+                // retired A slab; its transaction completes the head barrier.
+                if (tid == 256) {
+                    const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
+                    const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
+                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;"
                                  :: "r"(base + kHeadBarOffset) : "memory");
+                    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
+                                 "[%0], [%1], 8192, [%2];"
+                                 :: "r"(dst5), "l"(src5), "r"(base + kHeadBarOffset) : "memory");
+                }
             }
 #endif
             if (!HEAD && t == 15) {
@@ -573,18 +583,25 @@ hidden(const int8_t* __restrict__ x,
             // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
             if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(release, s);
 #if TPOW_W5_PREFETCH
-            if (HEAD && t == 12 && tile.load_bias) {
-                const char* pf = reinterpret_cast<const char*>(w5p + size_t(col / 32) * 128) + (tid % 64) * 128;
-                if (tid < 64) asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
+            if (HEAD && t == TPOW_W5_PREFETCH_T && tid == 0 && col != pf_col) {
+                // The W5 slice reaches shared memory through the TMA bulk copy,
+                // which reads from L2 and cannot use L1 lines. Pull the whole
+                // 8 KiB slice into L2 once per column tile, five K stages ahead
+                // of the t == 15 bulk copy. Tracking the column directly
+                // decouples the prefetch from the bias-load policy.
+                const char* pf = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+                             :: "l"(pf), "r"(8192u) : "memory");
+                pf_col = int(col);
             }
 #endif
         }
         if constexpr (HEAD) {
 #if TPOW_HEAD_WGMMA
             head_epilogue_wg(c, row, col, tile_bias, part, base + kStageBytes,
-                             base + kHeadBarOffset, iter & 1, wg);
+                             base + kHeadBarOffset, iter & 1, wg, part_policy);
 #else
-            head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes);
+            head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes, part_policy);
             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
 #endif
             // Only the first warp releases the stage. Its leader waited for the bulk read.
