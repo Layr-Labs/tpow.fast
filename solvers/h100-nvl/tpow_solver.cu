@@ -1748,11 +1748,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                                          :: "l"(c_pipe.sup_cons_done + (iter >> 3)) : "memory");
                         }
                     }
-                    if constexpr (Front) {
-                        if (is_L1_r)
-                            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                         :: "l"(c_pipe.sup_cons_done + 4u * iter + ((cta_meta >> 2) & 3u)) : "memory");
-                    }
+                    // Front L0 recycles X1 using L1's output publications.
+                    // Keep the issuer free to start the next activation here.
                     if (iter + 1u < my_steps) issue_step(iter + 1u, 0u);
                 }
             }
@@ -1772,9 +1769,10 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 }
                 if (!kBatch8En || i == 1) cute::warpgroup_commit_batch();
             }
-            // A) Deferred per-WG prod_done[iter-1] release at t==2 (hidden behind t==2 WGMMA).
+            // Front publications also return the previous input page to L0.
+            // Submit these behind the first WGMMA batch for maximum lead time.
             if constexpr (!(M == 4 && N == 2)) {
-                if (t == 2u && iter > 0u && ((cta_meta & 1u) != 0u)) {
+                if (t == (Front ? 0u : 2u) && iter > 0u && ((cta_meta & 1u) != 0u)) {
                     if constexpr (M == 1) {
                         // In uGPU_A (is_L1), M==1 is strictly Sup_uA (role==5).
                         if (((iter - 1u) & 7u) == 7u) {
@@ -1793,16 +1791,17 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                     }
                 }
             }
-            // B) WGMMA-hidden acquire at t==13 (WG0 elected thread only, hidden behind t==13 WGMMA).
+            // Check the new input one batch later than the output-page credit.
+            // The same elected thread issues the next input TMA at t=15.
+            if constexpr (Front && M == 4 && N == 4) {
+                if (t == 14u && tid < 32u && elected && (cta_meta & 1u) && iter + 1u < my_steps)
+                    pipe_wait_ge<2u, 0u, true>(c_pipe.sup_prod_done + 4u * (iter + 1u) + ((cta_meta >> 2) & 3u));
+            }
             if (t == 13u && tid < 32u && elected) {
                 const bool is_L1_w = (M == 4 && N == 2) ? false : ((cta_meta & 1u) != 0u);
                 const bool is_sup_w = (M == 1) ? ((cta_meta & 2u) != 0u) : false;
                 const unsigned rq_w = (cta_meta >> 2) & 3u;
                 if (is_L1_w) {
-                    if constexpr (Front) {
-                        if (iter + 1u < my_steps)
-                            pipe_wait_ge<2u, 0u, true>(c_pipe.sup_prod_done + 4u * (iter + 1u) + rq_w);
-                    }
                     if constexpr (M == 1) {
                         const unsigned sup_idx = iter >> 3;
                         if ((iter & 7u) == 0u && sup_idx >= 2u) pipe_wait_ge<2u, TPOW_PIPE_L3_SPIN_NS>(c_pipe.sup_cons_done + (sup_idx - 2u));
@@ -1910,7 +1909,7 @@ hidden_pipe_front_side(unsigned steps, unsigned grids,
     } else {
         static_assert(kSmem >= tpow_embed_v4::embed_panel_v4_smem_bytes<2>());
         tpow_embed_v4::embed_panel_v4_body<2, 0u, kFrontPages>(input, &tmap, b0, c_pipe.ring_sup,
-            int(grids * kRows), int(steps * 6u), 0, c_pipe.sup_prod_done, c_pipe.sup_cons_done,
+            int(grids * kRows), int(steps * 6u), 0, c_pipe.sup_prod_done, c_pipe.prod_done,
             int(role - 4u));
     }
 }

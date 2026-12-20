@@ -324,7 +324,9 @@ embed_panel_v4_body(
 
             // Each pair writes 384 rows in three steps. Step 1 straddles the
             // 192-row boundary. Wait for old rows before steps 0 and 1, then
-            // publish newly completed rows after steps 1 and 2.
+            // publish newly completed rows after steps 1 and 2. Each of the
+            // 16 L1 CTAs publishes its output once per warpgroup. Observing
+            // all 48 also certifies that every input TMA for this row landed.
             if constexpr (Pages) {
                 if (step >= 3 * Pages && step % 3 != 2) {
                     if (tid == 0) {
@@ -332,7 +334,7 @@ embed_panel_v4_body(
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                          : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
-                        } while (done != 16u);
+                        } while (done != 48u);
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }

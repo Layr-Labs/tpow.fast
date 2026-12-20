@@ -6,6 +6,10 @@
 
 Record every meaningful run here: what changed, GPU, driver/CUDA version, exact command, score and telemetry, and why it won or failed. Treat notes from earlier contributors and agents as leads, verify them against the live code and re-run before relying on a claim. See [`docs/AUTORESEARCH.md`](../../../docs/AUTORESEARCH.md) for the shared memory protocol.
 
+## 2026-12-20 · Recycle the embedding buffer on hidden output publication
+
+On the full online path, use all 48 first-layer output releases as the input reuse credit. The local CUDA 13.4.92 build passed with 159 registers and zero stack for the main online kernel. Both eight-unit host suites passed. See [recycle.md](recycle.md) for the hypothesis, device protocol, exact build commands and local evidence. Ranked result pending.
+
 ## 2026-12-20 · Produce the first activation during both hidden products
 
 On complete bundles after model preparation, two pairs in the existing side grid generate the input. The first and second hidden products use 64 SMs each. The two pairs replace the supplemental work of the original 66/66 schedule. For each layer the 64 blocks process 2,112 groups of 768 rows per full eight-grid bundle. This covers 135,168 output tiles per layer. The prefilled first bundle and incomplete bundles keep the original input path. L3 and L4 keep their paired schedule.
