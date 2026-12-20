@@ -150,6 +150,9 @@
 #define TPOW_SHFL_DESC 1      // 1: warp-uniform __shfl_sync axq[0..3]/bwq[0..3] descriptor bases outside iter (Full=true, REG:158/160, STACK:0)
 #endif
 #ifndef TPOW_FORCE_PORTABLE_CLUSTER
+#ifndef TPOW_PART_L2_POLICY
+#define TPOW_PART_L2_POLICY 1 // fused-head partial-sum L2 hint: 0 unhinted, 1 evict_last, 2 evict_normal, 3 evict_first
+#endif
 #define TPOW_FORCE_PORTABLE_CLUSTER 0
 #endif
 #ifndef TPOW_TMA_MASK_HOIST
@@ -357,6 +360,27 @@ __device__ __forceinline__ void wait_empty(unsigned bar, int parity) {
 __device__ __forceinline__ uint64_t descriptor(unsigned start) {
     // K-major, 128 B swizzle, eight rows between core matrices. Offsets in units of 16 B.
     return (1ull << 62) | (64ull << 32) | (1ull << 16) | (start >> 4);
+
+// Cache policy for the fused-head partial-sum reductions. Only the lane that
+// issues cp.reduce.async.bulk calls this helper, once per CTA before the tile loop.
+__device__ __forceinline__ uint64_t part_l2_policy() {
+#if TPOW_PART_L2_POLICY == 1
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#elif TPOW_PART_L2_POLICY == 2
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#elif TPOW_PART_L2_POLICY == 3
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0;
+#endif
+}
+
 }
 
 template<size_t... I>
@@ -614,6 +638,7 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
 #if TPOW_HEAD_RED
     (void)stage;
     {
+    (void)part_policy;
         uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
         #pragma unroll
         for (int n = 0; n < 4; ++n) {
@@ -638,7 +663,8 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
         uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
 #if TPOW_PART_EVICT_FIRST
         uint64_t part_policy;
-        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(part_policy));
+        (void)part_policy;
+#if TPOW_PART_L2_POLICY
         asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.L2::cache_hint.add.u32 [%0], [%1], 2048, %2;\n"
                      "cp.async.bulk.commit_group;\n"
                      "cp.async.bulk.wait_group.read 0;"
@@ -648,6 +674,7 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
                      "cp.async.bulk.commit_group;\n"
                      "cp.async.bulk.wait_group.read 0;"
                      :: "l"(dst), "r"(slab) : "memory");
+#endif
 #endif
     }
     __syncwarp();
@@ -719,7 +746,8 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
         uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
 #if TPOW_PART_EVICT_FIRST
         uint64_t part_policy;
-        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(part_policy));
+        (void)part_policy;
+#if TPOW_PART_L2_POLICY
         asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.L2::cache_hint.add.u32 [%0], [%1], 8192, %2;\n"
                      "cp.async.bulk.commit_group;\n"
                      "cp.async.bulk.wait_group.read 0;"
@@ -729,6 +757,7 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
                      "cp.async.bulk.commit_group;\n"
                      "cp.async.bulk.wait_group.read 0;"
                      :: "l"(dst), "r"(slab) : "memory");
+#endif
 #endif
     }
     __syncwarp();
@@ -1315,6 +1344,15 @@ hidden(const int8_t* __restrict__ x,
             issue_tile(tile, it, t);
         }
     };
+
+    // Create the partial-sum L2 policy once per CTA, and only on the lane that
+    // issues the reduction: tid % 128 == 0 for wgmma, tid % 32 == 0 for the
+    // non-wgmma fallback.
+    uint64_t part_policy = 0;
+    if constexpr (HEAD && !TPOW_HEAD_RED && TPOW_PART_L2_POLICY) {
+        if (TPOW_HEAD_WGMMA ? (tid % 128 == 0) : (tid % 32 == 0)) part_policy = part_l2_policy();
+    }
+
     issue(0, 0);
 
     constexpr bool kUseGprKoff = (!HEAD && (TPOW_GPR_KOFF == 1 || TPOW_GPR_KOFF == 2)) ||
@@ -1488,10 +1526,10 @@ hidden(const int8_t* __restrict__ x,
                                                     release, elected, pol_ef, rkoff);
 #else
             head_epilogue_wg(c, row, col, tile_bias, part, base + kStageBytes,
-                             base + kHeadBarOffset, iter & 1, wg);
+                             base + kHeadBarOffset, iter & 1, wg, part_policy);
 #endif
 #else
-            head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes);
+            head_epilogue(c, row, col, tile_bias, w5p, part, base + kStageBytes, part_policy);
             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
 #endif
             // Only the first warp releases the stage.
