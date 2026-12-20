@@ -318,6 +318,49 @@ constexpr size_t kPipeRingSupBytes  = kFrontPages * 768ull * 4096ull;
 constexpr size_t kPipeSyncWords =
     size_t(kPipeMaxSteps) * 4ull * 2ull + size_t(kPipeMaxSteps) * 8ull;
 
+// Admission is separate for each concurrently launched triple. Only
+// pairs for which every block has started may use the cross-grid ring.
+// A missed start cancels the entire pair, including late arrivals.
+constexpr unsigned kPipeBlocks = kMainBlocks + kMidBlocks + kSideBlocks;
+constexpr unsigned kPipeMiss = 1u << 31;
+static_assert(kPipeBlocks == 132u && kPipeBlocks < kPipeMiss);
+static_assert(TPOW_UGPU_PIPE == 2 && TPOW_ACT_RING9 && TPOW_DIG_IN_GRAPH);
+static_assert(TPOW_GRID_GRAPHS && TPOW_MM_OVERLAP && TPOW_AUX_OVERLAP);
+constexpr size_t kPipeStartWords = 2u;
+
+__device__ __forceinline__ unsigned pipe_start_read(const unsigned* p) {
+    unsigned v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+template<bool Second>
+__device__ __forceinline__ bool start_pair() {
+    int ready = 0;
+    if (threadIdx.x == 0) {
+        unsigned* p = c_pipe.prod_done + kPipeSyncWords;
+        // The stream joins all three first grids before the second launch.
+        if (!Second || pipe_start_read(p) == kPipeBlocks) {
+            if constexpr (Second) ++p;
+            unsigned v = atomicAdd(p, 1u) + 1u;
+            for (unsigned i = 0; i != 65536u && v < kPipeBlocks; ++i)
+                v = pipe_start_read(p);
+            // If another CTA arrived first, test the updated count. The
+            // last increment and a cancellation cannot both win.
+            while (v < kPipeBlocks) {
+                unsigned prior = atomicCAS(p, v, v | kPipeMiss);
+                if (prior == v) {
+                    v |= kPipeMiss;
+                    break;
+                }
+                v = prior;
+            }
+            ready = v == kPipeBlocks;
+        }
+    }
+    return __syncthreads_or(ready) != 0;
+}
+
 template<unsigned Target, unsigned SpinNs = 0u, bool InputPair = false>
 __device__ __forceinline__ void pipe_wait_ge(const uint32_t* p) {
     unsigned val;
@@ -1657,7 +1700,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         // Acquire the first published strip before issuing its first TMA.
         if constexpr (Front) {
             if (is_L1 && it == 0u && t == 0u)
-                pipe_wait_ge<2u, 0u, true>(c_pipe.sup_prod_done + rq);
+                pipe_wait_ge<4u, 0u, true>(c_pipe.sup_prod_done + rq);
         }
         if (!is_L1 && it == 0u && t == 0u) {
             if (is_sup) {
@@ -1801,7 +1844,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 if (is_L1_w) {
                     if constexpr (Front) {
                         if (iter + 1u < my_steps)
-                            pipe_wait_ge<2u, 0u, true>(c_pipe.sup_prod_done + 4u * (iter + 1u) + rq_w);
+                            pipe_wait_ge<4u, 0u, true>(c_pipe.sup_prod_done + 4u * (iter + 1u) + rq_w);
                     }
                     if constexpr (M == 1) {
                         const unsigned sup_idx = iter >> 3;
@@ -1895,6 +1938,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
 template<int M, int N, bool Front = false>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring) {
+    if (!start_pair<false>()) return;
     hidden_pipe_l12_body<M, N, Front>(total_steps, n_grids_ring);
 }
 
@@ -1904,6 +1948,7 @@ __global__ void __launch_bounds__(384) __cluster_dims__(2, 1, 1)
 hidden_pipe_front_side(unsigned steps, unsigned grids,
                        const tpow_embed_v4::EmbedInput* input, const __grid_constant__ CUtensorMap tmap,
                        const uint32_t* b0) {
+    if (!start_pair<false>()) return;
     const unsigned role = unsigned(c_ugpu_side_role[blockIdx.x >> 1]);
     if (role < 4u) {
         hidden_pipe_l12_body<1, 2, true>(steps, grids);
@@ -1922,6 +1967,7 @@ hidden_pipe_front_side(unsigned steps, unsigned grids,
 template<int M, int N, bool SwapAB>
 __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_grids_ring) {
+    if (!start_pair<true>()) return;
     static_assert((M == 4 && (N == 4 || N == 2)) || (M == 1 && N == 2));
     unsigned cta_meta = 0u;
     if constexpr (M == 4 && N == 4) {
@@ -4252,6 +4298,7 @@ struct State {
     bool pipe_kernels_ready = false;
     int8_t* pipe_ring = nullptr;
     uint32_t* pipe_sync = nullptr;
+    uint32_t* host_start[kBuffers] = {};
 #endif
 #if TPOW_EMBED_V4
     tpow_embed_v4::CachedEmbedPanelV4Op<2, 0u> embed_op[kBuffers]{};
@@ -4645,7 +4692,7 @@ int launch_hidden_layer(const int8_t* x, int8_t* y, int layer_idx, uint32_t* par
 template<bool Front>
 int launch_pipe_l12(unsigned n_full, unsigned n_grids_ring, int buf) {
     const unsigned steps = n_full * (Front ? 264u : 256u);
-    CK(cudaMemsetAsync(S.pipe_sync, 0, kPipeSyncWords * sizeof(uint32_t), S.stream));
+    CK(cudaMemsetAsync(S.pipe_sync, 0, (kPipeSyncWords + kPipeStartWords) * sizeof(uint32_t), S.stream));
     CK(cudaEventRecord(S.input_ready, S.stream));
     CK(cudaStreamWaitEvent(S.side, S.input_ready, 0));
     CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
@@ -4789,6 +4836,8 @@ int run_bundle_direct(int buf, unsigned valid_b, bool skip_embed = false, bool r
             (void)record_pre_tail;
 #endif
             if (launch_pipe_l34(n_full, n_grids, part_base)) return -1;
+            CK(cudaMemcpyAsync(S.host_start[buf], S.pipe_sync + kPipeSyncWords,
+                               kPipeStartWords * sizeof(uint32_t), cudaMemcpyDeviceToHost, S.stream));
             if (has_tail) {
                 int8_t* x3_t = S.act[0] + size_t(n_full) * kGridActBytes;
                 int8_t* y3_t = S.act[0] + size_t(n_full - 1u) * kGridActBytes;
@@ -5574,6 +5623,10 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
         CK(cudaMallocHost(&S.hdig[buf], size_t(kBatchUnits) * 16ull));
         CK(cudaEventCreateWithFlags(&S.done[buf], cudaEventDisableTiming | cudaEventBlockingSync));
+#if TPOW_UGPU_PIPE_ACTIVE
+        CK(cudaMallocHost(&S.host_start[buf], kPipeStartWords * sizeof(uint32_t)));
+        S.host_start[buf][0] = S.host_start[buf][1] = kPipeBlocks;
+#endif
 #if TPOW_AUX_OVERLAP
         CK(cudaEventCreateWithFlags(&S.part_zeroed[buf], cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&S.partials_ready[buf], cudaEventDisableTiming));
@@ -5645,7 +5698,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     S.pipe_kernels_ready = false;
     if (S.use_cluster16) {
         if (cudaMalloc(&S.pipe_ring, kPipeRingMainBytes + kPipeRingSupBytes) == cudaSuccess &&
-            cudaMalloc(&S.pipe_sync, kPipeSyncWords * sizeof(uint32_t)) == cudaSuccess) {
+            cudaMalloc(&S.pipe_sync, (kPipeSyncWords + kPipeStartWords) * sizeof(uint32_t)) == cudaSuccess) {
             PipeCtx h_pipe{};
             h_pipe.act0          = S.act[0];
             h_pipe.w1            = S.layers[1].w;
@@ -5759,6 +5812,11 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaMemsetAsync(S.part[0], 0, size_t(kBatchUnits) * 2048ull, S.stream));
 #endif
     CK(cudaStreamSynchronize(S.stream));
+#if TPOW_UGPU_PIPE_ACTIVE
+    if (S.host_start[0][0] != kPipeBlocks || S.host_start[0][1] != kPipeBlocks)
+        S.use_ugpu_pipe = false;
+    S.host_start[0][0] = S.host_start[0][1] = kPipeBlocks;
+#endif
 #if TPOW_GRID_GRAPHS
     try_capture_grid_graphs();
 #if TPOW_PARC4
@@ -5855,6 +5913,21 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     auto drain_pending = [&]() -> int {
         if (!pending.valid) return 0;
         CK(cudaEventSynchronize(S.done[pending.slot]));
+#if TPOW_UGPU_PIPE_ACTIVE
+        // Another slot may already be queued. Check both even once the
+        // paired graphs are disabled. The input and digest descriptors stay
+        // owned by this slot until emit. Replay after all queued work on the
+        // same stream using the ordinary, independent layer launches.
+        uint32_t* status = S.host_start[pending.slot];
+        if (status[0] != kPipeBlocks || status[1] != kPipeBlocks) {
+            S.use_ugpu_pipe = false;
+            S.has_grid_graphs = false;
+            S.has_bundle0_post_graph = false;
+            if (run_bundle_direct(pending.slot, pending.count, false, false)) return -1;
+            CK(cudaStreamSynchronize(S.stream));
+            status[0] = status[1] = kPipeBlocks;
+        }
+#endif
         if (host.running) amx::observe(n_units, pending.confirmed_end, kObsBatch, kGridUnits);
         if (emit(emit_ctx, S.hdig[pending.slot], pending.count) != 0) return -1;
         pending.valid = false;

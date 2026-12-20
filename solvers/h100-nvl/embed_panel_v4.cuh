@@ -248,7 +248,10 @@ embed_panel_v4_body(
         #pragma unroll
         for (int s = 0; s < kXSlots; ++s) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(full_bar + s * 8) : "memory");
-            asm volatile("mbarrier.init.shared::cta.b64 [%0], 2;" :: "r"(empty_bar + s * 8) : "memory");
+            // In the online path each of the two computing groups
+            // independently returns the slot to both supplying blocks.
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
+                         :: "r"(empty_bar + s * 8), "r"(Pages ? 4u : 2u) : "memory");
         }
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(weights) : "memory");
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -322,19 +325,21 @@ embed_panel_v4_body(
             wait_parity(full_bar + slot * 8, phase);
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 
-            // Each pair writes 384 rows in three steps. Step 1 straddles the
-            // 192-row boundary. Wait for old rows before steps 0 and 1, then
-            // publish newly completed rows after steps 1 and 2.
+            // A 128-row tile can straddle two 192-row regions. In that
+            // step the first group finishes one region while the second
+            // begins the next one. Permission is per group and region.
+            const unsigned pos = unsigned(step) % 3u;
+            const unsigned region = unsigned(2 * mt + wg) / 3u;
             if constexpr (Pages) {
-                if (step >= 3 * Pages && step % 3 != 2) {
-                    if (tid == 0) {
+                if (step >= 3 * Pages && (pos == 0u || pos + unsigned(wg) == 2u)) {
+                    if ((tid & 127) == 0) {
                         uint32_t done;
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
+                                         : "=r"(done) : "l"(consumed + region - 4u * Pages) : "memory");
                         } while (done != 16u);
                     }
-                    asm volatile("barrier.sync 5, 256;" ::: "memory");
+                    asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
                 }
             }
             const int tile_out = Pages ? mt % (6 * (Pages ? Pages : 1)) : mt;
@@ -401,15 +406,21 @@ embed_panel_v4_body(
                 b_tile += 256;
                 dst0 += 4u * tpow_schedule::kActStride;
             }
-            asm volatile("barrier.sync 4, 256;" ::: "memory");
-            if (tid == 0) {
-                if constexpr (Pages) {
-                    if (step % 3 != 0)
+            if constexpr (Pages) {
+                asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
+                if ((tid & 127) == 0) {
+                    if (pos == 2u || pos == 1u - unsigned(wg))
                         asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                     :: "l"(produced + 4 * (step / 3) + first * 2 + step % 3 - 1) : "memory");
+                                     :: "l"(produced + region) : "memory");
+                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + slot * 8) : "memory");
+                    asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + slot * 8) : "memory");
                 }
-                asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + slot * 8) : "memory");
-                asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + slot * 8) : "memory");
+            } else {
+                asm volatile("barrier.sync 4, 256;" ::: "memory");
+                if (tid == 0) {
+                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + slot * 8) : "memory");
+                    asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + slot * 8) : "memory");
+                }
             }
         }
     }
