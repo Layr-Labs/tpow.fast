@@ -39,33 +39,45 @@
 #ifndef TPOW_AMX_SERP_J
 #define TPOW_AMX_SERP_J 0
 #endif
+#ifndef TPOW_VNNI_TARGET_PCT
+#define TPOW_VNNI_TARGET_PCT 196
+#endif
+#ifndef TPOW_VNNI_CAP_PCT
+#define TPOW_VNNI_CAP_PCT 198
+#endif
+#ifndef TPOW_VNNI_GRACE_MS
+#define TPOW_VNNI_GRACE_MS 500
+#endif
 namespace amx {
-constexpr unsigned drain=1;
-constexpr int threads=TPOW_AMX_THREADS, target=177;
+constexpr unsigned drain = 1;
+constexpr int threads = TPOW_AMX_THREADS, target = 177;
+constexpr int vnni_target = TPOW_VNNI_TARGET_PCT, vnni_cap = TPOW_VNNI_CAP_PCT;
 struct Plan {
-    unsigned big=TPOW_AMX_CHUNK;
-    int workers=threads;
-    bool overlap=TPOW_AMX_OVERLAP_REQ, avx2=TPOW_AMX_REQ_AVX2;
-    bool stream_a=TPOW_AMX_STREAM_A,stream_b=TPOW_AMX_STREAM_B;
-    bool prefetch=TPOW_AMX_W_PREFETCH,inner_j=TPOW_AMX_INNER;
-    unsigned batch=TPOW_AMX_BATCH;
-    bool serp=TPOW_AMX_SERP_J;
+    unsigned big = TPOW_AMX_CHUNK;
+    int workers = threads;
+    bool overlap = TPOW_AMX_OVERLAP_REQ, avx2 = TPOW_AMX_REQ_AVX2;
+    bool stream_a = TPOW_AMX_STREAM_A, stream_b = TPOW_AMX_STREAM_B;
+    bool prefetch = TPOW_AMX_W_PREFETCH, inner_j = TPOW_AMX_INNER;
+    unsigned batch = TPOW_AMX_BATCH;
+    bool serp = TPOW_AMX_SERP_J;
     constexpr bool valid() const {
-        return big>=12 && big<=24 && batch>=1 && batch<=8 && avx2==bool(TPOW_AMX_REQ_AVX2) && workers==2;
+        return big >= 12 && big <= 24 && batch >= 1 && batch <= 8 && avx2 == bool(TPOW_AMX_REQ_AVX2) && workers == 2;
     }
 };
 constexpr Plan defaults{};
 static_assert(defaults.valid());
 constexpr int width = 4096;
 constexpr int max_units = 65536;
+constexpr int vnni_max_units = 8192;
 constexpr int weights = width * (64 + 4 * width + 32);
 constexpr int biases = 5 * width + 32;
 
 // TDPBSSD needs four consecutive K bytes per output channel. Each
 // 32x64 panel contains two 16x16 tiles of 32-bit words.
+// In VNNI 6x64 B-streamed mode, L0..L4 use [panel64][k64][16][64B] and L5 uses [k64][16][128B].
 struct alignas(64) Model {
     int8_t w[weights];
-    uint32_t b[biases]; // natural b * Q_MUL modulo 2^32
+    uint32_t b[biases];
 };
 
 constexpr int in_width(int l) { return l == 0 ? 64 : width; }
@@ -73,9 +85,12 @@ constexpr int out_width(int l) { return l == 5 ? 32 : width; }
 constexpr int start(int l) { return l == 0 ? 0 : 64 * width + (l - 1) * width * width; }
 
 bool supported();
-bool check(const Model* model, const uint8_t* seed, const uint8_t* reference);
+bool is_vnni();
+Model* alloc_vnni_model();
+void free_vnni_model(Model* m);
+bool check(Model* model, const uint8_t* seed, const uint8_t* reference);
 void begin(const uint8_t* seed, uint64_t end, uint64_t units);
-void launch(const Model* model);
+void launch(Model* model);
 unsigned completed();
 void observe(uint64_t n, uint64_t gpu_progress, unsigned batch, unsigned grid);
 unsigned join();
@@ -84,13 +99,13 @@ const uint8_t* suffix(unsigned count);
 #ifdef TPOW_AMX_BENCH
 enum class Mode { exact, panel, profile, counters, timed };
 struct Profile {
-    uint64_t part[5]{}, total=0, cycles=0, thread_ns=0;
+    uint64_t part[5]{}, total = 0, cycles = 0, thread_ns = 0;
 };
 bool configure(Plan);
-unsigned run(const Model*,const uint8_t*,uint64_t end,unsigned n,Mode,uint64_t ns=0);
+unsigned run(Model*, const uint8_t*, uint64_t end, unsigned n, Mode, uint64_t ns = 0);
 Profile profile();
 int available();
 void prepare_panel(const Model*);
-const int8_t* panel_output(int,unsigned);
+const int8_t* panel_output(int, unsigned);
 #endif
 } // namespace amx
