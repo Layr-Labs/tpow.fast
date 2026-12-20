@@ -1145,3 +1145,15 @@ All measurements on `h100-sxm-1` (8x H100 80GB SXM, CUDA `13.4.92`, `DEV_NO_AMX=
   - **Consumer phase stagger `TPOW_PIPE_PHASE_CYC = {0, 40000}` (`nvl_opt2_p2.log`, Job `7905`)**: **`-1.110 TOPS (0/2)`** (`0`) and **`-0.713 TOPS (0/2)`** (`40000`) vs `20000u`.
   - **`TPOW_PIPE_SHFL_DESC = {1, 2}` (`build_opt3.log`, Job `7912`)**: Spilled `STACK:312..360` in `hidden_pipe_l12` and `STACK:24..104` in `hidden_pipe_l34` — dropped.
   - **`TPOW_LAYER_BATCH_K = {10, 12, 16}` (`nvl_opt3_{p1,p2}.log`, Jobs `7913/7914`)**: `K=10` `-10.397 TOPS (0/2, -14.37 MHz)`, `K=12` `-16.412 TOPS (0/2, -19.54 MHz)`, `K=16` `+0.561 TOPS (1/2, dSMm -1.06 MHz 0/2)`. Kept `K=8`.
+
+### Round-45 Decoupled `X`/`W` SMEM Rings + `11×16 KiB` Half-Panel `W` Reuse (`L1..L3`) + Permanent Stationary `W5` (`L4+head`) (`TPOW_DECOUPLED_XW=1`, atop `f03f2db`)
+- **Architecture (`solvers/h100-nvl/tpow_solver.cu` only; `kDecSmem == kSmem == 231,488 B`, zero layout/packing/fallback changes)**:
+  - **Decoupled SMEM partitioning (`kDecXOff=0`, `kDecWOff=49,152`, `kDecW5Off=212,992`, `kDecBarOff=229,376`, `kDecBiasOff=229,440`)**:
+    - `X` ring: `2 × 24 KiB` (`K=128` double-buffered = `48 KiB`, `1,536` cycles/stage; `6 KiB`/CTA multicast in `Main<4,4>`, `12 KiB`/CTA in `Mid<4,2>` & `Side<1,2>`).
+    - `W` ring (`L1, L2, L3`): `11 × 16 KiB` (`K=64` half-panels = `176 KiB`, canonical slot `h % 11` via `dec_mod11_u64`), raising `W` reuse from `4 / 32 = 12.50%` to **`5.5 / 32 = 17.19%` (`-5.36%` `W` TMA bytes)** while keeping `r_c == 0` / `r_c == 1` parallel `16 KiB` multicast and `TPOW_ASYM_REL=1`.
+    - `W` ring + Stationary `W5` (`L4+head`): `10 × 16 KiB` (`5 × 32 KiB`, `5 / 32 = 15.63%` `W` reuse via `dec_mod5_u32`) + permanent `2 × 8 KiB` `W5` at `kDecW5Off`, loaded once at `iter == 0, t == 2` alongside `bias` for `Main_uA` (and ping-ponged on `bank_t = iter & 1` at `t == 2` for `Sup_uA`), eliminating `2,048` `W5` TMA loads/bundle (`~44 GiB/trial`), `hbar`, `barrier.sync 3, 128`, `wait_stage(hbar)`, `i ^ 1` panel reversal, and Stage-1 release delay in `head_epilogue_wg_opt<..., StationaryW5=true>`.
+    - `Sup` (`is_sup`) reuses `X` on `t < 2` for `cp != 0` via `p = (cp & 1) ? (t ^ 30) : t`.
+- **Pre-Submit Verification (`CUDA 13.4.92`, `sm_90a`, Docker)**:
+  - `tools/build-solver.sh solvers/h100-nvl sm_90a`: `EXIT=0`, `0` new warnings, **`0` spills / `0` stack across all kernels** (`l12<4,4,0>=163R, l12<4,4,1>=163R, l12<4,2,0>=160R, l12<1,2,0>=168R, l34<4,4,1>=168R, l34<4,2,1>=165R, l34<1,2,1>=168R, front_side=161R`).
+  - `tools/run-host-test.sh`: `HOST TEST OK (8 units)` on `tpow-tiny.json` and `tpow-v1.json`.
+  - Pending live H100 NVL judge measurement.
