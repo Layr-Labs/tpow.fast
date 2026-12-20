@@ -54,5 +54,10 @@ WIRE_HD constexpr unsigned packed(unsigned k) {
 WIRE_HD constexpr unsigned logical(unsigned k) {
     return (k&~63u)+(k&14)*4+((k>>3)&6)+(k&1);
 }
+// In a logical group of sixteen columns, a thread uses two
+// pairs eight columns apart. Reverse each pair on the wire.
+WIRE_HD constexpr unsigned hidden_bias(unsigned j) {
+    return (j & ~15u) | ((j & 6u) << 1) | ((j & 8u) >> 2) | ((j & 1u) ^ 1u);
+}
 }
 #undef WIRE_HD
