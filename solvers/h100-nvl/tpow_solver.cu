@@ -72,7 +72,7 @@
 #define TPOW_HEAD_OPT 1       // 1: 2-batch RS-WGMMA + first_bias preload + zero-spill next[128]=kOffset carry in L4+head
 #endif
 #ifndef TPOW_HEAD_REDG
-#define TPOW_HEAD_REDG 0      // 0: cool UBLKRED (1x bulk reduce); 1: 16x coalesced REDG.E.ADD (+0.40 W on 1385 MHz NVL)
+#define TPOW_HEAD_REDG 1      // 0: cool UBLKRED (1x bulk reduce); 1: 16x coalesced REDG.E.ADD (with TPOW_HEAD_MOV_SPLIT=80, TPOW_RED_EF=1, TPOW_GPR_KOFF=2, TPOW_USE_SAT=0)
 #endif
 #ifndef TPOW_HEAD_UBLK_OPT
 #define TPOW_HEAD_UBLK_OPT 1  // 1: 1x8 RS-WGMMA + hybrid WG1/WG2 deferred UBLKRED drain + clean elected UBLKRED (0 REDG!)
@@ -193,7 +193,7 @@
 #define TPOW_MAIN_4X4 1       // 1: Main<4,4> + Mid<4,2> + Side<1,2> (-50% W L2 reads, unified 12 KiB X TMA; +2.72 TOPS / -1.30 W / +0.00224 eff on Yukon!)
 #endif
 #ifndef TPOW_GPR_KOFF
-#define TPOW_GPR_KOFF 1       // 0: UR17 mov+lop3; 1: H0 (!HEAD) loop-hoisted 1-GPR rkoff MOV refill (-73->9 UR17 port collisions, -42..-69 cyc/tile, -0.05..-0.18W Pss / -0.07..-0.87W Pej, +1.07 med TOPS NVL); 2: H0+H1
+#define TPOW_GPR_KOFF 2       // 0: UR17 mov+lop3; 1: H0 (!HEAD) loop-hoisted 1-GPR rkoff MOV refill; 2: H0+H1 (paired with TPOW_HEAD_REDG=1, TPOW_USE_SAT=0, maxREG=167 spills=0)
 #endif
 #ifndef TPOW_ASYM_REL
 #define TPOW_ASYM_REL 1       // 1: M==4 non-W-issuer rows (r_c=2,3) wait on N row consumers only (-21.8% cluster DSMEM mbarrier arrives & wait_empty stalls; 0 extra regs)
