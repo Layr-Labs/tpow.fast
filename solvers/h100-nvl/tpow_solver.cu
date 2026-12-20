@@ -16,6 +16,10 @@
 #ifndef NDEBUG
 #define NDEBUG
 #endif
+#define TPOW_LAYER_BATCH_K 32
+#define TPOW_HEAD_REDG 1
+#define TPOW_HEAD_MOV_SPLIT 32
+#define TPOW_W5_TMA 1
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
@@ -301,11 +305,27 @@ struct PipeCtx {
 };
 __constant__ PipeCtx c_pipe;
 
-constexpr unsigned kPipeMaxSteps = kLayerK * 256u;
+constexpr unsigned kPipeMaxSteps = kLayerK * 256u + 8u;
 constexpr size_t kPipeRingMainBytes = 4ull * 32ull * 384ull * 128ull; // 6,291,456 B (6.0 MiB)
 constexpr size_t kPipeRingSupBytes  = 1ull * 32ull * 384ull * 128ull; // 1,572,864 B (1.5 MiB)
 constexpr size_t kPipeSyncWords =
-    size_t(kPipeMaxSteps) * 4ull * 2ull + size_t(kPipeMaxSteps / 8u) * 2ull; // 16,896 u32 (66.0 KiB)
+    size_t(kPipeMaxSteps) * 4ull * 2ull + size_t(kPipeMaxSteps / 8u) * 2ull;
+
+// Throttle retries on the non-critical producer. The first check stays immediate.
+template<unsigned Target>
+__device__ __forceinline__ void wait_reuse(const uint32_t* p) {
+    unsigned val;
+    for (;;) {
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(p) : "memory");
+        if (val >= Target) break;
+        __nanosleep(448u);
+    }
+#if __CUDACC_VER_MAJOR__ >= 13
+    asm volatile("fence.acquire.gpu;" ::: "memory");
+#else
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#endif
+}
 
 template<unsigned Target>
 __device__ __forceinline__ void pipe_wait_ge(const uint32_t* p) {
@@ -1546,6 +1566,10 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring) {
         else cta_meta = ((role == 5u) ? 1u : 0u) | 2u | ((blockIdx.x & 1u) << 4);
     }
 
+    // In complete grids the main strip processes the final side rows.
+    if constexpr (M == 1) {
+        if ((cta_meta & 2u) && (total_steps & 255u)) total_steps -= 66u;
+    }
     extern __shared__ __align__(1024) unsigned char storage[];
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
@@ -1605,7 +1629,8 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring) {
                 x_base_t = c_pipe.ring_main;
                 x_row_t  = 4u * (it & 1u) + rq;
             } else {
-                const unsigned g = it >> 8, sl = it & 255u;
+                const bool extra = (it >> 8) == n_grids_ring;
+                const unsigned g = (it >> 8) - unsigned(extra), sl = (it & 255u) + (extra ? 262u : 0u);
                 x_base_t = is_L1 ? (c_pipe.act0 + size_t(g) * kGridActBytes) : c_pipe.ring_main;
                 x_row_t  = is_L1 ? (4u * sl + rq) : (4u * (it & 1u) + rq);
             }
@@ -1757,7 +1782,7 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring) {
                 if (is_L1_w) {
                     if constexpr (M == 1) {
                         const unsigned sup_idx = iter >> 3;
-                        if ((iter & 7u) == 0u && sup_idx >= 2u) pipe_wait_ge<2u>(c_pipe.sup_cons_done + (sup_idx - 2u));
+                        if ((iter & 7u) == 0u && sup_idx >= 2u) wait_reuse<2u>(c_pipe.sup_cons_done + (sup_idx - 2u));
                     } else {
                         if (iter >= 2u) pipe_wait_ge<16u>(c_pipe.cons_done + ((iter - 2u) * 4u + rq_w));
                     }
@@ -1802,7 +1827,9 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring) {
             y_base_e = is_L1_e ? c_pipe.ring_sup : (c_pipe.act0 + size_t(slot_y) * kGridActBytes);
             y_row_e  = is_L1_e ? (sup_idx & 1u) : (1024u + (sup_idx & 31u));
         } else {
-            const unsigned g = iter >> 8, sl = iter & 255u;
+            const unsigned g = iter >> 8;
+            // L2 writes stolen rows in place only after L1 releases all 16 columns.
+            const unsigned sl = (iter & 255u) + (g == n_grids_ring ? 262u : 0u);
             const unsigned slot_y = (g == 0u) ? n_grids_ring : (g - 1u);
             col_e = fc_e;
             if constexpr (M == 1) {
@@ -1865,6 +1892,10 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
     }
     const bool is_L3 = (M == 4 && N == 2) ? SwapAB : ((cta_meta & 1u) != 0u);
 
+    // In complete grids the main strip processes the final side rows.
+    if constexpr (M == 1) {
+        if ((cta_meta & 2u) && (total_steps & 255u)) total_steps -= 66u;
+    }
     extern __shared__ __align__(1024) unsigned char storage[];
     const unsigned base = __cvta_generic_to_shared(storage);
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
@@ -1923,7 +1954,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     lb_t = (it == 0u);
                     rw_t = (it != 0u);
                     rx_t = false;
-                    x_row_t = 4u * (it & 255u) + rq;
+                    x_row_t = 4u * ((it & 255u) + (g == n_grids_ring ? 262u : 0u)) + rq;
                 }
                 const unsigned slot_x = (g == 0u) ? n_grids_ring : (g - 1u);
                 const Tile tile = {x_row_t, col_t, 0u, bank_t, lb_t, rw_t, rx_t, true};
@@ -2042,7 +2073,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     if (t == 13u && tid < 32u && elected) {
                         const bool is_sup_w = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                         if (!is_sup_w) {
-                            if (iter >= 2u) pipe_wait_ge<16u>(c_pipe.cons_done + ((iter - 2u) * 4u + ((cta_meta >> 2) & 3u)));
+                            if (iter >= 2u) wait_reuse<16u>(c_pipe.cons_done + ((iter - 2u) * 4u + ((cta_meta >> 2) & 3u)));
                         } else {
                             const unsigned sup_idx = iter >> 3;
                             if ((iter & 7u) == 0u && sup_idx >= 2u) pipe_wait_ge<2u>(c_pipe.sup_cons_done + (sup_idx - 2u));
@@ -2334,7 +2365,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
 
                 const unsigned part_row = is_sup_c
                     ? (((iter >> 8) * 1056u) + 1024u + ((iter >> 3) & 31u))
-                    : (((iter >> 8) * 1056u) + 4u * (iter & 255u) + ((cta_meta >> 2) & 3u));
+                    : (((iter >> 8) * 1056u) + 4u * (iter & 255u) + ((cta_meta >> 2) & 3u)
+                       - ((iter >> 8) == n_grids_ring ? 8u : 0u));
                 uint64_t epi_pol4 = 0ull;
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol4));
                 head_epilogue_wg_opt<M, N, kUseGprKoffH1>(c, part_row, tile_bias, part, base + kStageBytes,
@@ -4539,7 +4571,7 @@ int launch_hidden_layer(const int8_t* x, int8_t* y, int layer_idx, uint32_t* par
 
 #if TPOW_UGPU_PIPE_ACTIVE
 int launch_pipe_l12(unsigned n_full, unsigned n_grids_ring) {
-    const unsigned steps = n_full * 256u;
+    const unsigned steps = n_full * 256u + (n_full == n_grids_ring ? 2u : 0u);
     CK(cudaMemsetAsync(S.pipe_sync, 0, kPipeSyncWords * sizeof(uint32_t), S.stream));
     CK(cudaEventRecord(S.input_ready, S.stream));
     CK(cudaStreamWaitEvent(S.side, S.input_ready, 0));
@@ -4580,7 +4612,7 @@ int launch_pipe_l12(unsigned n_full, unsigned n_grids_ring) {
 #if TPOW_UGPU_PIPE >= 2
 int launch_pipe_l34(unsigned n_full, unsigned n_grids_ring, uint32_t* part) {
     constexpr bool kSwap = (TPOW_PIPE_L34_SWAP != 0);
-    const unsigned steps = n_full * 256u;
+    const unsigned steps = n_full * 256u + (n_full == n_grids_ring ? 2u : 0u);
     CK(cudaMemsetAsync(S.pipe_sync, 0, kPipeSyncWords * sizeof(uint32_t), S.stream));
     CK(cudaEventRecord(S.input_ready, S.stream));
     CK(cudaStreamWaitEvent(S.side, S.input_ready, 0));
