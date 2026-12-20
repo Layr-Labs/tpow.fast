@@ -332,7 +332,7 @@ embed_panel_v4_body(
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                          : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
-                        } while (done != 16u);
+                        } while (done != 48u);  // 16 blocks, three groups each
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
@@ -385,10 +385,17 @@ embed_panel_v4_body(
                     }
 #if TPOW_EMB_NA == 2
                     uint64_t ypol0, ypol1;
-                    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol0));
+                    // Two input pages serve the next pair of hidden products.
+                    if constexpr (Pages)
+                        asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(ypol0));
+                    else
+                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol0));
                     asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
                                  :: "l"(base_r0),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]), "l"(ypol0) : "memory");
-                    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol1));
+                    if constexpr (Pages)
+                        asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(ypol1));
+                    else
+                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol1));
                     asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
                                  :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]), "l"(ypol1) : "memory");
 #else
