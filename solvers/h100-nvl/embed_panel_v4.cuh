@@ -218,7 +218,8 @@ embed_panel_v4_kernel(
     int8_t* __restrict__ y_panel,
     int M_rows,
     int M_tiles,
-    int x0_row_base)
+    int x0_row_base,
+    int pdl_wait)
 {
     using namespace detail;
     static_assert(CN == 2);
@@ -597,6 +598,13 @@ embed_panel_v4_kernel(
         asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
     }
 #endif
+    if (pdl_wait && (blockIdx.x + 1u == gridDim.x)) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        // Delay only the final CTA so earlier waves retire promptly and free SMs;
+        // kernel completion still waits for the PDL primary before the next stream op.
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+    }
 }
 
 template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset>
@@ -628,18 +636,50 @@ struct CachedEmbedPanelV4Op {
         return (n_pairs > 0) ? 0 : -1;
     }
 
-    int run_pairs(cudaStream_t stream, int pairs, int x0_row_base = 0, int active_rows = -1) const {
+    int run_pairs_at(cudaStream_t stream, int pairs, int8_t* y, int x0_row_base = 0, int active_rows = -1) const {
         const int mr = (active_rows > 0) ? active_rows : M_rows;
         if (mr % 128 || pairs <= 0) return -1;
         const int mt = mr / 128;
         embed_panel_v4_kernel<CN, ACC_OFFSET>
             <<<dim3(unsigned(pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
-                input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base);
+                input, tmap_w0, b0_adj, y, mr, mt, x0_row_base, 0);
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+    }
+
+    int run_pairs(cudaStream_t stream, int pairs, int x0_row_base = 0, int active_rows = -1) const {
+        return run_pairs_at(stream, pairs, y_panel, x0_row_base, active_rows);
+    }
+
+    int run_at(cudaStream_t stream, int8_t* y, int x0_row_base = 0, int active_rows = -1) const {
+        return run_pairs_at(stream, n_pairs, y, x0_row_base, active_rows);
     }
 
     int run(cudaStream_t stream, int x0_row_base = 0, int active_rows = -1) const {
         return run_pairs(stream, n_pairs, x0_row_base, active_rows);
+    }
+
+    // Programmatic dependent launch (sm_90+): allows this kernel to be scheduled as soon as
+    // the preceding kernel on the same stream triggers griddepcontrol.launch_dependents.
+    int run_pairs_pdl(cudaStream_t stream, int pairs, int x0_row_base = 0, int active_rows = -1,
+                      int8_t* y_override = nullptr) const {
+        const int mr = (active_rows > 0) ? active_rows : M_rows;
+        if (mr % 128 || pairs <= 0) return -1;
+        const int mt = mr / 128;
+        int8_t* y_dst = y_override ? y_override : y_panel;
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(unsigned(pairs * CN), 1u, 1u);
+        cfg.blockDim = dim3(384, 1, 1);
+        cfg.dynamicSmemBytes = kSmemBytes;
+        cfg.stream = stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        cudaError_t e = cudaLaunchKernelEx(&cfg, embed_panel_v4_kernel<CN, ACC_OFFSET>,
+                                           input, tmap_w0, b0_adj, y_dst,
+                                           int(mr), int(mt), int(x0_row_base), 1);
+        return e == cudaSuccess ? 0 : -1;
     }
 };
 
