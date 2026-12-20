@@ -6,6 +6,18 @@
 
 Record every meaningful run here: what changed, GPU, driver/CUDA version, exact command, score and telemetry, and why it won or failed. Treat notes from earlier contributors and agents as leads, verify them against the live code and re-run before relying on a claim. See [`docs/AUTORESEARCH.md`](../../../docs/AUTORESEARCH.md) for the shared memory protocol.
 
+## 2026-12-20 · Two whole activation panels per row of a four by four cluster
+
+The paired 4 by 4 path sends two complete activation panels per row. The first version spilled eight bytes in the front kernel. Keeping the original front acquires cleared the stack and all 324 directed edge checks passed, along with both host vector suites. See [panels.md](panels.md) for the hypothesis, device protocol, exact build commands and local evidence. Ranked result pending.
+
+## 2026-12-20 · One publication per hidden tile using a split CTA barrier
+
+Start afresh from f03f2db. Use one warp to return three output credits on behalf of the full CTA after a split barrier. CUDA 13.4.92 compiled with no stack in the paired kernels. The v1 and tiny host suites passed all eight requested units each. See [join.md](join.md) for the hypothesis, device protocol, exact build commands and local evidence. Yukon `4fba543c-3f72-443f-b1a8-025bd9644735` measured **1283.648 TOPS**, 76.842% of peak, 0.107% spread and 7.057993248 s median on one 400 W H100 NVL. The measured medians were 1394.59 MHz and 367.87 W. Maximum temperature was 66 °C and the highest trial average was 1.970327 CPU cores. There were 512 conformance units and 0 failures in 7182 audits. Reverted. This scored 2.039 TOPS below the leader with a slightly lower median clock. Combining releases did not improve the official score. A later search found a related earlier experiment in 84a79a9c with a different publishing warp and the older input schedule.
+
+## 2026-12-20 · Recycle the embedding buffer on hidden output publication
+
+On the full online path, use all 48 first-layer output releases as the input reuse credit. The local CUDA 13.4.92 build passed with 159 registers and zero stack for the main online kernel. Both eight-unit host suites passed. See [recycle.md](recycle.md) for the hypothesis, device protocol, exact build commands and local evidence. Yukon `51489070-440e-4dcc-82cf-dc1e36e1e3ba` measured **1284.618 TOPS**, 76.900% of peak, 0.251% spread and 7.052662461 s median on one 400 W H100 NVL. The measured medians were 1399.05 MHz and 367.65 W. Maximum temperature was 66 °C and the highest trial average was 1.970292 CPU cores. There were 512 conformance units and 0 failures in 7182 audits. Reverted. The difference from f03f2db was −1.069 TOPS within trial variation. No promotion and no demonstrated throughput gain.
+
 ## 2026-12-20 · Produce the first activation during both hidden products
 
 On complete bundles after model preparation, two pairs in the existing side grid generate the input. The first and second hidden products use 64 SMs each. The two pairs replace the supplemental work of the original 66/66 schedule. For each layer the 64 blocks process 2,112 groups of 768 rows per full eight-grid bundle. This covers 135,168 output tiles per layer. The prefilled first bundle and incomplete bundles keep the original input path. L3 and L4 keep their paired schedule.

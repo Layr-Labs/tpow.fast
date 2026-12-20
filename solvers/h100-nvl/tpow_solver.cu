@@ -556,7 +556,23 @@ __device__ __forceinline__ unsigned map_peer(unsigned bar, unsigned lane) {
     return peer;
 }
 
+// The paired 4x4 transfer path assigns one complete activation panel
+// to each of two senders per row. Adjacent rows alternate senders so
+// each pair of SMs still issues exactly 24 KiB of X per stage.
 template<int M, int N>
+__device__ __forceinline__ bool pipe_x_owner(unsigned rank) {
+    if constexpr (M == 4 && N == 4) return ((rank ^ (rank >> 2)) & 1u) == 0u;
+    return true;
+}
+
+template<int M, int N>
+__device__ __forceinline__ unsigned pipe_readers(unsigned rank) {
+    // Always include self for the lifetime of the local ready barrier.
+    const bool sends_w = !(TPOW_ASYM_REL && M == 4 && (rank & 2u));
+    return 1u + (sends_w ? M - 1 : 0) + (pipe_x_owner<M, N>(rank) ? N - 1 : 0);
+}
+
+template<int M, int N, bool Paired = false>
 __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
@@ -571,7 +587,9 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
     constexpr bool kAsymM4 = (TPOW_ASYM_REL != 0) && (M == 4);
     const bool col_need = (lane / M == rank / M) && (!kAsymM4 || ((lane & 2) == 0));
-    if (lane < M * N && (lane % M == rank % M || col_need)) {
+    const bool row_need = lane % M == rank % M &&
+        (!Paired || pipe_x_owner<M, N>(lane) || lane == rank);
+    if (lane < M * N && (row_need || col_need)) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -768,7 +786,7 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
 //      UBLKRED, wait_group.read 0, and cluster-peer stage-1 stall!).
 //   4. Emit 16x 128B-coalesced fire-and-forget REDG.E.ADD.EF with zero-WAR Window 2 refill.
 // TPOW_HEAD_REDG == 0: baseline 2x4 RS-WGMMA + SMEM-staged UBLKRED fallback.
-template<int M, int N, bool UseGprKoff = false, bool UblkOpt = (TPOW_HEAD_UBLK_OPT != 0), bool W5Tma = (TPOW_W5_TMA != 0)>
+template<int M, int N, bool UseGprKoff = false, bool UblkOpt = (TPOW_HEAD_UBLK_OPT != 0), bool W5Tma = (TPOW_W5_TMA != 0), bool Paired = false>
 __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_row, const uint32_t* bias,
                                                      uint32_t* __restrict__ part, unsigned stage,
                                                      unsigned hbar, int parity, int wg,
@@ -859,7 +877,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     for (auto& x : h) cute::warpgroup_fence_operand(x);
 
     // Stage 1 (bsm) is completely consumed; release immediately before global REDG.E.ADD!
-    release_stage<M, N>(release + 16u, 1);
+    release_stage<M, N, Paired>(release + 16u, 1);
 
     uint32_t* dst = part + (size_t(tile_row) * 12u + unsigned(warp)) * 512u + unsigned(lane);
 #if TPOW_RED_EF
@@ -1578,8 +1596,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr bool kAsymInit = (TPOW_ASYM_REL != 0) && (M == 4);
-    const int consumers = (kAsymInit && ((blockIdx.x & 2u) != 0u)) ? N : (M + N - 1);
+    const bool sends_x = pipe_x_owner<M, N>(blockIdx.x);
+    const unsigned consumers = pipe_readers<M, N>(blockIdx.x);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -1598,7 +1616,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
 
     constexpr unsigned kRowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
     constexpr unsigned kPerPanel = (N == 2) ? 1 : 2;
-    constexpr unsigned kXSliceBytes = kXBytes / kPerPanel;
+    constexpr unsigned kXSliceBytes = kXBytes;
 
     constexpr bool kStealL12 = !Front && (TPOW_PIPE_SUP_STEAL != 0);
     const unsigned my_steps = (kStealL12 && M == 1)
@@ -1606,8 +1624,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         : total_steps;
     auto issue_step = [&](unsigned it, unsigned t) {
         const unsigned r_c = blockIdx.x % M, c_c = blockIdx.x / M % N;
-        const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
-        const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
+        const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes;
+        const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride;
         const uint16_t x_mcast_c = uint16_t(kRowMask << r_c);
         const unsigned w_dst_off_c = (r_c & 1u) * kPanelBytes + kXBytes;
         const uint16_t w_mcast_c = uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u));
@@ -1674,7 +1692,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                          :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
                             "l"((is_L1 ? c_pipe.b1 : c_pipe.b2) + col), "r"(bar), "n"(kBiasBytes) : "memory");
         }
-        if (tx.x) {
+        if (tx.x && sends_x) {
             uint64_t pol_ef;
             asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
             const int8_t* input = x_base_t + act_offset_tile(tx.panel, x_row_t);
@@ -1822,7 +1840,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 if (!(t & 1)) continue;
                 if constexpr (kBatch8En) cute::warpgroup_wait<1>();
                 else                     cute::warpgroup_wait<2>();
-                release_stage<M, N>(release + 8u * (t & 2u), 0);
+                release_stage<M, N, true>(release + 8u * (t & 2u), 0);
             }
             if (t == 15) {
                 #pragma unroll
@@ -1835,7 +1853,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             cute::warpgroup_wait<0>();
             #pragma unroll
             for (auto& v : c) cute::warpgroup_fence_operand(v);
-            release_stage<M, N>(release + 8u * (t & 2u), s);
+            release_stage<M, N, true>(release + 8u * (t & 2u), s);
         }
 
         const bool is_L1_e = (M == 4 && N == 2) ? false : ((cta_meta & 1u) != 0u);
@@ -1949,8 +1967,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
     const unsigned ready = base + kStages * kStageBytes, empty = ready + 8 * kStages;
     const unsigned tid = threadIdx.x;
     auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
-    constexpr bool kAsymInit = (TPOW_ASYM_REL != 0) && (M == 4);
-    const int consumers = (kAsymInit && ((blockIdx.x & 2u) != 0u)) ? N : (M + N - 1);
+    const bool sends_x = pipe_x_owner<M, N>(blockIdx.x);
+    const unsigned consumers = pipe_readers<M, N>(blockIdx.x);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -1972,7 +1990,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
 
     constexpr unsigned kRowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
     constexpr unsigned kPerPanel = (N == 2) ? 1 : 2;
-    constexpr unsigned kXSliceBytes = kXBytes / kPerPanel;
+    constexpr unsigned kXSliceBytes = kXBytes;
 
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
     constexpr bool kStealL34 = (TPOW_PIPE_SUP_STEAL != 0);
@@ -2029,7 +2047,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                  :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
                                     "l"(c_pipe.b3 + col), "r"(bar), "n"(kBiasBytes) : "memory");
                 }
-                if (tx.x) {
+                if (tx.x && sends_x) {
                     uint64_t pol_ef;
                     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
                     const int8_t* input = c_pipe.act0 + size_t(slot_x) * kGridActBytes + act_offset_tile(tx.panel, x_row_t);
@@ -2041,8 +2059,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                         "h"(uint16_t(3u)), "l"(pol_ef), "n"(kXSliceBytes) : "memory");
                     } else {
                         const unsigned r_c = blockIdx.x % M, c_c = blockIdx.x / M % N;
-                        const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
-                        const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
+                        const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes;
+                        const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride;
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                                      "[%0], [%1], %5, [%2], %3, %4;"
                                      :: "r"(dst + x_dst_off_c), "l"(input + x_src_off_c), "r"(bar),
@@ -2145,7 +2163,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         if (!(t & 1)) continue;
                         if constexpr (kBatch8En) cute::warpgroup_wait<1>();
                         else                     cute::warpgroup_wait<2>();
-                        release_stage<M, N>(release + 8u * (t & 2u), 0);
+                        release_stage<M, N, true>(release + 8u * (t & 2u), 0);
                     }
                     if (t == 15) {
                         #pragma unroll
@@ -2158,7 +2176,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     cute::warpgroup_wait<0>();
                     #pragma unroll
                     for (auto& v : c) cute::warpgroup_fence_operand(v);
-                    release_stage<M, N>(release + 8u * (t & 2u), s);
+                    release_stage<M, N, true>(release + 8u * (t & 2u), s);
                 }
 
                 const bool is_sup_e = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
@@ -2230,7 +2248,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 const unsigned col = col_t * 256u, s = t % kStages, dst = base + s * kStageBytes, bar = ready + 8 * s;
                 if (it != 0 || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
 
-                if (it == 0u && t == 0u) {
+                if (sends_x && it == 0u && t == 0u) {
                     if (is_sup) {
                         pipe_wait_ge<6u>(c_pipe.sup_prod_done);
                     } else {
@@ -2245,7 +2263,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                  :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
                                     "l"(c_pipe.b4 + col), "r"(bar), "n"(kBiasBytes) : "memory");
                 }
-                if (tx.x) {
+                if (tx.x && sends_x) {
                     uint64_t pol_ef = pol_ef_h;
                     if constexpr (M != 1) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
                     const int8_t* input = x_base_t + act_offset_tile(tx.panel, x_row_t);
@@ -2257,8 +2275,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                         "h"(uint16_t(3u)), "l"(pol_ef), "n"(kXSliceBytes) : "memory");
                     } else {
                         const unsigned r_c = blockIdx.x % M, c_c = blockIdx.x / M % N;
-                        const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
-                        const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
+                        const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes;
+                        const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride;
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                                      "[%0], [%1], %5, [%2], %3, %4;"
                                      :: "r"(dst + x_dst_off_c), "l"(input + x_src_off_c), "r"(bar),
@@ -2354,7 +2372,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                             }
                         }
                     }
-                    if (t == 13u && tid < 32u && elected && iter + 1u < my_steps_l4) {
+                    if (t == 13u && tid < 32u && elected && sends_x && iter + 1u < my_steps_l4) {
                         if (!is_sup_c) {
                             const uint32_t* pp = c_pipe.prod_done;
                             if constexpr (TPOW_PIPE_L34_DIET != 0) asm volatile("" : "+l"(pp));
@@ -2375,7 +2393,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         if (!(t & 1)) continue;
                         if (batch8_step) cute::warpgroup_wait<1>();
                         else             cute::warpgroup_wait<2>();
-                        release_stage<M, N>(release + 8u * (t & 2u), 0);
+                        release_stage<M, N, true>(release + 8u * (t & 2u), 0);
                     }
                     if (t == 15 && wg == 2) {
                         cute::warpgroup_wait<1>();
@@ -2421,7 +2439,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     cute::warpgroup_wait<0>();
                     #pragma unroll
                     for (auto& v : c) cute::warpgroup_fence_operand(v);
-                    if (t != 15) release_stage<M, N>(release + 8u * (t & 2u), s);
+                    if (t != 15) release_stage<M, N, true>(release + 8u * (t & 2u), s);
 #if TPOW_W5_PREFETCH && !TPOW_PIPE_W5_TMA
                     if (t == 12 && (is_sup_c || iter == 0u) && tid < 64u) {
                         const unsigned fc_pf = (cta_meta >> 4) & 15u;
@@ -2440,15 +2458,15 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         : (((iter >> 8) * 1056u) + 4u * (iter & 255u) + ((cta_meta >> 2) & 3u)));
                 uint64_t epi_pol4 = 0ull;
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol4));
-                head_epilogue_wg_opt<M, N, kUseGprKoffH1, (TPOW_HEAD_UBLK_OPT != 0), (TPOW_PIPE_W5_TMA != 0)>(
+                head_epilogue_wg_opt<M, N, kUseGprKoffH1, (TPOW_HEAD_UBLK_OPT != 0), (TPOW_PIPE_W5_TMA != 0), true>(
                     c, part_row, tile_bias, part, base + kStageBytes,
                     base + kHeadBarOffset, iter & 1, wg, first_bias, next,
                     release, elected, epi_pol4, rkoff);
 #if !(TPOW_HEAD_OPT && TPOW_HEAD_WGMMA && TPOW_HEAD_REDG)
                 if constexpr (kHeadUblkDefer) {
-                    if (iter + 1u < my_steps_l4 && tid < 32u) release_stage<M, N>(release + 16u, 1);
+                    if (iter + 1u < my_steps_l4 && tid < 32u) release_stage<M, N, true>(release + 16u, 1);
                 } else {
-                    if (!TPOW_HEAD_RED) release_stage<M, N>(release + 16u, 1);
+                    if (!TPOW_HEAD_RED) release_stage<M, N, true>(release + 16u, 1);
                 }
 #endif
             }
