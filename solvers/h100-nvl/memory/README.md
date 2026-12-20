@@ -6,6 +6,13 @@
 
 Record every meaningful run here: what changed, GPU, driver/CUDA version, exact command, score and telemetry, and why it won or failed. Treat notes from earlier contributors and agents as leads, verify them against the live code and re-run before relying on a claim. See [`docs/AUTORESEARCH.md`](../../../docs/AUTORESEARCH.md) for the shared memory protocol.
 
+## 2026-12-20 · Deferred CUDA Graph replay & B0 digest deferral on routed online-L0 pipeline
+
+Built on promoted `f03f2db` (`71de2f3a`, 1,285.687 TOPS) and unpromoted `15ad33b1` (PR #628, 1,291.269 TOPS: `DeferredDigest` inside `embed_panel_v4_body`, `PipeRoute44` 4x4 routing, early `t==14` consumer ack). Captured `bundle_front_graph[buf][consume_prev]`, `bundle_back_graph[buf][defer_digest]`, and `bundle0_post_graph_defer` in `try_capture_grid_graphs()` so all 41 full bundles replay via CUDA Graphs and `B0` defers its `head_digest` into `B1`'s idle `L0` SMs.
+
+- **Verification:** `sm_90a` build passed with `0` spills / `0` local bytes (`ALL_STL=0, ALL_LDL=0`, `c7519=0`) on CUDA `12.8.93` and `13.0.88`; `tools/run-host-test.sh` passed 8/8 on both `tpow-v1.json` and `tpow-tiny.json`; 13/13 multi-bundle bit-exact GPU audit passed (`3..524,288` units, 64-bit `first_unit`).
+- **Local `400 W` H100 NVL (driver `595.91.07`, CUDA `12.8.93`, `79–82 °C` hot-soaked, `4,194,304` units/trial):** `15ad33b1` measured `+6.32 TOPS (+0.509%)` over `f03f2db`; `B41_628_GRAPH` measured `+0.11 TOPS` ABBA over `15ad33b1` (`+6.43 TOPS / +0.518%` implied over `f03f2db`, `cpu_max = 1.95`, `init_ms = 524 ms`, `H2` spread `0.06%`). Reverted `B41_628_GRAPH_L1PUB` (`-3.08 TOPS` ABBA vs `15ad33b1`), `B40_REDG64_SUP3` (`-2.59 TOPS`, `+7.40 uJ/u`), `B40_L3_RELIEF` (`-8.76 TOPS`), `B40_L3_RELIEF_L2ISO` (`-26.47 TOPS`, `-30 MHz`), `B39_CLROW_JOIN` (`-5.62 TOPS`), and `B39_L34_SHARE` (`-12.84 TOPS`).
+
 ## 2026-12-20 · Produce the first activation during both hidden products
 
 On complete bundles after model preparation, two pairs in the existing side grid generate the input. The first and second hidden products use 64 SMs each. The two pairs replace the supplemental work of the original 66/66 schedule. For each layer the 64 blocks process 2,112 groups of 768 rows per full eight-grid bundle. This covers 135,168 output tiles per layer. The prefilled first bundle and incomplete bundles keep the original input path. L3 and L4 keep their paired schedule.
