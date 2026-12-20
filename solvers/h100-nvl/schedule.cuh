@@ -1,7 +1,10 @@
 #pragma once
+#include <cstddef>
 
-// 0: original 2x1 side (linear schedule); 1: ten 1x2 pairs;
-// 2: one 2x4 mid cluster and six 1x2 pairs.
+// Four rows share a fixed-column weight block.
+// Main: seven 4x4 clusters, or fourteen 4x2 clusters.
+// Mid: one 4x2 cluster immediately after the seven groups.
+//    Side:  12 CTAs in 6 x Cluster<1,2,1> (4 strip pairs + 2 4-phase serpentine tail pairs)
 #ifndef TPOW_SIDE_TOPO
 #define TPOW_SIDE_TOPO 2
 #endif
@@ -11,11 +14,8 @@
 #ifndef TPOW_KREUSE
 #define TPOW_KREUSE 1
 #endif
-#ifndef TPOW_BLOCK384
-#define TPOW_BLOCK384 1
-#endif
-#ifndef TPOW_BLOCK_TILES
-#define TPOW_BLOCK_TILES 2  // 2: BLOCK384 (1,263.785 live Yukon PB @ 354.78 W); 4: BLOCK768 (+0.86 W Yukon EDP -> 1,262.912, reverted)
+#ifndef TPOW_BANDED_X
+#define TPOW_BANDED_X 1
 #endif
 #ifndef TPOW_READY_SLEEP
 #define TPOW_READY_SLEEP 1
@@ -24,7 +24,7 @@
 #define TPOW_STAGGER_T 15
 #endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 0
+#define TPOW_USE_SAT 1
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
@@ -41,20 +41,6 @@
 #ifndef TPOW_TILES_PER_BLOCK
 #define TPOW_TILES_PER_BLOCK 128
 #endif
-#ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 8
-#endif
-#ifndef TPOW_CONTIG_L13
-#define TPOW_CONTIG_L13 0
-#endif
-#ifndef TPOW_FAST_WARMUP
-#define TPOW_FAST_WARMUP 1
-#endif
-#ifndef TPOW_PHASE_0404
-#define TPOW_PHASE_0404 0
-#endif
-
-#include <stddef.h>
 
 #ifdef __CUDACC__
 #define SCHED_HD __host__ __device__ __forceinline__
@@ -66,112 +52,90 @@ namespace tpow_schedule {
 
 static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 2);
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
-static_assert(TPOW_TILES_PER_BLOCK == 128 || TPOW_TILES_PER_BLOCK == 256 || TPOW_TILES_PER_BLOCK == 512);
-static_assert(1 <= TPOW_LAYER_BATCH_K && TPOW_LAYER_BATCH_K <= 32);
-static_assert(0 <= TPOW_CONTIG_L13 && TPOW_CONTIG_L13 <= 1);
-static_assert(TPOW_BLOCK384 == 1 || (TPOW_LAYER_BATCH_K == 1 && TPOW_CONTIG_L13 == 0));
-static_assert(TPOW_BLOCK_TILES == 2 || TPOW_BLOCK_TILES == 4 || TPOW_BLOCK_TILES == 8);
+static_assert(TPOW_TILES_PER_BLOCK >= 64 && (TPOW_TILES_PER_BLOCK % 64) == 0);
+
+constexpr int kMainM = 4;
+constexpr int kMainN = 4;
+constexpr int kMidM = 4;
+constexpr int kMidN = 2;
+constexpr int kSideM = TPOW_SIDE_TOPO == 0 ? 2 : 1;
+constexpr int kSideN = TPOW_SIDE_TOPO == 0 ? 1 : 2;
+
 constexpr unsigned kMainBlocks = 112;
-constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
+constexpr unsigned kMidBlocks  = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = TPOW_TILES_PER_BLOCK;
-constexpr unsigned kLayerK = TPOW_LAYER_BATCH_K;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
-constexpr unsigned kActRows = TPOW_BLOCK384 ? (192u * TPOW_BLOCK_TILES) : kRows;
+constexpr unsigned kStrip = 4u;
+constexpr unsigned kActRows = TPOW_BANDED_X ? kStrip * 192u : kRows;
 constexpr unsigned kActStride = kActRows * 128;
-constexpr size_t kGridActBytes = size_t(kRows) * 4096ull;
-static_assert(kRows == kTilesPerBlock * 1584u && kRows % kActRows == 0 && kRows % 128 == 0);
-static_assert(static_cast<unsigned long long>(kRows) * 4096ull < (1ull << 32));
-static_assert(2ull * size_t(kLayerK) * kGridActBytes <= 70ull * 1024ull * 1024ull * 1024ull);
+static_assert(kRows == (132u * kTilesPerBlock / 16u * 192u) && kRows % kActRows == 0 && kRows % 128 == 0 && kRows % 16 == 0);
 
-// SW128 stays entirely within a row. All 192-row transfers start on a
+// SW64/SW128 stays entirely within a row. All 192-row transfers start on a
 // multiple of 192, so even a two-panel copy needs no boundary fixup.
-SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
-    return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
+// Returns size_t so multi-page embed spans (up to 8 * 202,752 rows = 6.64 GiB) never overflow 32 bits.
+SCHED_HD constexpr size_t act_offset(unsigned panel, unsigned row) {
+    return ((size_t(row / kActRows) * 32ull + size_t(panel)) * size_t(kActRows) + size_t(row % kActRows)) * 128ull;
 }
 
-// 64-bit byte offset for multi-grid contiguous BLOCK384 buffers (> 4 GiB when K * kRows * 4096 >= 2^32).
-// Inner u32 index is in units of 128 B (max < 2^29 even at K=32, T=256), avoiding 64-bit div/mod.
-SCHED_HD constexpr size_t act_offset_64(unsigned panel, unsigned row) {
-    if constexpr (TPOW_BLOCK384) {
-        return size_t(((row / kActRows) * 32u + panel) * kActRows + (row % kActRows)) * 128ull;
-    } else {
-        return (size_t(panel) * kRows + size_t(row)) * 128ull;
-    }
-}
-
-// Fast division-free offset when row == tile_row * 192 (since kActRows == {2,4,8} * 192).
+// Fast division-free offset when row == tile_row * 192 in the banded format.
 SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        constexpr unsigned kShift = (TPOW_BLOCK_TILES == 8) ? 3u : ((TPOW_BLOCK_TILES == 4) ? 2u : 1u);
-        constexpr unsigned kMask  = TPOW_BLOCK_TILES - 1u;
-        return ((((tile_row >> kShift) * 32u + panel) * kActRows) + ((tile_row & kMask) * 192u)) * 128u;
+    if constexpr (TPOW_BANDED_X) {
+        return (((tile_row / kStrip) * 32u + panel) * kActRows + (tile_row % kStrip) * 192u) * 128u;
     } else {
-        return (panel * kRows + tile_row * 192) * 128;
+        return (panel * kRows + tile_row * 192u) * 128u;
     }
 }
 
-SCHED_HD constexpr size_t act_offset_tile_64(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        constexpr unsigned kShift = (TPOW_BLOCK_TILES == 8) ? 3u : ((TPOW_BLOCK_TILES == 4) ? 2u : 1u);
-        constexpr unsigned kMask  = TPOW_BLOCK_TILES - 1u;
-        return size_t((((tile_row >> kShift) * 32u + panel) * kActRows) + ((tile_row & kMask) * 192u)) * 128ull;
-    } else {
-        return (size_t(panel) * kRows + size_t(tile_row) * 192ull) * 128ull;
-    }
+// A step produces eight complete rows of tiles. The last two
+// pairs of blocks complete one additional row per four steps.
+constexpr bool kFineLast = TPOW_SIDE_TOPO == 2 && TPOW_STATIONARY_W;
+SCHED_HD constexpr unsigned units_for_steps(unsigned steps) {
+    return 96u * steps + 12u * (steps / 4u);
 }
-
-template<bool Wide>
-SCHED_HD constexpr auto act_offset_tile_sel(unsigned panel, unsigned tile_row) {
-    if constexpr (Wide) {
-        return act_offset_tile_64(panel, tile_row);
-    } else {
-        return act_offset_tile(panel, tile_row);
-    }
+SCHED_HD constexpr unsigned steps_for_units(unsigned units) {
+    if constexpr (!kFineLast) return 8u * ((units + 791u) / 792u);
+    const unsigned groups = units / 396u;
+    const unsigned extra = (units % 396u + 95u) / 96u;
+    return 4u * groups + (extra > 4u ? 4u : extra);
 }
+template<int M, int N>
+SCHED_HD constexpr unsigned block_steps(unsigned bid, unsigned steps) {
+    if constexpr (kFineLast && M == 1 && N == 2) {
+        if (bid >= kSideBlocks - 4u) return steps & ~3u;
+    }
+    return steps;
+}
+SCHED_HD constexpr unsigned embed_rows_for(unsigned steps) {
+    return (units_for_steps(steps) * 16u + 127u) & ~127u;
+}
+static_assert(units_for_steps(kTilesPerBlock) == kRows / 16u);
 
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
     bool load_bias, reuse_w, reuse_x, x_evict_first;
 };
 
-template<int M, int N>
-SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTilesPerBlock) {
+template<bool Full, int M, int N>
+SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps = kTilesPerBlock) {
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
-        // Main assigns both halves of bands 0..2 and the low half of 3.
-        // Splitting an octet into two portable clusters changes no coordinates.
-        if constexpr (M == 2) {
-            unsigned band = block / 32;
-            unsigned half = (block / 16) & 1;
-            // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
-            bool evict_x = (band < 3 && half == 1);
-            unsigned ph = TPOW_PHASE_0404 ? ((band & 1u) * 4u) : (band * 8u);
-            return {8 * it + 2 * band + block % 2, block / 2 % 16, ph, 0,
-                    it == 0, it != 0, false, evict_x};
-        } else if constexpr (N == 8) {
-            // Mid 1x8 is the second & final reader of band 3's even row.
-            return {8 * it + 6, 8 + block, TPOW_PHASE_0404 ? 4u : 24u, 0, it == 0, it != 0, false, true};
+        if constexpr (M == 4) {
+            const unsigned band = block >> 6;
+            return {8u * it + 4u * band + (block & 3u), (block >> 2) & 15u,
+                    0u, 0u, it == 0u, it != 0u, false, (block >> 4) == 3u};
         } else {
-            // With no mid grid the first eight side CTAs take its even row.
-            constexpr unsigned tail = kSideBlocks - 4;
-            if (block < tail) {
-                // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
-                if constexpr (TPOW_SIDE_TOPO == 2)
-                    return {8 * it + 6 + block / 4, 12 + block % 4, TPOW_PHASE_0404 ? 4u : 24u, 0,
-                            it == 0, it != 0, false, block % 4 >= 2};
-                bool evict_x = ((block % 8) >= 6);
-                return {8 * it + 6 + (block + kMidBlocks) / 8, 8 + block % 8, TPOW_PHASE_0404 ? 4u : 24u, 0,
-                        it == 0, it != 0, false, evict_x};
-            }
-            // The same four column groups cover steps/4 supplemental
-            // row tiles for any positive multiple of eight steps.
-            const unsigned n=steps/4;
-            unsigned ph = it / n, u = it % n;
-            return {8*steps + ((ph & 1) ? n-1-u : u), 4 * ph + block - tail, 0, ph & 1,
-                    u == 0, u != 0, u == 0 && it != 0, ph == 3};
+            static_assert(M == 1 && N == 2);
+            constexpr unsigned tail = kSideBlocks - 4u;
+            if (block < tail)
+                return {8u * it + 4u + (block >> 1), 14u + (block & 1u), 0u, 0u,
+                        it == 0u, it != 0u, false, true};
+            const unsigned s = Full ? kTilesPerBlock : steps;
+            const unsigned n = s / 4u;
+            const unsigned ph = it / n, u = it % n;
+            return {8u * s + ((ph & 1u) ? n - 1u - u : u), 4u * ph + (block - tail), 0u, ph & 1u,
+                    u == 0u, u != 0u, u == 0u && it != 0u, ph == 3u};
         }
     } else {
-        // Linear comparison schedule. Each grid owns a disjoint row range.
         constexpr bool main = M == 2 && N != 1;
         constexpr bool mid = (M == 1 && N == 8);
         constexpr unsigned blocks = main ? kMainBlocks : mid ? kMidBlocks : kSideBlocks;
@@ -186,6 +150,11 @@ constexpr unsigned kXBytes = 192 * 128;
 constexpr unsigned kWBytes = 256 * 128;
 constexpr unsigned kPanelBytes = kXBytes + kWBytes;
 constexpr unsigned kStageBytes = 2 * kPanelBytes;
+// Side pairs copy both W halves at once. The leading 24 KiB
+// and trailing 8 KiB are still available after X retires.
+constexpr unsigned kXStep = kXBytes + 2u * kWBytes;
+constexpr unsigned kWStep = kWBytes;
+static_assert(kXStep + kXBytes == kStageBytes);
 constexpr unsigned kBiasBytes = 256 * 4;
 struct Transfer {
     unsigned panel, bytes;
@@ -194,7 +163,6 @@ struct Transfer {
 
 template<bool Head>
 SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
-    // XOR preserves slot parity and swaps 14,15 with 0,1 at each turn.
     unsigned kt = TPOW_KREUSE && (it & 1) ? t ^ 14 : t;
     bool reuse = TPOW_KREUSE && t < 2;
     bool x = !(reuse && tile.reuse_x && (!Head || t == 0));
@@ -204,6 +172,55 @@ SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
             (x ? 2 * kXBytes : 0) + (w ? 2 * kWBytes : 0) + (bias ? kBiasBytes : 0),
             x, w, bias};
 }
+
+// Main and middle clusters keep their column and bias for the
+// whole grid. Count requests, including the first one, from zero.
+struct Request {
+    unsigned x, w, bytes;
+    bool weights;
+};
+SCHED_HD constexpr Request linear_request(unsigned block, unsigned g) {
+    constexpr unsigned pitch = kActStride;
+    (void)block;
+    // Every other tile starts with the preceding tile's last
+    // pair of stages. All 16 stages remain a permutation.
+    const unsigned rot = -((g >> 4) & 1u) & 14u;
+    const unsigned panel = ((g ^ rot) * 2u) & 31u;
+    // The first tile needs both weight slots initialized. After
+    // that, they are retained for the first two requests per tile.
+    const bool copy = g < 2u || (g & 15u) >= 2u;
+    return {(((g >> 4) * (256u / kStrip) + panel) * pitch),
+            panel * (4096u * 128u),
+            kXBytes * 2u + (copy ? kWBytes * 2u : 0u) + (g == 0 ? kBiasBytes : 0u),
+            copy};
+}
+
+// Assign one pair of ranks to each of two slots in a column.
+// Both pairs send X every time. The active pair sends W unless
+// retained from the preceding tile. Every rank also acknowledges
+// its mate so the next slot orders releases during retention.
+SCHED_HD constexpr unsigned sender_slot(unsigned rank) {
+    return ((rank >> 1u) & 1u);
+}
+SCHED_HD constexpr unsigned sender_half(unsigned rank) {
+    return (rank & 1u);
+}
+SCHED_HD constexpr unsigned credit_count(unsigned rank, unsigned slot) {
+    return sender_slot(rank) == slot ? 6u : 4u;
+}
+SCHED_HD constexpr bool credit_edge(unsigned rank, unsigned peer, unsigned slot) {
+    const unsigned diff = peer ^ rank;
+    const bool paired = sender_slot(peer) == sender_slot(rank);
+    return peer != rank && ((diff & 3u) == 0u ||
+                            (diff < 4u && (sender_slot(peer) == slot || paired)));
+}
+
+// Only whole clusters are reassigned. The innermost rank
+// remains the physical rank for address mapping and multicast.
+SCHED_HD constexpr unsigned main_row_id(unsigned b, unsigned order) {
+    return (((order >> (3u * (b >> 4))) & 7u) << 4) | (b & 15u);
+}
+constexpr unsigned kDefaultOrder = 0xf5888u;
 
 #ifdef __CUDACC__
 // Only consumer waits may sleep. Producer empty[] waits use the short form.
