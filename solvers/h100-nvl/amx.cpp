@@ -1,68 +1,226 @@
 #include "amx_policy.h"
 #include "tpow_device.cuh"
 
+#include <stdlib.h>
+#include <string.h>
+
 #if defined(__linux__) && defined(__x86_64__) && !defined(T8_EMULATE) && \
     ((defined(__GNUC__) && __GNUC__ >= 11) || (defined(__clang__) && __clang_major__ >= 15))
-#define T8_NATIVE 1
+#define VNNI_NATIVE 1
 #include <cpuid.h>
 #include <immintrin.h>
 #else
-#define T8_NATIVE 0
+#define VNNI_NATIVE 0
 #endif
 
-#if defined(T8_EMULATE) && defined(__ARM_FEATURE_DOTPROD)
-#include <arm_neon.h>
-#endif
-#if T8_NATIVE || defined(T8_EMULATE)
-#ifndef T8_FREESTANDING
+#if VNNI_NATIVE || defined(T8_EMULATE)
 #include <pthread.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
-#if T8_NATIVE
+#if VNNI_NATIVE
 #include <sched.h>
-#include <sys/syscall.h>
-#if defined(TPOW_AMX_BENCH) && defined(TPOW_PERF)
-#include <linux/perf_event.h>
-#endif
+#if defined(__linux__)
+#include <sys/mman.h>
 #endif
 #endif
 
-#if T8_NATIVE
-// SHA extensions compute the same SHA-256 words as the scalar helpers.
-// Include only in the x86 host translation unit, after tpow_device.cuh.
+#include "engine.cuh"
+
+#if VNNI_NATIVE
+// 2-way pipelined SHA-NI PRG & unit digest with 10-round precomputed midstates.
+// All SHA-NI functions are explicitly target-attributed and entry points are noinline
+// so zero SHA-NI instructions can execute before runtime CPUID verification.
 namespace amx_sha {
 
-#define AMX_HASH __attribute__((target("sha,ssse3")))
+#define SHA_INLINE __attribute__((always_inline, target("sha,sse4.1,ssse3"))) inline
+#define SHA_TARGET __attribute__((noinline, target("sha,sse4.1,ssse3")))
 
 struct State {
     __m128i abef, cdgh;
 };
 
-AMX_HASH inline State initial() {
+struct alignas(16) Midstate {
+    uint32_t w_raw[11];
+    uint32_t pad;
+    uint32_t abef_raw[4];
+    uint32_t cdgh_raw[4];
+    uint32_t msg1_01_raw[4];
+};
+
+SHA_INLINE State initial() {
     return {_mm_setr_epi32(0x9b05688cu, 0x510e527fu, 0xbb67ae85u, 0x6a09e667u),
             _mm_setr_epi32(0x5be0cd19u, 0x1f83d9abu, 0xa54ff53au, 0x3c6ef372u)};
 }
 
-AMX_HASH inline __m128i byteswap(__m128i a) {
-    return _mm_shuffle_epi8(a, _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12));
+SHA_INLINE __m128i byteswap(__m128i a) {
+    return _mm_shuffle_epi8(a, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
 }
 
-// Each input register holds four consecutive big-endian SHA words.
-AMX_HASH inline void block(State& s, __m128i a, __m128i b, __m128i c, __m128i d) {
-    alignas(16) static constexpr uint32_t constants[64] = TPOW_SHA256_K;
-    __m128i w[4] = {a, b, c, d};
+SHA_INLINE __m128i load128(const uint32_t* p) {
+    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+}
+
+SHA_INLINE __m128i pack_rev(__m128i words) {
+    return _mm_shuffle_epi8(words, _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0));
+}
+
+SHA_INLINE void write16(uint8_t* out, __m128i words) {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), pack_rev(words));
+}
+
+SHA_INLINE void write16_xor80(uint8_t* out, __m128i words, __m128i mask80) {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_xor_si128(pack_rev(words), mask80));
+}
+
+// Precompute the first 10 invariant rounds (t=0, t=1, first half of t=2) and msg1(w0, w1).
+// Works for both PRG ("tpow/v1P" || seed || le32(stream)) and Digest block 0 ("tpow/v1D" || seed).
+SHA_TARGET void make_midstate(const uint32_t* w10_or_11, bool has_w10, Midstate* out) {
+    alignas(16) static constexpr uint32_t K[64] = TPOW_SHA256_K;
+    for (int i = 0; i < 10; ++i) out->w_raw[i] = w10_or_11[i];
+    out->w_raw[10] = has_w10 ? w10_or_11[10] : 0u;
+    out->pad = 0u;
+
+    const __m128i w0 = load128(out->w_raw);
+    const __m128i w1 = load128(out->w_raw + 4);
+    const __m128i w2 = _mm_setr_epi32(int(out->w_raw[8]), int(out->w_raw[9]), int(out->w_raw[10]), 0);
+
+    State s = initial();
+    __m128i wk = _mm_add_epi32(w0, load128(K + 0));
+    s.cdgh = _mm_sha256rnds2_epu32(s.cdgh, s.abef, wk);
+    s.abef = _mm_sha256rnds2_epu32(s.abef, s.cdgh, _mm_srli_si128(wk, 8));
+
+    wk = _mm_add_epi32(w1, load128(K + 4));
+    s.cdgh = _mm_sha256rnds2_epu32(s.cdgh, s.abef, wk);
+    s.abef = _mm_sha256rnds2_epu32(s.abef, s.cdgh, _mm_srli_si128(wk, 8));
+
+    wk = _mm_add_epi32(w2, load128(K + 8));
+    s.cdgh = _mm_sha256rnds2_epu32(s.cdgh, s.abef, wk);
+
+    const __m128i m1 = _mm_sha256msg1_epu32(w0, w1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out->abef_raw), s.abef);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out->cdgh_raw), s.cdgh);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out->msg1_01_raw), m1);
+}
+
+// Shared core macro for 2-way interleaved SHA-NI PRG with 10-round precomputed midstate.
+// Outputs 2 x 32 bytes directly in 4 XMM registers (hi0, lo0, hi1, lo1) in big-endian byte order.
+#define AMX_SHA_PRG2_REGS(MID, CTR0, CTR1, HI0, LO0, HI1, LO1)                                     \
+    do {                                                                                           \
+        alignas(16) static constexpr uint32_t K_[64] = TPOW_SHA256_K;                              \
+        const __m128i init_abef_ =                                                                 \
+            _mm_setr_epi32(0x9b05688cu, 0x510e527fu, 0xbb67ae85u, 0x6a09e667u);                    \
+        const __m128i init_cdgh_ =                                                                 \
+            _mm_setr_epi32(0x5be0cd19u, 0x1f83d9abu, 0xa54ff53au, 0x3c6ef372u);                    \
+        __m128i abef0_ = _mm_loadu_si128(reinterpret_cast<const __m128i*>((MID).abef_raw));        \
+        __m128i cdgh0_ = _mm_loadu_si128(reinterpret_cast<const __m128i*>((MID).cdgh_raw));        \
+        __m128i abef1_ = abef0_, cdgh1_ = cdgh0_;                                                  \
+        const __m128i w1_init_ =                                                                   \
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>((MID).w_raw + 4));                    \
+        const __m128i msg1_01_ =                                                                   \
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>((MID).msg1_01_raw));                  \
+        __m128i a_[4], b_[4];                                                                      \
+        a_[1] = w1_init_;                                                                          \
+        b_[1] = w1_init_;                                                                          \
+        a_[2] = _mm_setr_epi32(int((MID).w_raw[8]), int((MID).w_raw[9]), int((MID).w_raw[10]),     \
+                               int(tpow::bswap32(uint32_t(CTR0))));                                \
+        b_[2] = _mm_setr_epi32(int((MID).w_raw[8]), int((MID).w_raw[9]), int((MID).w_raw[10]),     \
+                               int(tpow::bswap32(uint32_t(CTR1))));                                \
+        a_[3] = _mm_setr_epi32(int(tpow::bswap32(uint32_t((CTR0) >> 32))), int(0x80000000u), 0,    \
+                               52 * 8);                                                            \
+        b_[3] = _mm_setr_epi32(int(tpow::bswap32(uint32_t((CTR1) >> 32))), int(0x80000000u), 0,    \
+                               52 * 8);                                                            \
+        {                                                                                          \
+            const __m128i k2_ = _mm_load_si128(reinterpret_cast<const __m128i*>(K_ + 8));          \
+            const __m128i wk0_ = _mm_add_epi32(a_[2], k2_);                                        \
+            const __m128i wk1_ = _mm_add_epi32(b_[2], k2_);                                        \
+            abef0_ = _mm_sha256rnds2_epu32(abef0_, cdgh0_, _mm_srli_si128(wk0_, 8));               \
+            abef1_ = _mm_sha256rnds2_epu32(abef1_, cdgh1_, _mm_srli_si128(wk1_, 8));               \
+        }                                                                                          \
+        {                                                                                          \
+            const __m128i k3_ = _mm_load_si128(reinterpret_cast<const __m128i*>(K_ + 12));         \
+            const __m128i wk0_ = _mm_add_epi32(a_[3], k3_);                                        \
+            const __m128i wk1_ = _mm_add_epi32(b_[3], k3_);                                        \
+            cdgh0_ = _mm_sha256rnds2_epu32(cdgh0_, abef0_, wk0_);                                  \
+            cdgh1_ = _mm_sha256rnds2_epu32(cdgh1_, abef1_, wk1_);                                  \
+            abef0_ = _mm_sha256rnds2_epu32(abef0_, cdgh0_, _mm_srli_si128(wk0_, 8));               \
+            abef1_ = _mm_sha256rnds2_epu32(abef1_, cdgh1_, _mm_srli_si128(wk1_, 8));               \
+        }                                                                                          \
+        {                                                                                          \
+            __m128i x0_ = _mm_add_epi32(msg1_01_, _mm_alignr_epi8(a_[3], a_[2], 4));               \
+            __m128i x1_ = _mm_add_epi32(msg1_01_, _mm_alignr_epi8(b_[3], b_[2], 4));               \
+            a_[0] = _mm_sha256msg2_epu32(x0_, a_[3]);                                              \
+            b_[0] = _mm_sha256msg2_epu32(x1_, b_[3]);                                              \
+            const __m128i k4_ = _mm_load_si128(reinterpret_cast<const __m128i*>(K_ + 16));         \
+            const __m128i wk0_ = _mm_add_epi32(a_[0], k4_);                                        \
+            const __m128i wk1_ = _mm_add_epi32(b_[0], k4_);                                        \
+            cdgh0_ = _mm_sha256rnds2_epu32(cdgh0_, abef0_, wk0_);                                  \
+            cdgh1_ = _mm_sha256rnds2_epu32(cdgh1_, abef1_, wk1_);                                  \
+            abef0_ = _mm_sha256rnds2_epu32(abef0_, cdgh0_, _mm_srli_si128(wk0_, 8));               \
+            abef1_ = _mm_sha256rnds2_epu32(abef1_, cdgh1_, _mm_srli_si128(wk1_, 8));               \
+        }                                                                                          \
+        for (int t_ = 5; t_ < 16; ++t_) {                                                          \
+            const int i_ = t_ & 3;                                                                 \
+            const int i1_ = (i_ + 1) & 3, i2_ = (i_ + 2) & 3, i3_ = (i_ + 3) & 3;                  \
+            __m128i x0_ = _mm_sha256msg1_epu32(a_[i_], a_[i1_]);                                   \
+            __m128i x1_ = _mm_sha256msg1_epu32(b_[i_], b_[i1_]);                                   \
+            x0_ = _mm_add_epi32(x0_, _mm_alignr_epi8(a_[i3_], a_[i2_], 4));                        \
+            x1_ = _mm_add_epi32(x1_, _mm_alignr_epi8(b_[i3_], b_[i2_], 4));                        \
+            a_[i_] = _mm_sha256msg2_epu32(x0_, a_[i3_]);                                           \
+            b_[i_] = _mm_sha256msg2_epu32(x1_, b_[i3_]);                                           \
+            const __m128i kt_ = _mm_load_si128(reinterpret_cast<const __m128i*>(K_ + 4 * t_));     \
+            const __m128i wk0_ = _mm_add_epi32(a_[i_], kt_);                                       \
+            const __m128i wk1_ = _mm_add_epi32(b_[i_], kt_);                                       \
+            cdgh0_ = _mm_sha256rnds2_epu32(cdgh0_, abef0_, wk0_);                                  \
+            cdgh1_ = _mm_sha256rnds2_epu32(cdgh1_, abef1_, wk1_);                                  \
+            abef0_ = _mm_sha256rnds2_epu32(abef0_, cdgh0_, _mm_srli_si128(wk0_, 8));               \
+            abef1_ = _mm_sha256rnds2_epu32(abef1_, cdgh1_, _mm_srli_si128(wk1_, 8));               \
+        }                                                                                          \
+        abef0_ = _mm_add_epi32(init_abef_, abef0_);                                                \
+        cdgh0_ = _mm_add_epi32(init_cdgh_, cdgh0_);                                                \
+        abef1_ = _mm_add_epi32(init_abef_, abef1_);                                                \
+        cdgh1_ = _mm_add_epi32(init_cdgh_, cdgh1_);                                                \
+        const __m128i rev_ =                                                                       \
+            _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);                   \
+        (HI0) = _mm_shuffle_epi8(_mm_unpackhi_epi64(cdgh0_, abef0_), rev_);                        \
+        (LO0) = _mm_shuffle_epi8(_mm_unpacklo_epi64(cdgh0_, abef0_), rev_);                        \
+        (HI1) = _mm_shuffle_epi8(_mm_unpackhi_epi64(cdgh1_, abef1_), rev_);                        \
+        (LO1) = _mm_shuffle_epi8(_mm_unpacklo_epi64(cdgh1_, abef1_), rev_);                        \
+    } while (0)
+
+// 2-way interleaved SHA-NI PRG: computes two 32-byte blocks in parallel.
+template <bool Xor80>
+SHA_TARGET void prg2_impl(const Midstate& mid, uint64_t ctr0, uint8_t* out0,
+                          uint64_t ctr1, uint8_t* out1) {
+    __m128i hi0, lo0, hi1, lo1;
+    AMX_SHA_PRG2_REGS(mid, ctr0, ctr1, hi0, lo0, hi1, lo1);
+    if constexpr (Xor80) {
+        const __m128i m80 = _mm_set1_epi8(char(0x80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out0), _mm_xor_si128(hi0, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out0 + 16), _mm_xor_si128(lo0, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out1), _mm_xor_si128(hi1, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out1 + 16), _mm_xor_si128(lo1, m80));
+    } else {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out0), hi0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out0 + 16), lo0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out1), hi1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out1 + 16), lo1);
+    }
+}
+
+SHA_INLINE void compress1(State& s, __m128i w0, __m128i w1, __m128i w2, __m128i w3) {
+    alignas(16) static constexpr uint32_t K[64] = TPOW_SHA256_K;
+    __m128i w[4] = {w0, w1, w2, w3};
     __m128i abef = s.abef, cdgh = s.cdgh;
     #pragma GCC unroll 16
     for (int t = 0; t < 16; ++t) {
         const int i = t & 3;
         if (t >= 4) {
-            __m128i x = _mm_sha256msg1_epu32(w[i], w[(i+1)&3]);
-            x = _mm_add_epi32(x, _mm_alignr_epi8(w[(i+3)&3], w[(i+2)&3], 4));
-            w[i] = _mm_sha256msg2_epu32(x, w[(i+3)&3]);
+            __m128i x = _mm_sha256msg1_epu32(w[i], w[(i + 1) & 3]);
+            x = _mm_add_epi32(x, _mm_alignr_epi8(w[(i + 3) & 3], w[(i + 2) & 3], 4));
+            w[i] = _mm_sha256msg2_epu32(x, w[(i + 3) & 3]);
         }
-        const auto k = _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 4 * t));
-        const auto wk = _mm_add_epi32(w[i], k);
+        const __m128i wk = _mm_add_epi32(w[i], load128(K + 4 * t));
         cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
         abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(wk, 8));
     }
@@ -70,575 +228,840 @@ AMX_HASH inline void block(State& s, __m128i a, __m128i b, __m128i c, __m128i d)
     s.cdgh = _mm_add_epi32(s.cdgh, cdgh);
 }
 
-AMX_HASH inline __m128i load(const uint32_t* p) {
-    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+SHA_INLINE void compress2(State& s0, State& s1,
+                          __m128i a0, __m128i a1, __m128i a2, __m128i a3,
+                          __m128i b0, __m128i b1, __m128i b2, __m128i b3) {
+    alignas(16) static constexpr uint32_t K[64] = TPOW_SHA256_K;
+    __m128i a[4] = {a0, a1, a2, a3};
+    __m128i b[4] = {b0, b1, b2, b3};
+    __m128i abef0 = s0.abef, cdgh0 = s0.cdgh;
+    __m128i abef1 = s1.abef, cdgh1 = s1.cdgh;
+    #pragma GCC unroll 16
+    for (int t = 0; t < 16; ++t) {
+        const int i = t & 3;
+        if (t >= 4) {
+            const int i1 = (i + 1) & 3, i2 = (i + 2) & 3, i3 = (i + 3) & 3;
+            __m128i x0 = _mm_sha256msg1_epu32(a[i], a[i1]);
+            __m128i x1 = _mm_sha256msg1_epu32(b[i], b[i1]);
+            x0 = _mm_add_epi32(x0, _mm_alignr_epi8(a[i3], a[i2], 4));
+            x1 = _mm_add_epi32(x1, _mm_alignr_epi8(b[i3], b[i2], 4));
+            a[i] = _mm_sha256msg2_epu32(x0, a[i3]);
+            b[i] = _mm_sha256msg2_epu32(x1, b[i3]);
+        }
+        const __m128i kt = load128(K + 4 * t);
+        const __m128i wk0 = _mm_add_epi32(a[i], kt);
+        const __m128i wk1 = _mm_add_epi32(b[i], kt);
+        cdgh0 = _mm_sha256rnds2_epu32(cdgh0, abef0, wk0);
+        cdgh1 = _mm_sha256rnds2_epu32(cdgh1, abef1, wk1);
+        abef0 = _mm_sha256rnds2_epu32(abef0, cdgh0, _mm_srli_si128(wk0, 8));
+        abef1 = _mm_sha256rnds2_epu32(abef1, cdgh1, _mm_srli_si128(wk1, 8));
+    }
+    s0.abef = _mm_add_epi32(s0.abef, abef0);
+    s0.cdgh = _mm_add_epi32(s0.cdgh, cdgh0);
+    s1.abef = _mm_add_epi32(s1.abef, abef1);
+    s1.cdgh = _mm_add_epi32(s1.cdgh, cdgh1);
 }
 
-AMX_HASH inline void write16(uint8_t* out, __m128i words) {
-    // Registers contain D,C,B,A (or H,G,F,E), least-significant lane first.
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out),
-                     _mm_shuffle_epi8(words, _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0)));
-}
-
-AMX_HASH inline void prg(const tpow::PrgMidstate& prefix, uint64_t ctr, uint8_t* out) {
+SHA_TARGET void digest1(const Midstate& mid, uint64_t unit, const uint32_t* y, uint8_t* out) {
     State s = initial();
-    block(s, load(prefix.w), load(prefix.w + 4),
-          _mm_setr_epi32(prefix.w[8], prefix.w[9], prefix.w[10], tpow::bswap32(uint32_t(ctr))),
-          _mm_setr_epi32(tpow::bswap32(uint32_t(ctr >> 32)), 0x80000000u, 0, 52 * 8));
-    write16(out, _mm_unpackhi_epi64(s.cdgh, s.abef));
-    write16(out + 16, _mm_unpacklo_epi64(s.cdgh, s.abef));
-}
-
-AMX_HASH inline void digest(const tpow::DigestMidstate& prefix, uint64_t unit,
-                            const uint32_t* y, uint8_t* out) {
-    State s = initial();
-    block(s, load(prefix.w), load(prefix.w + 4),
-          _mm_setr_epi32(prefix.w[8], prefix.w[9], tpow::bswap32(uint32_t(unit)),
-                         tpow::bswap32(uint32_t(unit >> 32))),
-          byteswap(load(y)));
+    compress1(s, load128(mid.w_raw), load128(mid.w_raw + 4),
+              _mm_setr_epi32(int(mid.w_raw[8]), int(mid.w_raw[9]),
+                             int(tpow::bswap32(uint32_t(unit))),
+                             int(tpow::bswap32(uint32_t(unit >> 32)))),
+              byteswap(load128(y)));
     y += 4;
-    for (int i = 0; i < 7; ++i, y += 16)
-        block(s, byteswap(load(y)), byteswap(load(y + 4)), byteswap(load(y + 8)), byteswap(load(y + 12)));
-    block(s, byteswap(load(y)), byteswap(load(y + 4)), byteswap(load(y + 8)),
-          _mm_setr_epi32(0x80000000u, 0, 0, 560 * 8));
+    for (int i = 0; i < 7; ++i, y += 16) {
+        compress1(s, byteswap(load128(y)), byteswap(load128(y + 4)),
+                  byteswap(load128(y + 8)), byteswap(load128(y + 12)));
+    }
+    compress1(s, byteswap(load128(y)), byteswap(load128(y + 4)), byteswap(load128(y + 8)),
+              _mm_setr_epi32(int(0x80000000u), 0, 0, 560 * 8));
     write16(out, _mm_unpackhi_epi64(s.cdgh, s.abef));
 }
 
-#undef AMX_HASH
-} // namespace amx_sha
+// 2-way interleaved SHA-NI unit digest: hashes two 560-byte units simultaneously.
+SHA_TARGET void digest2(const Midstate& mid,
+                        uint64_t u0, const uint32_t* y0, uint8_t* out0,
+                        uint64_t u1, const uint32_t* y1, uint8_t* out1) {
+    State s0 = initial(), s1 = initial();
+    const __m128i w0 = load128(mid.w_raw);
+    const __m128i w1 = load128(mid.w_raw + 4);
+    compress2(s0, s1,
+              w0, w1,
+              _mm_setr_epi32(int(mid.w_raw[8]), int(mid.w_raw[9]),
+                             int(tpow::bswap32(uint32_t(u0))),
+                             int(tpow::bswap32(uint32_t(u0 >> 32)))),
+              byteswap(load128(y0)),
+              w0, w1,
+              _mm_setr_epi32(int(mid.w_raw[8]), int(mid.w_raw[9]),
+                             int(tpow::bswap32(uint32_t(u1))),
+                             int(tpow::bswap32(uint32_t(u1 >> 32)))),
+              byteswap(load128(y1)));
+    y0 += 4;
+    y1 += 4;
+    for (int i = 0; i < 7; ++i, y0 += 16, y1 += 16) {
+        compress2(s0, s1,
+                  byteswap(load128(y0)), byteswap(load128(y0 + 4)),
+                  byteswap(load128(y0 + 8)), byteswap(load128(y0 + 12)),
+                  byteswap(load128(y1)), byteswap(load128(y1 + 4)),
+                  byteswap(load128(y1 + 8)), byteswap(load128(y1 + 12)));
+    }
+    const __m128i tail = _mm_setr_epi32(int(0x80000000u), 0, 0, 560 * 8);
+    compress2(s0, s1,
+              byteswap(load128(y0)), byteswap(load128(y0 + 4)), byteswap(load128(y0 + 8)), tail,
+              byteswap(load128(y1)), byteswap(load128(y1 + 4)), byteswap(load128(y1 + 8)), tail);
+    write16(out0, _mm_unpackhi_epi64(s0.cdgh, s0.abef));
+    write16(out1, _mm_unpackhi_epi64(s1.cdgh, s1.abef));
+}
 
-#endif
+// Batched pure-SSE/SHA-NI PRG chunk generator (16 rows x n_blks blocks -> L1D buffer).
+// Strictly separated from AVX-512 so zero SSE/AVX-512 state-transition penalties occur.
+SHA_TARGET void prg_chunk(const Midstate& mid, uint64_t row0, uint64_t blocks_per_row,
+                          int blk0, int n_blks, uint8_t (*out)[16][32]) {
+    for (int b = 0; b < n_blks; ++b) {
+        const uint64_t blk = uint64_t(blk0 + b);
+        for (int r = 0; r < 16; r += 2) {
+            const uint64_t c0 = (row0 + uint64_t(r)) * blocks_per_row + blk;
+            const uint64_t c1 = (row0 + uint64_t(r + 1)) * blocks_per_row + blk;
+            __m128i hi0, lo0, hi1, lo1;
+            AMX_SHA_PRG2_REGS(mid, c0, c1, hi0, lo0, hi1, lo1);
+            _mm_store_si128(reinterpret_cast<__m128i*>(out[b][r] + 0), hi0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(out[b][r] + 16), lo0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(out[b][r + 1] + 0), hi1);
+            _mm_store_si128(reinterpret_cast<__m128i*>(out[b][r + 1] + 16), lo1);
+        }
+    }
+}
+
+SHA_TARGET void prg_x0_batch(const Midstate& mid, uint64_t ctr0, unsigned n_blocks, uint8_t* out) {
+    const __m128i m80 = _mm_set1_epi8(char(0x80));
+    for (unsigned i = 0; i < n_blocks; i += 2) {
+        __m128i hi0, lo0, hi1, lo1;
+        AMX_SHA_PRG2_REGS(mid, ctr0 + i, ctr0 + i + 1, hi0, lo0, hi1, lo1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(i) * 32u + 0), _mm_xor_si128(hi0, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(i) * 32u + 16), _mm_xor_si128(lo0, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(i + 1) * 32u + 0), _mm_xor_si128(hi1, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(i + 1) * 32u + 16), _mm_xor_si128(lo1, m80));
+    }
+}
+
+#undef SHA_INLINE
+#undef SHA_TARGET
+
+}  // namespace amx_sha
+#endif  // VNNI_NATIVE
+
 namespace amx {
 namespace {
-constexpr unsigned grain=policy::grain;
-#ifdef TPOW_AMX_BENCH
-Plan plan=defaults;
-constexpr unsigned max_job=24, max_batch=8;
-constexpr int max_threads=threads;
-Mode mode=Mode::exact;
-int allowed=0;
-#else
-constexpr Plan plan=defaults;
-constexpr unsigned max_job=(defaults.big+1)&~1u, max_batch=defaults.batch;
-constexpr int max_threads=threads;
-struct Profile { uint64_t part[5]; };
-#endif
-template<bool active> inline uint64_t tick() {
-    if constexpr(!active) return 0;
-#if T8_NATIVE
-    unsigned a,d;
-    asm volatile("lfence; rdtsc; lfence" : "=a"(a),"=d"(d) :: "memory");
-    return uint64_t(d)<<32|a;
-#else
-    timespec t{}; clock_gettime(CLOCK_MONOTONIC,&t);
-    return uint64_t(t.tv_sec)*1000000000ull+t.tv_nsec;
-#endif
-}
-constexpr int rows=16*max_job;
 
-// All shared state accessed by multiple workers uses acquire/release.
-// Use the compiler primitives so the worker also builds freestanding.
-template<class T> struct Atomic {
+constexpr int max_threads = threads;
+constexpr unsigned max_chunk = chunk_units;
+constexpr int max_rows = int(max_chunk) * 16;
+
+// 261 balanced model-generation tasks across layers 0..5:
+//   0..3     : L0 (16 panels of 64x64 each = 64 panels total)
+//   4..259   : L1..L4 (4 * 64 = 256 panels of 64x4096 each)
+//   260      : L5 (1 panel of 32x4096)
+constexpr unsigned kModelTasks = 261;
+
+template <class T>
+struct Atomic {
     T x{};
-    T load() const { return __atomic_load_n(&x,__ATOMIC_ACQUIRE); }
-    void store(T v) { __atomic_store_n(&x,v,__ATOMIC_RELEASE); }
-    bool claim(T& expected,T value) {
-        return __atomic_compare_exchange_n(&x,&expected,value,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+    T load() const { return __atomic_load_n(&x, __ATOMIC_ACQUIRE); }
+    void store(T v) { __atomic_store_n(&x, v, __ATOMIC_RELEASE); }
+    T fetch_add(T v) { return __atomic_fetch_add(&x, v, __ATOMIC_ACQ_REL); }
+    T fetch_sub(T v) { return __atomic_fetch_sub(&x, v, __ATOMIC_ACQ_REL); }
+    bool claim(T& expected, T value) {
+        return __atomic_compare_exchange_n(&x, &expected, value, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
 };
+
 struct alignas(64) Scratch {
-    int8_t buf[max_batch+1][rows*width];
-    uint32_t head[max_job * 128];
-    int32_t sums[2][32*32];
+    alignas(64) uint8_t x0[max_rows * 64];
+    alignas(64) uint8_t buf0[max_rows * row_stride];
+    alignas(64) uint8_t buf1[max_rows * row_stride];
+    alignas(64) uint32_t head[max_chunk * 128];
 };
+
 struct alignas(64) Args {
-    bool reverse;
-    int cpu;
-    unsigned id, physical;
+    int cpu = -1;
+    unsigned id = 0;
     Atomic<unsigned> phase;
-    uint64_t cost;
-    Profile stats;
-    Scratch batch;
+    Scratch* scratch = nullptr;
 };
-struct Job { unsigned delta,count; };
+
+struct Job {
+    unsigned delta = 0;
+    unsigned count = 0;
+};
+
+// Persistent host allocations (created once in amx::init(), 0 GPU memory).
+Model* g_model = nullptr;
+Scratch* g_scratch[max_threads] = {};
+bool g_initialized = false;
+bool g_sha_ni = false;
+int g_worker_count = 0;
+
 Args args[max_threads];
 pthread_t pool[max_threads];
-int active;
-const Model* model;
-tpow::PrgMidstate inputs;
-tpow::DigestMidstate digest;
-uint64_t end_unit, wall_start, cpu_start, deadline;
-unsigned capacity;
-bool unlimited;
-alignas(64) Atomic<bool> stop, closing, approaching;
-alignas(64) Atomic<unsigned> next;
-Atomic<unsigned> ready[max_units / grain];
-alignas(64) uint8_t results[max_units*16];
+int active = 0;
 
+// Per-run state.
+tpow::SeedWords g_seed_words;
+tpow::PrgMidstate g_w_mid[6];
+tpow::PrgMidstate g_b_mid[6];
+tpow::PrgMidstate g_x_mid;
+tpow::DigestMidstate g_d_mid;
+#if VNNI_NATIVE
+amx_sha::Midstate g_sha_w[6];
+amx_sha::Midstate g_sha_b[6];
+amx_sha::Midstate g_sha_x;
+amx_sha::Midstate g_sha_d;
+#endif
+
+uint64_t end_unit = 0;
+uint64_t wall_start = 0;
+uint64_t cpu_start = 0;
+uint64_t deadline = 0;
+uint64_t model_done_wall = 0;
+unsigned capacity = 0;
+bool unlimited = false;
+bool skip_model_gen = false;
+
+alignas(64) Atomic<bool> stop, closing, approaching;
+alignas(64) Atomic<unsigned> big_inflight;  // multi-unit claims currently owned by workers
+alignas(64) Atomic<unsigned> next_unit;
+alignas(64) Atomic<unsigned> model_task;
+Atomic<unsigned> ready[max_units / grain];
+alignas(64) uint8_t results[size_t(max_units) * 16];
 
 uint64_t now(clockid_t id) {
     timespec ts{};
-    if (clock_gettime(id,&ts)) return 0;
-    return uint64_t(ts.tv_sec)*1000000000ull+uint64_t(ts.tv_nsec);
+    if (clock_gettime(id, &ts)) return 0;
+    return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
 }
-bool cancel() { stop.store(true); return false; }
 
-bool budget() {
+bool cancel() {
+    stop.store(true);
+    return false;
+}
+
+// allow_finish_on_closing: true only for 1-unit drain jobs so join() completes in <= 4 ms
+// without discarding nearly-finished drain work, while multi-unit jobs abort immediately.
+bool budget(bool allow_finish_on_closing) {
     while (!stop.load()) {
-        const uint64_t wall=now(CLOCK_MONOTONIC);
-        if (deadline && wall>=deadline) return cancel();
+        if (closing.load() && !allow_finish_on_closing) return false;
+        const uint64_t wall = now(CLOCK_MONOTONIC);
+        if (deadline && wall >= deadline) return cancel();
         if (unlimited) return true;
-        int delay=policy::pause_ns(wall_start,cpu_start,wall,now(CLOCK_PROCESS_CPUTIME_ID));
-        if (delay<0) return cancel();
+        const int delay = policy::pause_ns(wall_start, cpu_start, wall,
+                                           now(CLOCK_PROCESS_CPUTIME_ID));
+        if (delay < 0) return cancel();
         if (!delay) return true;
         if (closing.load()) return false;
-        const timespec ts={0,delay};
-        if (nanosleep(&ts,nullptr)!=0) return cancel();
+        const timespec ts = {0, delay};
+        if (nanosleep(&ts, nullptr) != 0) return cancel();
     }
     return false;
 }
 
 bool synchronize(Args& arg) {
-    // One writer per monotone phase counter. Reaching generation g+1
-    // requires observing every worker at g. Acquire of any later value
-    // still sees that worker's writes before g. No wrap in max_units.
-    const unsigned phase=arg.phase.load()+1;
+    const unsigned phase = arg.phase.load() + 1;
     arg.phase.store(phase);
-    for(int i=0;i<plan.workers;++i) {
-        auto& peer=args[i];
-        unsigned spins=0;
-        while (peer.phase.load()<phase) {
+    for (int i = 0; i < g_worker_count; ++i) {
+        auto& peer = args[i];
+        unsigned spins = 0;
+        while (peer.phase.load() < phase) {
             if (stop.load()) return false;
-#if T8_NATIVE
+#if VNNI_NATIVE
             _mm_pause();
 #endif
-            if (++spins==65536) {
-                spins=0;
-                if (!budget()) return false;
+            if (++spins == 4096) {
+                spins = 0;
+                if (!budget(false)) return false;
             }
         }
     }
     return !stop.load();
 }
 
-#if T8_NATIVE
-bool sha_ni;
-struct alignas(64) TileConfig {
-    uint8_t palette=1, start=0, reserved[14]={};
-    uint16_t cols[16]={64,64,64,64,64,64,64,64};
-    uint8_t height[16]={16,16,16,16,16,16,16,16};
-};
-static_assert(sizeof(TileConfig)==64);
-alignas(64) constexpr TileConfig config{};
-#else
-inline void emulated_dot(const int8_t* a,const int8_t* b,int blocks,int32_t* sums) {
-    constexpr bool reset=true;
-#if defined(__ARM_FEATURE_DOTPROD)
-    // Each 4-byte VNNI group is a lane. Emulate the four AMX
-    // accumulator tiles with independent 4-row by 16-column NEON dots.
-    for (int r=0;r<32;r+=4) for (int j=0;j<32;j+=16) {
-        int32x4_t d[4][4];
-        #pragma GCC unroll 4
-        for(int i=0;i<4;++i) {
-            #pragma GCC unroll 4
-            for(int l=0;l<4;++l)
-                d[i][l]=reset ? vdupq_n_s32(0) : vld1q_s32(sums+(r+i)*32+j+4*l);
-        }
-        for(int k=0;k<blocks;++k) for(int q=0;q<4;++q) {
-            auto* x=a+k*2048+r*64+16*q;
-            auto* w=b+k*2048+(j/16)*1024+256*q;
-            int8x16_t z[4]={vld1q_s8(x),vld1q_s8(x+64),vld1q_s8(x+128),vld1q_s8(x+192)};
-            #pragma GCC unroll 4
-            for(int t=0;t<4;++t) {
-                #pragma GCC unroll 4
-                for(int l=0;l<4;++l) {
-                    auto y=vld1q_s8(w+64*t+16*l);
-                    #pragma GCC unroll 4
-                    for(int i=0;i<4;++i) {
-                        // Lane intrinsics require immediate arguments.
-                        switch(t) {
-#define DOT_LANE(L) case L: d[i][l]=vdotq_laneq_s32(d[i][l],y,z[i],L); break
-                            DOT_LANE(0); DOT_LANE(1); DOT_LANE(2); DOT_LANE(3);
-#undef DOT_LANE
-                        }
+inline void prg_block_scalar(const tpow::PrgMidstate& mid, uint64_t ctr, uint8_t* out, bool xor80) {
+    uint32_t w[8];
+    tpow::prg_block_mid(mid, ctr, w);
+    for (int i = 0; i < 8; ++i) {
+        uint32_t v = tpow::bswap32(w[i]);
+        if (xor80) v ^= 0x80808080u;
+        __builtin_memcpy(out + 4 * i, &v, 4);
+    }
+}
+
+inline void prg2(int layer_or_neg1_for_x, bool is_bias, uint64_t c0, uint8_t* o0,
+                 uint64_t c1, uint8_t* o1, bool xor80) {
+#if VNNI_NATIVE
+    if (g_sha_ni) {
+        const amx_sha::Midstate& m =
+            (layer_or_neg1_for_x < 0) ? g_sha_x : (is_bias ? g_sha_b[layer_or_neg1_for_x] : g_sha_w[layer_or_neg1_for_x]);
+        if (xor80) amx_sha::prg2_impl<true>(m, c0, o0, c1, o1);
+        else amx_sha::prg2_impl<false>(m, c0, o0, c1, o1);
+        return;
+    }
+#endif
+    const tpow::PrgMidstate& m =
+        (layer_or_neg1_for_x < 0) ? g_x_mid : (is_bias ? g_b_mid[layer_or_neg1_for_x] : g_w_mid[layer_or_neg1_for_x]);
+    prg_block_scalar(m, c0, o0, xor80);
+    prg_block_scalar(m, c1, o1, xor80);
+}
+
+// Generate and VNNI-pack one panel of layer `l` (panel width P = 64 for l=0..4, 32 for l=5),
+// computing exact row sums and folding -128 * S_l[j] (+ 0x80000000u output shift for l < 5) into b_l.
+// Keeps legacy-SSE SHA-NI and AVX-512 strictly separated across an 8 KiB L1D chunk buffer so GCC
+// emits clean vzeroupper boundaries (zero SSE/AVX-512 transition penalties and zero ZMM spills).
+void pack_panel(int l, int panel_idx) {
+    constexpr int kBlkChunk = 16;  // 16 blocks x 16 rows x 32 B = 8 KiB (L1D resident)
+    const int K = in_width(l);
+    const int P = panel_cols(l);
+    const int j0 = panel_idx * P;
+    const int blocks_per_row = K / 32;
+    uint32_t* panel_dst = reinterpret_cast<uint32_t*>(
+        g_model->w + start(l) + size_t(panel_idx) * size_t(P) * size_t(K));
+    uint32_t* bias_dst = g_model->b + bias_start(l) + j0;
+
+    alignas(64) int32_t sums[64] = {};
+    alignas(64) uint8_t tmp[kBlkChunk][16][32];
+
+    for (int c_base = 0; c_base < P; c_base += 16) {
+        int32_t* s16 = sums + c_base;
+        for (int blk0 = 0; blk0 < blocks_per_row; blk0 += kBlkChunk) {
+            const int n_blks = (blocks_per_row - blk0 < kBlkChunk) ? (blocks_per_row - blk0) : kBlkChunk;
+#if VNNI_NATIVE
+            if (g_sha_ni) {
+                amx_sha::prg_chunk(g_sha_w[l], uint64_t(j0 + c_base), uint64_t(blocks_per_row),
+                                   blk0, n_blks, tmp);
+            } else
+#endif
+            {
+                for (int b = 0; b < n_blks; ++b) {
+                    const uint64_t blk = uint64_t(blk0 + b);
+                    for (int r = 0; r < 16; r += 2) {
+                        const uint64_t c0 = uint64_t(j0 + c_base + r) * uint64_t(blocks_per_row) + blk;
+                        const uint64_t c1 = uint64_t(j0 + c_base + r + 1) * uint64_t(blocks_per_row) + blk;
+                        prg2(l, false, c0, tmp[b][r], c1, tmp[b][r + 1], false);
                     }
                 }
             }
+            amx_vnni::scatter_and_sum_chunk(tmp, n_blks, panel_dst, P, c_base, blk0, s16);
         }
-        for(int i=0;i<4;++i) for(int l=0;l<4;++l)
-            vst1q_s32(sums+(r+i)*32+j+4*l,d[i][l]);
     }
-#else
-    if (reset) __builtin_memset(sums,0,4096);
-    for (int k=0;k<blocks;++k,a+=2048,b+=2048)
-        for (int r=0;r<32;++r) for (int j=0;j<32;++j) {
-            const int8_t* x=a+r*64;
-            const int8_t* w=b+j/16*1024+j%16*4;
-            int z=0;
-            for (int q=0;q<16;++q) for (int p=0;p<4;++p) z+=x[q*4+p]*w[q*64+p];
-            sums[r*32+j]+=z;
-        }
-#endif
+
+    // Generate P canonical biases (P / 8 PRG blocks, always even: 8 for P=64, 4 for P=32).
+    alignas(64) uint8_t raw_b[64 * 4];
+    const int b_blocks = P / 8;
+    const uint64_t b_ctr0 = uint64_t(j0) / 8u;
+    for (int i = 0; i < b_blocks; i += 2) {
+        prg2(l, true, b_ctr0 + uint64_t(i), raw_b + i * 32,
+             b_ctr0 + uint64_t(i + 1), raw_b + (i + 1) * 32, false);
+    }
+    const uint32_t flip = (l < 5) ? 0x80000000u : 0u;
+    for (int c = 0; c < P; ++c) {
+        uint32_t b_raw;
+        __builtin_memcpy(&b_raw, raw_b + c * 4, 4);
+        bias_dst[c] = ((b_raw - 128u * uint32_t(sums[c])) * tpow::Q_MUL) ^ flip;
+    }
 }
-#endif
-struct Pending {const int32_t* sums;const uint32_t* bias;int8_t* dst;};
-#if TPOW_AMX_REQ_AVX2
-#define T11_ENGINE narrow
-#define T11_AVX2 1
-#if T8_NATIVE
-#define T11_ISA __attribute__((target("amx-int8,amx-tile,avx2")))
-#else
-#define T11_ISA
-#endif
-#include "engine.cuh"
-#endif
-#if !TPOW_AMX_REQ_AVX2
-#define T11_ENGINE wide
-#define T11_AVX2 0
-#if T8_NATIVE
-#define T11_ISA __attribute__((target("amx-int8,amx-tile,avx512f,avx512bw,avx512vl")))
-#else
-#define T11_ISA
-#endif
-#include "engine.cuh"
-#endif
-template<int K,int N,bool profile=false>
-bool layer(Args& arg,int count,const int8_t* a,const int8_t* w,const uint32_t* bias,int8_t* y) {
-#if TPOW_AMX_REQ_AVX2
-    return narrow::dispatch<K,N,profile>(arg,count,a,w,bias,y);
-#else
-    return wide::dispatch<K,N,profile>(arg,count,a,w,bias,y);
-#endif
-}
-// One worker owns one suffix interval and its B+1 independent slots.
-// Input PRG bytes occupy the free slot only during L0. Odd-sized claims
-// receive a zero-padded 16-row half tile, with no extra counter or digest.
-template<bool profile>
-bool calculate(Args& arg,uint64_t first,unsigned units,uint8_t* output) {
-    auto& s=arg.batch;
-    unsigned chunks=(units+plan.big-1)/plan.big;
-    policy::Slots slots(chunks);
-    unsigned size[8];
-    arg.reverse=false;
-    for (unsigned b=0;b<chunks;++b) {
-        unsigned offset=b*plan.big, n=units-offset;
-        if (n>plan.big) n=plan.big;
-        size[b]=n;
-        auto t=tick<profile>();
-        auto* x=s.buf[slots.spare];
-        for (unsigned i=0;i<n*32;++i) {
-            uint64_t ctr=(first+offset)*32+i;
-#if T8_NATIVE
-            if (sha_ni) {
-                amx_sha::prg(inputs,ctr,reinterpret_cast<uint8_t*>(x)+32*i);
-                continue;
+
+bool build_model(Args& arg) {
+    if (!skip_model_gen) {
+        for (;;) {
+            if (!budget(false)) return false;
+            const unsigned task = model_task.fetch_add(1);
+            if (task >= kModelTasks) break;
+            if (task < 4u) {
+                const int p0 = int(task) * 16;
+                for (int p = p0; p < p0 + 16; ++p) pack_panel(0, p);
+            } else if (task < 260u) {
+                const unsigned idx = task - 4u;
+                const int l = 1 + int(idx / 64u);
+                const int p = int(idx % 64u);
+                pack_panel(l, p);
+            } else {
+                pack_panel(5, 0);
             }
-#endif
-            uint32_t words[8];
-            tpow::prg_block_mid(inputs,ctr,words);
-            for (auto& v:words) v=tpow::bswap32(v);
-            __builtin_memcpy(x+32*i,words,32);
         }
-        if (n&1) __builtin_memset(x+n*1024,0,1024);
-        if constexpr(profile) arg.stats.part[0]+=tick<true>()-t;
-        if (!layer<64,width,profile>(arg,16*int((n+1)&~1u),x,model->w,model->b,s.buf[b])) return false;
     }
-    for (int l=1;l<=4;++l) for (unsigned b=0;b<chunks;++b) {
-        arg.reverse=plan.serp && (b&1);
-        int count=int((size[b]+1)&~1u)*16;
-        if (!layer<width,width,profile>(arg,count,s.buf[slots.live[b]],model->w+start(l),
-                                        model->b+l*width,s.buf[slots.spare])) return false;
-        slots.publish(b);
-    }
-    arg.reverse=false;
-    for (unsigned b=0;b<chunks;++b) {
-        int count=int((size[b]+1)&~1u)*16;
-        if (!layer<width,32,profile>(arg,count,s.buf[slots.live[b]],model->w+start(5),
-                                  model->b+5*width,reinterpret_cast<int8_t*>(s.head))) return false;
-        auto t=tick<profile>();
-        for (unsigned i=0;i<size[b];++i) {
-            unsigned off=b*plan.big+i;
-#if T8_NATIVE
-            if (sha_ni) amx_sha::digest(digest,first+off,s.head+i*128,output+off*16);
-            else
+    if (!synchronize(arg)) return false;
+    if (arg.id == 0) model_done_wall = now(CLOCK_MONOTONIC);
+    return true;
+}
+
+bool calculate(Args& arg, uint64_t first, unsigned units, uint8_t* output) {
+    Scratch& s = *arg.scratch;
+    const int rows = int(units) * 16;
+    const bool drain_job = (units == 1);
+
+    // 1. Input PRG -> u8 shifted activations (x0 ^ 0x80), 32 blocks/unit (always even).
+    const unsigned x_blocks = units * 32u;
+    const uint64_t x_ctr0 = first * 32ull;
+#if VNNI_NATIVE
+    if (g_sha_ni) {
+        amx_sha::prg_x0_batch(g_sha_x, x_ctr0, x_blocks, s.x0);
+    } else
 #endif
-                tpow::unit_digest_512_mid(digest,first+off,s.head+i*128,output+off*16);
+    {
+        for (unsigned i = 0; i < x_blocks; i += 2) {
+            prg2(-1, false, x_ctr0 + i, s.x0 + size_t(i) * 32u,
+                 x_ctr0 + i + 1, s.x0 + size_t(i + 1) * 32u, true);
         }
-        if constexpr(profile) arg.stats.part[4]+=tick<true>()-t;
+    }
+
+    // 2. Layer 0 (embed: K=64, N=4096): 64 panels -> s.buf0 (u8 shifted).
+    if (!budget(drain_job)) return false;
+    {
+        const int8_t* w0 = g_model->w + start(0);
+        const uint32_t* b0 = g_model->b + bias_start(0);
+        for (int p = 0; p < 64; ++p) {
+            amx_vnni::run_panel_64<64, 64, row_stride>(
+                rows, s.x0, w0 + size_t(p) * 64u * 64u, b0 + p * 64, s.buf0 + p * 64);
+        }
+    }
+
+    // 3. Layers 1..4 (hidden: K=4096, N=4096): ping-pong s.buf0 <-> s.buf1.
+    // Check budget every ~0.4-0.5 ms of work (4 panels for 6-unit batch, 16 panels for 1-unit drain)
+    // to keep CLOCK_PROCESS_CPUTIME_ID syscall overhead < 0.1% while pacing tightly.
+    const int check_mask = (units >= 3u) ? 3 : 15;
+    uint8_t* src_buf = s.buf0;
+    uint8_t* dst_buf = s.buf1;
+    for (int l = 1; l <= 4; ++l) {
+        const int8_t* wl = g_model->w + start(l);
+        const uint32_t* bl = g_model->b + bias_start(l);
+        for (int p = 0; p < 64; ++p) {
+            if ((p & check_mask) == 0 && !budget(drain_job)) return false;
+            amx_vnni::run_panel_64<4096, row_stride, row_stride>(
+                rows, src_buf, wl + size_t(p) * 64u * 4096u, bl + p * 64, dst_buf + p * 64);
+        }
+        uint8_t* tmp = src_buf;
+        src_buf = dst_buf;
+        dst_buf = tmp;
+    }
+
+    // 4. Layer 5 (head: K=4096, N=32): 8x32 microkernel -> unshifted canonical int8 in s.head.
+    if (!budget(drain_job)) return false;
+    {
+        const int8_t* w5 = g_model->w + start(5);
+        const uint32_t* b5 = g_model->b + bias_start(5);
+        uint8_t* head_bytes = reinterpret_cast<uint8_t*>(s.head);
+        for (int r = 0; r < rows; r += 8) {
+            amx_vnni::tile_8x32<row_stride>(src_buf + size_t(r) * row_stride, w5, b5,
+                                            head_bytes + size_t(r) * 32u);
+        }
+    }
+
+    // 5. Unit digests (9-block SHA-256, 2-way interleaved SHA-NI when available).
+    unsigned i = 0;
+#if VNNI_NATIVE
+    if (g_sha_ni) {
+        for (; i + 1 < units; i += 2) {
+            amx_sha::digest2(g_sha_d,
+                             first + i, s.head + size_t(i) * 128u, output + size_t(i) * 16u,
+                             first + i + 1, s.head + size_t(i + 1) * 128u, output + size_t(i + 1) * 16u);
+        }
+        if (i < units) {
+            amx_sha::digest1(g_sha_d, first + i, s.head + size_t(i) * 128u, output + size_t(i) * 16u);
+        }
+        return true;
+    }
+#endif
+    for (; i < units; ++i) {
+        tpow::unit_digest_512_mid(g_d_mid, first + i, s.head + size_t(i) * 128u,
+                                  output + size_t(i) * 16u);
     }
     return true;
 }
 
-Job claim(const Args& arg) {
-    unsigned before=next.load();
-    while (before<capacity && !closing.load() && budget()) {
-        unsigned n=plan.big*(approaching.load() ? 1 : plan.batch);
-        if (n>capacity-before) n=capacity-before;
+Job claim() {
+    unsigned before = next_unit.load();
+    while (before < capacity && !closing.load() && budget(false)) {
+        unsigned n = approaching.load() ? drain : chunk_units;
+        if (n > capacity - before) n = capacity - before;
         if (!n) break;
-        if (next.claim(before,before+n)) return {before+n,n};
+        // Register a multi-unit claim BEFORE the CAS so join_settled() never observes a
+        // zero in-flight count while a worker is about to start a long claim.
+        if (n > 1) big_inflight.fetch_add(1);
+        if (next_unit.claim(before, before + n)) return {before + n, n};
+        if (n > 1) big_inflight.fetch_sub(1);
     }
     return {};
 }
 
-void consume(Args& arg) {
-    while (!stop.load()) {
-        auto job=claim(arg);
-        if (!job.count) break;
-        auto* dst=results+(max_units-job.delta)*16;
-#ifdef TPOW_AMX_BENCH
-        if(mode==Mode::profile) {
-            if(!calculate<true>(arg,end_unit-job.delta,job.count,dst)) break;
-        } else
-#endif
-        if(!calculate<false>(arg,end_unit-job.delta,job.count,dst)) break;
-        ready[(job.delta-job.count)/grain].store(job.count);
-    }
-}
-
-#if T8_NATIVE
-bool permission() { return syscall(SYS_arch_prctl,0x1023ul,18ul)==0; }
-int topology(int cpu,const char* key) {
-    char path[128];
-    snprintf(path,sizeof(path),"/sys/devices/system/cpu/cpu%d/topology/%s",cpu,key);
-    FILE* f=fopen(path,"r");
+#if VNNI_NATIVE
+int read_sysfs_int(const char* path) {
+    FILE* f = fopen(path, "r");
     if (!f) return -1;
-    int value=-1;
-    if (fscanf(f,"%d",&value)!=1) value=-1;
+    int value = -1;
+    if (fscanf(f, "%d", &value) != 1) value = -1;
     fclose(f);
     return value;
 }
-bool bind(Args& arg) {
+
+int topology(int cpu, const char* key) {
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, key);
+    return read_sysfs_int(path);
+}
+
+int l3_cache_id(int cpu) {
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index3/id", cpu);
+    return read_sysfs_int(path);
+}
+
+void bind_best_effort(const Args& arg) {
+    if (arg.cpu < 0) return;
     cpu_set_t mask;
     CPU_ZERO(&mask);
-    CPU_SET(arg.cpu,&mask);
-    if (pthread_setaffinity_np(pthread_self(),sizeof(mask),&mask) || !permission()) return false;
-    unsigned a,b,c,d;
-    if ((!__get_cpuid_count(0x1f,0,&a,&b,&c,&d) || !b) &&
-        (!__get_cpuid_count(0x0b,0,&a,&b,&c,&d) || !b)) return false;
-    if (((c>>8)&255)!=1) return false;
-    arg.physical=d>>(a&31);
-    return true;
-}
-#endif
-
-#ifdef TPOW_AMX_BENCH
-// This is a standalone, per-thread counter. The solver never calls perf.
-int open_cycles() {
-#if T8_NATIVE && defined(TPOW_PERF)
-    perf_event_attr attr{};
-    attr.type=PERF_TYPE_HARDWARE;
-    attr.size=sizeof(attr);
-    attr.config=PERF_COUNT_HW_CPU_CYCLES;
-    attr.exclude_kernel=1;attr.exclude_hv=1;
-    attr.pinned=1;
-    return int(syscall(SYS_perf_event_open,&attr,0,-1,-1,0));
-#else
-    return -1;
-#endif
+    CPU_SET(arg.cpu, &mask);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
 }
 #endif
 
 void* worker(void* p) {
-    auto& arg=*static_cast<Args*>(p);
-#if T8_NATIVE
-    if (!bind(arg)) { cancel(); return nullptr; }
-#else
-    arg.physical=arg.id;
+    auto& arg = *static_cast<Args*>(p);
+#if VNNI_NATIVE
+    bind_best_effort(arg);
 #endif
-    if (!synchronize(arg)) return nullptr;
-    for (int i=0;i<plan.workers;++i)
-        if (&args[i]!=&arg && args[i].physical==arg.physical) { cancel(); return nullptr; }
-#ifdef TPOW_AMX_BENCH
-    if(mode==Mode::panel) {
-        policy::Slots slots(plan.batch);
-        for (unsigned b=0;b<plan.batch;++b) {
-            arg.reverse=plan.serp && (b&1);
-            if (!layer<width,width>(arg,16*int((plan.big+1)&~1u),arg.batch.buf[b],
-                model->w+start(1),model->b+width,arg.batch.buf[slots.spare])) {
-                cancel();
-                break;
-            }
-            slots.publish(b);
-        }
-        return nullptr;
+    if (!build_model(arg)) return nullptr;
+
+    while (!stop.load()) {
+        const Job job = claim();
+        if (!job.count) break;
+        uint8_t* dst = results + size_t(max_units - job.delta) * 16u;
+        const bool ok = calculate(arg, end_unit - job.delta, job.count, dst);
+        if (ok) ready[(job.delta - job.count) / grain].store(job.count);
+        if (job.count > 1) big_inflight.fetch_sub(1);
+        if (!ok) break;
     }
-    if(mode==Mode::profile || mode==Mode::counters) {
-        int fd=mode==Mode::counters?open_cycles():-1;
-        auto cpu=now(CLOCK_THREAD_CPUTIME_ID),start=tick<true>();
-        consume(arg);
-        arg.stats.total=tick<true>()-start;
-        arg.stats.thread_ns=now(CLOCK_THREAD_CPUTIME_ID)-cpu;
-        if(fd>=0) {
-            if(read(fd,&arg.stats.cycles,8)!=8) arg.stats.cycles=0;
-            close(fd);
-        }
-        return nullptr;
-    }
-#endif
-    consume(arg);
     return nullptr;
 }
 
-void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
-    cpu_start=now(CLOCK_PROCESS_CPUTIME_ID);
-    wall_start=now(CLOCK_MONOTONIC);
-    capacity=cpu_start && wall_start ? cap : 0;
-    end_unit=end;
-    unlimited=cpuOnly;
-    deadline=0;
-    auto sw=tpow::seed_words(seed);
-    inputs=tpow::make_prg_midstate(sw,tpow::STREAM_X);
-    digest=tpow::make_digest_midstate(sw);
-    next.store(0); stop.store(false); closing.store(false); approaching.store(false);
-    for (unsigned i=0;i<capacity/grain;++i) ready[i].store(0);
-    for (int i=0;i<plan.workers;++i) {
-        args[i].id=i;
-        args[i].phase.store(0);
-#ifdef TPOW_AMX_BENCH
-        args[i].stats={};
+void prepare_seed(const uint8_t* seed) {
+    g_seed_words = tpow::seed_words(seed);
+    for (int l = 0; l < 6; ++l) {
+        g_w_mid[l] = tpow::make_prg_midstate(g_seed_words, tpow::stream_w(uint32_t(l)));
+        g_b_mid[l] = tpow::make_prg_midstate(g_seed_words, tpow::stream_b(uint32_t(l)));
+    }
+    g_x_mid = tpow::make_prg_midstate(g_seed_words, tpow::STREAM_X);
+    g_d_mid = tpow::make_digest_midstate(g_seed_words);
+#if VNNI_NATIVE
+    if (g_sha_ni) {
+        for (int l = 0; l < 6; ++l) {
+            amx_sha::make_midstate(g_w_mid[l].w, true, &g_sha_w[l]);
+            amx_sha::make_midstate(g_b_mid[l].w, true, &g_sha_b[l]);
+        }
+        amx_sha::make_midstate(g_x_mid.w, true, &g_sha_x);
+        amx_sha::make_midstate(g_d_mid.w, false, &g_sha_d);
+    }
 #endif
+}
+
+void start_pool(const uint8_t* seed, uint64_t end, unsigned cap, bool cpu_only,
+                uint64_t ns_deadline, bool reuse_model) {
+    wall_start = now(CLOCK_MONOTONIC);
+    cpu_start = now(CLOCK_PROCESS_CPUTIME_ID);
+    model_done_wall = wall_start;
+    capacity = (wall_start && cpu_start && g_initialized && g_worker_count > 0) ? cap : 0;
+    end_unit = end;
+    unlimited = cpu_only;
+    deadline = ns_deadline ? (wall_start + ns_deadline) : 0;
+    skip_model_gen = reuse_model;
+
+    if (!capacity) return;
+
+    prepare_seed(seed);
+    next_unit.store(0);
+    model_task.store(0);
+    big_inflight.store(0);
+    stop.store(false);
+    closing.store(false);
+    approaching.store(false);
+    for (unsigned i = 0; i < capacity / grain; ++i) ready[i].store(0);
+    for (int i = 0; i < g_worker_count; ++i) {
+        args[i].id = unsigned(i);
+        args[i].phase.store(0);
+    }
+
+    for (active = 0; active < g_worker_count; ++active) {
+        if (pthread_create(&pool[active], nullptr, worker, &args[active]) != 0) {
+            cancel();
+            break;
+        }
     }
 }
+
 unsigned wait_pool() {
-    for (int i=0;i<active;++i) pthread_join(pool[i],nullptr);
-    active=0;
+    for (int i = 0; i < active; ++i) pthread_join(pool[i], nullptr);
+    active = 0;
     return completed();
 }
-unsigned cpu_run(const Model* weights,const uint8_t* seed,uint64_t end,unsigned n,uint64_t ns) {
-    if (!n || n>max_units || n>end || n%grain) return 0;
-    reset(seed,end,n,true);
-    if (ns) deadline=wall_start+ns;
-    launch(weights);
-    return wait_pool();
-}
-} // namespace
 
-bool supported() {
-#if T8_NATIVE
-    unsigned a,b,c,d;
-    if (!__get_cpuid(1,&a,&b,&c,&d) || !(c&bit_OSXSAVE) || !(c&bit_SSSE3)) return false;
-    if (!__get_cpuid_count(7,0,&a,&b,&c,&d)) return false;
-    sha_ni=(b&(1u<<29))!=0;
-    if(!(b&(1u<<5))) return false;
-#if TPOW_AMX_REQ_AVX2
-    constexpr unsigned zmm=0;
-#else
-    constexpr unsigned zmm=(1u<<16)|(1u<<30)|(1u<<31);
+void* alloc_aligned64(size_t bytes) {
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, 64, bytes) != 0) return nullptr;
+    return ptr;
+}
+
+void* alloc_huge_or_64(size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    constexpr size_t kHpAlign = 2ull << 20;
+    const size_t padded = (bytes + kHpAlign - 1u) & ~(kHpAlign - 1u);
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, kHpAlign, padded) == 0 && ptr) {
+        (void)madvise(ptr, padded, MADV_HUGEPAGE);
+        return ptr;
+    }
 #endif
-    if ((b&zmm)!=zmm || (d&0x03000000u)!=0x03000000u || !permission()) return false;
-    unsigned lo,hi;
-    asm volatile("xgetbv" : "=a"(lo),"=d"(hi) : "c"(0));
-    const unsigned required=zmm?0x600e6u:0x60006u;
-    if ((lo&required)!=required) return false;
-    cpu_set_t mask;
-    if (sched_getaffinity(0,sizeof(mask),&mask)) return false;
-    policy::Core cores[CPU_SETSIZE];
-    int ids[max_threads], n=0;
-    for (int i=0;i<CPU_SETSIZE;++i)
-        if (CPU_ISSET(i,&mask)) cores[n++]={i,topology(i,"physical_package_id"),topology(i,"core_id")};
-    int found=max_threads;
-    while(found>=2 && !policy::select(cores,n,ids,found)) --found;
-    if(found<threads) return false;
-    for (int i=0;i<found;++i) args[i].cpu=ids[i];
-#ifdef TPOW_AMX_BENCH
-    allowed=found;
-#endif
-#elif defined(TPOW_AMX_BENCH)
-    allowed=max_threads;
-#endif
+    return alloc_aligned64(bytes);
+}
+
+bool self_test() {
+    // Official tpow-v1 KAT vectors (seed = 00 01 02 ... 1f, tests/vectors/tpow-v1.json):
+    uint8_t seed[32];
+    for (int i = 0; i < 32; ++i) seed[i] = uint8_t(i);
+    static constexpr uint8_t kWantD03[4][16] = {
+        {0x76, 0x94, 0x0d, 0x52, 0xe4, 0xc2, 0xde, 0xe6,
+         0x22, 0x32, 0xba, 0x4f, 0x78, 0x24, 0x91, 0xb6},  // D_0
+        {0x5a, 0x64, 0xd5, 0xd8, 0x87, 0xb4, 0xcd, 0x86,
+         0xcb, 0x3a, 0x84, 0x3c, 0x63, 0xc3, 0x6d, 0xe3},  // D_1
+        {0x98, 0xc1, 0x49, 0x60, 0xbc, 0x04, 0x2d, 0x57,
+         0x01, 0x75, 0x35, 0x20, 0x94, 0x7f, 0x12, 0x3a},  // D_2
+        {0x7f, 0x8e, 0x80, 0x43, 0x8e, 0x15, 0xea, 0xf2,
+         0x5c, 0xc8, 0xc1, 0xa8, 0xd9, 0x66, 0x72, 0x0a},  // D_3
+    };
+    static constexpr uint8_t kWantD240[16] = {
+        0xed, 0x42, 0xcc, 0x12, 0x66, 0x05, 0x0c, 0x5a,
+        0xe1, 0xf5, 0x15, 0x7b, 0x81, 0x66, 0x45, 0xd6};
+
+    // Pass 1: build model + compute units [0, 7):
+    //   - 6-unit claim [1, 7) exercises pure 6x64 steady-state + digest2 (checked on D_1, D_2, D_3)
+    //   - 1-unit claim [0, 1) exercises 6+6+4 drain + digest1 (checked on D_0)
+    //   - Both threads execute concurrently and publish contiguous suffix.
+    start_pool(seed, 7ull, 7u, true, 0, false);
+    if (wait_pool() != 7u) return false;
+    const uint8_t* got = suffix(7u);
+    for (int u = 0; u < 4; ++u) {
+        if (memcmp(got + size_t(u) * 16u, kWantD03[u], 16) != 0) return false;
+    }
+
+    // Pass 2: reuse model + compute unit 2^40 (exercises 64-bit counter in PRG & digest).
+    constexpr uint64_t kHighUnit = 1ull << 40;
+    start_pool(seed, kHighUnit + 1ull, 1u, true, 0, true);
+    if (wait_pool() != 1u) return false;
+    if (memcmp(suffix(1u), kWantD240, 16) != 0) return false;
+
     return true;
 }
 
-void begin(const uint8_t* seed,uint64_t end,uint64_t units) {
-    reset(seed,end,policy::capacity(units),false);
+}  // namespace
+
+bool supported() {
+#if VNNI_NATIVE
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+    constexpr unsigned kLeaf1Ecx = (1u << 9) | (1u << 19) | (1u << 27);  // SSSE3 | SSE4.1 | OSXSAVE
+    if ((c & kLeaf1Ecx) != kLeaf1Ecx) return false;
+
+    // Verify OS enabled SSE + AVX + AVX-512 opmask/ZMM state in XCR0 (0xE6).
+    // Does NOT require Intel AMX XCR0 bits — runs natively on AMD EPYC 9654 & Intel Xeon!
+    unsigned lo = 0, hi = 0;
+    asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 0xE6u) != 0xE6u) return false;
+
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
+    constexpr unsigned kAvx512Ebx = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);  // F|DQ|BW|VL
+    constexpr unsigned kVnniEcx = (1u << 11);                                            // AVX512_VNNI
+    if ((b & kAvx512Ebx) != kAvx512Ebx || (c & kVnniEcx) != kVnniEcx) return false;
+
+    g_sha_ni = (b & (1u << 29)) != 0;
+
+    cpu_set_t mask;
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0) return false;
+    policy::Core cores[CPU_SETSIZE];
+    int n = 0;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (CPU_ISSET(i, &mask)) {
+            cores[n++] = {i, topology(i, "physical_package_id"),
+                          topology(i, "core_id"), l3_cache_id(i)};
+        }
+    }
+    if (n <= 0) return false;
+
+    int caller_cpu = sched_getcpu();
+    policy::Core exclude = {caller_cpu,
+                            caller_cpu >= 0 ? topology(caller_cpu, "physical_package_id") : -1,
+                            caller_cpu >= 0 ? topology(caller_cpu, "core_id") : -1,
+                            caller_cpu >= 0 ? l3_cache_id(caller_cpu) : -1};
+    int ids[max_threads] = {-1, -1};
+    int wanted = (n >= max_threads) ? max_threads : n;
+    if (policy::select(cores, n, ids, wanted, exclude)) {
+        for (int i = 0; i < wanted; ++i) args[i].cpu = ids[i];
+    } else {
+        for (int i = 0; i < wanted; ++i) args[i].cpu = cores[i].cpu;
+    }
+    g_worker_count = wanted;
+    return g_worker_count > 0;
+#else
+    g_sha_ni = false;
+    g_worker_count = max_threads;
+    for (int i = 0; i < g_worker_count; ++i) args[i].cpu = -1;
+    return true;
+#endif
 }
-void launch(const Model* weights) {
-    model=weights;
-    for (active=0;active<plan.workers;++active)
-        if (pthread_create(&pool[active],nullptr,worker,&args[active])) { cancel(); break; }
+
+bool init() {
+    if (g_initialized) return true;
+    if (!supported()) return false;
+    if (!g_model) {
+        g_model = static_cast<Model*>(alloc_huge_or_64(sizeof(Model)));
+        if (!g_model) return false;
+    }
+    for (int i = 0; i < g_worker_count; ++i) {
+        if (!g_scratch[i]) {
+            g_scratch[i] = static_cast<Scratch*>(alloc_aligned64(sizeof(Scratch)));
+            if (!g_scratch[i]) return false;
+        }
+        args[i].scratch = g_scratch[i];
+    }
+    g_initialized = true;
+    if (!self_test()) {
+        g_initialized = false;
+        return false;
+    }
+    return true;
 }
+
+void begin(const uint8_t* seed, uint64_t end, uint64_t units) {
+    if (!g_initialized) return;
+    start_pool(seed, end, policy::capacity(units), false, 0, false);
+}
+
 unsigned completed() {
-    unsigned n=0;
-    while (n<capacity) {
-        unsigned size=ready[n/grain].load();
+    unsigned n = 0;
+    while (n < capacity) {
+        const unsigned size = ready[n / grain].load();
         if (!size) break;
-        n+=size;
+        n += size;
     }
     return n;
 }
-void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
+
+void observe(uint64_t n, uint64_t confirmed, unsigned batch, unsigned grid) {
     if (stop.load()) return;
-    uint64_t nowWall=now(CLOCK_MONOTONIC);
-    if (nowWall<wall_start || confirmed>n) { cancel(); return; }
-    unsigned done=completed();
-    // Two full GPU batches remain queued or about to be queued at
-    // the penultimate observation. Use small claims for the drain.
-    if (n-confirmed<=uint64_t(2)*batch+done+grid+2*plan.big*plan.batch*threads) approaching.store(true);
+    const uint64_t now_wall = now(CLOCK_MONOTONIC);
+    if (now_wall < wall_start || confirmed > n) {
+        cancel();
+        return;
+    }
+    const unsigned done = completed();
+    // Switch to 1-unit drain claims ~2.5 GPU batches before the end so join() finishes in <= 4 ms.
+    const uint64_t margin = uint64_t(2) * batch + uint64_t(done) + uint64_t(grid) +
+                            uint64_t(chunk_units) * uint64_t(g_worker_count) * 4u;
+    if (n - confirmed <= margin) approaching.store(true);
 }
+
 unsigned join() {
     closing.store(true);
     return wait_pool();
 }
-const uint8_t* suffix(unsigned n) { return results+(max_units-n)*16; }
-bool check(const Model* weights,const uint8_t* seed,const uint8_t* reference) {
-    const unsigned count=plan.big*plan.batch*plan.workers+grain;
-    return cpu_run(weights,seed,count,count,0)==count &&
-           __builtin_memcmp(suffix(count),reference,count*16)==0;
+
+unsigned join_settled(uint64_t max_wait_ns) {
+    approaching.store(true);
+    const uint64_t t0 = now(CLOCK_MONOTONIC);
+    while (!stop.load() && big_inflight.load() != 0) {
+        if (now(CLOCK_MONOTONIC) - t0 >= max_wait_ns) break;
+        const timespec ts = {0, 500000};  // 0.5 ms of sleep = 0 CPU cores
+        if (nanosleep(&ts, nullptr) != 0) break;
+    }
+    return join();
 }
-#ifdef TPOW_AMX_BENCH
-int available() { return allowed; }
-bool configure(Plan p) {
-    if (active || !p.valid() || p.workers>allowed) return false;
-    plan=p;
+
+unsigned join_aligned(uint64_t max_suffix, unsigned align_grain, uint64_t max_wait_ns) {
+    if (align_grain > 1u && max_wait_ns > 0 && !stop.load()) {
+        approaching.store(true);
+        const uint64_t t0 = now(CLOCK_MONOTONIC);
+        const unsigned cur = completed();
+        if (uint64_t(cur) < max_suffix) {
+            const unsigned rem = unsigned((max_suffix - uint64_t(cur)) % uint64_t(align_grain));
+            // Snap across a 792-unit GPU T-step cliff when within 32 units (~25 ms, hidden behind b=41).
+            if (rem > 0u && rem <= 32u) {
+                const uint64_t target_done = uint64_t(cur) + uint64_t(rem);
+                while (!stop.load() && uint64_t(completed()) < target_done) {
+                    const uint64_t elapsed = now(CLOCK_MONOTONIC) - t0;
+                    if (elapsed >= max_wait_ns) break;
+                    const timespec ts = {0, 500000};  // 0.5 ms sleep (0 CPU cores)
+                    if (nanosleep(&ts, nullptr) != 0) break;
+                }
+            }
+        }
+    }
+    return join();
+}
+
+void abort() {
+    stop.store(true);
+    closing.store(true);
+    (void)wait_pool();
+}
+
+const uint8_t* suffix(unsigned count) {
+    return results + size_t(max_units - count) * 16u;
+}
+
+#ifdef TPOW_VNNI_BENCH
+bool bench_run(const uint8_t* seed, uint64_t first_unit, unsigned n_units,
+               uint64_t deadline_ns, bool paced, BenchStats* stats, uint8_t* out_digests) {
+    if (!init()) return false;
+    if (n_units == 0 || n_units > unsigned(max_units)) return false;
+    const uint64_t w0 = now(CLOCK_MONOTONIC);
+    const uint64_t p0 = now(CLOCK_PROCESS_CPUTIME_ID);
+    start_pool(seed, first_unit + n_units, n_units, !paced, deadline_ns, false);
+    const unsigned done = wait_pool();
+    const uint64_t w1 = now(CLOCK_MONOTONIC);
+    const uint64_t p1 = now(CLOCK_PROCESS_CPUTIME_ID);
+    if (out_digests && done > 0) {
+        memcpy(out_digests, suffix(done), size_t(done) * 16u);
+    }
+    if (stats) {
+        stats->model_ns = (model_done_wall >= w0) ? (model_done_wall - w0) : 0;
+        stats->total_ns = w1 - w0;
+        stats->cpu_ns = p1 - p0;
+        stats->units = done;
+        stats->sha_ni = g_sha_ni;
+        stats->vnni = (VNNI_NATIVE != 0);
+        for (int i = 0; i < g_worker_count && i < 4; ++i) stats->cpus[i] = args[i].cpu;
+    }
     return true;
 }
-Profile profile() {
-    Profile q{};
-    bool valid=true;
-    for(int i=0;i<plan.workers;++i) {
-        auto& r=args[i].stats;
-        q.total+=r.total; q.cycles+=r.cycles; q.thread_ns+=r.thread_ns;
-        valid=valid && r.cycles!=0;
-        for(int j=0;j<5;++j) q.part[j]+=r.part[j];
-    }
-    if(!valid) q.cycles=0;
-    return q;
-}
-unsigned run(const Model* weights,const uint8_t* seed,uint64_t end,unsigned n,Mode m,uint64_t ns) {
-    mode=m;
-    if(m==Mode::exact || m==Mode::profile || m==Mode::counters) return cpu_run(weights,seed,end,n,0);
-    reset(seed,end,max_units,m==Mode::panel);
-    if(m==Mode::timed) {
-        deadline=wall_start+ns;
-    }
-    launch(weights);
-    const unsigned done=wait_pool();
-    return m==Mode::panel ? (stop.load()?0:plan.big*plan.batch*plan.workers) : done;
-}
-void prepare_panel(const Model* weights) {
-    for(int i=0;i<plan.workers;++i) for(unsigned b=0;b<plan.batch;++b)
-        __builtin_memcpy(args[i].batch.buf[b],weights->w+start(2)+i*rows*width,rows*width);
-}
-const int8_t* panel_output(int i,unsigned b) { return args[i].batch.buf[b ? b-1 : plan.batch]; }
 #endif
-} // namespace amx
-#else
+
+}  // namespace amx
+
+#else  // unsupported platform
+
 namespace amx {
 bool supported() { return false; }
-bool check(const Model*,const uint8_t*,const uint8_t*) { return false; }
-void begin(const uint8_t*,uint64_t,uint64_t) {}
-void launch(const Model*) {}
+bool init() { return false; }
+void begin(const uint8_t*, uint64_t, uint64_t) {}
 unsigned completed() { return 0; }
-void observe(uint64_t,uint64_t,unsigned,unsigned) {}
+void observe(uint64_t, uint64_t, unsigned, unsigned) {}
 unsigned join() { return 0; }
+unsigned join_aligned(uint64_t, unsigned, uint64_t) { return 0; }
+unsigned join_settled(uint64_t) { return 0; }
+void abort() {}
 const uint8_t* suffix(unsigned) { return nullptr; }
-#ifdef TPOW_AMX_BENCH
-int available() {return 0;}
-bool configure(Plan) {return false;}
-Profile profile() {return {};}
-unsigned run(const Model*,const uint8_t*,uint64_t,unsigned,Mode,uint64_t) {return 0;}
-void prepare_panel(const Model*) {}
-const int8_t* panel_output(int,unsigned) {return nullptr;}
-#endif
+#ifdef TPOW_VNNI_BENCH
+bool bench_run(const uint8_t*, uint64_t, unsigned, uint64_t, bool, BenchStats*, uint8_t*) {
+    return false;
 }
+#endif
+}  // namespace amx
+
 #endif
