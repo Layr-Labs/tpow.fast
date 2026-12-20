@@ -16,6 +16,7 @@
 #ifndef NDEBUG
 #define NDEBUG
 #endif
+#define TPOW_LAYER_BATCH_K 32
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
