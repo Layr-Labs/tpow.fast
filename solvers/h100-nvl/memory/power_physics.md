@@ -1,0 +1,197 @@
+# Power physics of the hidden GEMM (opus-power, 2026-12-19)
+
+How these were measured: standalone microbenches on `h100-sxm-1` (H100 SXM 80GB, 700 W cap, CUDA 13.4) plus real 400 W
+`h100-nvl-vm-1` checks run by silicon-lab. Sources are in `/scratch/charles_lanier/tpow-swarm/opus_power/mb/`:
+`mb.cu` (wgmma operand patterns), `clk.cu` (clock probe), `tma.cu` (TMA with a dedicated producer warp).
+Solver patches are in `.../opus_power/patches/`.
+
+Every number below was measured. Unless stated otherwise, it is from a uncapped half-chip microbench (64–66 SMs,
+about 1840 MHz, random int8, wgmma m64n256k32 SS, 3 WGs, accumulators preloaded with kOffset=0x140000).
+
+## 1. Tensor-mode clock gap is a fixed policy, not di/dt droop
+- Plain FFMA or idle kernels: clock64/globaltimer = 1.007x the NVML clock.
+- wgmma kernels: 0.946x on SXM at 1980 MHz. The ratio is the same for 1 SM (132 W), 16 SMs and 66 SMs (520 W), and
+  stays the same with 16 us idle gaps between bursts.
+- NVL (silicon-lab): 0.905 at grid=1 (97 W) and 0.912 at grid=132 (395 W).
+- Conclusion: no NAPLL/droop smoothing lever exists. The effective clock is NVML x a fixed tensor ratio.
+
+## 2. Where wgmma power goes (66 SMs: 480 W total, 124 W idle GPU)
+| operand pattern | W |
+|---|---:|
+| random A, random B | 480 |
+| B = 0 | 218 |
+| A = 0 | 320 |
+| **all 256 B rows identical (random over k)** | **278** |
+| B identical across instructions (rows random) | 481 |
+| B rows r and r^1 identical | 415 |
+| B rows r^2 / r^4 / r^8 identical (SW128 layout) | 480 / 482 / 478 |
+| A rows identical | 461 |
+| accumulator init 0 instead of 0x140000 | 500 |
+- **About 205 W (42% of total power) is B row-to-row toggling inside an instruction.** Changing B between instructions
+  costs nothing. The row order is one global permutation over 4096-byte random rows, so the best possible ordering
+  cuts this by only about 2% (min Hamming distance ≈ mean − 3.5σ, with σ = 90 bits on 16384). D4 chaining already
+  harvests most of that.
+- Signedness (s8/u8 for A and/or B): within ±1%, dead end.
+- Accumulator chaining: 1 wgmma per commit costs +5% energy. 4 or 8 per commit is optimal (current code: 4).
+
+## 3. TMA L2->SMEM cost tracks delivered bytes, and half of it is data toggling
+Dedicated producer warp; wgmma throughput held at 128 cyc/mma; 37.9 KB per 1024 cycles per CTA:
+- unicast, random data: +162 W
+- unicast, all-zero data: +77 W
+- 16-CTA multicast 2x8 (L2 reads 12.7 KB): +84 W
+- 16-CTA multicast 4x4 (L2 reads 9.4 KB): +84 W
+- So once multicast is in use, cutting L2 reads further buys nothing. What costs energy is bytes landing in SMEM, and
+  about 50% of that is data-dependent.
+- Solver confirmation: a 4x4 main cluster instead of 2x8 (per-CTA L2 reads 19 -> 14 KB/panel, 12/12 exact) measured
+  -0.05% on SXM (reverted). dev-tile256x224 measured 2x8 > 4x4 by 6 MHz on NVL.
+
+## 4. Fusing L1+L2 to keep activations L2-resident: dead end
+- `TPOW_FUSE_L12` (patch `fuse_l12.patch`): one persistent dataflow launch per grid that interleaves L1 and L2 tiles.
+  Per-row ready counters (per-warp deferred release, early acquire probe); a CTA waiting on rows defers its next-tile
+  prefetch to avoid self-deadlock (needed for the supplemental pairs, which use lag 8). Passes 12/12.
+- NVL 400 W: **-3.83% (-45 MHz)**, efficiency only -0.35%. W1+W2 = 32 MiB does not fit a 30 MiB uGPU L2 half.
+  Adding `discard.global.L2` makes it -6.1% (discard is expensive).
+- SXM breakdown: about -2.2% from W thrash (same-W probe), about -1% structural (no KREUSE, alternating layers), and
+  sync at 0.4% after the deferred-release fix (1.1% before it).
+- L0+L1 (W0 + W1 = 16.25 MiB) avoids the thrash, but the gross ceiling is only about +1.9% (embed pass about 1.3% +
+  L1 X HBM reads about 0.56%) against at least 1–2% structural cost. Not built.
+
+## 5. Overlapping embed(b+1) with L4+head(b): does not fit
+- The idea: run L4+head on 128 CTAs × 132 steps (112 main + 8 mid + 8 side-tail cover exactly 1056 row tiles,
+  so no supplemental rows are needed) and give the 4 freed SMs to embed(b+1). act[0] is free during L4.
+- Probe (`-DTPOW_EMBED_SMS_PROBE`, SXM, 83b38fc): embed on 4 SMs takes about 44 ms/bundle at 1770 MHz, and on 8 SMs
+  about 20 ms. With all 132 SMs it takes 2.2 ms.
+- On NVL, L4+head is about 42 ms/bundle at about 1275 MHz, so a 4-SM embed (about 61 ms at that clock) overruns it.
+  8 SMs does not tile 16896 tiles evenly. Running L3+L4 on 128 SMs with a third act buffer costs +2.6 ms against the
+  2.2 ms saved. Dead end.
+
+## 6. Accumulator `kOffset` 25-point carry-boundary, popcount & polarity curve (`carbon-carry-l2`, 2026-12-19)
+Measured on `0faea6c` via (a) 128-step `K=32` `IGMMA` Monte-Carlo toggle/popcount simulation (`σ_full = 349,536`), (b) 66-SM edge-synced GSP millijoule wattmeter (`koff_wattmeter_v2`, `MMA_64x256x32_S32S8S8_SS_TN_SATURATE` + `IMAD(Q_MUL)` + `50/50 mov+lop3` immediate refill, 2 waves @ iso-`1,830.0 MHz` on `h100-sxm-1`), (c) 24-binary `2^21`/`2^22` SXM sweeps (`700 W`), and (d) soaked `66-68 C` `2^22` Full-VNNI ABBAs on `400 W` `h100-nvl-vm-1`:
+
+| `kOffset` (`TPOW_KOFFSET`) | `KPop` | `WalkTog` / `Hi16Tog` | `MeanPop` | 66-SM Iso `1830 MHz` (`Wave 2` / `2-Wave dW`) | `700 W` SXM `dTOPS` | Physical Regime |
+|---|---:|---:|---:|---:|---:|---|
+| `0x00000000` (zero) | 0 | `1200.1` / `177.3` | `15.97` | `507.50 W` (`+18.15 W`) | `-35.51` | 32-bit sign-flip ripple (`0 <-> -1`) |
+| **`0x00140000` (base)** | **2** | **`1114.2` / `91.35`** | **`10.62`** | **`488.82 W` (`0.00 W`)** | **`0.00`** | **97.8% toggle cut, lowest `MeanPop`** |
+| `0x00150000` (alt `16..20`) | 3 | `~1113` / `~90.5` | `~11.1` | `489.01 W` (`+0.31 W`) | `-0.73` (`2p` `2^22`) | `+0.5` `MeanPop` cancels tiny carry cut |
+| `0x00180000` / `0x00280000` | 2 | `1116.5` / `93.7` | `11.00` | `488.40` / `487.02 W` (`+0.27` / `-0.68 W`) | `+0.28` / `+0.82` | Midpoint / shifted `0x140000 << 1` |
+| `0x002A0000` (alt `17..21`) | 3 | `~1113` / `~90.1` | `~11.1` | **`485.88 W` (`-1.09 W`)** | `-0.09` (`2p` `2^22`) | **NVL `3p` `2^22`: `+0.10` mean / `+0.15` med** |
+| `0x002A8000` (alt `15..21`) | 4 | **`1112.3` / `89.46`** | `11.24` | `486.39 W` (`-0.52 W`) | `+0.70` (`2p` `2^22`) | **NVL `5p` `2^22`: `-0.04 W Pss`, `+0.16` med** |
+| `0x00300000` (`3σ` `[2^21,2^22]`) | 2 | `1122.2` / `99.33` | `11.50` | `487.19 W` (`+1.01 W`) | `-1.81` (`3p` `2^22`) | Zero-crossings flip bit 20 (`0x300000<->0x2FFFFF`) |
+| `0x00550000` (alt `16..22`) | 4 | `1113.2` / `90.41` | `11.72` | `486.29 W` (`-0.02 W`) | `-0.10` (`3p` `2^22`) | `+1.1` higher `MeanPop` offsets carry arrest |
+| `0x00200000` / `0x00400000` / `0x00800000` | 1 | `1129..1143` / `106..121` | `11.0..12.0` | `489.2..494.2 W` (`+1.6..+8.1 W`) | `-8.2 / -10.9 / -16.3` | **`2^B` trap**: zero-crossings ripple to bit `B` |
+| `0x00C00000` .. `0x18000000` | 2 | `1136..1172` / `114..149` | `12.5..15.0` | `490.1..502.6 W` (`+4.3..+17.2 W`) | `-4.9 .. -23.6` | Rising `B` carry ripple + rising `MeanPop` |
+| `0x20000000` / `0x40000000` | 1 | `1186..1193` / `163..170` | `15.0..15.5` | `506.4..508.6 W` (`+21.4..+23.4 W`) | `-19.2 / -31.9` | `30`-bit zero-crossing carry cascade (worse than `0`) |
+| `0xFFEC0000` (`-0x140000`) / `0xFFD00000` (`-0x300000`) | 13 / 11 | `1114.3 / 91.5` & `1122.2 / 99.3` | **`21.38 / 20.50`** | `492.58 / 490.86 W` (**`+3.76 / +3.67 W` vs `+`**) | `-1.91 / -2.90` | **`1`-bit state costs `+0.35-0.41 W/bit` @ 66 SMs** |
+
+- **Conclusion**: Two competing physical mechanisms govern accumulator power: (1) dynamic carry-ripple toggles across `S_m`'s ~9 zero-crossings per dot product (making every `pop=1` `2^B` offset a severe carry trap), and (2) static `1`-bit RF/accumulator cost (`~0.38 W` per static `1`-bit across 66 SMs, penalizing negative offsets by `+3.7 W`). `0x00140000` already captures `97.8%` of theoretical toggle savings (`177.3 -> 91.35` vs `89.46` floor) at minimum `MeanPop` (`10.62`), leaving `0x002A0000`/`0x002A8000` within `±0.15 TOPS` (`-0.04 W`) noise on `400 W` NVL. Keep `0x00140000u`.
+
+## 7. TMA `cuTensorMapEncodeTiled` `l2Promotion` (`4x4` `X x W` + `W0`) vs 1D `cp.async.bulk` (`carbon-carry-l2`, 2026-12-19)
+- Replacing 1D `cp.async.bulk` (`UBLKCP`) in `hidden` with 2D `__grid_constant__ CUtensorMap` `cp.async.bulk.tensor.2d` (`UTMALDG.2D`, `SWIZZLE_NONE`, `12/12` exact, `STACK:0`, `-48` SASS insns in `H0` `1464->1416` & `H1` `1608->1560`) across all 16 `(X_L2P, W_L2P) in {NONE, 64B, 128B, 256B}^2`:
+  - `X_L2P = 256B` regressed `-8.4 to -12.7 TOPS` on all 4 `W_L2P` (over-promoting streaming `X` evicts `16 MiB` `W`); `W_L2P = 256B` lost `-2.07 TOPS` (`2^22` SXM ABBA); `embed` `tmap_w0` `NONE / 64B / 256B` lost `-0.58 / -0.96 / -1.18 TOPS` vs `128B` base.
+  - Although low-promotion `UTMALDG.2D` (`64B/64B` and `NONE/128B`) saved `-0.54..-0.73 W` on `700 W` SXM, every `UTMALDG.2D` variant lost **`-0.10% to -0.22%` `eff` (IPC)** from 2D tensor-map TMA box translation latency, losing **`0/2` (`-1.491 mean / -1.229 med TOPS`, `dSMm = +1.63 MHz`, `dEff = -0.00223`)** on real `400 W` `h100-nvl-vm-1` `2^22` Full-VNNI ABBA. Keep 1D `UBLKCP` + `W0` `L2_128B`.
+
+## 8. `9`-page `act_ring` stride/base coloring & `L4`-only `X`/`W` cache-hint sweeps (`carbon-carry-l2`, 2026-12-19)
+- `kGridActBytes = 792 MiB` (`396 x 2 MiB`) is already `2 MiB`-hugepage aligned. Soaked `2^22` SXM ABBA (`12/12` exact) falsified virtual slot-stride padding `+4K .. +2112K` (`+64K`: `-0.43 TOPS`, `+128K`: `-0.11 TOPS`, `+256K`: `-0.61 TOPS`, `+512K`: `+2.91 W`, `+2048K`: `-0.71 TOPS`) — Hopper's PA-to-HBM3 channel/L2 hash operates on physical hugepages scrambled by VMM — while non-`2 MiB` base offsets (`+64K/+256K/+1M`) lost `-2.2 to -9.8 TOPS`.
+- `L4`-only `X` `evict_first` (keeping `L1..L3` `X` normal LRU) lost **`-8.87 TOPS` (`-10.9 MHz`)** by evicting `16 MiB` `W_1..W_3`; fractional `X` `EF 0.5` (`-5.65 TOPS`), `evict_unchanged` (`-6.66 TOPS`), `L4` `X` normal (`-4.97 TOPS`), and `W` `EL 0.5` (`-1.95 TOPS` `2^22` ABBA) all regressed. Unpadded `792 MiB` `act_ring` + `X = EF 1.0` (`L1..L4`) + `W = EL 1.0` is strictly optimal.
+
+## 9. Exact 256-row B-operand + TMA W-wire power graph (`carbon-b-physics`, 2026-12-19)
+
+Measured with edge-synchronized GSP `TotalEnergyConsumption` mJ integrators (`±0.15–0.20 W` mid-flight accuracy, `0.800 s` 8-tick window after `160 ms` settle) in `b_physics_probe_v2` and `q_matrix_probe` (`TPOW_W_SWIZZLE=32` preswizzled linear TMA + `SW128` descriptor + `Cluster<2,8,1>` pure TMA `W`-multicast, `REG:154/25 STACK:0`) on both `h100-sxm-1` (`64` SMs @ `1,859 MHz` `f_eff`, `112` SMs TMA @ `13.28 TB/s`) and real `400 W` `h100-nvl-vm-1` (`64` SMs @ `1,618 MHz` `f_eff`, `112` SMs TMA @ `12.46 TB/s`, and `132` SMs @ `400 W` cap).
+
+### 9.1 Complete `wgmma.m64n256k32` `B`-row toggle decomposition (`SW32`, `N ∈ [0, 255]`)
+| Pattern (`N ∈ 0..255`) | H100 NVL `64` SM (`1,618 MHz`) | H100 SXM `64` SM (`1,859 MHz`) | H100 NVL `132` SM (`400 W` cap) | Physical meaning |
+|---|---:|---:|---:|---|
+| `random A, random B` | `294.7–314.9 W` | `471.4–474.8 W` | `392.4 W`, `1,373.9 MHz` (`1,485.7 T`) | Random baseline |
+| `b_same_inst` (const across `K`) | — | `+0.6 W` (`0 W`) | — | Zero K-tile `t -> t+1` toggle |
+| `b_all_same` (all `256` rows equal) | **`-112.2 .. -116.72 W`** | **`-187.3 .. -192.9 W`** | `275.9 W`, `1,555.1 MHz` (`1,681.6 T`) | **100% of `B`-row toggle power** |
+| `iq_01_only` / `iq_23_only` | **`-19.4 W` / `-18.8 W`** | **`-34.4 W` / `-33.8 W`** | — | Single intra-quad edges `(0->1)` and `(2->3)` |
+| `iq_12_only` / `iq_30_only` | **`-17.4 W` / `-16.8 W`** | **`-31.8 W` / `-29.6 W`** | — | Single intra-quad edges `(1->2)` and `(3->0)` (`1.11:1` in WGMMA) |
+| `clq_2` (`r & ~1`: `0==1, 2==3`) | **`-39.6 W`** | **`-64.6 W`** | `391.0 W`, `1,508.5 MHz` (`+145.5 T`) | `34.4%` of total `B`-row toggle |
+| `iq_12_30` (`1==2, 3==0` in quad) | **`-35.2 W`** | **`-61.2 W`** | `390.7 W`, `1,498.9 MHz` (`+135.1 T`) | `32.6%` of total `B`-row toggle |
+| `sh_34_only` (`3==4` cross-quad) | `+3.7 W` (`~0 W`) | `+2.9 W` (`~0 W`) | — | **Zero** `3 -> 4` cross-quad transition |
+| **`clq_4` (`r & ~3`: 4-row quads)** | **`-75.1 .. -81.84 W` (`70.1%`)** | **`-129.6 W` (`69.1%`)** | `345.6 W`, `1,559.8 MHz` (`+201.0 T`) | **100% of intra-quad 4-cycle (`0->1->2->3->0`)** |
+| `clq_8` (`r & ~7`: 8-row cliques) | `-79.6 W` (`0.0 W` vs `clq_4`) | `-130.4 W` (`-0.8 W` vs `clq_4`) | — | **Zero** `q <-> q+1` (`r -> r+4`) interaction |
+| `clq_16` / `clq_32` / `clq_64` / `clq_128` | `-96.2` / `-104.8 W` | `-159.3` / `-173.7` / `-184.0` / `-187.7 W` | `311.7 W` (`clq_16`) | Exact `1/2, 3/4, 7/8, 15/16` telescoping of `q -> q+2` |
+| **`clq4_mod8` (`(r % 8) & ~3`: 2 vecs)** | **`-116.72 W` (`100.0%`!)** | **`-187.2 W` (`99.95%`!)** | `276.1 W` (`= b_all_same`!) | **Even & odd quads have `0.0 W` interaction; remaining `29.9%` (`-34.88 W` NVL / `-57.6 W` SXM) is 100% inside `q -> q+2` (`r -> r+8`)** |
+| `xor_2/4/8/16/32/64/128` | `~0 W` (`mod_16..128`: `0 W`) | `-2.0 .. +2.6 W` (`xor_8`: `-5.3 W`) | — | Non-cyclic pairs & `phys_xor4` (`k^16`): `0 W`; `k_xor1..8`: `0 W` (`k_xor16`: `-8.6 W`) |
+
+### 9.2 Directed `q -> q+2` `ROT1` (`c -> (c + 1) & 3`) transition (`q_matrix_probe`)
+Measuring all 16 single-pair `(q, c1) == (q+2, c2)` entries and all 6 $S_4$ permutations inside the `-34.88 W` NVL (`-55.40 W` SXM) `q -> q+2` budget revealed why `mod_8` (`perm_id`: `(q, c) -> (q+2, c)`) only captured `-6.35 W` NVL (`-11.14 W` SXM):
+- **`perm_rot1` (`(q, c) -> (q+2, (c + 1) & 3)`):** **`-27.17 W` NVL / `-42.75 W` SXM (`4.28x` larger than `perm_id`)** — individual NVL `64`-SM edges `(0->1) = -5.52 W`, `(1->2) = -5.50 W`, `(2->3) = -4.46 W`, `(3->0) = -4.98 W`.
+- **`perm_id` (`(q, c) -> (q+2, c)`):** **`-6.35 W` NVL / `-11.14 W` SXM** (`perm_rot1 + perm_id = -33.52 W = 96.1%` of total `q -> q+2` power).
+- **Reverse `perm_rot3` (`c -> (c + 3) & 3`):** `-0.55 W` NVL (`~0 W`, strictly directed `q -> q+2, c -> (c+1)&3`); `perm_rot2` (`c ^ 2`): `-0.80 W` (`~0 W`).
+
+### 9.3 Pure `TMA` `2x8` multicast `W`-wire (`0` WGMMAs, `112` SMs @ `12.46 TB/s` NVL / `13.28 TB/s` SXM)
+- `tma_zero`: `-97.3 W` NVL / `-136.8 W` SXM; `tma_b_all_same`: `-66.6 W` NVL / `-93.7 W` SXM; **`tma_clq4` (`0==1==2==3`): `-63.2 W` NVL (`94.9%` of row-dependent TMA power) / `-79.7 W` SXM**.
+- Inside each `128 B` cache line (`4 x 32 B` beats in `SW32` panel layout): `(0->1) = -21.25 W`, `(1->2) = -21.00 W`, `(2->3) = -21.25 W` (**all 3 equal**), whereas **`(3->0) = 0.0 W` on NVL** (no TMA wrap-around) and cross-line `3->4` / `phys_xor4` / `mod_8` = `0.0 W`.
+- **Combined 132-SM NVL in-solver (`WGMMA + 3.63 TB/s W-TMA`) degree-6 graph weights:**
+  - Intra-quad 4-cycle: **`W_01 = 32.37 W`, `W_12 = 29.60 W`, `W_23 = 31.56 W`, `W_30 = 22.68 W`** (`10 : 9 : 10 : 7` — `3->0` is the unique TMA-silent cool edge, whereas `1->2` is nearly as hot as `0->1` and `2->3`).
+  - Inter-quad `q -> q+2` (mod `64` per `256`-row `N`-tile): **`W_rot1 = 36.68 W` (`9.17 W/edge`)** + **`W_id = 8.57 W` (`2.14 W/edge`)**.
+
+### 9.4 Silicon-calibrated `TPOW_SILICON_PERM=1` 6-axis Hamming & `400 W` NVL `2^22` ABBA verification
+- Replacing `4:1` + `D4_GUARD41` + `perm_id`-only chaining with `quad_fast_4b_u8` (`10:7` hot-vs-cool step-3 closure, `2x` thread parallelism) + `d4_quad_chain_1q_u8` (`1` quad/thread, `32:23:30:0` intra-quad excess + `30 * ROT1 + 7 * ID` with forward-directed `tpos >= 62` cycle closure, `STACK:0 LOCAL:0`):
+  - `G=1024` (`TPOW_QUAD_4096=0`, `1.248 ms` vs `1.258 ms` base): `H12: 16,219 -> 16,137 (-82 bits)`, `Hrot1: 16,381 -> 16,257 (-124 bits)`, predicted `ddW = -0.303 W`; measured `400 W` `h100-nvl-vm-1` `2^22` ABBA (`67–69 C`): **`+0.547 TOPS` (`2/2`, `-0.14 W Pss`) GPU-pure**, **`3/3` cooler (`-0.15 W Pss`, `+0.215 TOPS` `2/3`) Full-VNNI atop `0faea6c`**, and **`+0.155 med / +0.721 mean TOPS` (`2/3`) Full-VNNI atop `026bb34`** (`6/8` post-soak pairs won overall).
+  - `G=2048` (`TPOW_QUAD_4096=1`): `H12 = 16,115 (-104 bits)`, `Hrot1 = 16,249 (-132 bits)`, predicted `ddW = -0.444 W` (`-0.141 W` vs `G=1024`, confirmed **`dPej = -0.15 W` `2/2` & `dPss = -0.14 W` `2/2`** on NVL GPU-pure); atop `026bb34` (`2.01x` `BMMA_AND`), won **`5/6` post-`67 C` Full-VNNI pairs (`+0.159 med / +0.139 mean TOPS`)**.
+  - `G=4096` (`TPOW_QUAD_4096=2`, `bmma64`, `6.25 ms`, `ddW = -0.580 W`): `-0.639 TOPS` (`0/2` vs `G=1024`, `+5.0 ms` `make_model` exceeds `-0.11 W` `dPej`). Single-row, hot-pair, and Quad-$D_4$ `2-opt` improved `< 0.002 W` for `+0.4..+5.7 ms` (abandoned).
+
+## 10. `K`-axis (`k_xor16`), `A`-operand (`am_xor8`), & `P_0` / `N`-tile ROI falsification (`neon-radical-arch`, 2026-12-19)
+
+Measured in `ka_physics_probe.cu` on `h100-sxm-1` (`64` SMs @ `1,830.0–1,842.0 MHz` `f_eff`, `SW_A=64, SW_B=32`, GSP energy integrator `±0.2 W`, plus `112`-SM pure `Cluster<2,8,1>` TMA `W`-wire) to evaluate free `P_0` (`embed -> L1`) `K`-column matching, `256`-row `N`-tile reordering, and `A`-operand (`X`) structure:
+
+| Axis / Pattern | Raw `dW` vs anchor (`64`-SM SXM) | Thermal-corrected `dW` | Physical mechanism & additivity |
+|---|---:|---:|---|
+| `B` `K`-axis: `bk_all32` / `bk_all128` | **`-17.60 W` / `-17.59 W`** | **`-17.6 W`** | 100% of `B` `K`-axis toggle is intra-`K32` (`bk_step32 = 0 W`) |
+| `B` `K`-axis: `bk_xor16` (`k <-> k^16`) | **`-8.07 W`** (`+0.8 W` `T` drift) | **`-8.9 W`** | Exact byte-aligned `k <-> k^16` (`lo8 = -4.1 W`, `hi8 = -3.4 W`; `rot4/rot8 ~ 0 W`) |
+| `B` `K`-axis: `bk_clq16` / `bk_mod8` / `bk_mod2` | `-0.76 W` / `-4.47 W` / `-6.92 W` | `-4.1 W` / `-8.6 W` / `-11.9 W` | `bk_clq2/4/8 ~ 0 W`; `k^8 = 0 W`; `k^16` is the dominant pairwise bond |
+| Additivity: `(bk_xor16 + bn_clq4) - bn_clq4` | **`-10.40 W`** (`T: 46->45 C`) | **`-9.5 W`** | **100% additive** with `B` `N`-row `clq_4` (`-123.85 -> -134.26 W`) |
+| TMA `W`-wire (`112` SMs): `tma_k_xor16` / `tma_k_all32` | `-0.27 W` / `-14.91 W` | `0.0 W` / `-14.9 W` | Zero `k^16` effect on TMA `W`-wire (`tma_clq4_ref = -92.13 W`) |
+| `A` `M`-axis: `am_all192` / `am_wg64` | **`-19.40 W` / `-18.91 W`** | **`-19.4 W` / `-18.9 W`** | Zero cross-warpgroup `A`-row toggle |
+| **`A` `M`-axis: `am_xor8` (`r <-> r^8`)** | **`-17.09 W`** (`+1.9 W` `T` drift) | **`-19.0 W`** | **~100% of `A`-row toggle power is `r <-> r^8` inside each 64-row WG** (`clq2/4/8`, `xor2/4/16/32`, `mod16 = 0 W`; `clq16/32, mod8 = -19 W` only because they satisfy `r == r^8`) |
+| `A` `K`-axis: `ak_all32` / `ak_clq16` / `ak_xor16` | `-8.09 W` / `-4.14 W` / `+0.31 W` | `-8.1 W` / `-4.1 W` / **`0.0 W`** | `abk_xor16 = -9.60 W` (`100%` from `B`); `a_zero = -158.50 W` |
+
+- **Falsification of `P_0` (`embed -> L1`) `K`-column matching, `256`-row `N`-tile reordering, and `X` `r^8` matching**:
+  1. Scaling `-9.5 W` (`64`-SM SXM @ `1,830 MHz`) to `132`-SM `400 W` NVL (`1,280 MHz`, `~0.80x` ratio) gives `~7.6 W` across all 4 layers = **`~1.90 W` total `k_xor16` budget on `L1` alone**. Pairing 4,096 random `32,768`-bit columns of `W_1` (`sigma = 90.51` bits) yields at most `~3.2 sigma = 1.77%` Hamming reduction -> **`-0.034 W` ceiling (`+0.20 TOPS` gross)**, smaller than the `~0.12–1.0 ms` `make_model` transpose + BMMA + matching cost (`-0.2..-1.8 TOPS`).
+  2. For `L2..L4`, `wire::logical(p ^ 16) = wire::logical(p) ^ 2` stays strictly inside each 4-row quad of `W_{l-1}`, so reordering the 16 independent `256`-row `N`-tiles of `W_{l-1}` has **`0.0 W` effect** on `W_l`'s `k_xor16`.
+  3. Pairing dynamic `X` rows across `r <-> r^8` requires `O(N^2)` matching over `202,752` rows plus an extra `6.64 GiB` activation read/write pass (`> 2 ms`) for `<= 0.36 W` — decisively negative ROI.
+
+## 11. Hopper `sm_90a` INT8 WGMMA Sign/SAT/BATCH/Swizzle/MSB Physics & `132`-SM GPC Cluster Co-Residency (`neon-radical-arch`, 2026-12-19)
+
+Measured in `radical_physics_probe2/3/4.cu` (`h100-sxm-1`, `64` SMs locked at `1,980.0 MHz`, `1.4 s` 13-tick GSP ABA `±0.2 W`, `SW_A=64, SW_B=32`) and `probe_clusters.cu` (`132` SMs, `231,488 B` dynamic SMEM):
+
+| Experiment (`64`-SM SXM @ `1,980.0 MHz`, ABA vs `S8xS8 SAT=1 kOff=0x00140000`) | `dW` | `dJ` | Verdict |
+|---|---:|---:|---|
+| **`S8xS8 SAT=0`** (no `.satfinite`) vs `SAT=1` (`probe2`) | `-0.07 W` | `0.00%` | Saturation mux is `0.0 W` (`dMs = +0.02 ms`) |
+| **`S8xU8 SAT=1`** (`campaign.md` `h2` mode, `probe2`) | **`+4.77 W`** | `+0.98%` | **HOTTER** than `S8xS8` (explains why `h2` failed) |
+| **`U8xS8` (`A + 128`, 0 runtime cost via `b_folded += 0x80000000u`)** (`probe2/4`) | `+0.01 W` (`kOff=0x400000`, rand `B`); `-0.31 W` net (`B=clq4`); **`+5.51 W`** if acc dips `< 0` (`kOff=0x140000`) | `0.00%` / `-0.09%` | Dead end: `0.0 W` on random `B` (`-0.56 W` `S8xS8` @ `0x400000`), high carry-risk if `kOff` too small |
+| **`U8xU8 ScaleOut::Zero`** (`0` `kOffset` MOVs, 2-stage `K=4096`, `probe4`) | Raw **`-0.89 W`** (rand `B`) / `-0.47 W` (`clq4`) -> **`+1.51 W` / `+1.37 W` WITH `128x IADD3 + 32x DP4A`** | Raw `-0.22%` -> **`+0.29%` / `+0.38%` WORSE** | **Decisively falsified**: mandatory per-tile `A` row-sum compensation burns `+2.40 W` (`+1.51 W` net hotter than `S8xS8 kOff=0x140000`) |
+| `S8xS8 ScaleOut::Zero` / `kOff=0x02000000` (`probe3/4`) | **`+13.91 W`** / **`+7.55 W`** | `+2.84%` / `+1.59%` | Confirms §6: `0x00140000` is the optimal offset |
+| **Sign-bit (`MSB`) asymmetry (`probe2`, `T=56–58 C`, rand `491.5 W`)** | `B_msb=0`: `-23.4 W`, `B_msb=1`: `-22.8 W`; **`A_msb=0`: `-11.3 W` vs `A_msb=1`: `+5.7 W`** | — | `B` bit-7 is symmetric; **`A` has a `17.0 W` sign-extension asymmetry** (`A < 0` burns `+17.0 W` more than `A >= 0`) |
+| **WGMMA `BATCH` & pipeline (`probe3`, exact `K=4096` equal resets)** | `B=4 w<0`: **`+1.40 W`** (`+0.19% J`), `B=4 w<1`: `+2.02 W` (`+0.31% J`); `B=8 w<1`: `+0.29 W` (`-0.06% J`); `B=16 w<0/1`: `+0.21/+0.09 W`; `B=32 w<0`: `+0.04 W` | Floor @ `B=8` | Confirms `WGMMA_BATCH8=2`; power benefit **saturates at `BATCH=8`** |
+| **SMEM swizzle modes (`probe2`)** | `SW_A=64 SW_B=128`: `+0.52 W`; `SW_B=64`: `-0.21 W`; `SW_A=128 SW_B=32`: `-0.30 W`; `SW_A=32 SW_B=32`: `+0.13 W` | `~0%` | Current `SW_A=64, SW_B=32` is already optimal |
+
+- **GH100 `132`-SM GPC Cluster Co-Residency Proof (`probe_clusters.cu`, `231,488 B` SMEM/CTA)**:
+  - `cudaOccupancyMaxActiveClusters`: `cs=2 -> 66 (132 blks)`, `cs=4 -> 30 (120 blks)`, `cs=8 -> 15 (120 blks)`, `cs=16 -> 7 (112 blks)` — proving GH100's `132`-SM GPC topology is `6 x 18 + 16 + 8 = 132` SMs (6 full 18-SM GPCs + one 16-SM GPC + one 8-SM GPC).
+  - Live `132`-SM `atomicAdd` barrier test confirmed **`112(16)+8(8)+12(2)` (`TPOW_SIDE_TOPO=2`, current)** and `112(16)+8(8)+8(4)+4(2)` are **co-resident (`YES`, `132/132`)**, whereas **`112(16)+16(8)+4(4)`, `112(16)+16(8)+4(2)`, `112(16)+8(8)+12(4)`, `128(16)+4(4)`, and `128(16)+4(2)` ALL serialize (`NO`)** because `6` remaining 2-SM remainders on the 18-SM GPCs cannot host `cs >= 4`. Thus `112(16)+8(8)+12(2)` is the unique 3-grid maximum-multicast co-resident cluster packing.
+
+## 12. Exact First-Moment Power-Graph Ceiling, `Dual-ParC4 + Par32-D4` (`G=4096`), & `embed -> L1` L2-Fusion Falsification (`neon-algo-math`, 2026-12-19)
+
+### 12.1 Information-theoretic ceiling & exact 6-axis comparison (`W_1..W_4`, §9.3 weights)
+For random `32,768`-bit rows (`mu = 16,384, sigma = 90.51`) under the §9.3 `132`-SM NVL degree-6 weights (`W01=32.37, W12=29.60, W23=31.56, W30=22.68, Wrot1=36.68, Wid=8.57`), a first-moment bound over all `4096!` embeddings yields a theoretical upper bound of **`-2.602 W`** (`-2.111 W` intra-quad $C_4$-factor bound + `-0.379 W` fixed-quad `ROT1+ID` 2-orientation bound). Replacing serial `4`-SM greedy `quad_fast + d4` (`G=2048` in `19b93bf`, `G=4096` `7.64 ms` dead-end) with GPU-native zero-sort **Dual-Potential Parallel 4-Cycle Packing (`Dual-ParC4`, exact LP dual potential `pot[u] = sum(top-3 alive)` with `alpha = 1.0`, `1:1:1:1` cycle score -> `11` rounds)** + **32-Chain Parallel $D_4$ (`Par32-D4`, `31` parallel steps + exact `32x32` closing match)** + **`bmma_dist_128x128_and_4096`** strictly dominates `19b93bf` on all 6 axes simultaneously (`dup=0, mis=0`):
+
+| Method (`4`-layer real-seed mean) | `H01` (`32.37`) | `H12` (`29.60`) | `H23` (`31.56`) | `H30` (`22.68`) | `Hrot1` (`36.68`) | `Hid` (`8.57`) | Model `dW` | Standalone `make_model` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `e9f1d22` (`G=1024`) | `16,136` | `16,137` | `16,141` | `16,231` | `16,257` | `16,353` | `-1.912 W` | `1.29 ms` |
+| `a4d828f`/`19b93bf` (`G=2048`) | `16,102` | `16,115` | `16,131` | `16,254` | `16,249` | `16,357` | `-2.058 W` | `2.53 ms` |
+| Old serial `G=4096` (`QUAD_4096=2`) | `16,081` | `16,093` | `16,107` | `16,239` | `16,237` | `16,351` | `-2.192 W` | `5.71–7.64 ms` |
+| `TPOW_PARC4=1` (`G=2048` Dual-ParC4+Par16D4) | `16,114` | `16,115` | `16,117` | `16,158` | `16,250` | `16,350` | `-2.179 W` | `1.84 ms` |
+| **`TPOW_PARC4=2` (`G=4096` SYM Dual-ParC4+Par32D4)** | **`16,097.2`** | **`16,098.9`** | **`16,102.1`** | **`16,140.6`** | **`16,236.6`** | **`16,345.2`** | **`-2.312 W`** | **`2.14 ms`** |
+
+- **`h100-sxm-1` 4-layer 64-SM iso-`1,980 MHz` ABBA (`sxm_iso_abba`)**: `TPOW_PARC4=2` vs Random measured **`-1.463 W` @ 64-SM (`2/2`: `-1.740, -1.185 W` -> `-3.02 W` scaled to `132`-SM)**.
+- **Real `400 W` `h100-nvl-vm-1` (`8` Full-VNNI + `2` GPU-pure `2^22` ABBA pairs directly vs `19b93bf`)**: confirmed **`-0.26 W` mean `Pej` (`-0.51 W` `2/2` GPU-pure)**, **`+0.49 MHz` `SMm` (`7/8` Full-VNNI pairs)**, and **`+0.357 TOPS` med (`6/8` Full-VNNI pairs)**.
+
+### 12.2 Exhaustive falsification of `embed -> L1` L2-resident `X_1` elimination (all 4 architectures — dead end)
+Tested on real `400 W` `h100-nvl-vm-1` & `h100-sxm-1` across all 4 feasible architectures:
+1. **Chunked `X_1_scratch` (`M = 16/24/32` chunks of `6,336/4,224/3,168` rows)**: `W_1 (16 MiB) + X_1_scratch (8..12 MiB/uGPU)` fits per-uGPU L2 (`30 MiB`), **but** Hopper L2 still writes back dirty `X_1_scratch` cachelines to HBM3 (`STG.E.WB` / `L2::evict_normal` never cancels writebacks without `discard`, and `discard.global.L2` is slower than HBM3), while splitting `L1` into `16..32` sub-launches adds wave-tail & barrier overhead that exceeds the `~0.56%` `X_1` HBM3 read budget.
+2. **Co-resident `embed + L1` producer/consumer on `4`-SM / `8`-SM split**: Standalone SM-to-L2 microbench proved Hopper's per-SM L2 write port is capped at **`32.0 B/cyc/SM`** (`132 SMs × 32 B/cyc` saturates HBM3, but `4 SMs` cap at `~200 GB/s`, so `4`-SM `embed` takes `> 44 ms` — confirming §5).
+3. **Inline `PRG + embed` inside `L1` (`v1..v3b`, recomputing `X_1` on the fly inside `L1` producer/consumer warps)**: `X_1` is consumed `16×` across `N`-tiles (`4,096 / 256`), so inline `embed` multiplies `W_0` GEMM + SHA-256 PRG work by `16×` (or `2×` with `2x8` cluster multicast), adding `+22..+40%` SM ALU/WGMMA power that swamps the `-0.56%` HBM3 read savings.
+4. **Pre-generated `X_0` (`V4`/`V5`)**: Only removes SHA-256 PRG (`< 0.1 ms/bundle`) while adding `101 MiB` HBM3 read+write round-trip — strictly negative ROI. **Do NOT re-test `embed -> L1` fusion.**
