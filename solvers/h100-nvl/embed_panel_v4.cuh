@@ -28,6 +28,9 @@
 #ifndef TPOW_EMB_U8S8
 #define TPOW_EMB_U8S8 1 // 1: unsigned X0 (x^0x80) + U8xS8 IGMMA on K=64 L0 (-2.1 W embed power; -128*rowsum(W0)*Q_MUL folded in w0_apply_perm_kernel)
 #endif
+#ifndef TPOW_FRONT_4PUB
+#define TPOW_FRONT_4PUB 1 // 1: independent 64-row WG0/WG1 permissions & 4x releases per 192-row online strip (0ad2626e)
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -209,7 +212,7 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int Pages = 0>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int Pages = 0, uint32_t ConsumedTarget = 16u>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -248,7 +251,8 @@ embed_panel_v4_body(
         #pragma unroll
         for (int s = 0; s < kXSlots; ++s) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(full_bar + s * 8) : "memory");
-            asm volatile("mbarrier.init.shared::cta.b64 [%0], 2;" :: "r"(empty_bar + s * 8) : "memory");
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
+                         :: "r"(empty_bar + s * 8), "n"((Pages && TPOW_FRONT_4PUB) ? 4 : 2) : "memory");
         }
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(weights) : "memory");
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -323,16 +327,29 @@ embed_panel_v4_body(
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 
             // Each pair writes 384 rows in three steps. Step 1 straddles the
-            // 192-row boundary. Wait for old rows before steps 0 and 1, then
-            // publish newly completed rows after steps 1 and 2.
-            if constexpr (Pages) {
+            // 192-row boundary. With TPOW_FRONT_4PUB, WG0 and WG1 acquire and
+            // publish their 64-row slices independently (4 releases per 192-row strip).
+            if constexpr (Pages && TPOW_FRONT_4PUB) {
+                const int sub = step % 3;
+                if (step >= 3 * Pages && sub != (wg + 1)) {
+                    if ((tid & 127) == 0) {
+                        const uint32_t* cp = consumed + 4 * (step / 3 - Pages) + first * 2 + int(sub > 0);
+                        uint32_t done;
+                        do {
+                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                         : "=r"(done) : "l"(cp) : "memory");
+                        } while (done < ConsumedTarget);
+                    }
+                    asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
+                }
+            } else if constexpr (Pages) {
                 if (step >= 3 * Pages && step % 3 != 2) {
                     if (tid == 0) {
                         uint32_t done;
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                          : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
-                        } while (done != 16u);
+                        } while (done < ConsumedTarget);
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
@@ -401,15 +418,28 @@ embed_panel_v4_body(
                 b_tile += 256;
                 dst0 += 4u * tpow_schedule::kActStride;
             }
-            asm volatile("barrier.sync 4, 256;" ::: "memory");
-            if (tid == 0) {
-                if constexpr (Pages) {
-                    if (step % 3 != 0)
+            if constexpr (Pages && TPOW_FRONT_4PUB) {
+                asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
+                if ((tid & 127) == 0) {
+                    const int sub = step % 3;
+                    if (sub != wg) {
                         asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                     :: "l"(produced + 4 * (step / 3) + first * 2 + step % 3 - 1) : "memory");
+                                     :: "l"(produced + 4 * (step / 3) + first * 2 + int(sub == 2)) : "memory");
+                    }
+                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + slot * 8) : "memory");
+                    asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + slot * 8) : "memory");
                 }
-                asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + slot * 8) : "memory");
-                asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + slot * 8) : "memory");
+            } else {
+                asm volatile("barrier.sync 4, 256;" ::: "memory");
+                if (tid == 0) {
+                    if constexpr (Pages) {
+                        if (step % 3 != 0)
+                            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                         :: "l"(produced + 4 * (step / 3) + first * 2 + step % 3 - 1) : "memory");
+                    }
+                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + slot * 8) : "memory");
+                    asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + slot * 8) : "memory");
+                }
             }
         }
     }
