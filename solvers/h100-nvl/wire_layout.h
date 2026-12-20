@@ -24,7 +24,10 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    // Arrange the two 32 KiB panels of each visit consecutively.
+    const unsigned p = packed_k / 128u;
+    return ((p & ~1u) * 16u + (row / 256u) * 2u + (p & 1u)) * 32768u +
+           panel_byte<W>(row % 256u, packed_k % 128u);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
@@ -53,6 +56,11 @@ WIRE_HD constexpr unsigned packed(unsigned k) {
 }
 WIRE_HD constexpr unsigned logical(unsigned k) {
     return (k&~63u)+(k&14)*4+((k>>3)&6)+(k&1);
+}
+// In a logical group of sixteen columns, a thread uses two
+// pairs eight columns apart. Reverse each pair on the wire.
+WIRE_HD constexpr unsigned hidden_bias(unsigned j) {
+    return (j & ~15u) | ((j & 6u) << 1) | ((j & 8u) >> 2) | ((j & 1u) ^ 1u);
 }
 }
 #undef WIRE_HD
