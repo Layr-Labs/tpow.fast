@@ -28,6 +28,9 @@
 #ifndef TPOW_EMB_U8S8
 #define TPOW_EMB_U8S8 1 // 1: unsigned X0 (x^0x80) + U8xS8 IGMMA on K=64 L0 (-2.1 W embed power; -128*rowsum(W0)*Q_MUL folded in w0_apply_perm_kernel)
 #endif
+#ifndef TPOW_EMB_STAGGER
+#define TPOW_EMB_STAGGER 1 // 1: 180-deg anti-phase WG0 & WG1 on p==0 via Named Barrier 6 (overlaps WG0 epilogue w/ WG1 IGMMA)
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -328,11 +331,18 @@ embed_panel_v4_body(
             if constexpr (Pages) {
                 if (step >= 3 * Pages && step % 3 != 2) {
                     if (tid == 0) {
+                        const uint32_t* cp = consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3;
                         uint32_t done;
-                        do {
-                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
-                        } while (done != 16u);
+                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(done) : "l"(cp) : "memory");
+                        if (done < 16u) {
+                            do {
+                                asm volatile("nanosleep.u32 448;");
+                                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(done) : "l"(cp) : "memory");
+                            } while (done < 16u);
+                            do {
+                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(done) : "l"(cp) : "memory");
+                            } while (done < 16u);
+                        }
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
@@ -359,6 +369,8 @@ embed_panel_v4_body(
                     #pragma unroll
                     for (auto& v : c) v = ACC_OFFSET;
                 }
+                if (TPOW_EMB_STAGGER && p == 0 && wg == 1)
+                    asm volatile("barrier.sync 6, 256;" ::: "memory");
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
                 cute::warpgroup_arrive();
@@ -368,6 +380,8 @@ embed_panel_v4_body(
                 cute::warpgroup_wait<0>();
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
+                if (TPOW_EMB_STAGGER && p == 0 && wg == 0)
+                    asm volatile("barrier.arrive 6, 256;" ::: "memory");
 
                 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
@@ -513,6 +527,8 @@ embed_panel_v4_body(
                     #pragma unroll
                     for (auto& v : c) v = ACC_OFFSET;
                 }
+                if (TPOW_EMB_STAGGER && p == 0 && wg == 1)
+                    asm volatile("barrier.sync 6, 256;" ::: "memory");
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
                 cute::warpgroup_arrive();
@@ -522,6 +538,8 @@ embed_panel_v4_body(
                 cute::warpgroup_wait<0>();
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
+                if (TPOW_EMB_STAGGER && p == 0 && wg == 0)
+                    asm volatile("barrier.arrive 6, 256;" ::: "memory");
 
                 #pragma unroll
                 for (int g = 0; g < 4; ++g) {

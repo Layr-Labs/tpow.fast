@@ -26,13 +26,13 @@ inline unsigned capacity(uint64_t n) {
 inline int pause_ns(uint64_t w0, uint64_t p0, uint64_t w, uint64_t p, bool vnni = false) {
     if (!w0 || !p0 || w<w0 || p<p0) return -1;
     const Wide elapsed=w-w0, used=p-p0;
-    const unsigned tgt_pct = vnni ? unsigned(vnni_target) : unsigned(target);
-    const unsigned cap_pct = vnni ? unsigned(vnni_cap) : 179u;
+    const unsigned tgt_pm = vnni ? unsigned(vnni_target_pm) : unsigned(target * 10);
+    const unsigned cap_pm = vnni ? unsigned(vnni_cap_pm) : 1790u;
     const uint64_t grace_ns = vnni ? (uint64_t(TPOW_VNNI_GRACE_MS) * 1000000ull) : 50000000ull;
     const uint64_t res_ns = vnni ? 1500000ull : reserve;
     const Wide max_dt = vnni ? 400000u : 800000u;
-    if (elapsed>=grace_ns && used*100>=elapsed*cap_pct) return -1;
-    const Wide wake=((used+res_ns)*100+tgt_pct-1)/tgt_pct;
+    if (elapsed>=grace_ns && used*1000>=elapsed*cap_pm) return -1;
+    const Wide wake=((used+res_ns)*1000+tgt_pm-1)/tgt_pm;
     if (elapsed>=wake) return 0;
     const Wide dt=wake-elapsed;
     return dt>=max_dt ? int(max_dt) : int(dt);
