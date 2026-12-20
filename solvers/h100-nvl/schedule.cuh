@@ -24,7 +24,7 @@
 #define TPOW_STAGGER_T 15
 #endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 0
+#define TPOW_USE_SAT 1
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
@@ -187,6 +187,22 @@ constexpr unsigned kWBytes = 256 * 128;
 constexpr unsigned kPanelBytes = kXBytes + kWBytes;
 constexpr unsigned kStageBytes = 2 * kPanelBytes;
 constexpr unsigned kBiasBytes = 256 * 4;
+// Alternate the lower and upper pair of rows between columns.
+// Each row sends its original share of X. The two W sources per
+// column each supply a different 32 KiB panel to the four rows.
+// Use this same selection to size the empty barriers and route returns.
+template<int M>
+SCHED_HD constexpr bool sends_weight(unsigned rank) {
+    if constexpr (M != 4) return true;
+    return ((rank ^ (rank >> 1u)) & 2u) == 0u;
+}
+
+template<int M>
+SCHED_HD constexpr unsigned weight_panel(unsigned rank) {
+    if constexpr (M != 4) return rank % M;
+    return rank & 1u;
+}
+
 struct Transfer {
     unsigned panel, bytes;
     bool x, w, bias;
