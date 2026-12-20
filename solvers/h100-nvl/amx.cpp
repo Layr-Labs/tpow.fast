@@ -22,10 +22,15 @@
 #if T8_NATIVE
 #include <sched.h>
 #include <sys/syscall.h>
+#include <sys/mman.h>
 #if defined(TPOW_AMX_BENCH) && defined(TPOW_PERF)
 #include <linux/perf_event.h>
 #endif
 #endif
+#endif
+
+#if T8_NATIVE && TPOW_VNNI_ENABLE
+#include "vnni_engine.cuh"
 #endif
 
 #if T8_NATIVE
@@ -174,6 +179,14 @@ alignas(64) Atomic<bool> stop, closing, approaching;
 alignas(64) Atomic<unsigned> next;
 Atomic<unsigned> ready[max_units / grain];
 alignas(64) uint8_t results[max_units*16];
+
+enum class Backend { None, Amx, Vnni };
+Backend g_backend = Backend::None;
+#if T8_NATIVE && TPOW_VNNI_ENABLE
+vnni::Model* g_vnni_model = nullptr;
+tpow::SeedWords g_seed_words{};
+alignas(64) Atomic<unsigned> g_pack_next;
+#endif
 
 
 uint64_t now(clockid_t id) {
@@ -395,6 +408,109 @@ void consume(Args& arg) {
     }
 }
 
+#if T8_NATIVE && TPOW_VNNI_ENABLE
+inline void prg_cpu(const tpow::PrgMidstate& prefix, uint64_t ctr, uint8_t* out) {
+    if (sha_ni) {
+        amx_sha::prg(prefix, ctr, out);
+        return;
+    }
+    uint32_t words[8];
+    tpow::prg_block_mid(prefix, ctr, words);
+    for (auto& v : words) v = tpow::bswap32(v);
+    __builtin_memcpy(out, words, 32);
+}
+
+bool pack_vnni_model() {
+    // 64 panels for L0, 64*4=256 panels for L1..L4, 1 panel for L5 -> 321 panels total.
+    constexpr unsigned kTotalPanels = 64u * 5u + 1u;
+    tpow::PrgMidstate mw[6], mb[6];
+    for (int l = 0; l < 6; ++l) {
+        mw[l] = tpow::make_prg_midstate(g_seed_words, tpow::stream_w(l));
+        mb[l] = tpow::make_prg_midstate(g_seed_words, tpow::stream_b(l));
+    }
+    while (!stop.load()) {
+        unsigned idx = g_pack_next.load();
+        if (idx >= kTotalPanels) break;
+        if (!g_pack_next.claim(idx, idx + 1)) continue;
+        if ((idx & 7u) == 0 && !budget()) return false;
+        int l, j0, cols;
+        if (idx < 320u) {
+            l = int(idx / 64u);
+            j0 = int((idx % 64u) * 64u);
+            cols = 64;
+        } else {
+            l = 5;
+            j0 = 0;
+            cols = 32;
+        }
+        const int K = vnni::layer_in(l);
+        vnni::pack_panel(l, j0, cols, mw[l], mb[l],
+                         g_vnni_model->w + vnni::layer_w_off(l) + size_t(j0) * K,
+                         g_vnni_model->b + l * vnni::kWidth + j0,
+                         prg_cpu);
+    }
+    return !stop.load();
+}
+
+bool calculate_vnni(Args& arg, uint64_t first, unsigned units, uint8_t* output) {
+    auto& s = arg.batch;
+    auto* x0 = reinterpret_cast<uint8_t*>(s.buf[2]);
+    auto* a0 = reinterpret_cast<uint8_t*>(s.buf[0]);
+    auto* a1 = reinterpret_cast<uint8_t*>(s.buf[1]);
+    auto* y5 = reinterpret_cast<uint8_t*>(s.head);
+    const int nrows = int(units) * 16;
+
+    for (unsigned i = 0; i < units * 32u; ++i) {
+        prg_cpu(inputs, first * 32ull + i, x0 + i * 32u);
+        uint64_t* p = reinterpret_cast<uint64_t*>(x0 + i * 32u);
+        p[0] ^= 0x8080808080808080ull;
+        p[1] ^= 0x8080808080808080ull;
+        p[2] ^= 0x8080808080808080ull;
+        p[3] ^= 0x8080808080808080ull;
+    }
+    if (!vnni::run_layer_64<64, 4096>(x0, g_vnni_model->w + vnni::layer_w_off(0),
+                                      g_vnni_model->b, a0, nrows, budget))
+        return false;
+    uint8_t* cur = a0;
+    uint8_t* nxt = a1;
+    for (int l = 1; l <= 4; ++l) {
+        if (!vnni::run_layer_64<4096, 4096>(cur, g_vnni_model->w + vnni::layer_w_off(l),
+                                            g_vnni_model->b + l * vnni::kWidth, nxt, nrows, budget))
+            return false;
+        uint8_t* tmp = cur; cur = nxt; nxt = tmp;
+    }
+    if (!vnni::run_layer_head(cur, g_vnni_model->w + vnni::layer_w_off(5),
+                              g_vnni_model->b + 5 * vnni::kWidth, y5, nrows, budget))
+        return false;
+    for (unsigned u = 0; u < units; ++u) {
+        if (sha_ni) amx_sha::digest(digest, first + u, s.head + u * 128u, output + u * 16u);
+        else tpow::unit_digest_512_mid(digest, first + u, s.head + u * 128u, output + u * 16u);
+    }
+    return true;
+}
+
+Job claim_vnni() {
+    unsigned before = next.load();
+    while (before < capacity && !closing.load() && budget()) {
+        unsigned n = approaching.load() ? 3u : 12u;
+        if (n > capacity - before) n = capacity - before;
+        if (!n) break;
+        if (next.claim(before, before + n)) return {before + n, n};
+    }
+    return {};
+}
+
+void consume_vnni(Args& arg) {
+    while (!stop.load()) {
+        auto job = claim_vnni();
+        if (!job.count) break;
+        auto* dst = results + (max_units - job.delta) * 16;
+        if (!calculate_vnni(arg, end_unit - job.delta, job.count, dst)) break;
+        ready[(job.delta - job.count) / grain].store(job.count);
+    }
+}
+#endif
+
 #if T8_NATIVE
 bool permission() { return syscall(SYS_arch_prctl,0x1023ul,18ul)==0; }
 int topology(int cpu,const char* key) {
@@ -411,11 +527,18 @@ bool bind(Args& arg) {
     cpu_set_t mask;
     CPU_ZERO(&mask);
     CPU_SET(arg.cpu,&mask);
-    if (pthread_setaffinity_np(pthread_self(),sizeof(mask),&mask) || !permission()) return false;
+    if (pthread_setaffinity_np(pthread_self(),sizeof(mask),&mask)) return false;
+    if (g_backend == Backend::Amx && !permission()) return false;
     unsigned a,b,c,d;
     if ((!__get_cpuid_count(0x1f,0,&a,&b,&c,&d) || !b) &&
-        (!__get_cpuid_count(0x0b,0,&a,&b,&c,&d) || !b)) return false;
-    if (((c>>8)&255)!=1) return false;
+        (!__get_cpuid_count(0x0b,0,&a,&b,&c,&d) || !b)) {
+        if (g_backend == Backend::Vnni) { arg.physical = arg.id; return true; }
+        return false;
+    }
+    if (((c>>8)&255)!=1) {
+        if (g_backend == Backend::Vnni) { arg.physical = arg.id; return true; }
+        return false;
+    }
     arg.physical=d>>(a&31);
     return true;
 }
@@ -448,6 +571,14 @@ void* worker(void* p) {
     if (!synchronize(arg)) return nullptr;
     for (int i=0;i<plan.workers;++i)
         if (&args[i]!=&arg && args[i].physical==arg.physical) { cancel(); return nullptr; }
+#if T8_NATIVE && TPOW_VNNI_ENABLE
+    if (g_backend == Backend::Vnni) {
+        if (!pack_vnni_model()) return nullptr;
+        if (!synchronize(arg)) return nullptr;
+        consume_vnni(arg);
+        return nullptr;
+    }
+#endif
 #ifdef TPOW_AMX_BENCH
     if(mode==Mode::panel) {
         policy::Slots slots(plan.batch);
@@ -487,6 +618,10 @@ void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
     unlimited=cpuOnly;
     deadline=0;
     auto sw=tpow::seed_words(seed);
+#if T8_NATIVE && TPOW_VNNI_ENABLE
+    g_seed_words = sw;
+    g_pack_next.store(0);
+#endif
     inputs=tpow::make_prg_midstate(sw,tpow::STREAM_X);
     digest=tpow::make_digest_midstate(sw);
     next.store(0); stop.store(false); closing.store(false); approaching.store(false);
@@ -513,23 +648,37 @@ unsigned cpu_run(const Model* weights,const uint8_t* seed,uint64_t end,unsigned 
 }
 } // namespace
 
+bool needs_gpu_model() { return g_backend == Backend::Amx; }
+
 bool supported() {
 #if T8_NATIVE
+    g_backend = Backend::None;
     unsigned a,b,c,d;
     if (!__get_cpuid(1,&a,&b,&c,&d) || !(c&bit_OSXSAVE) || !(c&bit_SSSE3)) return false;
     if (!__get_cpuid_count(7,0,&a,&b,&c,&d)) return false;
     sha_ni=(b&(1u<<29))!=0;
     if(!(b&(1u<<5))) return false;
+    unsigned lo,hi;
+    asm volatile("xgetbv" : "=a"(lo),"=d"(hi) : "c"(0));
+
+    // Check AMX first
 #if TPOW_AMX_REQ_AVX2
     constexpr unsigned zmm=0;
 #else
     constexpr unsigned zmm=(1u<<16)|(1u<<30)|(1u<<31);
 #endif
-    if ((b&zmm)!=zmm || (d&0x03000000u)!=0x03000000u || !permission()) return false;
-    unsigned lo,hi;
-    asm volatile("xgetbv" : "=a"(lo),"=d"(hi) : "c"(0));
-    const unsigned required=zmm?0x600e6u:0x60006u;
-    if ((lo&required)!=required) return false;
+    const unsigned amx_xcr = zmm ? 0x600e6u : 0x60006u;
+    bool has_amx = ((b&zmm)==zmm) && ((d&0x03000000u)==0x03000000u) && ((lo&amx_xcr)==amx_xcr) && permission();
+
+    bool has_vnni = false;
+#if TPOW_VNNI_ENABLE
+    constexpr unsigned vnni_ebx = (1u<<16)|(1u<<30)|(1u<<31); // AVX512F, BW, VL
+    constexpr unsigned vnni_ecx = (1u<<11);                   // AVX512_VNNI
+    constexpr unsigned vnni_xcr = 0xe6u;                      // XMM, YMM, k0-k7, ZMM
+    has_vnni = ((b & vnni_ebx) == vnni_ebx) && ((c & vnni_ecx) == vnni_ecx) && ((lo & vnni_xcr) == vnni_xcr);
+#endif
+    if (!has_amx && !has_vnni) return false;
+
     cpu_set_t mask;
     if (sched_getaffinity(0,sizeof(mask),&mask)) return false;
     policy::Core cores[CPU_SETSIZE];
@@ -540,6 +689,23 @@ bool supported() {
     while(found>=2 && !policy::select(cores,n,ids,found)) --found;
     if(found<threads) return false;
     for (int i=0;i<found;++i) args[i].cpu=ids[i];
+
+    if (has_amx) {
+        g_backend = Backend::Amx;
+    }
+#if TPOW_VNNI_ENABLE
+    else if (has_vnni) {
+        if (!g_vnni_model) {
+            const size_t sz = (sizeof(vnni::Model) + 2097151ull) & ~2097151ull;
+            void* p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) return false;
+            (void)madvise(p, sz, MADV_HUGEPAGE);
+            g_vnni_model = static_cast<vnni::Model*>(p);
+        }
+        g_backend = Backend::Vnni;
+    }
+#endif
+    if (g_backend == Backend::None) return false;
 #ifdef TPOW_AMX_BENCH
     allowed=found;
 #endif
@@ -581,7 +747,7 @@ unsigned join() {
 }
 const uint8_t* suffix(unsigned n) { return results+(max_units-n)*16; }
 bool check(const Model* weights,const uint8_t* seed,const uint8_t* reference) {
-    const unsigned count=plan.big*plan.batch*plan.workers+grain;
+    const unsigned count = (g_backend == Backend::Vnni) ? 24u : (plan.big*plan.batch*plan.workers+grain);
     return cpu_run(weights,seed,count,count,0)==count &&
            __builtin_memcmp(suffix(count),reference,count*16)==0;
 }
@@ -625,6 +791,7 @@ const int8_t* panel_output(int i,unsigned b) { return args[i].batch.buf[b ? b-1 
 #else
 namespace amx {
 bool supported() { return false; }
+bool needs_gpu_model() { return false; }
 bool check(const Model*,const uint8_t*,const uint8_t*) { return false; }
 void begin(const uint8_t*,uint64_t,uint64_t) {}
 void launch(const Model*) {}

@@ -39,9 +39,18 @@
 #ifndef TPOW_AMX_SERP_J
 #define TPOW_AMX_SERP_J 0
 #endif
+#ifndef TPOW_AMX_TARGET
+#define TPOW_AMX_TARGET 197
+#endif
+#ifndef TPOW_AMX_CUTOFF
+#define TPOW_AMX_CUTOFF 199
+#endif
+#ifndef TPOW_VNNI_ENABLE
+#define TPOW_VNNI_ENABLE 1
+#endif
 namespace amx {
 constexpr unsigned drain=1;
-constexpr int threads=TPOW_AMX_THREADS, target=177;
+constexpr int threads=TPOW_AMX_THREADS, target=TPOW_AMX_TARGET, cutoff=TPOW_AMX_CUTOFF;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;
@@ -73,6 +82,7 @@ constexpr int out_width(int l) { return l == 5 ? 32 : width; }
 constexpr int start(int l) { return l == 0 ? 0 : 64 * width + (l - 1) * width * width; }
 
 bool supported();
+bool needs_gpu_model();
 bool check(const Model* model, const uint8_t* seed, const uint8_t* reference);
 void begin(const uint8_t* seed, uint64_t end, uint64_t units);
 void launch(const Model* model);

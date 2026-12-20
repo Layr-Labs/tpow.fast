@@ -74,15 +74,30 @@ __device__ __forceinline__ uint64_t desc_sw64(uint32_t smem_addr) {
     return (2ull << 62) | (32ull << 32) | (1ull << 16) | (uint64_t(smem_addr) >> 4);
 }
 
+#ifndef TPOW_EMB_U8S8
+#define TPOW_EMB_U8S8 1
+#endif
+#ifndef TPOW_Y_L1NO_EF
+#define TPOW_Y_L1NO_EF 1
+#endif
+
 template <size_t... I>
 __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
     using namespace cute::SM90::GMMA;
     auto scale = add ? ScaleOut::One : ScaleOut::Zero;
+#if TPOW_EMB_U8S8
+#if TPOW_USE_SAT
+    MMA_64x256x32_S32U8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x256x32_S32U8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#else
 #if TPOW_USE_SAT
     MMA_64x256x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
 #else
     MMA_64x256x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
 #endif
 #else
     (void)a; (void)b; (void)c; (void)add;
@@ -156,7 +171,13 @@ embed_panel_v4_kernel(
                 if (local < input->blocks) {
                     tpow::prg_block_mid(input->mid, input->first + local, w);
                     #pragma unroll
-                    for (auto& word : w) word = tpow::bswap32(word);
+                    for (auto& word : w) {
+#if TPOW_EMB_U8S8
+                        word = tpow::bswap32(word) ^ 0x80808080u;
+#else
+                        word = tpow::bswap32(word);
+#endif
+                    }
                 }
                 const unsigned off = q * 32u;
                 const unsigned dst = (slot ^ 1u) * A + (off ^ ((off >> 3) & 48u));
@@ -225,8 +246,15 @@ embed_panel_v4_kernel(
                     uint32_t o2 = pack_top(p[8],  p[9],  p[10], p[11]);
                     uint32_t o3 = pack_top(p[12], p[13], p[14], p[15]);
                     {
+#if TPOW_Y_L1NO_EF
+                        uint64_t pol;
+                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+                        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                                     :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3), "l"(pol) : "memory");
+#else
                         asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                                      :: "l"(base_r0 + i * 512), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+#endif
                     }
                 }
             }
