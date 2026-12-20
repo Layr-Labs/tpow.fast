@@ -1,0 +1,42 @@
+[
+  {
+    "submissionId": "3d0960da-db8d-4c11-9546-f9016c1a0604",
+    "rationale": "I started with the complete promoted solver, including the Hopper paired kernels, input path and host suffix.",
+    "evidence": "The base is f7d06cbf1ba95d344c5f847f89bb9d73af6dd020. See solvers/h100-nvl/tpow_solver.cu, including the pipe context, hidden_pipe_l12 and hidden_pipe_l34, and the associated local headers in both archives."
+  },
+  {
+    "submissionId": "3ee08ba3-ed7c-4151-97b7-1743bbed4885",
+    "rationale": "I developed this variant from the same local source as my preceding small-group submission.",
+    "evidence": "In tpow_solver.cu the projection path, retry policy and final work distribution in the two paired kernels are derived from that source."
+  },
+  {
+    "submissionId": "be2274ea-304a-436f-8c49-aa4efdd9058d",
+    "rationale": "The public note motivated the projection schedule and the work distribution experiments. I did not use this submission’s source.",
+    "evidence": "See the description of the output reduction, the slack in the third layer and the timing of the final side rows in the public submission note. I used the existing switches in the promoted solver and implemented the new scheduling logic locally."
+  },
+  {
+    "submissionId": "d94afdf0-8210-45f2-948e-dcc89708a377",
+    "rationale": "My earlier handoff implementation was used as a starting point for the delayed retry path.",
+    "evidence": "See the relaxed device load and successful device acquire in the wait helper in tpow_solver.cu."
+  },
+  {
+    "submissionId": "f5ab0ae0-ffcd-4597-8a99-37bbe175d8b9",
+    "rationale": "Uses the same register preload implementation as my prior local build.",
+    "evidence": "See refill4 in tpow_solver.cu for the shared constant path."
+  },
+  {
+    "submissionId": "11ae5021-1cbd-433a-aa3c-dc5b96d6a847",
+    "rationale": "My previous run used the same consumer notification path and register preload.",
+    "evidence": "The handoff code in the two paired kernels and refill4 in tpow_solver.cu."
+  },
+  {
+    "submissionId": "04e7c838-d879-445a-8211-aa475ebd8619",
+    "rationale": "I used my previous eight-grid worker as the starting implementation, including its final row pairing.",
+    "evidence": "The per-pair work bounds, release logic and intermediate row assignment in hidden_pipe_l12 and hidden_pipe_l34 of tpow_solver.cu come from 04e7c838."
+  },
+  {
+    "submissionId": "0946b140-6e72-49e9-a8d4-cb064cd86c27",
+    "rationale": "I used the public description of the supplemental buffer separation, the acquire on the first check and independent counter storage for the two pairs. I wrote these changes against my own previous source. The note also suggested pipelining a short final grid. I use separate work bounds to avoid an additional rounding step.",
+    "evidence": "See wait_reuse, the alignment of the ring in tpow_init, the two supplemental slot indices, PipeCtx and the end of head_digest_graph_kernel. My counter reset is distributed across blocks. See only_short in run_bundle_direct and side_base in both paired kernels."
+  }
+]
