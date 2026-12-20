@@ -310,9 +310,16 @@ constexpr size_t kPipeSyncWords =
 template<unsigned Target>
 __device__ __forceinline__ void pipe_wait_ge(const uint32_t* p) {
     unsigned val;
+    // Each counter increases until both grids have joined. Synchronize with
+    // the publishing release sequence once, after observing the target.
     do {
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(p) : "memory");
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(p) : "memory");
     } while (val < Target);
+#if __CUDACC_VER_MAJOR__ >= 13
+    asm volatile("fence.acquire.gpu;" ::: "memory");
+#else
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#endif
 }
 #endif
 
