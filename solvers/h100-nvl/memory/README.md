@@ -252,3 +252,79 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 2026-12-20 · Single 24 KiB head partial-sum reduction across all three warpgroups
+
+### Hypothesis
+
+On the active ranked fused L4+L5 path (`HEAD && TPOW_HEAD_WGMMA`, the `hidden`
+kernel), the fused head epilogue runs three independent per-warpgroup 8 KiB
+`cp.reduce.async.bulk.add.u32` partial-sum reductions per 192-row tile. Those
+three reductions already read three adjacent 8 KiB runs of one contiguous 24 KiB
+shared-memory slab and write three adjacent 8 KiB runs of one contiguous 24 KiB
+global partial buffer. Hypothesis: replacing them with one CTA-wide barrier and
+one 24 KiB bulk reduction issued by a single thread removes two reduce issue
+sequences, two `commit_group`/`wait_group.read 0` pairs and two named barriers
+per head tile, and amortizes bulk-engine issue overhead over one contiguous
+transaction. Counter-hypothesis: the required 384-thread barrier couples the
+leading warpgroup (wg2, which gets a one-K-stage head start from
+`TPOW_STAGGER_T=15`) to the lagging warpgroup (wg1), so reduction issue and
+read completion move to the slowest warpgroup and can cost more than the saved
+overhead. This entry is a single-change control for that tradeoff.
+
+### Change
+
+Single-change control on base `696c603`. All 12 warps already write their 2 KiB
+16x32 int32 partial sums to `stage + warp * 2048`, covering
+`[stage, stage + 24576)`, and `part + size_t(row / 16) * 512u` covers the same
+12 units x 2048 bytes = 24576 bytes in the destination. In `head_epilogue_wg`,
+the three per-warpgroup blocks (`barrier.sync (wg + 1), 128`, then
+`tid % 128 == 0` issuing an 8 KiB reduce, commit and read wait) are replaced by
+one `barrier.sync 5, 384`, then only `tid == 0` issues one 24576-byte
+`cp.reduce.async.bulk.global.shared::cta.bulk_group.add.u32` from `slab` to
+`dst`, followed by `commit_group` and `wait_group.read 0`.
+
+Named barrier 5 is unused elsewhere in the CTA (barriers 1-3 are per-warpgroup
+barriers, 4 is the stagger barrier, 6-7 are the stage-release gates). Arithmetic,
+requantisation, layout, `expect_tx`, stagger, W5 load, head mbarrier parity and
+the partial-buffer layout are unchanged. `TPOW_HEAD_WGMMA=1` and
+`TPOW_STAGGER_T=15` remain the defaults.
+
+### Expected effect `[estimate]`
+
+Saves two bulk-reduce issue sequences, two commit/wait pairs and two named
+barriers per head tile and merges three 8 KiB transactions into one 24 KiB
+transaction. Cost: the 384-thread barrier moves reduction issue and read
+completion to the slowest warpgroup, removing the part of the wg2 stagger head
+start that covered reduction issue and completion; the epilogue WGMMA and
+shared-store phase still overlap with wg1's last K stage. Net sign is not known
+without a GPU run and is expected to be small relative to the ~0.7% trial
+spread of the kernel-only baseline.
+
+### Risks and limitations
+
+- Not measured: this host is CPU-only aarch64 with no `nvcc`, no CUDA toolkit,
+  no GPU and no remote GPU use. CUDA build, GPU correctness and timing were not
+  run. The net effect of the stagger-overlap loss versus the saved issue
+  overhead is unknown and could be zero or negative.
+- Correctness depends on the CTA-wide barrier 5 being reached by all 384 head
+  CTA threads unconditionally (there is no early return in
+  `head_epilogue_wg`) and on barrier 5 not being used by any other code path.
+- Ordering: each writer runs `fence.proxy.async.shared::cta` before barrier 5.
+  After the read wait, warpgroup 0's first warp (containing `tid == 0`) enters
+  the existing `release_stage<M,N>(release, 1)` gate barrier 7, so stage 1
+  cannot be released to the producer until the 24 KiB bulk read completes.
+- PTX operand order and size were checked statically against the PTX ISA form
+  already used by the base code; 24576 is a multiple of 16 and both shared and
+  global addresses are 16-byte aligned. `ptxas` acceptance was not checked.
+- A future variant could avoid the wg2 coupling, but that would mix changes.
+- No arithmetic, layout, barrier-protocol, schedule or output byte changes.
+
+### Static checks actually run `[static_analysis]`
+
+CPU-only static checks. `evidence/verify_head_reduce24.py` checks patch scope,
+editable surface size, safe file names, no symlinks, clean forward/reverse apply,
+shared-memory slab and destination arithmetic and alignment, uniqueness and
+384-thread participation of named barrier 5, PTX reduce operand order and 24576
+size, unchanged head mbarrier/W5/stagger/arithmetic/layout markers, balanced
+braces, no new UUIDs, and the presence of this Hypothesis and Risks section.

@@ -10,7 +10,7 @@
 // TPoW-v1 Hopper sm_90a solver:
 // - Three warpgroups per CTA. Four stationary-W strips span the main, mid and side grids.
 // - Preswizzled 128-byte panels for linear TMA multicast, direct STG.E.128.CS epilogue
-// - Shared W5 fragment and one 8 KiB reduction per group in the fused projection
+// - Shared W5 fragment and one 24 KiB reduction across all three groups in the fused projection
 // - Precomputed 11-round PrgMidstate & 10-round DigestMidstate + async aux-stream weight PRG overlap
 // - BlockingSync (<= 0.02 CPU cores) + CUDA 12.x/13.x versioned driver entry point (cuTensorMapEncodeTiled v12000)
 #ifndef NDEBUG
@@ -360,10 +360,13 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
                         "r"(h[4 * n + 2]), "r"(h[4 * n + 3]) : "memory");
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-    asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
-    if (tid % 128 == 0) {
-        uint32_t* dst = part + size_t((row + warp * 16) / 16) * 512u;
-        asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.u32 [%0], [%1], 8192;\n"
+    // All three warpgroups write disjoint 8 KiB runs of one contiguous 24 KiB slab.
+    // A CTA-wide barrier retires the whole slab so one thread can issue one 24 KiB
+    // bulk reduction across all 12 warps (192 rows).
+    asm volatile("barrier.sync 5, 384;" ::: "memory");
+    if (tid == 0) {
+        uint32_t* dst = part + size_t(row / 16) * 512u;
+        asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.u32 [%0], [%1], 24576;\n"
                      "cp.async.bulk.commit_group;\n"
                      "cp.async.bulk.wait_group.read 0;"
                      :: "l"(dst), "r"(slab) : "memory");
