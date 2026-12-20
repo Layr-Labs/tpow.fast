@@ -24,7 +24,7 @@
 #define TPOW_STAGGER_T 15
 #endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 0
+#define TPOW_USE_SAT 1
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
@@ -128,6 +128,16 @@ SCHED_HD constexpr auto act_offset_tile_sel(unsigned panel, unsigned tile_row) {
     } else {
         return act_offset_tile(panel, tile_row);
     }
+}
+
+// A 4x4 cluster uses two diagonal 2x2 quadrants for activation
+// multicasts, the other two for weights. Ignore the cluster number.
+SCHED_HD constexpr bool square_x(unsigned rank) {
+    return ((rank ^ (rank >> 2)) & 2u) == 0u;
+}
+SCHED_HD constexpr bool feeds_square(unsigned sender, unsigned receiver) {
+    return square_x(sender) ? ((sender ^ receiver) & 3u) == 0u
+                            : ((sender ^ receiver) & 12u) == 0u;
 }
 
 struct Tile {
