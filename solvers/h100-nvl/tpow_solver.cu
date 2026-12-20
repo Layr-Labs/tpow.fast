@@ -47,7 +47,10 @@
 #define TPOW_HEAD_RED 0       // 1: per-element red.global.add (no smem staging, no deferred release)
 #endif
 #ifndef TPOW_W5_PREFETCH
-#define TPOW_W5_PREFETCH 1    // 1: prefetch the tile's 8 KiB W5 fragment slice into L1 during the mainloop
+#define TPOW_W5_PREFETCH 1    // 1: prefetch the tile's 8 KiB W5 fragment slice into L2 once per column tile
+#endif
+#ifndef TPOW_W5_PREFETCH_T
+#define TPOW_W5_PREFETCH_T 10 // K stage (0..14) that issues the once-per-column-tile bulk L2 prefetch
 #endif
 #ifndef TPOW_HEAD_WGMMA
 #define TPOW_HEAD_WGMMA (!TPOW_HEAD_RED) // 1: head via async wgmma m64n32k32 RS (B = swizzled W5 slice bulk-copied to smem)
@@ -488,6 +491,7 @@ hidden(const int8_t* __restrict__ x,
     uint32_t next[128];
     #pragma unroll
     for (auto& v : next) v = kOffset;
+    [[maybe_unused]] int pf_col = -1;
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
     // Only the low descriptor word changes. Keep all offsets in 16-byte units.
     const uint32_t low = (base >> 4) + (1u << 16);
@@ -541,22 +545,17 @@ hidden(const int8_t* __restrict__ x,
             if (HEAD && t == 15 && wg == 2) {
                 cute::warpgroup_wait<1>();
                 asm volatile("barrier.sync 3, 128;" ::: "memory");
-                // Use the L1-prefetched projection and distribute exactly 8 KiB
-                // over the 128 lanes that retired this A slab.
-                const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
-                const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
-                #pragma unroll
-                for (int n = 0; n < 4; ++n) {
-                    const unsigned off = n * 2048 + (tid & 127) * 16;
-                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
-                                 :: "r"(dst5 + off), "l"(src5 + off) : "memory");
-                }
-                asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
-                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                asm volatile("barrier.sync 3, 128;" ::: "memory");
-                if (tid == 256)
-                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
+                // One TMA bulk copy moves the 8 KiB projection slice into the
+                // retired A slab; its transaction completes the head barrier.
+                if (tid == 256) {
+                    const auto* src5 = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
+                    const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192;
+                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;"
                                  :: "r"(base + kHeadBarOffset) : "memory");
+                    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
+                                 "[%0], [%1], 8192, [%2];"
+                                 :: "r"(dst5), "l"(src5), "r"(base + kHeadBarOffset) : "memory");
+                }
             }
 #endif
             if (!HEAD && t == 15) {
@@ -573,9 +572,16 @@ hidden(const int8_t* __restrict__ x,
             // HEAD: keep the last stage (s == 1) owned through the epilogue; its A rows stage the partials.
             if (!HEAD || TPOW_HEAD_RED || t != 15) release_stage<M, N>(release, s);
 #if TPOW_W5_PREFETCH
-            if (HEAD && t == 12 && tile.load_bias) {
-                const char* pf = reinterpret_cast<const char*>(w5p + size_t(col / 32) * 128) + (tid % 64) * 128;
-                if (tid < 64) asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
+            if (HEAD && t == TPOW_W5_PREFETCH_T && tid == 0 && col != pf_col) {
+                // The W5 slice reaches shared memory through the TMA bulk copy,
+                // which reads from L2 and cannot use L1 lines. Pull the whole
+                // 8 KiB slice into L2 once per column tile, five K stages ahead
+                // of the t == 15 bulk copy. Tracking the column directly
+                // decouples the prefetch from the bias-load policy.
+                const char* pf = reinterpret_cast<const char*>(w5p) + size_t(col / 256) * 8192;
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+                             :: "l"(pf), "r"(8192u) : "memory");
+                pf_col = int(col);
             }
 #endif
         }

@@ -252,3 +252,44 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 2026-12-20 · Earlier once-per-column-tile bulk L2 prefetch for the fused-head W5 slice
+
+### Change
+
+This builds on the prior worker candidates that replaced the 512 per-lane
+`cp.async.ca.shared.global` loads of the 8 KiB pre-swizzled W5 slice in the fused L4+L5
+`hidden` kernel (`HEAD && TPOW_HEAD_WGMMA`) with one elected-thread TMA bulk copy
+(`mbarrier.arrive.expect_tx` 8192 + `cp.async.bulk.shared::cta.global`), and replaced the
+`t == 12` 64-thread `prefetch.global.L1` with one `cp.async.bulk.prefetch.L2.global` of
+8192 bytes (`twop-twop-w1-20261220T064226Z-head-w5-tma-bulk-001` and
+`twop-twop-w1-20261220T065412Z-head-w5-l2-prefetch-001`). The patch here adds two
+scheduling changes on top of that same fused-head path:
+
+1. The bulk L2 prefetch now issues at K stage `TPOW_W5_PREFETCH_T` = 10 (was `t == 12`),
+   giving five K stages of lead before the `t == 15` bulk copy instead of three.
+2. The prefetch guard no longer depends on `tile.load_bias`. A per-thread `pf_col`
+   register starts at -1 and is updated after each issue, so the prefetch fires exactly
+   when the CTA's column tile `col` changes (once per column tile), independent of the
+   bias-load policy.
+
+### Mechanism
+
+For the stationary-W schedules each CTA keeps its column tile for most iterations, so the
+slice is the same 8 KiB across tiles and `it == 0` is the only bias load; the supplemental
+side tail changes column when `u == 0`. On the default schedule `load_bias` therefore
+already coincides with a column-tile change, so guard change 2 is behaviour-preserving
+there and only removes a coupling to bias caching. `[static]` Change 1 moves the prefetch
+issue five stages ahead of the copy under the same single-thread, single-instruction form,
+which gives more time for the L2 fill under the streaming weight traffic. `[estimate]`
+Latency/energy reduction on the fused-head path only; no magnitude is claimed.
+
+### Scope and evidence
+
+`[static]` No arithmetic, layout, barrier or transfer-count changes. Local checks: patch
+scope, byte cap, alignment and bounds of the prefetch and copy addresses, a schedule
+enumeration over all grids proving that the old `tile.load_bias` guard and the new
+`col != pf_col` track fire on the same column-tile-change events, and issue counts
+(64 `prefetch.global.L1` -> 1 `cp.async.bulk.prefetch.L2.global` per column tile, now at
+`t == 10`). The CUDA build and any GPU timing could not be run here (no `nvcc`, no GPU,
+no remote GPU use).
