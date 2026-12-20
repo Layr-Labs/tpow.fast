@@ -209,19 +209,20 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset>
-__global__ void __launch_bounds__(384, 1) __cluster_dims__(2, 1, 1)
-embed_panel_v4_kernel(
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int Pages = 0>
+__device__ __forceinline__ void
+embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
-    const __grid_constant__ CUtensorMap tmap_w0,
+    const CUtensorMap* tmap_w0,
     const uint32_t* __restrict__ b0_adj,
     int8_t* __restrict__ y_panel,
     int M_rows,
     int M_tiles,
-    int x0_row_base)
+    int x0_row_base,
+    uint32_t* produced, uint32_t* consumed, int feed_pair)
 {
     using namespace detail;
-    static_assert(CN == 2);
+    static_assert(CN == 2 && (Pages == 0 || Pages >= 2));
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4);
     constexpr int kXSlots = TPOW_EMB_RING;
@@ -230,8 +231,8 @@ embed_panel_v4_kernel(
     constexpr uint32_t W_OFF = kXSlots * A;
     constexpr uint32_t BAR = W_OFF + NC * B, BIAS_OFF = BAR + 256;
     static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>());
-    const int first = blockIdx.x / CN, col = blockIdx.x % CN;
-    const int stride = gridDim.x / CN;
+    const int first = Pages ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
+    const int stride = Pages ? 2 : gridDim.x / CN;
     if (first >= M_tiles) return;
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -254,7 +255,7 @@ embed_panel_v4_kernel(
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(weights), "r"(NC * B) : "memory");
         #pragma unroll
         for (int p = 0; p < NC; ++p)
-            tma_load_cta(base + W_OFF + p * B, &tmap_w0, 0, (p * CN + col) * BN, weights, 0x14F0000000000000ULL);
+            tma_load_cta(base + W_OFF + p * B, tmap_w0, 0, (p * CN + col) * BN, weights, 0x14F0000000000000ULL);
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
@@ -273,7 +274,7 @@ embed_panel_v4_kernel(
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
         for (int step = 0; step < n_steps; ++step) {
-            const int mt = first + step * stride;
+            const int mt = Pages ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
@@ -315,12 +316,29 @@ embed_panel_v4_kernel(
         wait_parity(weights, 0);
         constexpr uint64_t kDescHi = (2ull << 62) | (32ull << 32);
         for (int step = 0; step < n_steps; ++step) {
-            const int mt = first + step * stride;
+            const int mt = Pages ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 4 ? 2 : 1)) & 1u;
             wait_parity(full_bar + slot * 8, phase);
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            const int r0 = mt * BM + wg * 64 + warp_in_wg * 16 + gid;
+
+            // Each pair writes 384 rows in three steps. Step 1 straddles the
+            // 192-row boundary. Wait for old rows before steps 0 and 1, then
+            // publish newly completed rows after steps 1 and 2.
+            if constexpr (Pages) {
+                if (step >= 3 * Pages && step % 3 != 2) {
+                    if (tid == 0) {
+                        uint32_t done;
+                        do {
+                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                         : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
+                        } while (done != 16u);
+                    }
+                    asm volatile("barrier.sync 5, 256;" ::: "memory");
+                }
+            }
+            const int tile_out = Pages ? mt % (6 * (Pages ? Pages : 1)) : mt;
+            const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
             int8_t* dst0 = y_panel
                 + tpow_schedule::act_offset_64(unsigned(col * 2), unsigned(r0 & ~63))
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
@@ -385,6 +403,11 @@ embed_panel_v4_kernel(
             }
             asm volatile("barrier.sync 4, 256;" ::: "memory");
             if (tid == 0) {
+                if constexpr (Pages) {
+                    if (step % 3 != 0)
+                        asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                     :: "l"(produced + 4 * (step / 3) + first * 2 + step % 3 - 1) : "memory");
+                }
                 asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + slot * 8) : "memory");
                 asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + slot * 8) : "memory");
             }
@@ -397,8 +420,8 @@ embed_panel_v4_kernel(
     constexpr uint32_t A = BM * 64, B = BN * 64;
     constexpr uint32_t BAR = 2 * A + NC * B, BIAS_OFF = BAR + 256;
     static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>());
-    const int first = blockIdx.x / CN, col = blockIdx.x % CN;
-    const int stride = gridDim.x / CN;
+    const int first = Pages ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
+    const int stride = Pages ? 2 : gridDim.x / CN;
     if (first >= M_tiles) return;
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -427,7 +450,7 @@ embed_panel_v4_kernel(
                      :: "r"(weights), "r"(NC * B) : "memory");
         #pragma unroll
         for (int p = 0; p < NC; ++p)
-            tma_load_cta(base + 2 * A + p * B, &tmap_w0, 0, (p * CN + col) * BN, weights, 0x14F0000000000000ULL);
+            tma_load_cta(base + 2 * A + p * B, tmap_w0, 0, (p * CN + col) * BN, weights, 0x14F0000000000000ULL);
     }
     // Both remote shared arrays must exist before either warpgroup writes.
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
@@ -599,6 +622,22 @@ embed_panel_v4_kernel(
 #endif
 }
 
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int Pages = 0>
+__global__ void __launch_bounds__(384, 1) __cluster_dims__(2, 1, 1)
+embed_panel_v4_kernel(
+    const EmbedInput* __restrict__ input,
+    const __grid_constant__ CUtensorMap tmap_w0,
+    const uint32_t* __restrict__ b0_adj,
+    int8_t* __restrict__ y_panel,
+    int M_rows,
+    int M_tiles,
+    int x0_row_base,
+    uint32_t* produced, uint32_t* consumed)
+{
+    embed_panel_v4_body<CN, ACC_OFFSET, Pages>(input, &tmap_w0, b0_adj, y_panel, M_rows, M_tiles,
+                                                x0_row_base, produced, consumed, int(blockIdx.x / CN));
+}
+
 template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset>
 struct CachedEmbedPanelV4Op {
     static constexpr int kSmemBytes = embed_panel_v4_smem_bytes<CN>();
@@ -634,7 +673,7 @@ struct CachedEmbedPanelV4Op {
         const int mt = mr / 128;
         embed_panel_v4_kernel<CN, ACC_OFFSET>
             <<<dim3(unsigned(pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
-                input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base);
+                input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base, nullptr, nullptr);
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
 

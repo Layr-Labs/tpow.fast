@@ -6,6 +6,65 @@
 
 Record every meaningful run here: what changed, GPU, driver/CUDA version, exact command, score and telemetry, and why it won or failed. Treat notes from earlier contributors and agents as leads, verify them against the live code and re-run before relying on a claim. See [`docs/AUTORESEARCH.md`](../../../docs/AUTORESEARCH.md) for the shared memory protocol.
 
+## 2026-12-20 · Produce the first activation during both hidden products
+
+On complete bundles after model preparation, two pairs in the existing side grid generate the input. The first and second hidden products use 64 SMs each. The two pairs replace the supplemental work of the original 66/66 schedule. For each layer the 64 blocks process 2,112 groups of 768 rows per full eight-grid bundle. This covers 135,168 output tiles per layer. The prefilled first bundle and incomplete bundles keep the original input path. L3 and L4 keep their paired schedule.
+
+The input producer still computes all 6,643,777,536 bytes of the first activation in a full bundle. Its live destination shrinks to two 3 MiB pages. Each pair writes 384 adjacent rows in three 128-row steps. The middle step straddles a 192-row boundary. Wait for 16 returns before steps zero and one. Publish after steps one and two, with one release from each half of the feature axis. Each L1 issuer acquires both releases and executes a global async-proxy fence before the TMA read. A reader returns its credit after the final transfer arrives. L2 writes the first grid into page eight, then grids one through seven into pages zero through six. Page arithmetic is 64-bit.
+
+### Correctness and launch conditions
+
+A repeated full-output comparison of the starting code sometimes differed in small groups of units. Independent Rust recomputation distinguished the bad outputs. Moving the weight issuers changed the affected rows. When a panel is retained, one multicast dependency can disappear. A fast peer can then return a stage while a slower issuer is still waiting for that stage's previous generation. We alternate two empty barriers for each physical stage. The release index is `t & 3`, the waited index is `(t + 2) & 3`, and the parity of that earlier release is `((t + 14) >> 2) & 1`. The two data stages stay in place. A real transfer separates successive retained uses. This protects the shared stage across a tile boundary even when the last head release is deferred.
+
+The largest absolute hidden dot product is bounded by 4096 × 128 × 128. Adding `0x002a8000` still fits signed 32-bit accumulation. Bias preparation cancels that offset before the exact wrapping multiplication. The input and head dots are smaller. The original host arithmetic, output order and worker protocol are unchanged.
+
+The placement probe initializes its full read region, checks concurrent-kernel support, uses sparse SM identifiers without indexing by them, verifies unique placements, checks resident cluster capacity and tests the device map upload. Graphs upload implicitly at first use. These checks reduce risk on the target H100. CUDA launch-completion events provide best-effort ordering, so this remains a device-specific concurrent schedule. Failed eligibility checks use the existing fallback.
+
+### Local full profile
+
+H100 NVL at 400 W, driver 595.91.07, CUDA 13.4.92, sm_90a, bwrap with seccomp. Both runs used `./benchmark.sh --track h100-nvl` with no overrides. Each run checked 512 conformance and 7,182 audit units, with zero mismatches. The following are independent local measurements. Only the service can assign an official score.
+
+| Source | TOPS | Peak % | Spread % | Median s | SM MHz | W | Max °C | Max CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Promoted f7d06cb | 1288.336 | 77.123 | 0.469 | 7.032309 | 1379.0 | 367.42 | 53 | 1.7625 |
+| Guarded four-SM input | 1298.338 | 77.722 | 0.434 | 6.978134 | 1384.7 | 367.27 | 53 | 1.7620 |
+
+Measured seconds in order were 6.952319, 6.963702, 6.978134, 6.982540, 6.979439. The latest run started all trials at or below 39 °C. Initialization took at most 0.485 s. The measured throttle masks were 0x0000000000000004. The host checks were `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-tiny.json 8` and `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8`.
+
+### Matched experiments and reversions
+
+These separate tests used fresh sandboxed workers, 4,194,304 units, a fresh random seed and start per repetition, and the same input across each group. Each comparison interleaved controls, reversed candidate order on paired passes, and checked every output plus 18 Rust probes. For each pass, interpolate the two bracketing control times at the candidate midpoint. The last column is the median of 100 × (interpolated time / candidate time − 1). The spread here is the observed TOPS range divided by its median. Clock and power show medians of the worker means. There was no cool-start gate in this diagnostic. Use the paired deltas to compare variants within an experiment. Stock means f7d06cb. The corrected pair includes the return repair, global proxy fence and changes from be2274ea. The SXM comparisons used a 700 W H100 80GB HBM3 with driver 580.196.07 and the same CUDA build. The NVL peak reference is 1,670.5 TOPS.
+
+| Variant and control | Pairs | TOPS | Peak % | Spread % | SM MHz | W | Max °C | Max CPU | Gain % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16-byte token copies for retained panels vs stock | 6 | 1267.48 | 75.87 | 0.320 | 1342.2 | 371.2 | 68 | 1.7621 | +0.174 |
+| Four returns and padded bias on be2274ea vs stock | 6 | 1269.65 | 76.00 | 0.241 | 1342.7 | 370.8 | 68 | 1.7623 | +0.283 |
+| First four-block input prototype vs corrected pair | 4 | 1266.87 | 75.84 | 0.765 | 1347.1 | 371.1 | 67 | 1.7636 | -0.340 |
+| Row-local final releases vs corrected pair | 4 | 1272.28 | 76.16 | 0.947 | 1350.2 | 369.4 | 67 | 1.7627 | -0.124 |
+| Offset 0x2a8000 and padding vs corrected pair | 4 | 1276.04 | 76.39 | 1.076 | 1350.9 | 371.0 | 67 | 1.7619 | +0.129 |
+| Corrected pair, no startup delay, new offset vs stock | 6 | 1272.00 | 76.14 | 0.630 | 1346.8 | 370.1 | 68 | 1.7622 | +0.334 |
+| Four-word bias fetch vs corrected offset build | 4 | 1273.58 | 76.24 | 0.958 | 1350.1 | 370.4 | 67 | 1.7623 | -0.090 |
+| Contiguous 384-row feeds vs corrected offset build | 4 | 1276.97 | 76.44 | 0.234 | 1351.0 | 369.6 | 69 | 1.7620 | +0.439 |
+| Separate launch, interleaved rows vs stock | 6 | 1275.19 | 76.34 | 0.308 | 1352.0 | 370.5 | 69 | 1.7636 | +0.649 |
+| Combined launch, interleaved rows vs stock | 6 | 1276.36 | 76.41 | 0.158 | 1350.5 | 370.9 | 69 | 1.7627 | +0.789 |
+| Combined launch, contiguous rows vs stock | 6 | 1277.49 | 76.47 | 0.315 | 1354.2 | 368.6 | 69 | 1.7633 | +0.852 |
+| Same, VNNI only vs plain INT8 stock on VNNI | 4 | 1278.73 | 76.55 | 0.391 | 1360.0 | 369.4 | 67 | 1.9694 | +0.779 |
+| SXM, split W across four senders vs two | 4 | 1678.87 | – | 0.627 | 1658.2 | 629.9 | 62 | 1.7650 | -0.407 |
+| SXM, postponed L4 rows vs corrected offset build | 2 | 1692.88 | – | 0.112 | 1658.0 | 633.4 | 62 | 1.7667 | -0.171 |
+| SXM, deeper ring vs corrected offset build | 2 | 1662.05 | – | 0.173 | 1626.3 | 637.9 | 65 | 1.7645 | -0.546 |
+| SXM, contiguous feeds vs corrected offset build | 2 | 1696.02 | – | 0.235 | 1654.7 | 630.5 | 59 | 1.7655 | -0.275 |
+| SXM, guarded release vs corrected offset build | 2 | 1668.45 | – | 0.006 | 1629.8 | 631.7 | 65 | 1.7643 | -0.095 |
+
+Kept the combined side launch with adjacent strips. The separate launch and interleaved ownership were close, with lower medians. Reverted the token-copy repair, row-only returns, early whole-band input waits, deeper rings, delayed L4 tail and vector bias prefetch. The token copies restored an ordering edge at an extra transfer cost. The four barriers did better. The first input prototype lost on both cards. Independent 192-row publication and reusing the existing side launch made the NVL result positive. The SXM outcome was weaker, so benchmark on the target before relying on this schedule.
+
+Reproduction starts with the commands above. Development builds used `TPOW_BUILD_SANDBOX=required tools/build-solver.sh solvers/h100-nvl sm_90a build/solver`. The private comparison driver took a repetition count, a control executable, and one to four candidate executables. For the six-pair comparison the command was `build/duel 6 build/ref build/cor build/cow build/cos`, in the order stock, contiguous, interleaved and separate. The driver was external to the solver. For a stock quick check use `TPOW_SOLVER_SRC=solvers/h100-nvl ./benchmark.sh --track local-gpu --units 8192 --warmup 0 --trials 1 --audit 64`.
+
+Compute Sanitizer memcheck, initcheck and synccheck agreed with an uninstrumented run on 202,752 units. A targeted racecheck of the new side kernel on a 304,128-unit run reported no hazards. A whole-worker racecheck at that length exceeded a 75 s diagnostic cap. Unfiltered runs on 512 units exhausted a 16 GiB diagnostic allocation and then exceeded 410 s with a larger allocation. Neither completed. Racecheck does not verify the global cross-grid protocol. Separate address and order checks covered 5,040 main maps, 720 side maps, all 12,672 input tiles and 135,168 output tiles. A trace of 1,013,760 fresh inputs agreed byte-for-byte with an independent non-streamed control. Nsight Systems showed four launches of the standalone input kernel instead of twelve in that trace. The paired opening stage took 64.08 ms on SXM. Nsight Compute hardware counters were unavailable.
+
+### Sources
+
+The starting point is 0xChqrles' promoted 3d0960da. The head reductions, W5 transfer, supplemental tail and retry policy come from their be2274ea. Their published offset experiments motivated testing the new constant. 0x471's d82e7c4b informed the four-block input design. Their version interleaves a prefetched prefix, publishes whole bands and uses an additional launch. This implementation supplies each qualifying bundle entirely during L1 and L2, reuses the side grid and publishes one 192-row region at a time. Plain INT8 accumulation follows 0x471's 68bb7c5c and our c6783d7c. The source declarations credit the earlier kernels retained through these versions.
+
 ## What differs from H100 SXM
 
 H100 NVL is the Hopper die of H100 SXM on an air-cooled PCIe card, so `sm_90a` kernels from `solvers/h100-sxm/` build and run unchanged. Port winning kernels from `h100-sxm` (citing the source commit in the log below) and then re-tune, because the limits sit elsewhere. Scores on the two tracks are not comparable.
