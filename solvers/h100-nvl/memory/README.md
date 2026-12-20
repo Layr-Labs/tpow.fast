@@ -252,3 +252,117 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
 
 **Update (2026-12-18):** `leaderboards/h100-nvl.json` tightened `init_timeout_s` from `300 s` to `15 s` (subsequently raised to `30 s` after observing `#229`'s legitimate `10.0–10.9 s` multi-kernel init) and removed `kPreReadyIdleSeconds = 175` from `solvers/h100-nvl/tpow_solver.cu` to restore fast ranked runs and prevent untimed pre-`READY` cooling. The underlying `c40422ff` kernel code is kept intact.
+
+## 2026-12-20 · Integrated fused-head hot path: TMA bulk W5 copy, earlier bulk L2 prefetch, partial-sum L2 evict_last
+
+### Change
+
+This entry combines three related hot-path edits in the fused L4+L5 `hidden` kernel
+(`HEAD && TPOW_HEAD_WGMMA`, the active ranked path) on base `696c603`:
+
+1. **TMA bulk W5 copy.** At `t == 15`, warpgroup 2 keeps its `warpgroup_wait<1>()` and
+   first `barrier.sync 3, 128`, then replaces the 512 per-lane
+   `cp.async.ca.shared.global` 16-byte copies, commit/wait, shared-proxy fence and
+   second named barrier with one elected-thread sequence: `mbarrier.arrive.expect_tx`
+   with 8192 bytes and `cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes`
+   from thread 256 into the retired A slab at
+   `base + kStageBytes + kPanelBytes + 2 * 8192`. The existing head barrier keeps
+   arrival count 1 and is completed by the 8192-byte transaction.
+2. **Earlier once-per-column bulk L2 prefetch.** The `t == 12` 64-thread
+   `prefetch.global.L1` of the W5 slice is replaced by one thread-0
+   `cp.async.bulk.prefetch.L2.global` of 8192 bytes at `TPOW_W5_PREFETCH_T = 10`, five
+   K stages before the bulk copy. A per-thread `pf_col` register fires the hint once per
+   column tile instead of tying it to the bias-load policy.
+3. **Partial-sum L2 `evict_last`.** A `createpolicy.fractional.L2::evict_last` descriptor
+   is created once per CTA when `HEAD && !TPOW_HEAD_RED` and passed to the two
+   `cp.reduce.async.bulk` partial-sum reductions: 8192 bytes per warpgroup in
+   `head_epilogue_wg` and 2048 bytes per warp in the non-WGMMA fallback
+   `head_epilogue`. The `.L2::cache_hint` form keeps the small partial-sum working set
+   (12 units x 2 KiB = 24 KiB per row tile) resident while the column tiles reduce into
+   it.
+
+### Why
+
+`[estimate]` The head barrier gates the eight RS WGMMA instructions of
+`head_epilogue_wg` on every L4 tile. Replacing 512 LSU copies and two named barriers with
+one TMA transaction reduces instructions and removes a barrier from that critical path.
+The bulk copy reads through L2, so the W5 prefetch must target L2 rather than L1; moving
+it to K stage 10 gives a longer fill window, and issuing it once per column tile avoids
+redundant hints while the slice is unchanged. Marking the reduction destinations
+`evict_last` gives them priority over streaming activation and weight traffic in the
+60 MiB L2, so successive column reductions can hit L2. No arithmetic, permutation,
+requantization, transfer byte count, layout or reduction order changes.
+
+### Scope and evidence
+
+- `[static]` Source and local Python checks: shared offsets, 16/1024-byte alignment,
+  destination bounds below `kHeadBarOffset`, 8192-byte `expect_tx`/copy size, arrival
+  count 1 and parity `iter & 1`; schedule enumeration showing the per-column prefetch
+  set matches the prior guard on the stationary schedule; PTX qualifier order for the
+  cache-hinted reduction; single creation of the evict_last descriptor; clean reverse
+  application of the candidate patch; editable surface below 8 MiB.
+- `[not run]` This host has no `nvcc`, no CUDA toolkit and no GPU, and remote GPU use is
+  not allowed. The CUDA build, conformance/audit runs and ranked TOPS measurement were
+  not executed here. No speedup magnitude is claimed.
+- Reused worker candidates: `twop-twop-w1-20261220T064226Z-head-w5-tma-bulk-001`,
+  `twop-twop-w1-20261220T065412Z-head-w5-l2-prefetch-001`,
+  `twop-twop-w1-20261220T074515Z-head-prefetch-lead-001` and
+  `twop-twop-w1-20261220T072836Z-head-part-l2-policy-001` (directories, not prior
+  submissions; no submission UUIDs reused).
+
+## 2026-12-20 · Integrated fused-head hot path with stagger T=14: TMA bulk W5 copy, earlier bulk L2 prefetch, partial-sum L2 evict_last
+
+### Change
+
+This entry is the integrated hot-path candidate on base `696c603`. It keeps the
+fused-head edits from the previous integrated candidate and adds the one-K-stage
+earlier warpgroup-2 stagger (`TPOW_STAGGER_T = 14` in `schedule.cuh`):
+
+1. **TMA bulk W5 copy.** At `t == 15`, warpgroup 2 keeps `warpgroup_wait<1>()` and the
+   first `barrier.sync 3, 128`, then replaces the 512 per-lane
+   `cp.async.ca.shared.global` 16-byte copies, commit/wait, shared-proxy fence, second
+   named barrier and explicit arrival with one elected thread (tid 256):
+   `mbarrier.arrive.expect_tx` (8192 bytes) and
+   `cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes` into the retired A
+   slab at `base + kStageBytes + kPanelBytes + 2 * 8192`.
+2. **Earlier once-per-column bulk L2 prefetch.** The `t == 12` 64-thread
+   `prefetch.global.L1` of the W5 slice is replaced by one thread-0
+   `cp.async.bulk.prefetch.L2.global` of 8192 bytes at `TPOW_W5_PREFETCH_T = 10`, with a
+   per-thread `pf_col` register so it fires once per column tile.
+3. **Partial-sum L2 `evict_last`.** One `createpolicy.fractional.L2::evict_last`
+   descriptor per CTA is passed to both `cp.reduce.async.bulk` partial-sum reductions
+   (8192 bytes per warpgroup, 2048 bytes per warp in the fallback).
+4. **Warpgroup-2 stagger at K stage 14.** `TPOW_STAGGER_T` goes from `15` to `14`. At
+   `t == 14` warpgroup 1 executes `barrier.sync 4, 256` before its WGMMA issue, and
+   warpgroup 2 executes `barrier.arrive 4, 256` after its WGMMA issue. Warpgroup 2 runs
+   ahead by one K stage from that point, so it reaches its `t == 15` W5 copy and the
+   fused head epilogue one K stage earlier.
+
+### Why
+
+`[estimate]` The TMA copy and the earlier L2 prefetch shorten the head-load path while
+the evict_last hints keep the small partial-sum records in L2. The stagger moves
+warpgroup 2's start of the head epilogue and its `t == 15` bulk copy one K stage earlier
+relative to warpgroup 1. The W5 slice still has five K stages of L2 prefetch lead
+because the issuing thread is in warpgroup 0, which the stagger does not delay. No
+arithmetic, layout, transfer size or reduction order changes. No speedup magnitude is
+claimed; the ranked H100 NVL harness must measure it.
+
+### Scope and evidence
+
+- `[static]` Local Python checks: layout offsets and alignment, head mbarrier
+  arrival/tx/parity model, prefetch fire-set model, cache-hint qualifier order,
+  `TPOW_STAGGER_T = 14` default and range assert, barrier-4 sites, named-barrier
+  disjointness, and an order model of producer, three warpgroups, barrier 4, stage
+  release gates and the head barrier for the combined path (T=14 and T=15, four tiles,
+  no deadlock and no read-before-ready).
+- `[not run]` This host has no `nvcc`, no CUDA toolkit and no GPU, and remote GPU use is
+  not allowed. CUDA build, conformance/audit and ranked TOPS measurement were not
+  executed. No speedup magnitude is claimed.
+- Reused worker candidates (directories, not prior submissions; no submission UUIDs
+  reused): `twop-twop-w1-20261220T064226Z-head-w5-tma-bulk-001`,
+  `twop-twop-w1-20261220T065412Z-head-w5-l2-prefetch-001`,
+  `twop-twop-w1-20261220T074515Z-head-prefetch-lead-001`,
+  `twop-twop-w1-20261220T072836Z-head-part-l2-policy-001` (combined in
+  `twop-twop-w1-20261220T082922Z-head-tma-l2-part-001`) and
+  `twop-twop-w1-20261220T070730Z-stagger-t14-001` (`TPOW_STAGGER_T = 14`).

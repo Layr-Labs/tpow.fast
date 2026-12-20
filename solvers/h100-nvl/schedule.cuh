@@ -18,7 +18,10 @@
 #define TPOW_READY_SLEEP 1
 #endif
 #ifndef TPOW_STAGGER_T
-#define TPOW_STAGGER_T 15
+// K stage where wg1 yields to wg2 before its own wgmma issue. 14 starts the
+// warpgroup-2 stagger one K stage earlier than the previous 15, so wg2 reaches
+// the fused-head epilogue and its t==15 W5 TMA bulk copy one stage sooner.
+#define TPOW_STAGGER_T 14
 #endif
 #ifndef TPOW_USE_SAT
 #define TPOW_USE_SAT 1
