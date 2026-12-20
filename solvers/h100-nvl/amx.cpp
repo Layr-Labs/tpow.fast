@@ -1292,6 +1292,7 @@ void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_bas
     uint64_t kcnt, qcnt;
     const uint8_t* wp;
     const uint32_t* qm = &kVnniQMul;
+    const uint32_t* pm = kVnniPermDeint;
     if constexpr (PfMode == 0) {
         asm volatile(
             ".p2align 5\n\t"
@@ -1320,17 +1321,18 @@ void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_bas
             "vmovdqu32  64(%[bias]), %%zmm26\n\t"
             "vmovdqu32 128(%[bias]), %%zmm27\n\t"
             "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
+            "vmovdqa64 (%[pm]), %%zmm29\n\t"
+            VNNI_EPILOGUE_PACK64_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
+            VNNI_EPILOGUE_PACK64_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
+            VNNI_EPILOGUE_PACK64_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
+            VNNI_EPILOGUE_PACK64_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
+            VNNI_EPILOGUE_PACK64_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
+            VNNI_EPILOGUE_PACK64_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
             "addq $24576, %[y]\n\t"
             "decq %[pic]\n\t"
             "jnz 0b\n\t"
             : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
             : VNNI_CLOBBER_ALL_ZMM
         );
     } else if constexpr (PfMode == 1) {
@@ -1373,17 +1375,18 @@ void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_bas
             "vmovdqu32  64(%[bias]), %%zmm26\n\t"
             "vmovdqu32 128(%[bias]), %%zmm27\n\t"
             "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
+            "vmovdqa64 (%[pm]), %%zmm29\n\t"
+            VNNI_EPILOGUE_PACK64_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
+            VNNI_EPILOGUE_PACK64_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
+            VNNI_EPILOGUE_PACK64_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
+            VNNI_EPILOGUE_PACK64_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
+            VNNI_EPILOGUE_PACK64_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
+            VNNI_EPILOGUE_PACK64_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
             "addq $24576, %[y]\n\t"
             "decq %[pic]\n\t"
             "jnz 0b\n\t"
             : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
             : VNNI_CLOBBER_ALL_ZMM
         );
     } else {
@@ -1423,17 +1426,18 @@ void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_bas
             "vmovdqu32  64(%[bias]), %%zmm26\n\t"
             "vmovdqu32 128(%[bias]), %%zmm27\n\t"
             "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
+            "vmovdqa64 (%[pm]), %%zmm29\n\t"
+            VNNI_EPILOGUE_PACK64_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
+            VNNI_EPILOGUE_PACK64_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
+            VNNI_EPILOGUE_PACK64_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
+            VNNI_EPILOGUE_PACK64_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
+            VNNI_EPILOGUE_PACK64_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
+            VNNI_EPILOGUE_PACK64_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
             "addq $24576, %[y]\n\t"
             "decq %[pic]\n\t"
             "jnz 0b\n\t"
             : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
             : VNNI_CLOBBER_ALL_ZMM
         );
     }

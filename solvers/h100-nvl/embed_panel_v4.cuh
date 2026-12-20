@@ -328,11 +328,15 @@ embed_panel_v4_body(
             if constexpr (Pages) {
                 if (step >= 3 * Pages && step % 3 != 2) {
                     if (tid == 0) {
+                        const uint32_t* p_cons = consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3;
                         uint32_t done;
-                        do {
+                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                     : "=r"(done) : "l"(p_cons) : "memory");
+                        while (done != 16u) {
+                            asm volatile("nanosleep.u32 256;" ::: "memory");
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
-                        } while (done != 16u);
+                                         : "=r"(done) : "l"(p_cons) : "memory");
+                        }
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }

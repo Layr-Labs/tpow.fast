@@ -51,11 +51,11 @@
 #ifndef TPOW_LATE_JOIN
 #define TPOW_LATE_JOIN 1
 #endif
-#ifndef TPOW_VNNI_TARGET_PCT
-#define TPOW_VNNI_TARGET_PCT (TPOW_VNNI_PACK16 ? (TPOW_LATE_JOIN ? 198 : 199) : 195)
+#ifndef TPOW_VNNI_TARGET_PM
+#define TPOW_VNNI_TARGET_PM (TPOW_VNNI_PACK16 ? (TPOW_LATE_JOIN ? 1988 : 1992) : 1950)
 #endif
-#ifndef TPOW_VNNI_CAP_PCT
-#define TPOW_VNNI_CAP_PCT (TPOW_VNNI_PACK16 ? 200 : 198)
+#ifndef TPOW_VNNI_CAP_PM
+#define TPOW_VNNI_CAP_PM (TPOW_VNNI_PACK16 ? 2000 : 1980)
 #endif
 #ifndef TPOW_VNNI_GRACE_MS
 #define TPOW_VNNI_GRACE_MS 500
@@ -63,7 +63,7 @@
 namespace amx {
 constexpr unsigned drain=1;
 constexpr int threads=TPOW_AMX_THREADS, target=177;
-constexpr int vnni_target=TPOW_VNNI_TARGET_PCT, vnni_cap=TPOW_VNNI_CAP_PCT;
+constexpr int vnni_target_pm=TPOW_VNNI_TARGET_PM, vnni_cap_pm=TPOW_VNNI_CAP_PM;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;
