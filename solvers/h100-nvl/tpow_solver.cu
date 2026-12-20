@@ -205,7 +205,10 @@
 #define TPOW_PIPE_L34_SWAP 1  // 0: L3@uGPU_A || L4+head@uGPU_B; 1: L3@uGPU_B || L4+head@uGPU_A (+0.9 T NVL / +6.2 T SXM)
 #endif
 #ifndef TPOW_PIPE_PHASE_CYC
-#define TPOW_PIPE_PHASE_CYC 20000u // consumer it==0 startup phase lock (cycles) for 2-slot 6 MiB L2 ring
+#define TPOW_PIPE_PHASE_CYC 12000u // consumer it==0 startup phase lock base (cycles) for 2-slot 6 MiB L2 ring
+#endif
+#ifndef TPOW_PIPE_PHASE_STEP_CYC
+#define TPOW_PIPE_PHASE_STEP_CYC 5000u // per-cluster consumer phase spread (4 clusters x 5k cyc; mean ~20k, smooths di/dt)
 #endif
 #define TPOW_UGPU_PIPE_ACTIVE (TPOW_UGPU_PIPE > 0 && TPOW_UGPU_LOCAL && TPOW_MAIN_4X4 && \
                                TPOW_SIDE_TOPO == 2 && TPOW_ACT_RING9 && TPOW_BLOCK384 && \
@@ -1622,8 +1625,10 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring) {
             } else {
                 pipe_wait_ge<48u>(c_pipe.prod_done + rq);
                 if constexpr (TPOW_PIPE_PHASE_CYC > 0u) {
+                    const unsigned long long delay = static_cast<unsigned long long>(TPOW_PIPE_PHASE_CYC) +
+                                                     static_cast<unsigned long long>((blockIdx.x >> 4) & 3u) * TPOW_PIPE_PHASE_STEP_CYC;
                     const unsigned long long t0 = clock64();
-                    while ((clock64() - t0) < static_cast<unsigned long long>(TPOW_PIPE_PHASE_CYC)) {}
+                    while ((clock64() - t0) < delay) {}
                 }
             }
         }
