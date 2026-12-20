@@ -1,163 +1,577 @@
-// The AVX2 build omits AVX-512 entirely, including in the benchmark.
-namespace T11_ENGINE {
-#if T8_NATIVE
-T11_ISA inline void row(const int32_t* src,const uint32_t* bias,int8_t* out) {
-#if T11_AVX2
-    __m256i v[4];
-    #pragma GCC unroll 4
-    for(int i=0;i<4;++i) {
-        auto x=_mm256_load_si256(reinterpret_cast<const __m256i*>(src+8*i));
-        auto b=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias+8*i));
-        auto m=_mm256_mullo_epi32(x,_mm256_set1_epi32(int(tpow::Q_MUL)));
-        v[i]=_mm256_srli_epi32(_mm256_add_epi32(m,b),24);
-    }
-    auto lo=_mm256_packus_epi32(v[0],v[1]),hi=_mm256_packus_epi32(v[2],v[3]);
-    // VPACKUS is lane local. Interleave low and high 128-bit halves.
-    auto z=_mm256_permutevar8x32_epi32(_mm256_packus_epi16(lo,hi),
-                                         _mm256_setr_epi32(0,4,1,5,2,6,3,7));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out),z);
-#else
-    __m128i v[2];
-    #pragma GCC unroll 2
-    for(int i=0;i<2;++i) {
-        auto x=_mm512_load_si512(src+16*i),b=_mm512_loadu_si512(bias+16*i);
-        auto m=_mm512_mullo_epi32(x,_mm512_set1_epi32(int(tpow::Q_MUL)));
-        v[i]=_mm512_maskz_cvtepi32_epi8(0xffff,_mm512_maskz_srli_epi32(0xffff,_mm512_add_epi32(m,b),24));
-    }
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out),_mm256_set_m128i(v[1],v[0]));
-#endif
-}
-#else
-inline void row(const int32_t* src,const uint32_t* bias,int8_t* out) {
-    uint8_t b[32];
-    for(int j=0;j<32;++j) b[j]=uint8_t((uint32_t(src[j])*tpow::Q_MUL+bias[j])>>24);
-#if T11_AVX2
-    uint8_t lanes[32];
-    for(int w=0;w<8;++w)
-        __builtin_memcpy(lanes+w*4,b+(w%4)*8+(w/4)*4,4);
-    for(int w=0;w<8;++w)
-        __builtin_memcpy(out+w*4,lanes+(w%2)*16+(w/2)*4,4);
-#else
-    __builtin_memcpy(out,b,32);
-#endif
-}
-#endif
+#pragma once
 
-template<int depth,int cols,bool pipe,bool streamA,bool streamB,bool profile>
-T11_ISA inline void tile(Args& arg,const int8_t* a,const int8_t* w,
-                          const uint32_t* bias,int8_t* y,int i,int j,
-                          int strip,int count,int slot,Pending& prev) {
-    constexpr int stride=cols==32?32:64;
-    int32_t* sums=arg.batch.sums[pipe ? slot : 0];
-    const int8_t* left=a+i*depth;
-    const int8_t* right=w+j*depth;
-    int8_t* dst=y+i*cols+(j/64)*2048+j%64;
-    uint64_t begin=tick<profile>(),inside=0;
-#if T8_NATIVE
-    _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
-    // Split one next-panel prefetch over up to eight row tiles.
-    int taps=count>=256?8:4;
-    int step=2048/taps;
-    const int8_t* future=nullptr;
-    const int next=j+(arg.reverse?-32:32);
-    if (depth==4096 && cols==4096 && plan.prefetch && unsigned(next)<unsigned(cols) && i<taps*32)
-        future=w+next*depth+(i/32)*(32*depth/taps);
-    #pragma GCC unroll 2
-    for (int k=0;k<depth/64;++k,left+=2048,right+=2048) {
-        if constexpr(streamA) { _tile_stream_loadd(4,left,64); _tile_stream_loadd(5,left+1024,64); }
-        else { _tile_loadd(4,left,64); _tile_loadd(5,left+1024,64); }
-        if constexpr(streamB) { _tile_stream_loadd(6,right,64); }
-        else { _tile_loadd(6,right,64); }
-        _tile_dpbssd(0,4,6);
-        if constexpr(streamB) { _tile_stream_loadd(7,right+1024,64); }
-        else { _tile_loadd(7,right+1024,64); }
-        _tile_dpbssd(2,5,6); _tile_dpbssd(1,4,7);
-        if (future) for(int off=0;off<step;off+=64)
-            _mm_prefetch(reinterpret_cast<const char*>(future+k*step+off),_MM_HINT_T1);
-        if constexpr(pipe) if(prev.dst && !(k&1)) {
-            auto r=tick<profile>();
-            row(prev.sums+(k/2)*32,prev.bias,prev.dst+(k/2)*64);
-            if constexpr(profile) inside+=tick<true>()-r;
-        }
-        _tile_dpbssd(3,5,7);
+// Zero-spill pure-CPU AVX-512 VNNI microkernels (6x64, 4x64, 8x32) with fused
+// requantization and zero-overhead u8-shifted activation pipeline, plus scalar
+// fallback for emulation / non-x86 local testing.
+//
+// Included only by amx.cpp after <immintrin.h> (when VNNI_NATIVE == 1) and tpow_device.cuh.
+
+namespace amx_vnni {
+
+#if VNNI_NATIVE
+
+#define VNNI_TARGET __attribute__((noinline, target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")))
+
+// Helper macros for hand-scheduled, zero-spill AT&T inline-asm VNNI K-steps.
+// Uses a single base pointer %[a] + constant row offsets (5 GPRs total -> 0 push/pop, 0 ZMM spills!).
+// AT&T operand order for vpdpbusd: vpdpbusd src2(s8_weights), src1(u8_act), dst(s32_acc).
+
+#define VNNI_ASM_PREFETCH_W(W_OFF)                                                                 \
+    "prefetcht0 " #W_OFF "+1024(%[w])\n\t"                                                         \
+    "prefetcht0 " #W_OFF "+1088(%[w])\n\t"                                                         \
+    "prefetcht0 " #W_OFF "+1152(%[w])\n\t"                                                         \
+    "prefetcht0 " #W_OFF "+1216(%[w])\n\t"
+
+#define VNNI_ASM_STEP_6x64(K_OFF, W_OFF, S1, S2, S3, S4, S5)                                       \
+    "vmovdqa64 " #W_OFF "+0(%[w]), %%zmm24\n\t"                                                    \
+    "vmovdqa64 " #W_OFF "+64(%[w]), %%zmm25\n\t"                                                   \
+    "vmovdqa64 " #W_OFF "+128(%[w]), %%zmm26\n\t"                                                  \
+    "vmovdqa64 " #W_OFF "+192(%[w]), %%zmm27\n\t"                                                  \
+    "vpbroadcastd " #K_OFF "(%[a], %[k]), %%zmm28\n\t"                                             \
+    "vpbroadcastd " #K_OFF "+" #S1 "(%[a], %[k]), %%zmm29\n\t"                                     \
+    "vpdpbusd %%zmm24, %%zmm28, %%zmm0\n\t"                                                        \
+    "vpdpbusd %%zmm25, %%zmm28, %%zmm1\n\t"                                                        \
+    "vpdpbusd %%zmm26, %%zmm28, %%zmm2\n\t"                                                        \
+    "vpdpbusd %%zmm27, %%zmm28, %%zmm3\n\t"                                                        \
+    "vpbroadcastd " #K_OFF "+" #S2 "(%[a], %[k]), %%zmm30\n\t"                                     \
+    "vpdpbusd %%zmm24, %%zmm29, %%zmm4\n\t"                                                        \
+    "vpdpbusd %%zmm25, %%zmm29, %%zmm5\n\t"                                                        \
+    "vpdpbusd %%zmm26, %%zmm29, %%zmm6\n\t"                                                        \
+    "vpdpbusd %%zmm27, %%zmm29, %%zmm7\n\t"                                                        \
+    "vpbroadcastd " #K_OFF "+" #S3 "(%[a], %[k]), %%zmm31\n\t"                                     \
+    "vpdpbusd %%zmm24, %%zmm30, %%zmm8\n\t"                                                        \
+    "vpdpbusd %%zmm25, %%zmm30, %%zmm9\n\t"                                                        \
+    "vpdpbusd %%zmm26, %%zmm30, %%zmm10\n\t"                                                       \
+    "vpdpbusd %%zmm27, %%zmm30, %%zmm11\n\t"                                                       \
+    "vpbroadcastd " #K_OFF "+" #S4 "(%[a], %[k]), %%zmm28\n\t"                                     \
+    "vpdpbusd %%zmm24, %%zmm31, %%zmm12\n\t"                                                       \
+    "vpdpbusd %%zmm25, %%zmm31, %%zmm13\n\t"                                                       \
+    "vpdpbusd %%zmm26, %%zmm31, %%zmm14\n\t"                                                       \
+    "vpdpbusd %%zmm27, %%zmm31, %%zmm15\n\t"                                                       \
+    "vpbroadcastd " #K_OFF "+" #S5 "(%[a], %[k]), %%zmm29\n\t"                                     \
+    "vpdpbusd %%zmm24, %%zmm28, %%zmm16\n\t"                                                       \
+    "vpdpbusd %%zmm25, %%zmm28, %%zmm17\n\t"                                                       \
+    "vpdpbusd %%zmm26, %%zmm28, %%zmm18\n\t"                                                       \
+    "vpdpbusd %%zmm27, %%zmm28, %%zmm19\n\t"                                                       \
+    "vpdpbusd %%zmm24, %%zmm29, %%zmm20\n\t"                                                       \
+    "vpdpbusd %%zmm25, %%zmm29, %%zmm21\n\t"                                                       \
+    "vpdpbusd %%zmm26, %%zmm29, %%zmm22\n\t"                                                       \
+    "vpdpbusd %%zmm27, %%zmm29, %%zmm23\n\t"
+
+#define VNNI_ASM_STEP_4x64(K_OFF, W_OFF, S1, S2, S3)                                               \
+    "vmovdqa64 " #W_OFF "+0(%[w]), %%zmm24\n\t"                                                    \
+    "vmovdqa64 " #W_OFF "+64(%[w]), %%zmm25\n\t"                                                   \
+    "vmovdqa64 " #W_OFF "+128(%[w]), %%zmm26\n\t"                                                  \
+    "vmovdqa64 " #W_OFF "+192(%[w]), %%zmm27\n\t"                                                  \
+    "vpbroadcastd " #K_OFF "(%[a], %[k]), %%zmm28\n\t"                                             \
+    "vpbroadcastd " #K_OFF "+" #S1 "(%[a], %[k]), %%zmm29\n\t"                                     \
+    "vpdpbusd %%zmm24, %%zmm28, %%zmm0\n\t"                                                        \
+    "vpdpbusd %%zmm25, %%zmm28, %%zmm1\n\t"                                                        \
+    "vpdpbusd %%zmm26, %%zmm28, %%zmm2\n\t"                                                        \
+    "vpdpbusd %%zmm27, %%zmm28, %%zmm3\n\t"                                                        \
+    "vpbroadcastd " #K_OFF "+" #S2 "(%[a], %[k]), %%zmm30\n\t"                                     \
+    "vpdpbusd %%zmm24, %%zmm29, %%zmm4\n\t"                                                        \
+    "vpdpbusd %%zmm25, %%zmm29, %%zmm5\n\t"                                                        \
+    "vpdpbusd %%zmm26, %%zmm29, %%zmm6\n\t"                                                        \
+    "vpdpbusd %%zmm27, %%zmm29, %%zmm7\n\t"                                                        \
+    "vpbroadcastd " #K_OFF "+" #S3 "(%[a], %[k]), %%zmm31\n\t"                                     \
+    "vpdpbusd %%zmm24, %%zmm30, %%zmm8\n\t"                                                        \
+    "vpdpbusd %%zmm25, %%zmm30, %%zmm9\n\t"                                                        \
+    "vpdpbusd %%zmm26, %%zmm30, %%zmm10\n\t"                                                       \
+    "vpdpbusd %%zmm27, %%zmm30, %%zmm11\n\t"                                                       \
+    "vpdpbusd %%zmm24, %%zmm31, %%zmm12\n\t"                                                       \
+    "vpdpbusd %%zmm25, %%zmm31, %%zmm13\n\t"                                                       \
+    "vpdpbusd %%zmm26, %%zmm31, %%zmm14\n\t"                                                       \
+    "vpdpbusd %%zmm27, %%zmm31, %%zmm15\n\t"
+
+#define VNNI_ASM_REQ64(R0, R1, R2, R3, Y_OFF)                                                      \
+    "vpmulld %%zmm28, %%" #R0 ", %%" #R0 "\n\t"                                                    \
+    "vpmulld %%zmm28, %%" #R1 ", %%" #R1 "\n\t"                                                    \
+    "vpmulld %%zmm28, %%" #R2 ", %%" #R2 "\n\t"                                                    \
+    "vpmulld %%zmm28, %%" #R3 ", %%" #R3 "\n\t"                                                    \
+    "vpaddd  %%zmm24, %%" #R0 ", %%" #R0 "\n\t"                                                    \
+    "vpaddd  %%zmm25, %%" #R1 ", %%" #R1 "\n\t"                                                    \
+    "vpaddd  %%zmm26, %%" #R2 ", %%" #R2 "\n\t"                                                    \
+    "vpaddd  %%zmm27, %%" #R3 ", %%" #R3 "\n\t"                                                    \
+    "vpsrld  $24, %%" #R0 ", %%" #R0 "\n\t"                                                        \
+    "vpsrld  $24, %%" #R1 ", %%" #R1 "\n\t"                                                        \
+    "vpsrld  $24, %%" #R2 ", %%" #R2 "\n\t"                                                        \
+    "vpsrld  $24, %%" #R3 ", %%" #R3 "\n\t"                                                        \
+    "vpmovdb %%" #R0 ", " #Y_OFF "+0(%[y])\n\t"                                                    \
+    "vpmovdb %%" #R1 ", " #Y_OFF "+16(%[y])\n\t"                                                   \
+    "vpmovdb %%" #R2 ", " #Y_OFF "+32(%[y])\n\t"                                                   \
+    "vpmovdb %%" #R3 ", " #Y_OFF "+48(%[y])\n\t"
+
+#define VNNI_ASM_REQ32(R0, R1, Y_OFF)                                                              \
+    "vpmulld %%zmm28, %%" #R0 ", %%" #R0 "\n\t"                                                    \
+    "vpmulld %%zmm28, %%" #R1 ", %%" #R1 "\n\t"                                                    \
+    "vpaddd  %%zmm24, %%" #R0 ", %%" #R0 "\n\t"                                                    \
+    "vpaddd  %%zmm25, %%" #R1 ", %%" #R1 "\n\t"                                                    \
+    "vpsrld  $24, %%" #R0 ", %%" #R0 "\n\t"                                                        \
+    "vpsrld  $24, %%" #R1 ", %%" #R1 "\n\t"                                                        \
+    "vpmovdb %%" #R0 ", " #Y_OFF "+0(%[y])\n\t"                                                    \
+    "vpmovdb %%" #R1 ", " #Y_OFF "+16(%[y])\n\t"
+
+// Static verification that AStride/YStride match the exact immediate displacements below.
+static_assert(amx::row_stride == 4160, "Update immediate row displacements in engine.cuh");
+
+// 6 rows x 64 cols zero-spill AVX-512 VNNI microkernel (24 acc + 4 W + 4 A = 32 ZMMs, 5 GPRs, 0 spills).
+template <int K, int AStride, int YStride>
+VNNI_TARGET void tile_6x64(const uint8_t* __restrict__ a,
+                           const int8_t* __restrict__ w,
+                           const uint32_t* __restrict__ bias,
+                           uint8_t* __restrict__ y) {
+    static_assert((K == 4096 && AStride == 4160 && YStride == 4160) ||
+                  (K == 64 && AStride == 64 && YStride == 4160));
+    static constexpr uint32_t kQMul = tpow::Q_MUL;
+    int64_t k = 0;
+
+    if constexpr (K == 4096) {
+        asm volatile(
+            "vpxord %%zmm0,  %%zmm0,  %%zmm0\n\t"
+            "vpxord %%zmm1,  %%zmm1,  %%zmm1\n\t"
+            "vpxord %%zmm2,  %%zmm2,  %%zmm2\n\t"
+            "vpxord %%zmm3,  %%zmm3,  %%zmm3\n\t"
+            "vpxord %%zmm4,  %%zmm4,  %%zmm4\n\t"
+            "vpxord %%zmm5,  %%zmm5,  %%zmm5\n\t"
+            "vpxord %%zmm6,  %%zmm6,  %%zmm6\n\t"
+            "vpxord %%zmm7,  %%zmm7,  %%zmm7\n\t"
+            "vpxord %%zmm8,  %%zmm8,  %%zmm8\n\t"
+            "vpxord %%zmm9,  %%zmm9,  %%zmm9\n\t"
+            "vpxord %%zmm10, %%zmm10, %%zmm10\n\t"
+            "vpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+            "vpxord %%zmm12, %%zmm12, %%zmm12\n\t"
+            "vpxord %%zmm13, %%zmm13, %%zmm13\n\t"
+            "vpxord %%zmm14, %%zmm14, %%zmm14\n\t"
+            "vpxord %%zmm15, %%zmm15, %%zmm15\n\t"
+            "vpxord %%zmm16, %%zmm16, %%zmm16\n\t"
+            "vpxord %%zmm17, %%zmm17, %%zmm17\n\t"
+            "vpxord %%zmm18, %%zmm18, %%zmm18\n\t"
+            "vpxord %%zmm19, %%zmm19, %%zmm19\n\t"
+            "vpxord %%zmm20, %%zmm20, %%zmm20\n\t"
+            "vpxord %%zmm21, %%zmm21, %%zmm21\n\t"
+            "vpxord %%zmm22, %%zmm22, %%zmm22\n\t"
+            "vpxord %%zmm23, %%zmm23, %%zmm23\n\t"
+            ".p2align 4\n\t"
+            "1:\n\t"
+            VNNI_ASM_PREFETCH_W(0)
+            VNNI_ASM_STEP_6x64(0, 0, 4160, 8320, 12480, 16640, 20800)
+            VNNI_ASM_PREFETCH_W(256)
+            VNNI_ASM_STEP_6x64(4, 256, 4160, 8320, 12480, 16640, 20800)
+            "addq $512, %[w]\n\t"
+            "addq $8, %[k]\n\t"
+            "cmpq $4096, %[k]\n\t"
+            "jb 1b\n\t"
+            "vpbroadcastd %[qmul], %%zmm28\n\t"
+            "vmovdqa64   0(%[b]), %%zmm24\n\t"
+            "vmovdqa64  64(%[b]), %%zmm25\n\t"
+            "vmovdqa64 128(%[b]), %%zmm26\n\t"
+            "vmovdqa64 192(%[b]), %%zmm27\n\t"
+            VNNI_ASM_REQ64(zmm0,  zmm1,  zmm2,  zmm3,      0)
+            VNNI_ASM_REQ64(zmm4,  zmm5,  zmm6,  zmm7,   4160)
+            VNNI_ASM_REQ64(zmm8,  zmm9,  zmm10, zmm11,  8320)
+            VNNI_ASM_REQ64(zmm12, zmm13, zmm14, zmm15, 12480)
+            VNNI_ASM_REQ64(zmm16, zmm17, zmm18, zmm19, 16640)
+            VNNI_ASM_REQ64(zmm20, zmm21, zmm22, zmm23, 20800)
+            : [w] "+r"(w), [k] "+r"(k)
+            : [a] "r"(a), [b] "r"(bias), [y] "r"(y), [qmul] "m"(kQMul)
+            : "cc", "memory",
+              "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7",
+              "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15",
+              "zmm16", "zmm17", "zmm18", "zmm19", "zmm20", "zmm21", "zmm22", "zmm23",
+              "zmm24", "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm30", "zmm31");
+    } else {
+        asm volatile(
+            "vpxord %%zmm0,  %%zmm0,  %%zmm0\n\t"
+            "vpxord %%zmm1,  %%zmm1,  %%zmm1\n\t"
+            "vpxord %%zmm2,  %%zmm2,  %%zmm2\n\t"
+            "vpxord %%zmm3,  %%zmm3,  %%zmm3\n\t"
+            "vpxord %%zmm4,  %%zmm4,  %%zmm4\n\t"
+            "vpxord %%zmm5,  %%zmm5,  %%zmm5\n\t"
+            "vpxord %%zmm6,  %%zmm6,  %%zmm6\n\t"
+            "vpxord %%zmm7,  %%zmm7,  %%zmm7\n\t"
+            "vpxord %%zmm8,  %%zmm8,  %%zmm8\n\t"
+            "vpxord %%zmm9,  %%zmm9,  %%zmm9\n\t"
+            "vpxord %%zmm10, %%zmm10, %%zmm10\n\t"
+            "vpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+            "vpxord %%zmm12, %%zmm12, %%zmm12\n\t"
+            "vpxord %%zmm13, %%zmm13, %%zmm13\n\t"
+            "vpxord %%zmm14, %%zmm14, %%zmm14\n\t"
+            "vpxord %%zmm15, %%zmm15, %%zmm15\n\t"
+            "vpxord %%zmm16, %%zmm16, %%zmm16\n\t"
+            "vpxord %%zmm17, %%zmm17, %%zmm17\n\t"
+            "vpxord %%zmm18, %%zmm18, %%zmm18\n\t"
+            "vpxord %%zmm19, %%zmm19, %%zmm19\n\t"
+            "vpxord %%zmm20, %%zmm20, %%zmm20\n\t"
+            "vpxord %%zmm21, %%zmm21, %%zmm21\n\t"
+            "vpxord %%zmm22, %%zmm22, %%zmm22\n\t"
+            "vpxord %%zmm23, %%zmm23, %%zmm23\n\t"
+            ".p2align 4\n\t"
+            "1:\n\t"
+            VNNI_ASM_STEP_6x64(0, 0, 64, 128, 192, 256, 320)
+            VNNI_ASM_STEP_6x64(4, 256, 64, 128, 192, 256, 320)
+            "addq $512, %[w]\n\t"
+            "addq $8, %[k]\n\t"
+            "cmpq $64, %[k]\n\t"
+            "jb 1b\n\t"
+            "vpbroadcastd %[qmul], %%zmm28\n\t"
+            "vmovdqa64   0(%[b]), %%zmm24\n\t"
+            "vmovdqa64  64(%[b]), %%zmm25\n\t"
+            "vmovdqa64 128(%[b]), %%zmm26\n\t"
+            "vmovdqa64 192(%[b]), %%zmm27\n\t"
+            VNNI_ASM_REQ64(zmm0,  zmm1,  zmm2,  zmm3,      0)
+            VNNI_ASM_REQ64(zmm4,  zmm5,  zmm6,  zmm7,   4160)
+            VNNI_ASM_REQ64(zmm8,  zmm9,  zmm10, zmm11,  8320)
+            VNNI_ASM_REQ64(zmm12, zmm13, zmm14, zmm15, 12480)
+            VNNI_ASM_REQ64(zmm16, zmm17, zmm18, zmm19, 16640)
+            VNNI_ASM_REQ64(zmm20, zmm21, zmm22, zmm23, 20800)
+            : [w] "+r"(w), [k] "+r"(k)
+            : [a] "r"(a), [b] "r"(bias), [y] "r"(y), [qmul] "m"(kQMul)
+            : "cc", "memory",
+              "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7",
+              "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15",
+              "zmm16", "zmm17", "zmm18", "zmm19", "zmm20", "zmm21", "zmm22", "zmm23",
+              "zmm24", "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm30", "zmm31");
     }
-    auto split=tick<profile>();
-    _tile_stored(0,sums,128); _tile_stored(1,sums+16,128);
-    _tile_stored(2,sums+512,128); _tile_stored(3,sums+528,128);
-#else
-    (void)count;
-    emulated_dot(left,right,depth/64,sums);
-    if constexpr(pipe) if(prev.dst) for(int k=0;k<64;k+=2) {
-        auto r=tick<profile>();
-        row(prev.sums+k/2*32,prev.bias,prev.dst+k/2*64);
-        if constexpr(profile) inside+=tick<true>()-r;
+}
+
+// 4 rows x 64 cols zero-spill microkernel (16 acc + 4 W + 4 A = 24 ZMMs, 5 GPRs, 0 spills).
+template <int K, int AStride, int YStride>
+VNNI_TARGET void tile_4x64(const uint8_t* __restrict__ a,
+                           const int8_t* __restrict__ w,
+                           const uint32_t* __restrict__ bias,
+                           uint8_t* __restrict__ y) {
+    static_assert((K == 4096 && AStride == 4160 && YStride == 4160) ||
+                  (K == 64 && AStride == 64 && YStride == 4160));
+    static constexpr uint32_t kQMul = tpow::Q_MUL;
+    int64_t k = 0;
+
+    if constexpr (K == 4096) {
+        asm volatile(
+            "vpxord %%zmm0,  %%zmm0,  %%zmm0\n\t"
+            "vpxord %%zmm1,  %%zmm1,  %%zmm1\n\t"
+            "vpxord %%zmm2,  %%zmm2,  %%zmm2\n\t"
+            "vpxord %%zmm3,  %%zmm3,  %%zmm3\n\t"
+            "vpxord %%zmm4,  %%zmm4,  %%zmm4\n\t"
+            "vpxord %%zmm5,  %%zmm5,  %%zmm5\n\t"
+            "vpxord %%zmm6,  %%zmm6,  %%zmm6\n\t"
+            "vpxord %%zmm7,  %%zmm7,  %%zmm7\n\t"
+            "vpxord %%zmm8,  %%zmm8,  %%zmm8\n\t"
+            "vpxord %%zmm9,  %%zmm9,  %%zmm9\n\t"
+            "vpxord %%zmm10, %%zmm10, %%zmm10\n\t"
+            "vpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+            "vpxord %%zmm12, %%zmm12, %%zmm12\n\t"
+            "vpxord %%zmm13, %%zmm13, %%zmm13\n\t"
+            "vpxord %%zmm14, %%zmm14, %%zmm14\n\t"
+            "vpxord %%zmm15, %%zmm15, %%zmm15\n\t"
+            ".p2align 4\n\t"
+            "1:\n\t"
+            VNNI_ASM_PREFETCH_W(0)
+            VNNI_ASM_STEP_4x64(0, 0, 4160, 8320, 12480)
+            VNNI_ASM_PREFETCH_W(256)
+            VNNI_ASM_STEP_4x64(4, 256, 4160, 8320, 12480)
+            "addq $512, %[w]\n\t"
+            "addq $8, %[k]\n\t"
+            "cmpq $4096, %[k]\n\t"
+            "jb 1b\n\t"
+            "vpbroadcastd %[qmul], %%zmm28\n\t"
+            "vmovdqa64   0(%[b]), %%zmm24\n\t"
+            "vmovdqa64  64(%[b]), %%zmm25\n\t"
+            "vmovdqa64 128(%[b]), %%zmm26\n\t"
+            "vmovdqa64 192(%[b]), %%zmm27\n\t"
+            VNNI_ASM_REQ64(zmm0,  zmm1,  zmm2,  zmm3,      0)
+            VNNI_ASM_REQ64(zmm4,  zmm5,  zmm6,  zmm7,   4160)
+            VNNI_ASM_REQ64(zmm8,  zmm9,  zmm10, zmm11,  8320)
+            VNNI_ASM_REQ64(zmm12, zmm13, zmm14, zmm15, 12480)
+            : [w] "+r"(w), [k] "+r"(k)
+            : [a] "r"(a), [b] "r"(bias), [y] "r"(y), [qmul] "m"(kQMul)
+            : "cc", "memory",
+              "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7",
+              "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15",
+              "zmm24", "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm30", "zmm31");
+    } else {
+        asm volatile(
+            "vpxord %%zmm0,  %%zmm0,  %%zmm0\n\t"
+            "vpxord %%zmm1,  %%zmm1,  %%zmm1\n\t"
+            "vpxord %%zmm2,  %%zmm2,  %%zmm2\n\t"
+            "vpxord %%zmm3,  %%zmm3,  %%zmm3\n\t"
+            "vpxord %%zmm4,  %%zmm4,  %%zmm4\n\t"
+            "vpxord %%zmm5,  %%zmm5,  %%zmm5\n\t"
+            "vpxord %%zmm6,  %%zmm6,  %%zmm6\n\t"
+            "vpxord %%zmm7,  %%zmm7,  %%zmm7\n\t"
+            "vpxord %%zmm8,  %%zmm8,  %%zmm8\n\t"
+            "vpxord %%zmm9,  %%zmm9,  %%zmm9\n\t"
+            "vpxord %%zmm10, %%zmm10, %%zmm10\n\t"
+            "vpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+            "vpxord %%zmm12, %%zmm12, %%zmm12\n\t"
+            "vpxord %%zmm13, %%zmm13, %%zmm13\n\t"
+            "vpxord %%zmm14, %%zmm14, %%zmm14\n\t"
+            "vpxord %%zmm15, %%zmm15, %%zmm15\n\t"
+            ".p2align 4\n\t"
+            "1:\n\t"
+            VNNI_ASM_STEP_4x64(0, 0, 64, 128, 192)
+            VNNI_ASM_STEP_4x64(4, 256, 64, 128, 192)
+            "addq $512, %[w]\n\t"
+            "addq $8, %[k]\n\t"
+            "cmpq $64, %[k]\n\t"
+            "jb 1b\n\t"
+            "vpbroadcastd %[qmul], %%zmm28\n\t"
+            "vmovdqa64   0(%[b]), %%zmm24\n\t"
+            "vmovdqa64  64(%[b]), %%zmm25\n\t"
+            "vmovdqa64 128(%[b]), %%zmm26\n\t"
+            "vmovdqa64 192(%[b]), %%zmm27\n\t"
+            VNNI_ASM_REQ64(zmm0,  zmm1,  zmm2,  zmm3,      0)
+            VNNI_ASM_REQ64(zmm4,  zmm5,  zmm6,  zmm7,   4160)
+            VNNI_ASM_REQ64(zmm8,  zmm9,  zmm10, zmm11,  8320)
+            VNNI_ASM_REQ64(zmm12, zmm13, zmm14, zmm15, 12480)
+            : [w] "+r"(w), [k] "+r"(k)
+            : [a] "r"(a), [b] "r"(bias), [y] "r"(y), [qmul] "m"(kQMul)
+            : "cc", "memory",
+              "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7",
+              "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15",
+              "zmm24", "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm30", "zmm31");
     }
-    auto split=tick<profile>();
-#endif
-    if constexpr(pipe) prev={sums,bias+j,dst};
-    else {
+}
+
+// 8 rows x 32 cols zero-spill head microkernel (16 acc + 2 W + 4 A = 22 ZMMs, 5 GPRs, 0 spills).
+template <int AStride>
+VNNI_TARGET void tile_8x32(const uint8_t* __restrict__ a,
+                           const int8_t* __restrict__ w,
+                           const uint32_t* __restrict__ bias,
+                           uint8_t* __restrict__ y) {
+    static_assert(AStride == 4160);
+    static constexpr uint32_t kQMul = tpow::Q_MUL;
+    int64_t k = 0;
+
+    asm volatile(
+        "vpxord %%zmm0,  %%zmm0,  %%zmm0\n\t"
+        "vpxord %%zmm1,  %%zmm1,  %%zmm1\n\t"
+        "vpxord %%zmm2,  %%zmm2,  %%zmm2\n\t"
+        "vpxord %%zmm3,  %%zmm3,  %%zmm3\n\t"
+        "vpxord %%zmm4,  %%zmm4,  %%zmm4\n\t"
+        "vpxord %%zmm5,  %%zmm5,  %%zmm5\n\t"
+        "vpxord %%zmm6,  %%zmm6,  %%zmm6\n\t"
+        "vpxord %%zmm7,  %%zmm7,  %%zmm7\n\t"
+        "vpxord %%zmm8,  %%zmm8,  %%zmm8\n\t"
+        "vpxord %%zmm9,  %%zmm9,  %%zmm9\n\t"
+        "vpxord %%zmm10, %%zmm10, %%zmm10\n\t"
+        "vpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+        "vpxord %%zmm12, %%zmm12, %%zmm12\n\t"
+        "vpxord %%zmm13, %%zmm13, %%zmm13\n\t"
+        "vpxord %%zmm14, %%zmm14, %%zmm14\n\t"
+        "vpxord %%zmm15, %%zmm15, %%zmm15\n\t"
+        ".p2align 4\n\t"
+        "1:\n\t"
+        "vmovdqa64  0(%[w]), %%zmm24\n\t"
+        "vmovdqa64 64(%[w]), %%zmm25\n\t"
+        "vpbroadcastd     0(%[a], %[k]), %%zmm28\n\t"
+        "vpbroadcastd  4160(%[a], %[k]), %%zmm29\n\t"
+        "vpbroadcastd  8320(%[a], %[k]), %%zmm30\n\t"
+        "vpbroadcastd 12480(%[a], %[k]), %%zmm31\n\t"
+        "vpdpbusd %%zmm24, %%zmm28, %%zmm0\n\t"
+        "vpdpbusd %%zmm25, %%zmm28, %%zmm1\n\t"
+        "vpdpbusd %%zmm24, %%zmm29, %%zmm2\n\t"
+        "vpdpbusd %%zmm25, %%zmm29, %%zmm3\n\t"
+        "vpbroadcastd 16640(%[a], %[k]), %%zmm28\n\t"
+        "vpbroadcastd 20800(%[a], %[k]), %%zmm29\n\t"
+        "vpdpbusd %%zmm24, %%zmm30, %%zmm4\n\t"
+        "vpdpbusd %%zmm25, %%zmm30, %%zmm5\n\t"
+        "vpdpbusd %%zmm24, %%zmm31, %%zmm6\n\t"
+        "vpdpbusd %%zmm25, %%zmm31, %%zmm7\n\t"
+        "vpbroadcastd 24960(%[a], %[k]), %%zmm30\n\t"
+        "vpbroadcastd 29120(%[a], %[k]), %%zmm31\n\t"
+        "vpdpbusd %%zmm24, %%zmm28, %%zmm8\n\t"
+        "vpdpbusd %%zmm25, %%zmm28, %%zmm9\n\t"
+        "vpdpbusd %%zmm24, %%zmm29, %%zmm10\n\t"
+        "vpdpbusd %%zmm25, %%zmm29, %%zmm11\n\t"
+        "vpdpbusd %%zmm24, %%zmm30, %%zmm12\n\t"
+        "vpdpbusd %%zmm25, %%zmm30, %%zmm13\n\t"
+        "vpdpbusd %%zmm24, %%zmm31, %%zmm14\n\t"
+        "vpdpbusd %%zmm25, %%zmm31, %%zmm15\n\t"
+        "addq $128, %[w]\n\t"
+        "addq $4, %[k]\n\t"
+        "cmpq $4096, %[k]\n\t"
+        "jb 1b\n\t"
+        "vpbroadcastd %[qmul], %%zmm28\n\t"
+        "vmovdqa64  0(%[b]), %%zmm24\n\t"
+        "vmovdqa64 64(%[b]), %%zmm25\n\t"
+        VNNI_ASM_REQ32(zmm0,  zmm1,   0)
+        VNNI_ASM_REQ32(zmm2,  zmm3,  32)
+        VNNI_ASM_REQ32(zmm4,  zmm5,  64)
+        VNNI_ASM_REQ32(zmm6,  zmm7,  96)
+        VNNI_ASM_REQ32(zmm8,  zmm9, 128)
+        VNNI_ASM_REQ32(zmm10, zmm11, 160)
+        VNNI_ASM_REQ32(zmm12, zmm13, 192)
+        VNNI_ASM_REQ32(zmm14, zmm15, 224)
+        : [w] "+r"(w), [k] "+r"(k)
+        : [a] "r"(a), [b] "r"(bias), [y] "r"(y), [qmul] "m"(kQMul)
+        : "cc", "memory",
+          "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7",
+          "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15",
+          "zmm24", "zmm25", "zmm28", "zmm29", "zmm30", "zmm31");
+}
+
+// Register-only 4x4 VEX/AVX-512 transpose + VNNI row-sum accumulation over `n_blks` blocks
+// (pure AVX-512 function — strictly separated from legacy-SSE SHA-NI so GCC emits vzeroupper).
+VNNI_TARGET void scatter_and_sum_chunk(const uint8_t (*tmp)[16][32], int n_blks,
+                                       uint32_t* __restrict__ panel_dst,
+                                       int P, int c_base, int blk0,
+                                       int32_t sums[16]) {
+    const __m512i ones = _mm512_set1_epi8(1);
+    __m512i acc = _mm512_loadu_si512(sums);
+    for (int b = 0; b < n_blks; ++b) {
+        __m128i ch[4][8];
         #pragma GCC unroll 4
-        for(int r=0;r<32;++r) row(sums+r*32,bias+j,dst+r*stride);
+        for (int q = 0; q < 4; ++q) {
+            const __m128i a0 = _mm_load_si128(reinterpret_cast<const __m128i*>(tmp[b][4 * q + 0] + 0));
+            const __m128i b0 = _mm_load_si128(reinterpret_cast<const __m128i*>(tmp[b][4 * q + 0] + 16));
+            const __m128i a1 = _mm_load_si128(reinterpret_cast<const __m128i*>(tmp[b][4 * q + 1] + 0));
+            const __m128i b1 = _mm_load_si128(reinterpret_cast<const __m128i*>(tmp[b][4 * q + 1] + 16));
+            const __m128i a2 = _mm_load_si128(reinterpret_cast<const __m128i*>(tmp[b][4 * q + 2] + 0));
+            const __m128i b2 = _mm_load_si128(reinterpret_cast<const __m128i*>(tmp[b][4 * q + 2] + 16));
+            const __m128i a3 = _mm_load_si128(reinterpret_cast<const __m128i*>(tmp[b][4 * q + 3] + 0));
+            const __m128i b3 = _mm_load_si128(reinterpret_cast<const __m128i*>(tmp[b][4 * q + 3] + 16));
+
+            const __m128i t0 = _mm_unpacklo_epi32(a0, a1);
+            const __m128i t1 = _mm_unpackhi_epi32(a0, a1);
+            const __m128i t2 = _mm_unpacklo_epi32(a2, a3);
+            const __m128i t3 = _mm_unpackhi_epi32(a2, a3);
+            ch[q][0] = _mm_unpacklo_epi64(t0, t2);
+            ch[q][1] = _mm_unpackhi_epi64(t0, t2);
+            ch[q][2] = _mm_unpacklo_epi64(t1, t3);
+            ch[q][3] = _mm_unpackhi_epi64(t1, t3);
+
+            const __m128i u0 = _mm_unpacklo_epi32(b0, b1);
+            const __m128i u1 = _mm_unpackhi_epi32(b0, b1);
+            const __m128i u2 = _mm_unpacklo_epi32(b2, b3);
+            const __m128i u3 = _mm_unpackhi_epi32(b2, b3);
+            ch[q][4] = _mm_unpacklo_epi64(u0, u2);
+            ch[q][5] = _mm_unpackhi_epi64(u0, u2);
+            ch[q][6] = _mm_unpacklo_epi64(u1, u3);
+            ch[q][7] = _mm_unpackhi_epi64(u1, u3);
+        }
+        const int blk = blk0 + b;
+        #pragma GCC unroll 8
+        for (int d = 0; d < 8; ++d) {
+            __m512i v = _mm512_castsi128_si512(ch[0][d]);
+            v = _mm512_inserti32x4(v, ch[1][d], 1);
+            v = _mm512_inserti32x4(v, ch[2][d], 2);
+            v = _mm512_inserti32x4(v, ch[3][d], 3);
+            _mm512_store_si512(panel_dst + size_t(blk * 8 + d) * P + c_base, v);
+            acc = _mm512_dpbusd_epi32(acc, ones, v);
+        }
     }
-    if constexpr(profile) {
-        auto end=tick<true>();
-        arg.stats.part[strip]+=split-begin-inside;
-        arg.stats.part[strip==2?3:strip]+=inside+end-split;
+    _mm512_storeu_si512(sums, acc);
+}
+
+#undef VNNI_ASM_PREFETCH_W
+#undef VNNI_ASM_STEP_6x64
+#undef VNNI_ASM_STEP_4x64
+#undef VNNI_ASM_REQ64
+#undef VNNI_ASM_REQ32
+#undef VNNI_TARGET
+
+#else  // !VNNI_NATIVE (scalar emulation for non-x86 local KAT verification)
+
+template <int K, int AStride, int YStride>
+inline void tile_nx64_scalar(int mr, const uint8_t* a, const int8_t* w,
+                             const uint32_t* bias, uint8_t* y) {
+    for (int r = 0; r < mr; ++r) {
+        const uint8_t* ar = a + r * AStride;
+        uint8_t* yr = y + r * YStride;
+        int32_t acc[64] = {};
+        for (int g = 0; g < K / 4; ++g) {
+            const uint8_t a0 = ar[4 * g + 0], a1 = ar[4 * g + 1];
+            const uint8_t a2 = ar[4 * g + 2], a3 = ar[4 * g + 3];
+            const int8_t* wg = w + size_t(g) * 256u;
+            for (int c = 0; c < 64; ++c) {
+                acc[c] += int32_t(a0) * int32_t(wg[4 * c + 0]) +
+                          int32_t(a1) * int32_t(wg[4 * c + 1]) +
+                          int32_t(a2) * int32_t(wg[4 * c + 2]) +
+                          int32_t(a3) * int32_t(wg[4 * c + 3]);
+            }
+        }
+        for (int c = 0; c < 64; ++c) {
+            uint32_t v = uint32_t(acc[c]) * tpow::Q_MUL + bias[c];
+            yr[c] = uint8_t(v >> 24);
+        }
     }
 }
 
-template<int depth,int cols,bool pipe,bool sa,bool sb,bool profile>
-T11_ISA bool layer(Args& arg,int count,const int8_t* a,const int8_t* w,
-                   const uint32_t* bias,int8_t* y) {
-    constexpr int stage=depth==64?1:cols==32?4:2;
-    static_assert(!pipe || (depth==4096 && cols==4096));
-    for(int j0=0;j0<cols;j0+=256) {
-        if(!budget()) return false;
-#if T8_NATIVE
-        _tile_loadconfig(&config);
-#endif
-        Pending prev{};
-        int slot=0;
-        const int end=j0+256<cols?j0+256:cols;
-        for(int i0=0;i0<count;i0+=256) {
-            int last=i0+256<count?i0+256:count;
-            for(int u=plan.inner_j?i0:j0;u<(plan.inner_j?last:end);u+=32)
-                for(int v=plan.inner_j?j0:i0;v<(plan.inner_j?end:last);v+=32) {
-                    int i=plan.inner_j?u:v, j=plan.inner_j?v:u;
-                    if constexpr(depth==4096 && cols==4096)
-                        if (arg.reverse) j=cols-32-j;
-                    tile<depth,cols,pipe,sa,sb,profile>(arg,a,w,bias,y,i,j,stage,count,slot,prev);
-                    slot^=1;
-                }
-        }
-        if constexpr(pipe) {
-            auto t=tick<profile>();
-            for(int r=0;r<32;++r) row(prev.sums+r*32,prev.bias,prev.dst+r*64);
-            if constexpr(profile) arg.stats.part[3]+=tick<true>()-t;
-        }
-#if T8_NATIVE
-        _tile_release();
-#endif
-    }
-    return true;
+template <int K, int AStride, int YStride>
+inline void tile_6x64(const uint8_t* a, const int8_t* w, const uint32_t* bias, uint8_t* y) {
+    tile_nx64_scalar<K, AStride, YStride>(6, a, w, bias, y);
 }
 
-template<int depth,int cols,bool profile,bool sa,bool sb>
-inline bool invoke(Args& arg,int n,const int8_t* a,const int8_t* w,const uint32_t* b,int8_t* y) {
-    if constexpr(depth==4096 && cols==4096)
-        if (plan.overlap) return layer<depth,cols,true,sa,sb,profile>(arg,n,a,w,b,y);
-    return layer<depth,cols,false,sa,sb,profile>(arg,n,a,w,b,y);
+template <int K, int AStride, int YStride>
+inline void tile_4x64(const uint8_t* a, const int8_t* w, const uint32_t* bias, uint8_t* y) {
+    tile_nx64_scalar<K, AStride, YStride>(4, a, w, bias, y);
 }
-template<int depth,int cols,bool profile>
-inline bool dispatch(Args& arg,int n,const int8_t* a,const int8_t* w,const uint32_t* b,int8_t* y) {
-    if(plan.stream_a) {
-        if(plan.stream_b) return invoke<depth,cols,profile,true,true>(arg,n,a,w,b,y);
-        return invoke<depth,cols,profile,true,false>(arg,n,a,w,b,y);
+
+template <int AStride>
+inline void tile_8x32(const uint8_t* a, const int8_t* w, const uint32_t* bias, uint8_t* y) {
+    for (int r = 0; r < 8; ++r) {
+        const uint8_t* ar = a + r * AStride;
+        uint8_t* yr = y + r * 32;
+        int32_t acc[32] = {};
+        for (int g = 0; g < 4096 / 4; ++g) {
+            const uint8_t a0 = ar[4 * g + 0], a1 = ar[4 * g + 1];
+            const uint8_t a2 = ar[4 * g + 2], a3 = ar[4 * g + 3];
+            const int8_t* wg = w + size_t(g) * 128u;
+            for (int c = 0; c < 32; ++c) {
+                acc[c] += int32_t(a0) * int32_t(wg[4 * c + 0]) +
+                          int32_t(a1) * int32_t(wg[4 * c + 1]) +
+                          int32_t(a2) * int32_t(wg[4 * c + 2]) +
+                          int32_t(a3) * int32_t(wg[4 * c + 3]);
+            }
+        }
+        for (int c = 0; c < 32; ++c) {
+            uint32_t v = uint32_t(acc[c]) * tpow::Q_MUL + bias[c];
+            yr[c] = uint8_t(v >> 24);
+        }
     }
-    if(plan.stream_b) return invoke<depth,cols,profile,false,true>(arg,n,a,w,b,y);
-    return invoke<depth,cols,profile,false,false>(arg,n,a,w,b,y);
 }
+
+inline void scatter_and_sum_chunk(const uint8_t (*tmp)[16][32], int n_blks,
+                                  uint32_t* panel_dst, int P, int c_base, int blk0,
+                                  int32_t sums[16]) {
+    for (int b = 0; b < n_blks; ++b) {
+        const int blk = blk0 + b;
+        for (int r = 0; r < 16; ++r) {
+            int32_t s = 0;
+            for (int k = 0; k < 32; ++k) s += int32_t(static_cast<int8_t>(tmp[b][r][k]));
+            sums[r] += s;
+            for (int d = 0; d < 8; ++d) {
+                uint32_t w;
+                __builtin_memcpy(&w, tmp[b][r] + 4 * d, 4);
+                panel_dst[size_t(blk * 8 + d) * P + c_base + r] = w;
+            }
+        }
+    }
 }
-#undef T11_ENGINE
-#undef T11_ISA
-#undef T11_AVX2
+
+#endif  // VNNI_NATIVE
+
+// Execute one 64-col panel over `rows` rows (any multiple of 16 >= 16).
+// Every multiple of 16 decomposes strictly into 6s and 4s:
+//   rows % 6 == 0 -> all 6x64
+//   rows % 6 == 4 -> (rows - 4)/6 x 6x64 + 1 x 4x64
+//   rows % 6 == 2 -> (rows - 8)/6 x 6x64 + 2 x 4x64  (valid for all rows >= 32)
+template <int K, int AStride, int YStride>
+inline void run_panel_64(int rows, const uint8_t* a, const int8_t* w_panel,
+                         const uint32_t* bias_panel, uint8_t* y_col) {
+    int r = 0;
+    const int rem = rows % 6;
+    const int n4 = (rem == 0) ? 0 : (rem == 4 ? 1 : 2);
+    const int n6_rows = rows - n4 * 4;
+    for (; r < n6_rows; r += 6) {
+        tile_6x64<K, AStride, YStride>(a + size_t(r) * AStride, w_panel, bias_panel,
+                                       y_col + size_t(r) * YStride);
+    }
+    for (int t = 0; t < n4; ++t, r += 4) {
+        tile_4x64<K, AStride, YStride>(a + size_t(r) * AStride, w_panel, bias_panel,
+                                       y_col + size_t(r) * YStride);
+    }
+}
+
+}  // namespace amx_vnni
