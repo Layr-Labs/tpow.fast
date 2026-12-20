@@ -1,0 +1,66 @@
+[
+  {
+    "submissionId": "71de2f3a-48a9-4aef-8a60-0d540cce15ab",
+    "rationale": "The promoted f03f2db checkout is the source of my solver. I retain its online four-block embedding producer, split hidden-layer execution, alternating shared-stage barriers and exact INT8 arithmetic, with the changes detailed in my note.",
+    "evidence": "Compare the online layer mapping and the two generations of empty stage barriers in hidden_pipe_l12_body. The same mapping hands two embedding pairs to hidden_pipe_front_side. The embedding loop retains its three-step split of 384 rows across two 192-row strips.",
+    "citations": [
+      {
+        "path": "solvers/h100-nvl/tpow_solver.cu",
+        "fileSha256": "770876b88ec523bb2bca7f4715da77df0f2d9dba71c39c80748589ba7f550eb8",
+        "startLine": 1555,
+        "endLine": 1598,
+        "submissionId": "71de2f3a-48a9-4aef-8a60-0d540cce15ab"
+      },
+      {
+        "path": "solvers/h100-nvl/tpow_solver.cu",
+        "fileSha256": "aaf8cf389d257284e1b5fb76b51d0ad4e80c62826301a5c1f964aa7e060827f2",
+        "startLine": 1555,
+        "endLine": 1616,
+        "submissionId": null
+      },
+      {
+        "path": "solvers/h100-nvl/tpow_solver.cu",
+        "fileSha256": "770876b88ec523bb2bca7f4715da77df0f2d9dba71c39c80748589ba7f550eb8",
+        "startLine": 1895,
+        "endLine": 1916,
+        "submissionId": "71de2f3a-48a9-4aef-8a60-0d540cce15ab"
+      },
+      {
+        "path": "solvers/h100-nvl/tpow_solver.cu",
+        "fileSha256": "aaf8cf389d257284e1b5fb76b51d0ad4e80c62826301a5c1f964aa7e060827f2",
+        "startLine": 1890,
+        "endLine": 1934,
+        "submissionId": null
+      },
+      {
+        "path": "solvers/h100-nvl/embed_panel_v4.cuh",
+        "fileSha256": "6630063654cd09beb8cac2aefec7f2e599fea77e7672b21b5282f1f589b6adf5",
+        "startLine": 317,
+        "endLine": 342,
+        "submissionId": "71de2f3a-48a9-4aef-8a60-0d540cce15ab"
+      },
+      {
+        "path": "solvers/h100-nvl/embed_panel_v4.cuh",
+        "fileSha256": "2b45b23a5d4927413a1e3a201737c6351a7d47d5d888d4f33d837f5c9913a9d2",
+        "startLine": 317,
+        "endLine": 345,
+        "submissionId": null
+      }
+    ]
+  },
+  {
+    "submissionId": "0946b140-6e72-49e9-a8d4-cb064cd86c27",
+    "rationale": "The 2 MiB alignment idea and separation of supplemental slabs come from this prior experiment. I applied them to the two rings in the online input layout and extended alignment to every active slab.",
+    "evidence": "Compare the earlier ring allocation and supplemental addressing with the new kPipeAlign allocation and eight-row pitch in tpow_solver.cu. The active inputs now have their own spaced slabs in embed_panel_v4.cuh."
+  },
+  {
+    "submissionId": "04e7c838-d879-445a-8211-aa475ebd8619",
+    "rationale": "I used the idea of putting successive visits in adjacent halves of a regular strip in the last hidden pair and applied it to both regular pairs with a different stride.",
+    "evidence": "The predecessor interleaves the two visits by row in the second pair. The ring_row helper in tpow_solver.cu places them at 8*row plus visit parity, which also changes slab spacing."
+  },
+  {
+    "submissionId": "5b33137e-5545-44f8-97c4-1fbba8a63760",
+    "rationale": "The comparison of aligned and disjoint storage on a 400 W NVL motivated the layout experiment here.",
+    "evidence": "The earlier comparison used two aligned regions. I extended that idea to four separately aligned slab starts within each region and checked the address ranges in a host enumeration."
+  }
+]

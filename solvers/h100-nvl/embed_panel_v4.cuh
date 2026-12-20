@@ -331,13 +331,17 @@ embed_panel_v4_body(
                         uint32_t done;
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
+                                         : "=r"(done) : "l"(consumed + tpow_schedule::strip_counter(step / 3 - Pages, first * 2 + step % 3)) : "memory");
                         } while (done != 16u);
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
             }
-            const int tile_out = Pages ? mt % (6 * (Pages ? Pages : 1)) : mt;
+            // Preserve the three adjacent writes of each pair. Online slabs
+            // start four BLOCK384 pitches apart to match input_row().
+            const int tile_out = Pages
+                ? (12 * (2 * ((step / 3) % (Pages ? Pages : 1)) + first) + step % 3)
+                : mt;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
             int8_t* dst0 = y_panel
                 + tpow_schedule::act_offset_64(unsigned(col * 2), unsigned(r0 & ~63))
@@ -406,7 +410,7 @@ embed_panel_v4_body(
                 if constexpr (Pages) {
                     if (step % 3 != 0)
                         asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                     :: "l"(produced + 4 * (step / 3) + first * 2 + step % 3 - 1) : "memory");
+                                     :: "l"(produced + tpow_schedule::strip_counter(step / 3, first * 2 + step % 3 - 1)) : "memory");
                 }
                 asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + slot * 8) : "memory");
                 asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + slot * 8) : "memory");

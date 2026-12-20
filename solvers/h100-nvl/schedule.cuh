@@ -76,6 +76,12 @@ constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = TPOW_TILES_PER_BLOCK;
 constexpr unsigned kLayerK = TPOW_LAYER_BATCH_K;
+// Each of the four 192-row groups has its own contiguous counter stream.
+// Keep independent same-visit publications on separate cache lines.
+constexpr unsigned kCounterPitch = 264u * kLayerK;
+SCHED_HD constexpr unsigned strip_counter(unsigned visit, unsigned row) {
+    return row * kCounterPitch + visit;
+}
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
 constexpr unsigned kActRows = TPOW_BLOCK384 ? (192u * TPOW_BLOCK_TILES) : kRows;
 constexpr unsigned kActStride = kActRows * 128;
