@@ -24,7 +24,7 @@
 #define TPOW_STAGGER_T 15
 #endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 0
+#define TPOW_USE_SAT 1
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
@@ -128,6 +128,12 @@ SCHED_HD constexpr auto act_offset_tile_sel(unsigned panel, unsigned tile_row) {
     } else {
         return act_offset_tile(panel, tile_row);
     }
+}
+
+// Swap only the first two 64-row bands on alternate columns.
+// Group two must keep the final X band until the W5 handoff.
+SCHED_HD constexpr unsigned projection_band(unsigned block, unsigned group) {
+    return group == 2u ? 2u : group ^ ((block >> 2) & 1u);
 }
 
 struct Tile {
