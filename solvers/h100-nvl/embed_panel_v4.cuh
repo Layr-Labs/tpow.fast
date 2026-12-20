@@ -332,7 +332,7 @@ embed_panel_v4_body(
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                          : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
-                        } while (done != 16u);
+                        } while (done != 48u);  // 16 blocks, three groups each
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
