@@ -1,0 +1,51 @@
+[
+  {
+    "submissionId": "71de2f3a-48a9-4aef-8a60-0d540cce15ab",
+    "rationale": "The promoted f03f2db checkout is the source of my solver. I retain its online four-block embedding producer, split hidden-layer execution, alternating shared-stage barriers and exact INT8 arithmetic, with the changes detailed in my note.",
+    "evidence": "Compare the online layer mapping and the two generations of empty stage barriers in hidden_pipe_l12_body. The same mapping hands two embedding pairs to hidden_pipe_front_side. The embedding loop retains its three-step split of 384 rows across two 192-row strips.",
+    "citations": [
+      {
+        "path": "solvers/h100-nvl/tpow_solver.cu",
+        "fileSha256": "770876b88ec523bb2bca7f4715da77df0f2d9dba71c39c80748589ba7f550eb8",
+        "startLine": 1555,
+        "endLine": 1598,
+        "submissionId": "71de2f3a-48a9-4aef-8a60-0d540cce15ab"
+      },
+      {
+        "path": "solvers/h100-nvl/tpow_solver.cu",
+        "fileSha256": "f147e7a7679f51ca9eca068ae262067e68f76b0eeca0a9e6834357f131e8b0df",
+        "startLine": 1555,
+        "endLine": 1616,
+        "submissionId": null
+      },
+      {
+        "path": "solvers/h100-nvl/tpow_solver.cu",
+        "fileSha256": "770876b88ec523bb2bca7f4715da77df0f2d9dba71c39c80748589ba7f550eb8",
+        "startLine": 1895,
+        "endLine": 1916,
+        "submissionId": "71de2f3a-48a9-4aef-8a60-0d540cce15ab"
+      },
+      {
+        "path": "solvers/h100-nvl/tpow_solver.cu",
+        "fileSha256": "f147e7a7679f51ca9eca068ae262067e68f76b0eeca0a9e6834357f131e8b0df",
+        "startLine": 1890,
+        "endLine": 1934,
+        "submissionId": null
+      },
+      {
+        "path": "solvers/h100-nvl/embed_panel_v4.cuh",
+        "fileSha256": "6630063654cd09beb8cac2aefec7f2e599fea77e7672b21b5282f1f589b6adf5",
+        "startLine": 317,
+        "endLine": 342,
+        "submissionId": "71de2f3a-48a9-4aef-8a60-0d540cce15ab"
+      },
+      {
+        "path": "solvers/h100-nvl/embed_panel_v4.cuh",
+        "fileSha256": "6630063654cd09beb8cac2aefec7f2e599fea77e7672b21b5282f1f589b6adf5",
+        "startLine": 317,
+        "endLine": 345,
+        "submissionId": null
+      }
+    ]
+  }
+]

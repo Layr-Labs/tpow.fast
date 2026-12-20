@@ -1552,6 +1552,21 @@ hidden(const int8_t* __restrict__ x,
 }
 
 #if TPOW_UGPU_PIPE_ACTIVE
+// Collapse three output releases into one. Eleven warps post their stores
+// behind the first WGMMA of the next visit. Warp 8 joins them two batches
+// later, after the other warps have had time to clear the epilogue. The
+// transfer warp remains free. Barrier 5 is private to this producer CTA.
+__device__ __forceinline__ void publish_tile(unsigned t, unsigned tid, uint32_t* counter) {
+    const bool publisher = (tid >> 5) == 8u;
+    if (t == 0u && !publisher)
+        asm volatile("barrier.arrive 5, 384;" ::: "memory");
+    if (t == 2u && publisher) {
+        asm volatile("barrier.sync 5, 384;" ::: "memory");
+        if (tid == 256u)
+            asm volatile("red.release.gpu.global.add.u32 [%0], 3;" :: "l"(counter) : "memory");
+    }
+}
+
 // Split-uGPU pipelined L1 (uGPU_A, 66 SMs, W1=16 MiB) || L2 (uGPU_B, 66 SMs, W2=16 MiB).
 // A full online bundle gives the two supplemental pairs to W0. The remaining
 // 64+64 CTAs each do 264 visits per grid. Prefilled bundles and tails keep
@@ -1772,12 +1787,12 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 }
                 if (!kBatch8En || i == 1) cute::warpgroup_commit_batch();
             }
-            // A) Deferred per-WG prod_done[iter-1] release at t==2 (hidden behind t==2 WGMMA).
+            // Supplemental pairs publish once per eight visits as before.
             if constexpr (!(M == 4 && N == 2)) {
-                if (t == 2u && iter > 0u && ((cta_meta & 1u) != 0u)) {
+                if ((t == 0u || t == 2u) && iter > 0u && ((cta_meta & 1u) != 0u)) {
                     if constexpr (M == 1) {
                         // In uGPU_A (is_L1), M==1 is strictly Sup_uA (role==5).
-                        if (((iter - 1u) & 7u) == 7u) {
+                        if (t == 2u && ((iter - 1u) & 7u) == 7u) {
                             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
                             if ((tid & 127u) == 0u) {
                                 asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
@@ -1785,11 +1800,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                             }
                         }
                     } else {
-                        asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
-                        if ((tid & 127u) == 0u) {
-                            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                         :: "l"(c_pipe.prod_done + ((iter - 1u) * 4u + ((cta_meta >> 2) & 3u))) : "memory");
-                        }
+                        publish_tile(t, tid, c_pipe.prod_done + ((iter - 1u) * 4u + ((cta_meta >> 2) & 3u)));
                     }
                 }
             }
@@ -2115,15 +2126,11 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         }
                         if (!kBatch8En || i == 1) cute::warpgroup_commit_batch();
                     }
-                    if (t == 2u && iter > 0u) {
+                    if ((t == 0u || t == 2u) && iter > 0u) {
                         const bool is_sup_d = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                         if (!is_sup_d) {
-                            asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
-                            if ((tid & 127u) == 0u) {
-                                asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                             :: "l"(c_pipe.prod_done + ((iter - 1u) * 4u + ((cta_meta >> 2) & 3u))) : "memory");
-                            }
-                        } else if (((iter - 1u) & 7u) == 7u) {
+                            publish_tile(t, tid, c_pipe.prod_done + ((iter - 1u) * 4u + ((cta_meta >> 2) & 3u)));
+                        } else if (t == 2u && ((iter - 1u) & 7u) == 7u) {
                             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
                             if ((tid & 127u) == 0u) {
                                 asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
