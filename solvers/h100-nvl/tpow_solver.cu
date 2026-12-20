@@ -134,6 +134,9 @@
 #ifndef TPOW_POL_HOIST
 #define TPOW_POL_HOIST 0      // 0: keep cool per-store createpolicy in epilogue (live Yukon bisect: 1 added +1.44W/-9.8MHz)
 #endif
+#ifndef TPOW_RING_EL
+#define TPOW_RING_EL 1        // 1: L2::evict_last on ring writes and ring consumer TMA reads (keep 2-slot rings resident on NVL 30 MiB uGPU)
+#endif
 #ifndef TPOW_H2D_MERGE
 #define TPOW_H2D_MERGE 1      // 1: merge EmbedInput+DigestInput into single 96B H2D copy + hoist xmid once per tpow_run
 #endif
@@ -433,7 +436,7 @@ __device__ __forceinline__ void set_koff_pair(uint32_t& a, uint32_t& b, uint32_t
     }
 }
 
-template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false>
+template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, bool UseYPol = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr,
                                          uint64_t y_pol_in = 0ull, uint32_t rkoff = 0u) {
@@ -481,11 +484,11 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                 + wire::xvec<64>(r&63,(g%2)*4+lane)+i*512;
 #endif
 #if TPOW_Y_L1NO_EF
-#if TPOW_POL_HOIST
+#if TPOW_POL_HOIST || UseYPol
             const uint64_t ypol = y_pol_in;
 #else
             uint64_t ypol;
-            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol));
+            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol));
 #endif
             asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
                          :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w), "l"(ypol) : "memory");
@@ -1572,6 +1575,11 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring) {
     constexpr unsigned kPerPanel = (N == 2) ? 1 : 2;
     constexpr unsigned kXSliceBytes = kXBytes / kPerPanel;
 
+    uint64_t kPolEf = 0ull, kPolEl = 0ull;
+    if constexpr (TPOW_RING_EL) {
+        asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(kPolEl));
+    }
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(kPolEf));
     auto issue_step = [&](unsigned it, unsigned t) {
         const unsigned r_c = blockIdx.x % M, c_c = blockIdx.x / M % N;
         const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
@@ -1636,13 +1644,15 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring) {
                             "l"((is_L1 ? c_pipe.b1 : c_pipe.b2) + col), "r"(bar), "n"(kBiasBytes) : "memory");
         }
         if (tx.x) {
-            uint64_t pol_ef;
-            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
+            uint64_t pol_x = kPolEf;
+#if TPOW_RING_EL
+            if (!is_L1) pol_x = kPolEl;
+#endif
             const int8_t* input = x_base_t + act_offset_tile(tx.panel, x_row_t);
             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                          "[%0], [%1], %5, [%2], %3, %4;"
                          :: "r"(dst + x_dst_off_c), "l"(input + x_src_off_c), "r"(bar),
-                            "h"(x_mcast_c), "l"(pol_ef), "n"(kXSliceBytes) : "memory");
+                            "h"(x_mcast_c), "l"(pol_x), "n"(kXSliceBytes) : "memory");
         }
         if (tx.w) {
             uint64_t pol_el;
@@ -1815,8 +1825,12 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring) {
         }
         uint64_t epi_pol = 0ull;
         if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol));
-        epilogue<true, false, kUseGprKoff>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
-                                           first_bias, next, epi_pol, rkoff);
+        uint64_t y_pol = kPolEf;
+#if TPOW_RING_EL
+        if (is_L1_e) y_pol = kPolEl;
+#endif
+        epilogue<true, false, kUseGprKoff, true>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
+                                                 first_bias, next, y_pol, rkoff);
     }
 
     if constexpr (!(M == 4 && N == 2)) {
@@ -2076,8 +2090,14 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 const unsigned y_row_e = is_sup_e ? ((iter >> 3) & 1u) : (4u * (iter & 1u) + rq_e);
                 uint64_t epi_pol3 = 0ull;
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol3));
-                epilogue<true, false, kUseGprKoffH0>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
-                                                     first_bias, next, epi_pol3, rkoff);
+                uint64_t y_pol3 = 0ull;
+#if TPOW_RING_EL
+                asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(y_pol3));
+#else
+                asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(y_pol3));
+#endif
+                epilogue<true, false, kUseGprKoffH0, true>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
+                                                           first_bias, next, y_pol3, rkoff);
             }
 
             if (total_steps > 0u) {
@@ -2098,9 +2118,18 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
         if constexpr (!(M == 4 && N == 2 && SwapAB)) {
             uint64_t pol_ef_h = 0ull, pol_el_h = 0ull;
             if constexpr (M == 1) {
+#if TPOW_RING_EL
+                asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_ef_h));
+#else
                 asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef_h));
+#endif
                 asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el_h));
             }
+#if TPOW_RING_EL
+            else {
+                asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_ef_h));
+            }
+#endif
             auto issue_l4 = [&](unsigned it, unsigned t) {
                 const bool is_sup = (M == 1) ? (SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                 const unsigned rq = (cta_meta >> 2) & 3u, fc = (cta_meta >> 4) & 15u;
@@ -2150,8 +2179,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                     "l"(c_pipe.b4 + col), "r"(bar), "n"(kBiasBytes) : "memory");
                 }
                 if (tx.x) {
-                    uint64_t pol_ef = pol_ef_h;
-                    if constexpr (M != 1) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
+                    const uint64_t pol_ef = pol_ef_h;
                     const int8_t* input = x_base_t + act_offset_tile(tx.panel, x_row_t);
                     if constexpr (M == 1) {
                         const unsigned c_h = blockIdx.x & 1u;

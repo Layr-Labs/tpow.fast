@@ -1086,3 +1086,8 @@ All measurements on `h100-sxm-1` (8x H100 80GB SXM, CUDA `13.4.92`, `DEV_NO_AMX=
   - **Consumer phase stagger `TPOW_PIPE_PHASE_CYC = {0, 40000}` (`nvl_opt2_p2.log`, Job `7905`)**: **`-1.110 TOPS (0/2)`** (`0`) and **`-0.713 TOPS (0/2)`** (`40000`) vs `20000u`.
   - **`TPOW_PIPE_SHFL_DESC = {1, 2}` (`build_opt3.log`, Job `7912`)**: Spilled `STACK:312..360` in `hidden_pipe_l12` and `STACK:24..104` in `hidden_pipe_l34` — dropped.
   - **`TPOW_LAYER_BATCH_K = {10, 12, 16}` (`nvl_opt3_{p1,p2}.log`, Jobs `7913/7914`)**: `K=10` `-10.397 TOPS (0/2, -14.37 MHz)`, `K=12` `-16.412 TOPS (0/2, -19.54 MHz)`, `K=16` `+0.561 TOPS (1/2, dSMm -1.06 MHz 0/2)`. Kept `K=8`.
+
+### Round-47 Ring Residency Cache-Hint Probe (`TPOW_RING_EL=1`, pending official)
+
+- **Hypothesis**: Promoted split-uGPU ring stores/reads use `L2::evict_first`; on NVL `W_l=16 MiB` + two ring slots `7.5 MiB = 23.5 MiB < 30 MiB` per uGPU L2, so keeping ring dirty lines `evict_last` (and ring consumer TMA reads `evict_last`) could prevent any premature dirty writeback/HBM re-read while streaming X/Y remain `evict_first`. No arithmetic/schedule change; `TPOW_RING_EL=0` restores exact promoted behavior.
+- **Checks**: host KAT and sm_90a compile/spill check (pending if noted below); official `h100-nvl` score decides.
