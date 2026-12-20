@@ -1086,3 +1086,183 @@ All measurements on `h100-sxm-1` (8x H100 80GB SXM, CUDA `13.4.92`, `DEV_NO_AMX=
   - **Consumer phase stagger `TPOW_PIPE_PHASE_CYC = {0, 40000}` (`nvl_opt2_p2.log`, Job `7905`)**: **`-1.110 TOPS (0/2)`** (`0`) and **`-0.713 TOPS (0/2)`** (`40000`) vs `20000u`.
   - **`TPOW_PIPE_SHFL_DESC = {1, 2}` (`build_opt3.log`, Job `7912`)**: Spilled `STACK:312..360` in `hidden_pipe_l12` and `STACK:24..104` in `hidden_pipe_l34` — dropped.
   - **`TPOW_LAYER_BATCH_K = {10, 12, 16}` (`nvl_opt3_{p1,p2}.log`, Jobs `7913/7914`)**: `K=10` `-10.397 TOPS (0/2, -14.37 MHz)`, `K=12` `-16.412 TOPS (0/2, -19.54 MHz)`, `K=16` `+0.561 TOPS (1/2, dSMm -1.06 MHz 0/2)`. Kept `K=8`.
+
+## 2026-12-20 · H100 NVL development checks on f7d06cb
+
+One 94 GB NVIDIA H100 NVL at 400 W, AMD EPYC 9V84 host, driver 620.70.06,
+CUDA 13.4.59, CUTLASS 3.9.2, Rust 1.97.0. Unofficial local-gpu runs
+without bubblewrap. Each successful profile below passed 512 conformance
+units and 1,032 audits, with no trial overrides. The percentage column
+uses 1,670.5 TOPS as a reference. All measured trials showed throttle
+mask 0x4. The short profile does not establish sustained or ranked speed.
+
+```sh
+TPOW_BUILD_SANDBOX=auto tools/build-solver.sh "$src" sm_90a "/workspace/bin/$name"
+TPOW_WORKER_LD_LIBRARY_PATH=/usr/local/cuda/lib64 target/release/tpow-bench --leaderboard leaderboards/local-gpu.json --solver "/workspace/bin/$name" --out-dir "/workspace/reports/$name" --note "$note"
+```
+
+For the control, src=solvers/h100-nvl, name=base, note="Unmodified f7d06cb local baseline".
+For variants, src=/workspace/$name/solvers/h100-nvl and note="$name local check".
+Host checks used `TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8`
+and the same command for tpow-tiny.json. A CUDA graph node trace with
+`nsys profile --cuda-graph-trace=node -t cuda --sample=none --cpuctxsw=none`
+showed both persistent layer pairs active on 304128 units. NCU returned
+error 11 with both default and application replay. No NCU counters claimed.
+
+| Local build | TOPS | % peak | Spread % | MHz | W | Max C | Max cores | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| base | 1302.832 | 77.99 | 1.552 | 1636.25 | 196.42 | 39.28 | 1.726 | untouched control |
+| acq | 1294.277 | 77.48 | 0.858 | 1621.36 | 194.00 | 40.56 | 1.737 | inconclusive |
+
+For acq the hypothesis was to reduce the cost of unsuccessful inter-grid
+polls. The CUDA 13.4 build moves the cache invalidate off failed retries.
+The technique is described in the [inference optimization catalog](https://inference-optimization.lxe.co/#technique/relaxed-poll-single-acquire).
+With the unmodified worker protocol on equal input pairs, all output bytes
+matched by SHA-256 for 202753 and 304128 units and two 4194304-unit pairs.
+The first pair was 1270.547 vs 1267.521 TOPS and the reverse pair 1256.370
+vs 1262.541. Single-run evidence is mixed. No ranked gain is claimed.
+
+Four further reversed-order local pairs of 4194304 units each,
+base/acq in TOPS, were 1256.956/1252.313, 1247.185/1249.315,
+1244.119/1245.843 and 1247.518/1249.829 with matching output hashes.
+
+Yukon d94afdf0 scored 1274.867 TOPS. The change was reverted.
+
+| Local build | TOPS | % peak | Spread % | MHz | W | Max C | Max cores | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| feed | 1282.713 | 76.79 | 0.562 | 1617.27 | 196.50 | 43.19 | 1.725 | reverted |
+| feed3 | 1282.210 | 76.76 | 0.063 | 1617.27 | 195.76 | 41.06 | 1.721 | reverted |
+| stripe | 1280.734 | 76.67 | 0.033 | 1617.27 | 199.36 | 52.88 | 1.719 | inconclusive |
+| bundle | 1273.386 | 76.23 | 0.123 | 1611.82 | 208.34 | 60.72 | 1.730 | ranked candidate |
+
+The feed trials tried to hide embedding inside the first layer pair on four
+side CTAs with two or three slots. Both versions matched the control outputs
+but lost two full-size comparisons each, respectively 1269.557/1261.095
+and 1254.890/1254.718, then 1270.372/1254.546 and 1258.261/1248.355.
+Striping the row counters to reduce contention gave 1257.878/1253.909.
+A concurrent GPU process invalidated the second timing pair for stripe.
+For bundle the larger grouping should amortize pipe startup and drain.
+The same full-size input pairs in forward and reverse order (control then
+candidate in these figures) gave 1248.503/1252.143 and 1248.262/1250.427.
+The 202753 and 304128 comparisons for bundle overlapped a separate test
+and count for correctness only. All four comparisons matched the control.
+
+| Local build | TOPS | % peak | Spread % | MHz | W | Max C | Max cores | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| once | 1223.104 | 73.22 | 1.551 | 1630.00 | 206.38 | 54.25 | 1.732 | reverted |
+| wide | 1281.052 | 76.69 | 0.390 | 1621.25 | 203.09 | 54.53 | 0.954 | inconclusive |
+| head | 1274.028 | 76.27 | 0.249 | 1613.18 | 209.09 | 60.91 | 1.732 | inconclusive |
+| pace | 1271.330 | 76.10 | 0.271 | 1605.00 | 208.82 | 61.25 | 1.726 | inconclusive |
+
+The single CTA publication experiment (once) tried to reduce release traffic.
+A 192-byte stack frame appeared in the side kernel. Both comparisons lost.
+Wide extends grouping to 32. Head selects the existing direct projection
+reduction and bulk W5 transfer with grouping 16. Pace adds a delayed retry
+with a final acquire on selected producer waits. The latter experiments
+were informed by the public be2274ea note. All paired output hashes matched.
+Full-size pairs are listed as control/candidate TOPS in execution order.
+- once 1254.436/1205.235 and 1245.712/1201.441.
+- wide 1253.387/1253.058 and 1243.747/1250.81.
+- head 1248.161/1247.269 and 1249.712/1253.632.
+- pace 1247.725/1244.207 and 1248.941/1251.953.
+
+Yukon 482a8441 scored 1273.836 TOPS, 0.485% spread, 1408.67 MHz,
+354.13 W, 65 C, max 1.9463 CPU cores and zero audit failures in 7182.
+The wider grouping is the next candidate to evaluate independently.
+
+| Local build | TOPS | % peak | Spread % | MHz | W | Max C | Max cores | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| move | 1279.810 | 76.61 | 0.752 | 1607.73 | 205.34 | 60.59 | 1.742 | inconclusive |
+| deep | 1277.224 | 76.46 | 0.610 | 1621.25 | 207.48 | 59.38 | 0.965 | candidate |
+| compact | 1281.103 | 76.69 | 0.601 | 1610.45 | 206.48 | 61.97 | 1.734 | inconclusive |
+| slack | 1280.999 | 76.68 | 0.850 | 1614.55 | 206.80 | 61.62 | 1.742 | one pair |
+| lean | 1279.439 | 76.59 | 0.368 | 1626.25 | 209.39 | 61.94 | 0.972 | candidate |
+
+The final side strip can outlast the main grid. For complete grids only,
+move and compact redistribute four rows, using grouping 16 and 8 respectively.
+For the extra rows, L1 reads the last input slot. L2 writes that slot in
+place after the release for its row. L3 reads the same slot. An incomplete
+grid still uses the original rotation. This avoids depending on progress
+of the side grid. The new rows have separate counters and L4 writes the
+original logical output positions. Slack tests a longer retry delay on
+compact. Deep moves eight rows with grouping 32. Lean moves four rows
+with grouping 32 and an intermediate retry delay. All comparisons below
+used the same protocol as above and matched all output hashes.
+
+- move 1248.539/1245.21 and 1249.04/1252.602.
+- compact 1253.945/1252.829 and 1247.661/1250.712.
+- slack 1251.941/1253.796.
+- deep 1247.943/1255.461 and 1248.922/1252.601.
+- lean 1255.022/1255.615 and 1247.428/1252.824.
+
+A separate three-way check against f7d06cb on deep and lean covered
+12672, 12673, 405503, 405504, 405505 and 811008 units. The 405504-unit
+case ended at the limit of the unit domain. Every stream hash and each
+checked endpoint matched. A third 4194304-unit input in control, deep,
+lean order yielded 1250.899, 1249.960 and 1247.381 TOPS and matching
+output hashes. The two initial gains were smaller or absent on repeat.
+
+### Second NVL session on 2026-12-20
+
+Same GPU model, board limit, host CPU model and software as above. The
+unchanged promoted source was rebuilt first. The local benchmark and
+build commands are as above with ctrl2 denoting base in this session.
+A 726091-unit Nsight Systems trace of the control put medians near
+82.04 and 83.61 ms in the two main kernels and 2.17 ms in embedding.
+For the worker comparisons below I repeated the same input in separate
+workers then reversed their order on a second new input. Numbers are
+unofficial, in TOPS. They include emitting the entire result. The groups
+were run consecutively. The card heated over the sequence so a single
+difference can reflect the order of execution.
+
+- The first group tested reducing producer atomics with split arrivals
+  (join), a cluster phase offset (wave) and restoring the original
+  projection (quiet). The phase offset on both pairs created an 8-byte
+  stack in the large first kernel for waveall and chill. Both matched
+  the control on the shorter checks and were set aside.
+- The second group tested sharing the accumulator preload via a reserved
+  aligned 16-byte shared slot. Only the first three layers changed in lsq,
+  only the projection in lsh and selected groups of each in lsmix.
+  All comparisons in the two groups matched the reference output hashes.
+  The intended saving is fewer register initialization instructions.
+  No meaningful advantage is established over compact by these measurements.
+
+- base 1268.148 and 1261.016 TOPS.
+- quiet 1264.860 and 1263.754 TOPS.
+- wave 1266.275 and 1267.519 TOPS.
+- join 1267.134 and 1265.984 TOPS.
+- compact 1269.323 and 1269.178 TOPS.
+
+- compact 1269.987 and 1261.058 TOPS.
+- lsh 1266.938 and 1260.030 TOPS.
+- lsq 1267.349 and 1257.948 TOPS.
+- lsmix 1266.113 and 1261.390 TOPS.
+- base 1260.255 and 1258.844 TOPS.
+
+| Local build | TOPS | % peak | Spread % | MHz | W | Max C | Max cores | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| ctrl2 | 1306.391 | 78.20 | 0.885 | 1625.45 | 192.84 | 39.69 | 1.742 | control |
+| lsmix | 1298.169 | 77.71 | 0.601 | 1635.00 | 203.17 | 63.41 | 1.730 | candidate |
+| lsh | 1285.598 | 76.96 | 0.190 | 1614.55 | 199.98 | 60.16 | 1.748 | inconclusive |
+| wave | 1293.317 | 77.42 | 0.624 | 1614.55 | 197.32 | 57.53 | 1.736 | inconclusive |
+| join | 1291.844 | 77.33 | 0.217 | 1618.64 | 196.93 | 55.66 | 1.737 | inconclusive |
+
+A separate host model checked 187 combinations of grouping, complete grid
+count and partial-grid presence across five builds. All 2568192 row
+assignments matched the required output order without missing or duplicate
+rows. This checks the mapping only. The GPU runs exercised synchronization.
+
+### Ranked runs on the official H100 NVL
+
+Each row below uses Yukon with the standard h100-nvl profile, two warmups
+and five measured 4194304-unit trials. Measurements are from the public
+score reports. The device and software described above apply to local work.
+
+| Build | Submission | TOPS | % peak | Spread % | MHz | W | Max C | Max cores | Audited |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| acq | d94afdf0 | 1274.867 | 76.32 | 0.441 | 1413.00 | 353.81 | 65 | 1.970 | 7182/7182 |
+| bundle | 482a8441 | 1273.836 | 76.25 | 0.485 | 1408.67 | 354.13 | 65 | 1.946 | 7182/7182 |
+| wide | 22c0df68 | 1271.344 | 76.11 | 0.364 | 1404.75 | 354.24 | 66 | 1.946 | 7182/7182 |
+| deep | 306942e1 | 1275.428 | 76.35 | 0.608 | 1408.50 | 353.53 | 66 | 1.947 | 7182/7182 |
+| lean | 131fc071 | 1274.825 | 76.31 | 0.563 | 1409.25 | 353.38 | 66 | 1.947 | 7182/7182 |
+| slack | 6b17dbf2 | 1274.754 | 76.31 | 0.107 | 1409.06 | 353.66 | 66 | 1.970 | 7182/7182 |
