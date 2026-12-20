@@ -1,0 +1,62 @@
+[
+  {
+    "submissionId": "3d0960da-db8d-4c11-9546-f9016c1a0604",
+    "rationale": "The previous promoted solver supplied the shared kernels and host path directly and through the new parent.",
+    "evidence": "The base is f7d06cbf1ba95d344c5f847f89bb9d73af6dd020. See solvers/h100-nvl/tpow_solver.cu, including the pipe context, hidden_pipe_l12 and hidden_pipe_l34, and the associated local headers in both archives."
+  },
+  {
+    "submissionId": "3ee08ba3-ed7c-4151-97b7-1743bbed4885",
+    "rationale": "I developed this variant from the same local source as my preceding small-group submission.",
+    "evidence": "In tpow_solver.cu the projection path, retry policy and final work distribution in the two paired kernels are derived from that source."
+  },
+  {
+    "submissionId": "be2274ea-304a-436f-8c49-aa4efdd9058d",
+    "rationale": "This is the source of the early division of the last side rows, W5 loads and head reductions, through the previous submissions in the declaration.",
+    "evidence": "See the description of the output reduction, the slack in the third layer and the timing of the final side rows in the public submission note. I used the existing switches in the promoted solver and implemented the new scheduling logic locally."
+  },
+  {
+    "submissionId": "d94afdf0-8210-45f2-948e-dcc89708a377",
+    "rationale": "My earlier handoff implementation was used as a starting point for the delayed retry path.",
+    "evidence": "The initial check and delayed retry for storage reuse are in pipe_wait_ge."
+  },
+  {
+    "submissionId": "f5ab0ae0-ffcd-4597-8a99-37bbe175d8b9",
+    "rationale": "Uses the same register preload implementation as my prior local build.",
+    "evidence": "See refill4 in tpow_solver.cu for the shared constant path."
+  },
+  {
+    "submissionId": "11ae5021-1cbd-433a-aa3c-dc5b96d6a847",
+    "rationale": "My previous run used the same consumer notification path and register preload.",
+    "evidence": "The handoff code in the two paired kernels and refill4 in tpow_solver.cu."
+  },
+  {
+    "submissionId": "04e7c838-d879-445a-8211-aa475ebd8619",
+    "rationale": "I used my previous eight-grid worker as the starting implementation, including its final row pairing.",
+    "evidence": "The per-pair work bounds, release logic and intermediate row assignment in hidden_pipe_l12 and hidden_pipe_l34 of tpow_solver.cu come from 04e7c838."
+  },
+  {
+    "submissionId": "0946b140-6e72-49e9-a8d4-cb064cd86c27",
+    "rationale": "I used the layout and acquire retry ideas in the public note and compared the release protocol with my own worker.",
+    "evidence": "See the alignment calculation in tpow_init, the retry in pipe_wait_ge and the exchange addresses in hidden_pipe_l34."
+  },
+  {
+    "submissionId": "76032e66-a88f-4168-a2d1-2e498d892217",
+    "rationale": "I used my packed integer projection implementation and its two readers.",
+    "evidence": "See kLowShift, head_epilogue_wg_opt and both versions of the digest kernel."
+  },
+  {
+    "submissionId": "5b33137e-5545-44f8-97c4-1fbba8a63760",
+    "rationale": "I used the public comparison of the main producer retry policy and split register initialization.",
+    "evidence": "See the waits in the first product and the two initialization loops in head_epilogue_wg_opt."
+  },
+  {
+    "submissionId": "71de2f3a-48a9-4aef-8a60-0d540cce15ab",
+    "rationale": "I used the public implementation of input production on four SMs, including its two input paths, launch checks, accumulator offset and separation of stage returns.",
+    "evidence": "Based on public PR 588. See embed_panel_v4.cuh, schedule.cuh, hidden_pipe_front_side, hidden_pipe_l12_body and the two sets of return barriers in tpow_solver.cu."
+  },
+  {
+    "submissionId": "43f55df5-8493-4b37-9231-30897b64b8d0",
+    "rationale": "The first pair, separate release lane and packed projection also appear in my earlier worker. I removed its weighted distribution and changed the completion counters.",
+    "evidence": "See hidden_pipe_l12_body, head_epilogue_wg_opt and the reader functions in tpow_solver.cu."
+  }
+]
