@@ -39,9 +39,15 @@
 #ifndef TPOW_AMX_SERP_J
 #define TPOW_AMX_SERP_J 0
 #endif
+#ifndef TPOW_AMX_TARGET
+#define TPOW_AMX_TARGET 190
+#endif
+#ifndef TPOW_AMX_CUTOFF
+#define TPOW_AMX_CUTOFF 194
+#endif
 namespace amx {
 constexpr unsigned drain=1;
-constexpr int threads=TPOW_AMX_THREADS, target=177;
+constexpr int threads=TPOW_AMX_THREADS, target=TPOW_AMX_TARGET, cutoff=TPOW_AMX_CUTOFF;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;

@@ -21,7 +21,7 @@
 #define TPOW_STAGGER_T 15
 #endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 1
+#define TPOW_USE_SAT 0
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
@@ -34,6 +34,15 @@
 #endif
 #ifndef TPOW_K_UNROLL
 #define TPOW_K_UNROLL 4
+#endif
+#ifndef TPOW_MAIN_4X4
+#define TPOW_MAIN_4X4 1
+#endif
+#ifndef TPOW_ASYM_REL
+#define TPOW_ASYM_REL 0
+#endif
+#ifndef TPOW_BLOCK_TILES
+#define TPOW_BLOCK_TILES 2
 #endif
 
 #ifdef __CUDACC__
@@ -51,7 +60,7 @@ constexpr unsigned kMidBlocks = TPOW_SIDE_TOPO == 2 ? 8 : 0;
 constexpr unsigned kSideBlocks = 20 - kMidBlocks;
 constexpr unsigned kTilesPerBlock = 128;
 constexpr unsigned kRows = (kMainBlocks + kMidBlocks + kSideBlocks) * kTilesPerBlock / 16 * 192;
-constexpr unsigned kActRows = TPOW_BLOCK384 ? 384 : kRows;
+constexpr unsigned kActRows = TPOW_BLOCK384 ? (TPOW_BLOCK_TILES * 192u) : kRows;
 constexpr unsigned kActStride = kActRows * 128;
 static_assert(kRows == 202752 && kRows % kActRows == 0);
 
@@ -61,10 +70,14 @@ SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
     return (((row / kActRows) * 32 + panel) * kActRows + row % kActRows) * 128;
 }
 
-// Fast division-free offset when row == tile_row * 192 (since 384 == 2 * 192).
+// Fast division-free offset when row == tile_row * 192.
 SCHED_HD constexpr unsigned act_offset_tile(unsigned panel, unsigned tile_row) {
-    if constexpr (TPOW_BLOCK384) {
-        return ((((tile_row >> 1) * 32 + panel) * 384) + ((tile_row & 1) * 192)) * 128;
+    if constexpr (TPOW_BLOCK384 && TPOW_BLOCK_TILES == 4) {
+        return ((((tile_row >> 2) * 32 + panel) * 768u) + ((tile_row & 3u) * 192u)) * 128u;
+    } else if constexpr (TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2) {
+        return ((((tile_row >> 1) * 32 + panel) * 384u) + ((tile_row & 1u) * 192u)) * 128u;
+    } else if constexpr (TPOW_BLOCK384) {
+        return (((tile_row / TPOW_BLOCK_TILES) * 32u + panel) * kActRows + (tile_row % TPOW_BLOCK_TILES) * 192u) * 128u;
     } else {
         return (panel * kRows + tile_row * 192) * 128;
     }
@@ -80,7 +93,20 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
     if constexpr (TPOW_STATIONARY_W && TPOW_SIDE_TOPO != 0) {
         // Main assigns both halves of bands 0..2 and the low half of 3.
         // Splitting an octet into two portable clusters changes no coordinates.
-        if constexpr (M == 2) {
+        if constexpr (M == 4) {
+            if (block < kMainBlocks) {
+                unsigned cidx = block / 16u;
+                unsigned loc = block & 15u;
+                unsigned band4 = cidx >> 2;
+                unsigned r_c = loc & 3u;
+                unsigned c_c = loc >> 2;
+                return {8 * it + 4 * band4 + r_c, 4 * (cidx & 3u) + c_c, band4 * 16u, 0,
+                        it == 0, it != 0, false, true};
+            }
+            unsigned mb = block - kMainBlocks;
+            return {8 * it + 4 + (mb & 3u), 12 + (mb >> 2), 16, 0,
+                    it == 0, it != 0, false, true};
+        } else if constexpr (M == 2) {
             unsigned band = block / 32;
             unsigned half = (block / 16) & 1;
             // Band 0..2 half=1 is the final reader of its 384-row strip; half=0 and band 3 keep X warm in L2.
@@ -94,6 +120,9 @@ SCHED_HD constexpr Tile tile_at(unsigned block, unsigned it, unsigned steps=kTil
             // With no mid grid the first eight side CTAs take its even row.
             constexpr unsigned tail = kSideBlocks - 4;
             if (block < tail) {
+                if constexpr (TPOW_MAIN_4X4 && TPOW_SIDE_TOPO == 2)
+                    return {8 * it + 4 + (block >> 1), 14 + (block & 1u), 16, 0,
+                            it == 0, it != 0, false, true};
                 // Mid covers columns 8..11 on both rows. Two side pairs cover the rest.
                 if constexpr (TPOW_SIDE_TOPO == 2)
                     return {8 * it + 6 + block / 4, 12 + block % 4, 24, 0,
