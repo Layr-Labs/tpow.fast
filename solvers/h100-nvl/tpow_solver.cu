@@ -216,6 +216,27 @@
 #ifndef TPOW_PIPE_L3_SPIN_NS
 #define TPOW_PIPE_L3_SPIN_NS 512u  // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
 #endif
+#ifndef TPOW_FRONT_PFENCE
+#define TPOW_FRONT_PFENCE 0
+#endif
+#ifndef TPOW_FRONT_KCHUNKS
+#define TPOW_FRONT_KCHUNKS 1       // 1: full-K 6.0 MiB PR #653 + PR #657 dual-strip base (1,295.572); 2: KC2_S2 half-K 3.00 MiB
+#endif
+#ifndef TPOW_FRONT_KSLOTS
+#define TPOW_FRONT_KSLOTS 2        // 2: 2 ring slots (3.00 MiB at KCHUNKS=2)
+#endif
+#ifndef TPOW_FRONT_B41
+#define TPOW_FRONT_B41 1           // 1: use online Front embed on Bundle 41 when !has_tail && n_full >= 1
+#endif
+#ifndef TPOW_FRONT_B0
+#define TPOW_FRONT_B0 0            // 1: stream Bundle 0 via Front=true bundle_graph[0] when use_ugpu_pipe (+ defer B0 digest into B1 L0 WG2)
+#endif
+#ifndef TPOW_L3_MID_STEAL
+#define TPOW_L3_MID_STEAL 6        // 6: L3_mid steals 6 bands/grid {21,63,105,147,189,231} from L3_side (0B L2, 0 Main changes); 0: off
+#endif
+#ifndef TPOW_HEAD_PREQUANT
+#define TPOW_HEAD_PREQUANT 6       // 6: pre-quantize kc=0..5 before hbar wait, overlap kc=6..7 behind RS-WGMMA 0..5 (PR #663); 8: all pre-quant
+#endif
 #define TPOW_UGPU_PIPE_ACTIVE (TPOW_UGPU_PIPE > 0 && TPOW_UGPU_LOCAL && TPOW_MAIN_4X4 && \
                                TPOW_SIDE_TOPO == 2 && TPOW_ACT_RING9 && TPOW_BLOCK384 && \
                                TPOW_BLOCK_TILES == 2 && TPOW_TILES_PER_BLOCK == 128 && \
@@ -271,6 +292,13 @@ static_assert(0 <= TPOW_MAIN_4X4 && TPOW_MAIN_4X4 <= 1);
 static_assert(0 <= TPOW_ASYM_REL && TPOW_ASYM_REL <= 1);
 static_assert(0 <= TPOW_UGPU_PIPE && TPOW_UGPU_PIPE <= 2);
 static_assert(0 <= TPOW_PIPE_L34_SWAP && TPOW_PIPE_L34_SWAP <= 1);
+static_assert(TPOW_FRONT_KCHUNKS == 1 || TPOW_FRONT_KCHUNKS == 2);
+static_assert(TPOW_FRONT_KSLOTS >= 2 && TPOW_FRONT_KSLOTS <= 4);
+static_assert(0 <= TPOW_FRONT_PFENCE && TPOW_FRONT_PFENCE <= 2);
+static_assert(0 <= TPOW_FRONT_B41 && TPOW_FRONT_B41 <= 1);
+static_assert(0 <= TPOW_FRONT_B0 && TPOW_FRONT_B0 <= 1);
+static_assert(TPOW_L3_MID_STEAL == 0 || TPOW_L3_MID_STEAL == 4 || TPOW_L3_MID_STEAL == 6 || TPOW_L3_MID_STEAL == 8);
+static_assert(1 <= TPOW_HEAD_PREQUANT && TPOW_HEAD_PREQUANT <= 8);
 
 using tpow::DigestMidstate;
 using tpow::PrgMidstate;
@@ -312,11 +340,19 @@ __constant__ PipeCtx c_pipe;
 
 constexpr unsigned kPipeMaxSteps = kLayerK * 264u;
 constexpr unsigned kFrontPages = 2u;
+constexpr unsigned kFrontKChunks = unsigned(TPOW_FRONT_KCHUNKS);
+constexpr unsigned kFrontKSlots  = unsigned(TPOW_FRONT_KSLOTS);
+constexpr size_t kFrontChunkSlotBytes = 2ull * (32ull / kFrontKChunks) * size_t(kActStride);
 static_assert(kRows == 264u * 768u && TPOW_EMB_RING > 0);
 constexpr size_t kPipeRingMainBytes = 4ull * 32ull * 384ull * 128ull; // 6,291,456 B (6.0 MiB)
-constexpr size_t kPipeRingSupBytes  = kFrontPages * 768ull * 4096ull;
+constexpr size_t kPipeRingSupBytes  = (kFrontKChunks > 1u)
+    ? ((size_t(kFrontKSlots) * kFrontChunkSlotBytes > 1572864ull) ? (size_t(kFrontKSlots) * kFrontChunkSlotBytes) : 1572864ull)
+    : (kFrontPages * 768ull * 4096ull);
+constexpr size_t kPipeSupProdWords = size_t(kPipeMaxSteps) * 4ull;
+constexpr size_t kPipeSupConsWords = size_t(kPipeMaxSteps) * 4ull * size_t(kFrontKChunks);
 constexpr size_t kPipeSyncWords =
-    size_t(kPipeMaxSteps) * 4ull * 2ull + size_t(kPipeMaxSteps) * 8ull;
+    size_t(kPipeMaxSteps) * 4ull * 2ull + kPipeSupProdWords + kPipeSupConsWords;
+static_assert(kPipeSupProdWords >= size_t(kPipeMaxSteps) * size_t(kFrontKChunks) * 2ull);
 
 // Admission is separate for each concurrently launched triple. Only
 // pairs for which every block has started may use the cross-grid ring.
@@ -886,15 +922,16 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 
 #if TPOW_HEAD_REDG
     (void)elected;
+    constexpr int kPreQuant = TPOW_HEAD_PREQUANT;
     uint32_t a[8][4];
     #pragma unroll
-    for (int kc = 0; kc < 8; ++kc) quant_kc(kc, a[kc]);
+    for (int kc = 0; kc < kPreQuant; ++kc) quant_kc(kc, a[kc]);
 
     if (W5Tma || wg != 2) wait_stage(hbar, parity);
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
     #pragma unroll
-    for (int kc = 0; kc < 8; ++kc)
+    for (int kc = 0; kc < kPreQuant; ++kc)
         #pragma unroll
         for (int r = 0; r < 4; ++r) cute::warpgroup_fence_operand(a[kc][r]);
     cute::warpgroup_arrive();
@@ -905,6 +942,12 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #endif
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
+        if (kc >= kPreQuant) {
+            quant_kc(kc, a[kc]);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) cute::warpgroup_fence_operand(a[kc][r]);
+            cute::warpgroup_arrive();
+        }
 #if TPOW_USE_SAT
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
 #else
@@ -1705,6 +1748,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     const unsigned my_steps = (kStealL12 && M == 1)
         ? (((cta_meta & 2u) != 0u) ? (total_steps - 32u) : (total_steps + 1u))
         : total_steps;
+    constexpr bool kCanBeL1 = !(M == 4 && N == 2) && !(Front && M == 1);
     auto issue_step = [&](unsigned it, unsigned t) {
         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
@@ -1713,8 +1757,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         const uint16_t x_mcast_c = (kRouted ? x_mask_route : uint16_t(kRowMask << r_c));
         const unsigned w_dst_off_c = (r_c & 1u) * kPanelBytes + kXBytes;
         const uint16_t w_mcast_c = (kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u)));
-        const bool is_L1 = (M == 4 && N == 2) ? false : ((cta_meta & 1u) != 0u);
-        const bool is_sup = (M == 1) ? ((cta_meta & 2u) != 0u) : false;
+        const bool is_L1 = kCanBeL1 ? ((cta_meta & 1u) != 0u) : false;
+        const bool is_sup = (!Front && M == 1) ? ((cta_meta & 2u) != 0u) : false;
         const unsigned rq = (cta_meta >> 2) & 3u, fc = (cta_meta >> 4) & 15u;
         unsigned col_t, bank_t, x_row_t;
         bool lb_t, rw_t, rx_t;
@@ -1756,10 +1800,14 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         const unsigned col = col_t * 256u, s = t % kStages, dst = base + s * kStageBytes, bar = ready + 8 * s;
         if (it != 0 || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
 
-        // Acquire the first published strip before issuing its first TMA.
+        // Acquire the first published strip/half-chunk before issuing its first TMA.
         if constexpr (Front) {
-            if (is_L1 && it == 0u && t == 0u)
-                pipe_wait_ge<2u, 0u, true>(c_pipe.sup_prod_done + rq);
+            if (is_L1 && it == 0u && t == 0u) {
+                if constexpr (TPOW_FRONT_KCHUNKS > 1)
+                    pipe_wait_ge<2u, 0u, (TPOW_FRONT_PFENCE < 2)>(c_pipe.sup_prod_done + (rq >> 1));
+                else
+                    pipe_wait_ge<2u, 0u, (TPOW_FRONT_PFENCE < 2)>(c_pipe.sup_prod_done + rq);
+            }
         }
         if (!is_L1 && it == 0u && t == 0u) {
             if (is_sup) {
@@ -1779,7 +1827,30 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         if (tx.x) {
             uint64_t pol_ef;
             asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
-            const int8_t* input = x_base_t + act_offset_tile(tx.panel, x_row_t);
+            const int8_t* input;
+            if constexpr (Front && TPOW_FRONT_KCHUNKS > 1) {
+                if (is_L1) {
+                    constexpr unsigned kKC = unsigned(TPOW_FRONT_KCHUNKS);
+                    constexpr unsigned kKS = unsigned(TPOW_FRONT_KSLOTS);
+                    constexpr unsigned kTPerC = 16u / kKC;
+                    constexpr unsigned kCPan = 32u / kKC;
+                    constexpr unsigned kSlotB = 2u * kCPan * kActStride;
+                    const unsigned c_loc = t / kTPerC;
+                    const unsigned rslot = (kKS == 2u) ? (c_loc & 1u)
+                                         : ((kKS == 4u) ? ((it * kKC + c_loc) & 3u) : ((it * kKC + c_loc) % kKS));
+                    const unsigned off32 = rslot * kSlotB
+                                         + ((rq >> 1) * kCPan + (tx.panel & (kCPan - 1u))) * kActStride
+                                         + (rq & 1u) * (192u * 128u);
+                    unsigned o32 = off32; asm("" : "+r"(o32));
+                    const int8_t* rbase = c_pipe.ring_sup;
+                    asm("" : "+l"(rbase));
+                    input = rbase + o32;
+                } else {
+                    input = x_base_t + act_offset_tile(tx.panel, x_row_t);
+                }
+            } else {
+                input = x_base_t + act_offset_tile(tx.panel, x_row_t);
+            }
             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                          "[%0], [%1], %5, [%2], %3, %4;"
                          :: "r"(dst + x_dst_off_c), "l"(input + x_src_off_c), "r"(bar),
@@ -1834,7 +1905,12 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             int s = t % kStages;
             if (t < 15u) {
                 if (tid < 32 && elected) issue_step(iter, t + 1u);
-                wait_stage(ready + 8 * s, (t / kStages) & 1);
+                if constexpr (Front && TPOW_FRONT_KCHUNKS == 2 && kCanBeL1) {
+                    const bool skip_w7 = (t == 7u) && (tid < 32 && elected) && ((cta_meta & 1u) != 0u);
+                    if (!skip_w7) wait_stage(ready + 8 * s, (t / kStages) & 1);
+                } else {
+                    wait_stage(ready + 8 * s, (t / kStages) & 1);
+                }
             } else {
                 if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1);
                 if (tid < 32 && elected) {
@@ -1857,28 +1933,50 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 }
                 if (!kBatch8En || i == 1) cute::warpgroup_commit_batch();
             }
+            // Early half-K chunk return + next-half acquire on L1 at t==6 (KC2_S2).
+            if constexpr (Front && TPOW_FRONT_KCHUNKS == 2 && kCanBeL1) {
+                if (t == 6u && tid < 32 && elected && ((cta_meta & 1u) != 0u)) {
+                    wait_stage(ready + 8u, 1u);
+                    const unsigned rq_r = (cta_meta >> 2) & 3u;
+                    asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                 :: "l"(c_pipe.sup_cons_done + (8u * iter + rq_r)) : "memory");
+                    pipe_wait_ge<2u, 0u, (TPOW_FRONT_PFENCE < 2)>(
+                        c_pipe.sup_prod_done + (4u * iter + 2u + (rq_r >> 1)));
+                }
+            }
             // Only the issuer takes its t15 wait here. All X reads finish before the ring credit.
             if (t == 14u && tid < 32 && elected) {
                 wait_stage(ready + 8u, 1u);
-                const bool is_L1_r = (M == 4 && N == 2) ? false : ((cta_meta & 1u) != 0u);
+                const bool is_L1_r = kCanBeL1 ? ((cta_meta & 1u) != 0u) : false;
+                const unsigned rq_r = (cta_meta >> 2) & 3u;
                 if (!is_L1_r) {
-                    const bool is_sup_r = (M == 1) ? ((cta_meta & 2u) != 0u) : false;
+                    const bool is_sup_r = (!Front && M == 1) ? ((cta_meta & 2u) != 0u) : false;
                     if (!is_sup_r) {
                         asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                     :: "l"(c_pipe.cons_done + (iter * 4u + ((cta_meta >> 2) & 3u))) : "memory");
+                                     :: "l"(c_pipe.cons_done + (iter * 4u + rq_r)) : "memory");
                     } else if ((iter & 7u) == 7u) {
                         asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                      :: "l"(c_pipe.sup_cons_done + (iter >> 3)) : "memory");
                     }
                 }
-                if constexpr (Front) {
-                    if (is_L1_r)
-                        asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                     :: "l"(c_pipe.sup_cons_done + 4u * iter + ((cta_meta >> 2) & 3u)) : "memory");
+                if constexpr (Front && kCanBeL1) {
+                    if (is_L1_r) {
+                        if constexpr (TPOW_FRONT_KCHUNKS == 2) {
+                            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                         :: "l"(c_pipe.sup_cons_done + (8u * iter + 4u + rq_r)) : "memory");
+                            if (iter + 1u < my_steps) {
+                                pipe_wait_ge<2u, 0u, (TPOW_FRONT_PFENCE < 2)>(
+                                    c_pipe.sup_prod_done + (4u * (iter + 1u) + (rq_r >> 1)));
+                            }
+                        } else {
+                            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                         :: "l"(c_pipe.sup_cons_done + 4u * iter + rq_r) : "memory");
+                        }
+                    }
                 }
             }
             // A) The live opening can publish each completed output group immediately after its next first commit.
-            if constexpr (!(M == 4 && N == 2)) {
+            if constexpr (kCanBeL1) {
                 if (t == (Front ? 0u : 2u) && iter > 0u && ((cta_meta & 1u) != 0u)) {
                     if constexpr (M == 1) {
                         // In uGPU_A (is_L1), M==1 is strictly Sup_uA (role==5).
@@ -1900,13 +1998,13 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             }
             // B) WGMMA-hidden acquire at t==13 (WG0 elected thread only, hidden behind t==13 WGMMA).
             if (t == 13u && tid < 32u && elected) {
-                const bool is_L1_w = (M == 4 && N == 2) ? false : ((cta_meta & 1u) != 0u);
-                const bool is_sup_w = (M == 1) ? ((cta_meta & 2u) != 0u) : false;
+                const bool is_L1_w = kCanBeL1 ? ((cta_meta & 1u) != 0u) : false;
+                const bool is_sup_w = (!Front && M == 1) ? ((cta_meta & 2u) != 0u) : false;
                 const unsigned rq_w = (cta_meta >> 2) & 3u;
                 if (is_L1_w) {
-                    if constexpr (Front) {
+                    if constexpr (Front && TPOW_FRONT_KCHUNKS == 1) {
                         if (iter + 1u < my_steps)
-                            pipe_wait_ge<2u, 0u, true>(c_pipe.sup_prod_done + 4u * (iter + 1u) + rq_w);
+                            pipe_wait_ge<2u, 0u, (TPOW_FRONT_PFENCE < 2)>(c_pipe.sup_prod_done + 4u * (iter + 1u) + rq_w);
                     }
                     if constexpr (M == 1) {
                         const unsigned sup_idx = iter >> 3;
@@ -1943,8 +2041,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             release_stage<M, N, kRouted>(release + 8u * (t & 2u), s);
         }
 
-        const bool is_L1_e = (M == 4 && N == 2) ? false : ((cta_meta & 1u) != 0u);
-        const bool is_sup_e = (M == 1) ? ((cta_meta & 2u) != 0u) : false;
+        const bool is_L1_e = kCanBeL1 ? ((cta_meta & 1u) != 0u) : false;
+        const bool is_sup_e = (!Front && M == 1) ? ((cta_meta & 2u) != 0u) : false;
         const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
         unsigned col_e, y_row_e;
         int8_t* y_base_e;
@@ -1980,7 +2078,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                                            first_bias, next, epi_pol, rkoff);
     }
 
-    if constexpr (!(M == 4 && N == 2)) {
+    if constexpr (kCanBeL1) {
         if ((cta_meta & 1u) != 0u && my_steps > 0u) {
             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
             if ((tid & 127u) == 0u) {
@@ -2025,6 +2123,41 @@ hidden_pipe_front_side(unsigned steps, unsigned grids,
 }
 
 #if TPOW_UGPU_PIPE >= 2
+#if TPOW_L3_MID_STEAL > 0
+constexpr unsigned kL3MidStealK     = unsigned(TPOW_L3_MID_STEAL);
+constexpr unsigned kL3MidStealFirst = (TPOW_L3_MID_STEAL == 6) ? 21u : ((TPOW_L3_MID_STEAL == 4) ? 31u : 15u);
+
+__device__ __host__ __forceinline__ bool is_l3_mid_stolen(unsigned b, unsigned nw) {
+    if (b >= (nw << 8)) return false;
+    const unsigned loc = b & 255u;
+    if constexpr (TPOW_L3_MID_STEAL == 6) {
+        return loc == 21u || loc == 63u || loc == 105u || loc == 147u || loc == 189u || loc == 231u;
+    } else if constexpr (TPOW_L3_MID_STEAL == 4) {
+        return (loc & 63u) == 31u;
+    } else {
+        return (loc & 31u) == 15u;
+    }
+}
+
+// Packed scalar state for L3_mid (1 reg, 0 divisions): bits[0..15]=band, bit16=is_help, bit17=prev_was_help.
+__device__ __host__ __forceinline__ unsigned l3_mid_next(unsigned cur, unsigned nw) {
+    const unsigned b = cur & 0xffffu;
+    const bool help = (cur & (1u << 16)) != 0u;
+    if (!help && is_l3_mid_stolen(b, nw)) return b | (1u << 16);
+    return (b + 1u) | (help ? (1u << 17) : 0u);
+}
+
+__device__ __host__ __forceinline__ unsigned l3_side_next(unsigned b, unsigned nw) {
+    const unsigned nb = b + 1u;
+    return is_l3_mid_stolen(nb, nw) ? (nb + 1u) : nb;
+}
+
+__device__ __host__ __forceinline__ unsigned l3_side_prev(unsigned b, unsigned nw) {
+    const unsigned pb = b - 1u;
+    return is_l3_mid_stolen(pb, nw) ? (pb - 1u) : pb;
+}
+#endif
+
 // Split-uGPU pipelined L3 || L4+head.
 // Uses CTA-uniform disjoint scopes (if (is_L3) ... else ...) so L3 and L4+head share physical
 // registers (REG <= 160, STACK:0) with zero inner-loop branch overhead on either uGPU.
@@ -2109,10 +2242,21 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
             const uint32_t ax = low + wg * (64 * 8);
             const uint32_t bw = low + 192 * 8;
 #endif
-            const unsigned my_steps_l3 = (kStealL34 && M == 1)
-                ? ((!SwapAB || ((cta_meta & 2u) != 0u)) ? (total_steps - 32u) : (total_steps + 1u))
-                : total_steps;
-            auto issue_l3 = [&](unsigned it, unsigned t) {
+            constexpr bool kMidStealMid  = (TPOW_L3_MID_STEAL > 0) && SwapAB && (M == 4 && N == 2);
+            constexpr bool kMidStealSide = (TPOW_L3_MID_STEAL > 0) && SwapAB && (M == 1 && N == 2);
+            unsigned my_steps_l3;
+            if constexpr (kMidStealMid) {
+                my_steps_l3 = total_steps + (total_steps >> 8) * unsigned(TPOW_L3_MID_STEAL);
+            } else if constexpr (kMidStealSide) {
+                my_steps_l3 = ((cta_meta & 2u) != 0u)
+                    ? (kStealL34 ? (total_steps - 32u) : total_steps)
+                    : ((kStealL34 ? (total_steps + 1u) : total_steps) - (total_steps >> 8) * unsigned(TPOW_L3_MID_STEAL));
+            } else {
+                my_steps_l3 = (kStealL34 && M == 1)
+                    ? ((!SwapAB || ((cta_meta & 2u) != 0u)) ? (total_steps - 32u) : (total_steps + 1u))
+                    : total_steps;
+            }
+            auto issue_l3 = [&](unsigned it, unsigned t, unsigned st_cur) {
                 const bool is_sup = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                 const unsigned rq = (cta_meta >> 2) & 3u, fc = (cta_meta >> 4) & 15u;
                 unsigned col_t, bank_t, x_row_t, g;
@@ -2126,7 +2270,36 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     rw_t = false;
                     rx_t = (cp != 0u);
                     x_row_t = 1024u + (sup_idx & 31u);
+                } else if constexpr (kMidStealMid) {
+#if TPOW_L3_MID_STEAL > 0
+                    const unsigned nw_i = total_steps >> 8;
+                    const unsigned b_m = st_cur & 0xffffu;
+                    const bool is_help = (st_cur & (1u << 16)) != 0u;
+                    const bool prev_help = (st_cur & (1u << 17)) != 0u;
+                    const bool steal = kStealL34 && (b_m == (nw_i << 8));
+                    g = steal ? (nw_i - 1u) : (b_m >> 8);
+                    col_t = is_help ? (fc + 2u) : fc;
+                    bank_t = is_help ? 1u : 0u;
+                    lb_t = is_help ? (b_m == kL3MidStealFirst) : (b_m == 0u);
+                    rw_t = !is_help && (b_m != 0u) && !prev_help;
+                    rx_t = is_help;
+                    x_row_t = steal ? (1052u + rq) : (4u * (b_m & 255u) + rq);
+#endif
+                } else if constexpr (kMidStealSide) {
+#if TPOW_L3_MID_STEAL > 0
+                    const unsigned nw_i = total_steps >> 8;
+                    const unsigned b_s = st_cur;
+                    const bool steal = kStealL34 && (b_s == (nw_i << 8));
+                    g = steal ? (nw_i - 1u) : (b_s >> 8);
+                    col_t = fc;
+                    bank_t = 0u;
+                    lb_t = (it == 0u);
+                    rw_t = (it != 0u);
+                    rx_t = false;
+                    x_row_t = steal ? (1052u + rq) : (4u * (b_s & 255u) + rq);
+#endif
                 } else {
+                    (void)st_cur;
                     const bool steal = kStealL34 && ((M == 1) ? (it == total_steps) : (it + 1u == total_steps));
                     g = steal ? ((total_steps >> 8) - 1u) : (it >> 8);
                     col_t = fc;
@@ -2194,7 +2367,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     }
                 }
             };
-            if (tid < 32 && elected && my_steps_l3 > 0u) issue_l3(0u, 0u);
+            if (tid < 32 && elected && my_steps_l3 > 0u) issue_l3(0u, 0u, 0u);
 
             constexpr bool kUseGprKoffH0 = (TPOW_GPR_KOFF == 1 || TPOW_GPR_KOFF == 2);
             uint32_t rkoff = kOffset;
@@ -2203,6 +2376,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
             #pragma unroll
             for (auto& v : next) v = kOffset;
             constexpr bool kBatch8En = (TPOW_WGMMA_BATCH8 == 1 || TPOW_WGMMA_BATCH8 == 2);
+            unsigned l3_cur = 0u;
 
             #pragma unroll 1
             for (unsigned iter = 0; iter < my_steps_l3; ++iter) {
@@ -2213,12 +2387,21 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 const auto* tile_bias = cached + bank_cur * 256;
                 uint2 first_bias[4];
 
-                #pragma unroll 4
+                constexpr int kL3Unroll = kMidStealMid ? 2 : 4;
+                #pragma unroll kL3Unroll
                 for (unsigned t = 0; t < 16; ++t) {
                     int s = t % kStages;
                     if (tid < 32 && elected) {
-                        if (t < 15u) issue_l3(iter, t + 1u);
-                        else if (iter + 1u < my_steps_l3) issue_l3(iter + 1u, 0u);
+                        if (t < 15u) {
+                            issue_l3(iter, t + 1u, l3_cur);
+                        } else if (iter + 1u < my_steps_l3) {
+                            unsigned l3_nxt = iter + 1u;
+#if TPOW_L3_MID_STEAL > 0
+                            if constexpr (kMidStealMid)       l3_nxt = l3_mid_next(l3_cur, total_steps >> 8);
+                            else if constexpr (kMidStealSide) l3_nxt = l3_side_next(l3_cur, total_steps >> 8);
+#endif
+                            issue_l3(iter + 1u, 0u, l3_nxt);
+                        }
                     }
                     wait_stage(ready + 8 * s, (t / kStages) & 1);
                     if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
@@ -2241,8 +2424,13 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         if (!is_sup_d) {
                             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
                             if ((tid & 127u) == 0u) {
+                                unsigned prev_b = iter - 1u;
+#if TPOW_L3_MID_STEAL > 0
+                                if constexpr (kMidStealMid)       prev_b = (l3_cur & 0xffffu) - (((l3_cur & (1u << 16)) != 0u) ? 0u : 1u);
+                                else if constexpr (kMidStealSide) prev_b = l3_side_prev(l3_cur, total_steps >> 8);
+#endif
                                 asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                             :: "l"(c_pipe.prod_done + ((iter - 1u) * 4u + ((cta_meta >> 2) & 3u))) : "memory");
+                                             :: "l"(c_pipe.prod_done + (prev_b * 4u + ((cta_meta >> 2) & 3u))) : "memory");
                             }
                         } else if (((iter - 1u) & 7u) == 7u) {
                             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
@@ -2255,7 +2443,20 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     if (t == 13u && tid < 32u && elected) {
                         const bool is_sup_w = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                         if (!is_sup_w) {
-                            if (iter >= 2u) pipe_wait_ge<16u, TPOW_PIPE_L3_SPIN_NS>(c_pipe.cons_done + ((iter - 2u) * 4u + ((cta_meta >> 2) & 3u)));
+                            if constexpr (kMidStealMid) {
+#if TPOW_L3_MID_STEAL > 0
+                                const unsigned b_w = l3_cur & 0xffffu;
+                                if ((l3_cur & (1u << 16)) == 0u && b_w >= 2u)
+                                    pipe_wait_ge<16u, TPOW_PIPE_L3_SPIN_NS>(c_pipe.cons_done + ((b_w - 2u) * 4u + ((cta_meta >> 2) & 3u)));
+#endif
+                            } else if constexpr (kMidStealSide) {
+#if TPOW_L3_MID_STEAL > 0
+                                if (l3_cur >= 2u)
+                                    pipe_wait_ge<16u, TPOW_PIPE_L3_SPIN_NS>(c_pipe.cons_done + ((l3_cur - 2u) * 4u + ((cta_meta >> 2) & 3u)));
+#endif
+                            } else {
+                                if (iter >= 2u) pipe_wait_ge<16u, TPOW_PIPE_L3_SPIN_NS>(c_pipe.cons_done + ((iter - 2u) * 4u + ((cta_meta >> 2) & 3u)));
+                            }
                         } else {
                             const unsigned sup_idx = iter >> 3;
                             if ((iter & 7u) == 0u && sup_idx >= 2u) pipe_wait_ge<2u>(c_pipe.sup_cons_done + (sup_idx - 2u));
@@ -2269,9 +2470,13 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         release_stage<M, N, kRouted>(release + 8u * (t & 2u), 0);
                     }
                     if (t == 15) {
+                        const uint32_t* tb15 = tile_bias;
+#if TPOW_L3_MID_STEAL > 0
+                        if constexpr (kMidStealMid) tb15 = cached + (((l3_cur >> 16) & 1u) * 256u);
+#endif
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
+                            unsigned src = __cvta_generic_to_shared(tb15 + j * 8 + (tid & 3) * 2);
                             asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];"
                                          : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory");
                         }
@@ -2284,13 +2489,29 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
 
                 const bool is_sup_e = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                 const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
-                const unsigned col_e = is_sup_e ? (2u * (iter & 7u) + fc_e) : fc_e;
+                unsigned col_e = is_sup_e ? (2u * (iter & 7u) + fc_e) : fc_e;
                 int8_t* y_base_e = c_pipe.ring_main + (is_sup_e ? kPipeRingMainBytes : 0ull);
-                const unsigned y_row_e = is_sup_e ? ((iter >> 3) & 1u) : (4u * (iter & 1u) + rq_e);
+                unsigned y_row_e = is_sup_e ? ((iter >> 3) & 1u) : (4u * (iter & 1u) + rq_e);
+#if TPOW_L3_MID_STEAL > 0
+                if constexpr (kMidStealMid) {
+                    col_e = ((l3_cur & (1u << 16)) != 0u) ? (fc_e + 2u) : fc_e;
+                    y_row_e = 4u * (l3_cur & 1u) + rq_e;
+                } else if constexpr (kMidStealSide) {
+                    if (!is_sup_e) y_row_e = 4u * (l3_cur & 1u) + rq_e;
+                }
+#endif
+                const uint32_t* tb_e = tile_bias;
+#if TPOW_L3_MID_STEAL > 0
+                if constexpr (kMidStealMid) tb_e = cached + (((l3_cur >> 16) & 1u) * 256u);
+#endif
                 uint64_t epi_pol3 = 0ull;
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol3));
-                epilogue<true, false, kUseGprKoffH0>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
+                epilogue<true, false, kUseGprKoffH0>(c, int(y_row_e), int(col_e) * 256, tb_e, y_base_e,
                                                      first_bias, next, epi_pol3, rkoff);
+#if TPOW_L3_MID_STEAL > 0
+                if constexpr (kMidStealMid)       l3_cur = l3_mid_next(l3_cur, total_steps >> 8);
+                else if constexpr (kMidStealSide) l3_cur = l3_side_next(l3_cur, total_steps >> 8);
+#endif
             }
 
             if (my_steps_l3 > 0u) {
@@ -2298,8 +2519,13 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
                 if ((tid & 127u) == 0u) {
                     if (!is_sup_f) {
+                        unsigned last_b = my_steps_l3 - 1u;
+#if TPOW_L3_MID_STEAL > 0
+                        if constexpr (kMidStealMid || kMidStealSide)
+                            last_b = kStealL34 ? (total_steps & ~255u) : ((total_steps & ~255u) - 1u);
+#endif
                         asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                     :: "l"(c_pipe.prod_done + ((my_steps_l3 - 1u) * 4u + ((cta_meta >> 2) & 3u))) : "memory");
+                                     :: "l"(c_pipe.prod_done + (last_b * 4u + ((cta_meta >> 2) & 3u))) : "memory");
                     } else {
                         asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                      :: "l"(c_pipe.sup_prod_done + ((my_steps_l3 - 1u) >> 3)) : "memory");
@@ -4889,11 +5115,14 @@ int run_bundle_direct(int buf, unsigned valid_b, bool skip_embed = false, bool r
     const unsigned total_rows = total_steps * 1584u;
 #endif
 
+    const unsigned n_full_b = (last_steps == kTilesPerBlock) ? n_grids : (n_grids - 1u);
+    const bool has_tail_b = (last_steps != kTilesPerBlock);
     bool front = false;
 #if TPOW_UGPU_PIPE_ACTIVE
-    front = S.use_ugpu_pipe && !skip_embed && valid_b == kBatchUnits;
+    front = S.use_ugpu_pipe && !skip_embed &&
+            (TPOW_FRONT_B41 ? (!has_tail_b && n_full_b >= 1u) : (valid_b == kBatchUnits));
 #endif
-    if ((consume_prev || defer_digest) && !front) return -1;
+    if ((consume_prev || defer_digest) && (valid_b != kBatchUnits || !front)) return -1;
     if (!skip_embed && !front) {
 #if TPOW_EMBED_V4
         if (S.embed_op[buf].run(S.stream, 0, int(total_rows)) != 0) return -1;
@@ -5819,7 +6048,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
             h_pipe.prod_done     = S.pipe_sync;
             h_pipe.cons_done     = S.pipe_sync + size_t(kPipeMaxSteps) * 4ull;
             h_pipe.sup_prod_done = S.pipe_sync + size_t(kPipeMaxSteps) * 8ull;
-            h_pipe.sup_cons_done = h_pipe.sup_prod_done + size_t(kPipeMaxSteps) * 4ull;
+            h_pipe.sup_cons_done = h_pipe.sup_prod_done + kPipeSupProdWords;
             bool attrs_ok =
                 cudaMemcpyToSymbol(c_pipe, &h_pipe, sizeof(h_pipe)) == cudaSuccess &&
                 cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
@@ -6054,7 +6283,12 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
 #endif
 
 #if TPOW_MM_OVERLAP && TPOW_EMBED_V4 && TPOW_DIG_IN_GRAPH && TPOW_AUX_OVERLAP && TPOW_SILICON_PERM
-    const bool overlap_b0 = S.use_cluster16 && S.has_bundle0_post_graph && n_units >= uint64_t(kBatchUnits);
+#if TPOW_FRONT_B0 && TPOW_UGPU_PIPE_ACTIVE
+    const bool front_b0 = S.use_ugpu_pipe;
+#else
+    constexpr bool front_b0 = false;
+#endif
+    const bool overlap_b0 = S.use_cluster16 && (front_b0 ? S.has_grid_graphs : S.has_bundle0_post_graph) && n_units >= uint64_t(kBatchUnits);
     if (overlap_b0) {
         // 1. Stage Bundle 0 input on H2D Copy Engine concurrently with front-end weight PRG + BMMA!
 #if TPOW_CUDA_H2D_INPUT
@@ -6073,7 +6307,9 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
 #if TPOW_CUDA_H2D_INPUT
         CK(cudaStreamWaitEvent(S.stream, S.x0_ready[0], 0));
 #endif
-        if (S.embed_op[0].run(S.stream, 0, int(kLayerK * kRows)) != 0) return -1;
+        if (!front_b0) {
+            if (S.embed_op[0].run(S.stream, 0, int(kLayerK * kRows)) != 0) return -1;
+        }
 #else
         CK(cudaStreamWaitEvent(S.aux, S.bmma_done, 0));
         if (make_model_back_perm(S.aux, true)) return -1;
@@ -6093,12 +6329,17 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
 #if TPOW_W0_PERM_ACTIVE
         CK(cudaStreamWaitEvent(S.stream, S.w0_perm_done, 0));
 #endif
-        if (S.embed_op[0].run_pairs(S.stream, emb_pairs, 0, int(kLayerK * kRows)) != 0) return -1;
-
+        if (!front_b0) {
+            if (S.embed_op[0].run_pairs(S.stream, emb_pairs, 0, int(kLayerK * kRows)) != 0) return -1;
+        }
         CK(cudaStreamWaitEvent(S.stream, S.model_ready, 0));
 #endif
-        CK(cudaGraphLaunch(S.bundle0_post_graph, S.stream));
-        if (digest_bundle(dmid, first_unit, kBatchUnits, 0, S.stream)) return -1;
+        CK(cudaGraphLaunch(front_b0 ? S.bundle_graph[0] : S.bundle0_post_graph, S.stream));
+        const bool defer_b0 = front_b0 && n_units > 2ull * uint64_t(kBatchUnits) + uint64_t(amx::max_units);
+        if (!defer_b0) {
+            if (digest_bundle(dmid, first_unit, kBatchUnits, 0, S.stream)) return -1;
+        }
+        deferred = defer_b0;
 
         pending = {true, 0, kBatchUnits, uint64_t(kBatchUnits)};
         gpu_done_scheduled = uint64_t(kBatchUnits);
