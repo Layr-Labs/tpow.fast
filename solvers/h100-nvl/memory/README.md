@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Wave #33: BETA_S4_V3_CBM8 (PR #669 + JG32_CBM8 + KC4 Reorder + L3 t==0 + Head Hoist + %globaltimer), 2026-12-21 UTC
+
+- **Root cause of PR #679/#681 regression (`1,278.966` / `1,280.187`, `352-355 W`, `0.7 s` init):**
+  Offline `cuobjdump -sass` comparison confirmed all 9 `hidden_pipe_*` kernels were 100% instruction-identical between `PR #669` (`1,295.272 TOPS`, `368.25 W`, `1,406.76 MHz`, `7/7` at `74` samples) and `PR #681`. The sole regression came from `dyncb_16cta_kernel<32,8,0>`, which emitted `8,192 x CCTL.IVALL` and `8,192 x MEMBAR.ALL.GPU` (unqualified `barrier.cluster` flushes across 80 SMs) plus `3.69B` scalar distance loads across `80 MiB` (`> 60 MiB` L2), adding `~75-90 ms/trial` and pushing elapsed time across the `~7.05 s` `74 -> 79` `nvidia-smi` sample boundary (`+5` idle post-run samples).
+- **Hidden `U8xS8` activations (`L1..L4`):** Exact CPU replay verified bit-exactness (`0` mismatches) via `+0x80000000u` and `-128 * rowsum(W_l) * Q_MUL` bias folding, but real `q()` activations are i.i.d. uniform `[-128, 127]` and `U8xS8` increased 128-step accumulator bit-toggles by `+5.7%` (`8.694 -> 9.193`, consistent with prior H100 silicon losses). Kept `TPOW_EMB_U8S8=1` strictly on `L0` (`K=64`).
+- **Changes in `BETA_S4_V3_CBM8` (atop `PR #669` `1,295.272 TOPS`):**
+  1. **`JG32_CBM8` (`TPOW_PERM_MODE=2`, `BW=8, CH=4, a=0.00`) on `W1..W4` and `W0` (`S.side`):** Chunked parallel 32-chain beam search (`dim3(32, N_LAYERS)`, `66` graph nodes vs `255` in `PR #668`), bank-conflict-free split SMEM base-cost precompute (`s_bc_lo/s_bc_hi`, `LDS/STS.128`), `LDG.E.128` warp-per-beam scanning, `REDUX` 64->8 merge, uniform 32-lane cooperative fallback arbiter (`__syncwarp()`-ordered). Offline GPU-faithful replay: `100%` bijection, `W1..W4 sav233 = 210.34` (`+14.22%` vs `PR #669` `184.15`, `+4.37%` vs `PR #668` `201.54`), `W0 +21.74% / +22.36%`. SASS audit: `0` `CCTL.IVALL`, `0` `MEMBAR.ALL.GPU`, `0` `BAR.CLUSTER`, `<= 64R`, `0` spills/stack.
+  2. **KC4 acquire reorder (`TPOW_KC4_ACQ_REORDER=1`):** Moves KC4 chunk acquire immediately before the `t==14` `t15` wait (after aggregate returns), hiding next-strip acquire behind pending `t=15` TMA (`hidden_pipe_l12<4,4,true>` unchanged at `160R`, `1,808` slots, `0` spills).
+  3. **Earlier `L3` publication (`TPOW_L3_PUB_T0=1`) + `L4` head descriptor hoist (`TPOW_HEAD_BSM_HOIST=1`):** Publishes `L3` at `t==0` (`iter > 0`) and hoists `bsm_lo`/`kBsmHi` in `head_epilogue_wg_opt` (`-15` non-padding insns/visit; `hidden_pipe_l34<4,4,true>` shrinks `3,160 -> 3,136` slots at `161R`, `0` spills).
+  4. **Front-end & reliability:** `TPOW_FRONT_FINE_TAIL=1`, direct `S.stream` `B0` perm, and hardened `discover_ugpu_cluster_map()` (`%globaltimer` `1 ns` ticks, `gap >= 20.0 ns`, side margin `+-10.0 ns`, 1 warm flush, `4x` retry). `kSmem == 231,520 B` preserved; `TPOW_PERM_PREUPLOAD=0`, `TPOW_DYNCB_PERM=0`, `TPOW_KC4_SHARED_ACQ=0`, `TPOW_ADJ_W=0`, `TPOW_NO_SELF_ARRIVE=0`.
+- **Verification (offline on AArch64 host, CUDA 13.0.88 + CUTLASS 3.9.2, no local GPU):** `tools/run-host-test.sh` PASS (`2` units), sandboxed `tools/build-solver.sh ... sm_90a` PASS (`0` spills), `du -sb` well below `8 MiB`. Live H100 NVL throughput pending official ranked CI evaluation.
+
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).
