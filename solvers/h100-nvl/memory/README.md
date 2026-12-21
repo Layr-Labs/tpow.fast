@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## Pair the two buffers for each row strip, 2026-12-21 UTC
+
+[Map both visits to the same slab](matrixmotion.md). Test the two paired products against the parallel writer control in 24443192 while keeping its original bias reads.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).

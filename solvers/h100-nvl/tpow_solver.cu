@@ -313,6 +313,12 @@ __constant__ PipeCtx c_pipe;
 constexpr unsigned kPipeMaxSteps = kLayerK * 264u;
 constexpr unsigned kFrontPages = 2u;
 static_assert(kRows == 264u * 768u && TPOW_EMB_RING > 0);
+// Keep both generations of one 192-row strip in a single BLOCK384 slab.
+// The simultaneous L1 input and the supplemental ring use their own layouts.
+__device__ __forceinline__ unsigned main_ring_tile(unsigned strip, unsigned visit) {
+    return 2u * strip + (visit & 1u);
+}
+
 constexpr size_t kPipeRingMainBytes = 4ull * 32ull * 384ull * 128ull; // 6,291,456 B (6.0 MiB)
 constexpr size_t kPipeRingSupBytes  = kFrontPages * 768ull * 4096ull;
 constexpr size_t kPipeSyncWords =
@@ -1737,17 +1743,17 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             if constexpr (M == 1) {
                 // M==1 non-sup is strictly SideReg_uB (L2 consumer reading ring_main).
                 x_base_t = c_pipe.ring_main;
-                x_row_t  = 4u * (it & 1u) + rq;
+                x_row_t  = main_ring_tile(rq, it);
             } else {
                 const bool steal = kStealL12 && (it + 1u == total_steps);
                 const unsigned g = steal ? ((total_steps >> 8) - 1u) : (it >> 8);
                 const unsigned sl = it & 255u;
                 if constexpr (Front) {
                     x_base_t = is_L1 ? c_pipe.ring_sup : c_pipe.ring_main;
-                    x_row_t = 4u * (is_L1 ? it % kFrontPages : (it & 1u)) + rq;
+                    x_row_t = is_L1 ? 4u * (it % kFrontPages) + rq : main_ring_tile(rq, it);
                 } else {
                     x_base_t = is_L1 ? (c_pipe.act0 + size_t(g) * kGridActBytes) : c_pipe.ring_main;
-                    x_row_t  = is_L1 ? (steal ? (1052u + rq) : (4u * sl + rq)) : (4u * (it & 1u) + rq);
+                    x_row_t  = is_L1 ? (steal ? (1052u + rq) : (4u * sl + rq)) : main_ring_tile(rq, it);
                 }
             }
         }
@@ -1953,7 +1959,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             const unsigned out = iter < 264u ? iter + n_grids_ring * 264u : iter - 264u;
             col_e = fc_e;
             y_base_e = is_L1_e ? c_pipe.ring_main : c_pipe.act0 + size_t(out) * 768u * 4096u;
-            y_row_e = is_L1_e ? (4u * (iter & 1u) + rq_e) : rq_e;
+            y_row_e = is_L1_e ? main_ring_tile(rq_e, iter) : rq_e;
         } else if (is_sup_e) {
             const unsigned sup_idx = iter >> 3, g = sup_idx >> 5;
             const unsigned slot_y = (g == 0u) ? n_grids_ring : (g - 1u);
@@ -1971,7 +1977,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 y_row_e  = steal ? (1052u + rq_e) : (4u * sl + rq_e);
             } else {
                 y_base_e = is_L1_e ? c_pipe.ring_main : (c_pipe.act0 + size_t(slot_y) * kGridActBytes);
-                y_row_e  = is_L1_e ? (4u * (iter & 1u) + rq_e) : (steal ? (1052u + rq_e) : (4u * sl + rq_e));
+                y_row_e  = is_L1_e ? main_ring_tile(rq_e, iter) : (steal ? (1052u + rq_e) : (4u * sl + rq_e));
             }
         }
         uint64_t epi_pol = 0ull;
@@ -2286,7 +2292,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
                 const unsigned col_e = is_sup_e ? (2u * (iter & 7u) + fc_e) : fc_e;
                 int8_t* y_base_e = c_pipe.ring_main + (is_sup_e ? kPipeRingMainBytes : 0ull);
-                const unsigned y_row_e = is_sup_e ? ((iter >> 3) & 1u) : (4u * (iter & 1u) + rq_e);
+                const unsigned y_row_e = is_sup_e ? ((iter >> 3) & 1u) : main_ring_tile(rq_e, iter);
                 uint64_t epi_pol3 = 0ull;
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol3));
                 epilogue<true, false, kUseGprKoffH0>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
@@ -2344,7 +2350,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     rw_t = (it != 0u);
                     rx_t = false;
                     x_base_t = c_pipe.ring_main;
-                    x_row_t = 4u * (it & 1u) + rq;
+                    x_row_t = main_ring_tile(rq, it);
                 }
                 const Tile tile = {x_row_t, col_t, 0u, bank_t, lb_t, rw_t, rx_t, true};
                 auto tx = transfer<true>(tile, it, t);
