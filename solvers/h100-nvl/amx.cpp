@@ -399,8 +399,15 @@ template<class T> struct Atomic {
         return __atomic_compare_exchange_n(&x,&expected,value,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
     }
 };
+#ifndef TPOW_VNNI_BATCH
+#define TPOW_VNNI_BATCH 2u
+#endif
 struct alignas(64) Scratch {
+#if TPOW_VNNI_SUFFIX
+    int8_t buf[(TPOW_VNNI_BATCH + 1u > max_batch + 1) ? (TPOW_VNNI_BATCH + 1u) : (max_batch + 1)][(rows * width > 12 * 16 * width) ? (rows * width) : (12 * 16 * width)];
+#else
     int8_t buf[max_batch+1][rows*width];
+#endif
     uint32_t head[max_job * 128];
     int32_t sums[2][32*32];
 };
@@ -1551,7 +1558,7 @@ bool vnni_head_6x32(int count_rows, const uint8_t* a, const int8_t* w,
 }
 
 constexpr unsigned kVnniChunk = 12u; // 192 rows -> 768 KiB A + 256 KiB W = 1 MiB Zen 4 L2
-constexpr unsigned kVnniBatch = 2u;  // 24 units/claim (384 rows) -> W_l (16 MiB) stays hot in 32 MiB CCD L3!
+constexpr unsigned kVnniBatch = TPOW_VNNI_BATCH;  // configurable L3 batch (2=24u, 4=48u)
 static_assert(size_t(kVnniBatch + 1u) * size_t(kVnniChunk * 16u) * width <= sizeof(Scratch::buf));
 static_assert(kVnniChunk <= max_job);
 
@@ -1563,7 +1570,7 @@ bool calculate_vnni(Args& arg, uint64_t first, unsigned units, uint8_t* output) 
         if (closing.load() || stop.load()) return false;
         const unsigned rem = (units - u0 < kVnniChunk * kVnniBatch) ? (units - u0) : (kVnniChunk * kVnniBatch);
         const unsigned chunks = (rem + kVnniChunk - 1u) / kVnniChunk;
-        unsigned csz[4];
+        unsigned csz[8];
         policy::Slots slots(chunks);
         for (unsigned b = 0; b < chunks; ++b) {
             const unsigned off = b * kVnniChunk;
@@ -1685,7 +1692,7 @@ Job claim(const Args& arg) {
         unsigned n;
         if (vnni_mode) {
             const unsigned ds = drain_stage.load();
-            n = (ds >= 2u) ? 3u : ((ds == 1u) ? 12u : 24u);
+            n = (ds >= 2u) ? 3u : ((ds == 1u) ? 12u : (TPOW_VNNI_BATCH * 12u));
         } else {
             n = plan.big*(approaching.load() ? 1 : plan.batch);
         }
@@ -1972,6 +1979,19 @@ void launch_cpu(Model* weights, const uint8_t* seed) {
     for (active=0;active<plan.workers;++active)
         if (pthread_create(&pool[active],nullptr,worker,&args[active])) { cancel(); break; }
 }
+unsigned planned_capacity(uint64_t units) {
+    unsigned cap = policy::capacity(units);
+#if TPOW_LATE_JOIN
+    if (vnni_mode && cap > 16384u) cap = 16384u;
+#endif
+    return cap;
+}
+void set_drain_final() {
+#if TPOW_LATE_JOIN
+    drain_stage.store(2u);
+#endif
+    approaching.store(true);
+}
 unsigned completed() {
     unsigned n=0;
     while (n<capacity) {
@@ -2072,6 +2092,8 @@ void begin(const uint8_t*,uint64_t,uint64_t) {}
 void launch(const Model*) {}
 void launch_cpu(Model*,const uint8_t*) {}
 unsigned completed() { return 0; }
+unsigned planned_capacity(uint64_t) { return 0; }
+void set_drain_final() {}
 void observe(uint64_t,uint64_t,unsigned,unsigned) {}
 unsigned join() { return 0; }
 const uint8_t* suffix(unsigned) { return nullptr; }
