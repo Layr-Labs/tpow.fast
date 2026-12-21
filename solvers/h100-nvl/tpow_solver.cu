@@ -498,6 +498,20 @@ __device__ __forceinline__ void set_koff_pair(uint32_t& a, uint32_t& b, uint32_t
     }
 }
 
+// Keep the 32 prefetched channels in pair order. For the rest of each
+// 256-column tile, pack two consecutive lane pairs into one aligned vector.
+__device__ __forceinline__ int hidden_bias_index(int column) {
+    const int index = (column & 255) < 32 ? column :
+        (column & ~15) | ((column & 6) << 1) | ((column & 8) >> 2) | (column & 1);
+    return index ^ TPOW_RF_BANK_SWAP;
+}
+
+__device__ __forceinline__ uint2 hidden_bias_pair(const uint32_t* bias, int group, int lane) {
+    if (group < 4) return *reinterpret_cast<const uint2*>(bias + group * 8 + lane * 2);
+    const uint4 v = *reinterpret_cast<const uint4*>(bias + (group / 2) * 16 + lane * 4);
+    return (group & 1) ? make_uint2(v.z, v.w) : make_uint2(v.x, v.y);
+}
+
 template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr,
@@ -515,8 +529,12 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
         uint32_t v[2][16];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            uint2 b = (Preload && g == 0 && j < 4) ? prefetched[j] :
-                *reinterpret_cast<const uint2*>(bias + g * 64 + j * 8 + lane * 2);
+            uint2 b;
+            if constexpr (Preload) {
+                b = (g == 0 && j < 4) ? prefetched[j] : hidden_bias_pair(bias, g * 8 + j, lane);
+            } else {
+                b = *reinterpret_cast<const uint2*>(bias + g * 64 + j * 8 + lane * 2);
+            }
             const uint32_t b0_val = (Preload && TPOW_RF_BANK_SWAP) ? b.y : b.x;
             const uint32_t b1_val = (Preload && TPOW_RF_BANK_SWAP) ? b.x : b.y;
             #pragma unroll
@@ -691,7 +709,7 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
         uint32_t v[2][8];
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+            uint2 b = hidden_bias_pair(bias, kc * 4 + jj, t);
             const uint32_t b0_val = TPOW_RF_BANK_SWAP ? b.y : b.x;
             const uint32_t b1_val = TPOW_RF_BANK_SWAP ? b.x : b.y;
             #pragma unroll
@@ -762,7 +780,7 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
         uint32_t v[2][8];
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+            uint2 b = hidden_bias_pair(bias, kc * 4 + jj, t);
             const uint32_t b0_val = TPOW_RF_BANK_SWAP ? b.y : b.x;
             const uint32_t b1_val = TPOW_RF_BANK_SWAP ? b.x : b.y;
             #pragma unroll
@@ -863,7 +881,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
             uint2 b = (kc == 0) ? prefetched[jj]
-                                : *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+                                : hidden_bias_pair(bias, kc * 4 + jj, t);
             const uint32_t b0_val = TPOW_RF_BANK_SWAP ? b.y : b.x;
             const uint32_t b1_val = TPOW_RF_BANK_SWAP ? b.x : b.y;
             #pragma unroll
@@ -4025,7 +4043,7 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
     const int src_row = P_out[t];
     reinterpret_cast<uint4*>(s_row)[tid] =
         reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u)[tid];
-    if (tid == 0) dst_b[TPOW_RF_BANK_SWAP ? (t ^ 1) : t] = raw_b[src_row];
+    if (tid == 0) dst_b[hidden_bias_index(t)] = raw_b[src_row];
     __syncthreads();
 
     const int panel = tid >> 3;        // 0..31

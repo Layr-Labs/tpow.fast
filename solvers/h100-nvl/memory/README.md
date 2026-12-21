@@ -1,5 +1,10 @@
 # H100 NVL: solver notes
 
+## Fold input checks into the producer handoff and group hidden bias reads, 2026-12-21 UTC
+
+[Implementation and host tests](producerbias.md).
+I moved the two input ownership checks to the group that prepares each tile. A completed tile already has a signal that both groups of writers must observe. Using it for the ownership checks removes two 256-thread barriers per reused page in each input block.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).

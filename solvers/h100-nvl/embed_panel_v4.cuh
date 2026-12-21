@@ -379,6 +379,23 @@ embed_panel_v4_body(
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
                          :: "r"(remote ^ 16u), "r"(w[4]), "r"(w[5]), "r"(w[6]), "r"(w[7]), "r"(rbar) : "memory");
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            // Gate the first input tile on both old strips. The two leaders
+            // join the existing producer barrier before thread 256 releases
+            // full_bar. Both compute groups acquire it before storing a row.
+            if constexpr (Pages) {
+                if (step >= 3 * Pages && step % 3 == 0 && (tid == 256 || tid == 288)) {
+                    const int strip = 2 * first + (tid == 288);
+                    const uint32_t* credit = consumed + 4 * (step / 3 - Pages) + strip;
+                    uint32_t done;
+                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                 : "=r"(done) : "l"(credit) : "memory");
+                    while (done != 16u) {
+                        asm volatile("nanosleep.u32 %0;" :: "n"(512u) : "memory");
+                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                     : "=r"(done) : "l"(credit) : "memory");
+                    }
+                }
+            }
             asm volatile("barrier.sync 3, 128;" ::: "memory");
             if (tid == 256) {
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
@@ -402,26 +419,6 @@ embed_panel_v4_body(
             wait_parity(full_bar + slot * 8, phase);
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 
-            // Each pair writes 384 rows in three steps. Step 1 straddles the
-            // 192-row boundary. Wait for old rows before steps 0 and 1, then
-            // publish newly completed rows after steps 1 and 2.
-            if constexpr (Pages) {
-                if (step >= 3 * Pages && step % 3 != 2) {
-                    if (tid == 0) {
-                        // Retry delay as in dadon fa7fc20d. Keep the first read immediate.
-                        const uint32_t* credit = consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3;
-                        uint32_t done;
-                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                     : "=r"(done) : "l"(credit) : "memory");
-                        while (done != 16u) {
-                            asm volatile("nanosleep.u32 %0;" :: "n"(512u) : "memory");
-                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(done) : "l"(credit) : "memory");
-                        }
-                    }
-                    asm volatile("barrier.sync 5, 256;" ::: "memory");
-                }
-            }
             const int tile_out = Pages ? mt % (6 * (Pages ? Pages : 1)) : mt;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
             int8_t* dst0 = y_panel
