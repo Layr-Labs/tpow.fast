@@ -68,6 +68,9 @@
 #ifndef TPOW_HEAD_WGMMA
 #define TPOW_HEAD_WGMMA (!TPOW_HEAD_RED) // 1: head via async wgmma m64n32k32 RS (B = swizzled W5 slice bulk-copied to smem)
 #endif
+#ifndef TPOW_L5_U8S8
+#define TPOW_L5_U8S8 1        // 1: unsigned-A L5 RS-WGMMA (S32U8S8 SATURATE); b4 += 0x80000000, b5 -= 128*rowsum(W5)*Q_MUL
+#endif
 #ifndef TPOW_HEAD_OPT
 #define TPOW_HEAD_OPT 1       // 1: 2-batch RS-WGMMA + first_bias preload + zero-spill next[128]=kOffset carry in L4+head
 #endif
@@ -182,13 +185,21 @@
 #ifndef TPOW_PARC4
 #define TPOW_PARC4 2          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
 #endif
+#ifndef TPOW_PAR32_MODE
+#define TPOW_PAR32_MODE 1     // 0: stock Dual-ParC4; 1: 1-launch persistent uint4-vectorized (LDG.E.128) exact PR #668 (~0.36ms, 128 CTAs <= 132 SMs)
+#endif
+#define TPOW_PAR32_FAST668_ACTIVE (TPOW_PARC4 >= 2 && TPOW_PAR32_MODE == 1)
 #ifndef TPOW_PARC4_EMB_PAIRS
-#if TPOW_W0_PERM
+#if TPOW_PAR32_FAST668_ACTIVE
+#define TPOW_PARC4_EMB_PAIRS 0  // 0: run persistent 128-CTA Par32 uncontended on S.stream before embed(0)
+#elif TPOW_W0_PERM
 #define TPOW_PARC4_EMB_PAIRS 66 // 66 (full device): with S.side W0 overlap, W1..W4 Dual-ParC4 starts at bmma_done so full-device embed(0) finishes earliest
 #else
 #define TPOW_PARC4_EMB_PAIRS 42 // 0: serial perm_graph -> embed(0); >0: overlap perm_graph on S.aux w/ embed(0) on N TPC pairs
 #endif
 #endif
+static_assert(!TPOW_PAR32_FAST668_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
+              "Persistent 128-CTA Par32 kernel requires TPOW_PARC4_EMB_PAIRS == 0");
 #if TPOW_PARC4
 #include "parc4_perm.cuh"
 #endif
@@ -283,6 +294,7 @@ static_assert(0 <= TPOW_ISSUE_DIET && TPOW_ISSUE_DIET <= 1);
 static_assert(0 <= TPOW_RF_BANK_SWAP && TPOW_RF_BANK_SWAP <= 1);
 static_assert(0 <= TPOW_KOFF_DUAL && TPOW_KOFF_DUAL <= 1);
 static_assert(!TPOW_HEAD_REDG || (TPOW_HEAD_OPT && TPOW_HEAD_WGMMA));
+static_assert(!TPOW_L5_U8S8 || TPOW_HEAD_WGMMA);
 static_assert(!TPOW_HEAD_UBLK_DEFER || TPOW_HEAD_UBLK_OPT);
 static_assert(0 <= TPOW_UGPU_LOCAL && TPOW_UGPU_LOCAL <= 1);
 static_assert(0 <= TPOW_MAIN_4X4 && TPOW_MAIN_4X4 <= 1);
@@ -823,7 +835,9 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
-#if TPOW_USE_SAT
+#if TPOW_L5_U8S8
+        cute::SM90::GMMA::MMA_64x32x32_S32U8S8_RS_TN_SATURATE::fma(
+#elif TPOW_USE_SAT
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
 #else
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN::fma(
@@ -941,7 +955,9 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #endif
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
-#if TPOW_USE_SAT
+#if TPOW_L5_U8S8
+        cute::SM90::GMMA::MMA_64x32x32_S32U8S8_RS_TN_SATURATE::fma(
+#elif TPOW_USE_SAT
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
 #else
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN::fma(
@@ -1057,7 +1073,9 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #endif
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
-#if TPOW_USE_SAT
+#if TPOW_L5_U8S8
+        cute::SM90::GMMA::MMA_64x32x32_S32U8S8_RS_TN_SATURATE::fma(
+#elif TPOW_USE_SAT
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
 #else
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN::fma(
@@ -1153,7 +1171,9 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
     #pragma unroll
     for (int kc = 0; kc < 4; ++kc) {
-#if TPOW_USE_SAT
+#if TPOW_L5_U8S8
+        cute::SM90::GMMA::MMA_64x32x32_S32U8S8_RS_TN_SATURATE::fma(
+#elif TPOW_USE_SAT
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
 #else
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN::fma(
@@ -1179,7 +1199,9 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
     #pragma unroll
     for (int kc = 0; kc < 4; ++kc) {
-#if TPOW_USE_SAT
+#if TPOW_L5_U8S8
+        cute::SM90::GMMA::MMA_64x32x32_S32U8S8_RS_TN_SATURATE::fma(
+#elif TPOW_USE_SAT
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
 #else
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN::fma(
@@ -4197,7 +4219,8 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
     const int src_row = P_out[t];
     reinterpret_cast<uint4*>(s_row)[tid] =
         reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u)[tid];
-    if (tid == 0) dst_b[TPOW_RF_BANK_SWAP ? (t ^ 1) : t] = raw_b[src_row];
+    if (tid == 0) dst_b[TPOW_RF_BANK_SWAP ? (t ^ 1) : t] =
+        raw_b[src_row] + ((TPOW_L5_U8S8 && layer == 3) ? 0x80000000u : 0u);
     __syncthreads();
 
     const int panel = tid >> 3;        // 0..31
@@ -4234,14 +4257,32 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
 
 // Swizzled W5 slices for the RS-WGMMA head, un-permuting L4's output channels via P4 so L5 remains canonical.
 __global__ void __launch_bounds__(256)
-pack_w5s_perm_kernel(const int8_t* __restrict__ w5, const uint16_t* __restrict__ P4, uint8_t* __restrict__ w5s) {
+pack_w5s_perm_kernel(const int8_t* __restrict__ w5, const uint16_t* __restrict__ P4, uint8_t* __restrict__ w5s
+#if TPOW_L5_U8S8
+                     , uint32_t* __restrict__ b5
+#endif
+                     ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;   // 16 * 8192 bytes
     int tile = idx >> 13, q = (idx >> 12) & 1, phys = idx & 4095;
     int n = phys >> 7, o = ((((phys >> 4) & 7) ^ (n & 7)) << 4) | (phys & 15);
     int kc = 4 * q + (o >> 5), vk = o & 31, m = vk & 15, b = m & 3;
     int lc = (vk & 16) + 8 * (b >> 1) + 2 * (m >> 2) + (b & 1);
     int k_phys = tile * 256 + kc * 32 + lc;
-    w5s[idx] = reinterpret_cast<const uint8_t*>(w5)[size_t(n) * 4096u + P4[k_phys]];
+    const int8_t wv = reinterpret_cast<const int8_t*>(w5)[size_t(n) * 4096u + P4[k_phys]];
+    w5s[idx] = uint8_t(wv);
+#if TPOW_L5_U8S8
+    // U8xS8 L5: A byte = L4_byte + 128 (folded via b4 += 0x80000000), so
+    // partial = sum (a+128)*w = true + 128*rowsum(W5[n]). Fold the
+    // correction -128*rowsum(W5[n])*Q_MUL into the pre-folded b5[n].
+    // Warp = 32 consecutive idx, never crossing an n boundary (128 bytes).
+    int s = int(wv);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if ((threadIdx.x & 31) == 0) {
+        const uint32_t delta = uint32_t(-128 * s) * tpow::Q_MUL;
+        atomicAdd(b5 + n, delta);
+    }
+#endif
 }
 
 // Head requant (bias5 * Q_MUL pre-folded) + SHA-256 digest over the reduced L5 partials.
@@ -4578,6 +4619,10 @@ struct State {
 #if TPOW_PARC4
     tpow_parc4::Workspace* pc4_ws = nullptr;
     bool has_perm_graph = false;
+#if TPOW_PAR32_FAST668_ACTIVE
+    bool par32_all4_ok = false;
+    bool par32_one_ok = false;
+#endif
     cudaGraphExec_t perm_graph = nullptr;
 #endif
 #if TPOW_LATE_JOIN
@@ -4747,7 +4792,13 @@ int make_model_front_bmma(const SeedWords& sw, cudaStream_t st) {
 
 #if TPOW_PARC4
 int make_model_back_perm_direct(cudaStream_t st) {
-#if TPOW_PARC4 == 1
+#if TPOW_PAR32_FAST668_ACTIVE
+    if (S.par32_one_ok) {
+        tpow_parc4::launch_par32_fast668<4>(S.dist, S.pc4_ws, S.perm, S.par32_all4_ok, st);
+    } else {
+        tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
+    }
+#elif TPOW_PARC4 == 1
     tpow_parc4::launch_parc4_d4_steps<2048, 12, 11, 5, false>(S.dist, S.pc4_ws, S.perm, st);
 #elif TPOW_PARC4 == 2
     tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
@@ -4761,7 +4812,7 @@ int make_model_back_perm_direct(cudaStream_t st) {
         S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
     CK(cudaGetLastError());
 #if TPOW_HEAD_WGMMA
-    pack_w5s_perm_kernel<<<512, 256, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, reinterpret_cast<uint8_t*>(S.w5p));
+    pack_w5s_perm_kernel<<<512, 256, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, reinterpret_cast<uint8_t*>(S.w5p), S.layers[5].b);
 #else
     pack_w5_kernel<<<128, 128, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, S.w5p);
 #endif
@@ -4774,20 +4825,26 @@ int make_model_back_perm_direct(cudaStream_t st) {
 int make_model_back_perm(cudaStream_t st, bool cluster2) {
     (void)cluster2;
 #if TPOW_PARC4
+#if TPOW_W0_PERM_ACTIVE && TPOW_PAR32_FAST668_ACTIVE
+    // Ensure S.side W0 perm is 100% idle before launching persistent 128-CTA kernel (0 ms: hidden behind BMMA)
+    CK(cudaStreamWaitEvent(st, S.w0_perm_done, 0));
+#endif
     if (S.has_perm_graph) {
         CK(cudaGraphLaunch(S.perm_graph, st));
     } else {
         if (make_model_back_perm_direct(st)) return -1;
     }
 #if TPOW_W0_PERM_ACTIVE
+#if !TPOW_PAR32_FAST668_ACTIVE
     CK(cudaStreamWaitEvent(st, S.w0_perm_done, 0));
+#endif
     repack_hidden_sw128_4_kernel<<<dim3(4096, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, S.perm_w0,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
         S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
     CK(cudaGetLastError());
 #if TPOW_HEAD_WGMMA
-    pack_w5s_perm_kernel<<<512, 256, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, reinterpret_cast<uint8_t*>(S.w5p));
+    pack_w5s_perm_kernel<<<512, 256, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, reinterpret_cast<uint8_t*>(S.w5p), S.layers[5].b);
 #else
     pack_w5_kernel<<<128, 128, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, S.w5p);
 #endif
@@ -4856,7 +4913,7 @@ int make_model_back_perm(cudaStream_t st, bool cluster2) {
         S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
     CK(cudaGetLastError());
 #if TPOW_HEAD_WGMMA
-    pack_w5s_perm_kernel<<<512, 256, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, reinterpret_cast<uint8_t*>(S.w5p));
+    pack_w5s_perm_kernel<<<512, 256, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, reinterpret_cast<uint8_t*>(S.w5p), S.layers[5].b);
 #else
     pack_w5_kernel<<<128, 128, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, S.w5p);
 #endif
@@ -6046,6 +6103,14 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         }
     }
 #endif
+#if TPOW_PAR32_FAST668_ACTIVE
+    {
+        int sm_count = 132;
+        (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0);
+        S.par32_all4_ok = tpow_parc4::query_par32_fast668_ok(sm_count, 4);
+        S.par32_one_ok  = tpow_parc4::query_par32_fast668_ok(sm_count, 1);
+    }
+#endif
     constexpr unsigned kWarmUnits = (TPOW_FAST_WARMUP && TPOW_EMBED_V4) ? 792u : kGridUnits;
     uint8_t warm[32] = {0};
     SeedWords sw = tpow::seed_words(warm);
@@ -6229,7 +6294,13 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         // 2. Fork at bmma_done: QF + D4 (4 TPCs) + repack + pack_w5s on S.aux overlapped w/ embed(0) on S.stream!
 #if TPOW_PARC4 && (TPOW_PARC4_EMB_PAIRS == 0)
         if (make_model_back_perm(S.stream, false)) return -1;
-        if (assist && !cpu_pack && prepare_host(sw)) return -1;
+        if (assist && !cpu_pack) {
+#if TPOW_PAR32_FAST668_ACTIVE
+            CK(cudaEventRecord(S.model_ready, S.stream));
+            CK(cudaStreamWaitEvent(S.aux, S.model_ready, 0));
+#endif
+            if (prepare_host(sw)) return -1;
+        }
 #if TPOW_CUDA_H2D_INPUT
         CK(cudaStreamWaitEvent(S.stream, S.x0_ready[0], 0));
 #endif
@@ -6300,7 +6371,13 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         }
 #endif
         if (make_model(sw, S.stream)) return -1;
-        if (assist && !cpu_pack && prepare_host(sw)) return -1;
+        if (assist && !cpu_pack) {
+#if TPOW_PAR32_FAST668_ACTIVE && TPOW_MM_OVERLAP
+            CK(cudaEventRecord(S.model_ready, S.stream));
+            CK(cudaStreamWaitEvent(S.aux, S.model_ready, 0));
+#endif
+            if (prepare_host(sw)) return -1;
+        }
     }
 
     while (gpu_done_scheduled < gpu_units) {

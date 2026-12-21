@@ -28,6 +28,9 @@
 #ifndef TPOW_EMB_U8S8
 #define TPOW_EMB_U8S8 1 // 1: unsigned X0 (x^0x80) + U8xS8 IGMMA on K=64 L0 (-2.1 W embed power; -128*rowsum(W0)*Q_MUL folded in w0_apply_perm_kernel)
 #endif
+#ifndef TPOW_EMB_PRE_LDS
+#define TPOW_EMB_PRE_LDS 2 // 2: hoist the first two g=0 bias uint4 loads before warpgroup_wait<0>() into the IGMMA shadow; 0: base
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -460,6 +463,13 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
+#if TPOW_EMB_PRE_LDS >= 2
+                // Hoist the first two g=0 bias uint4 loads into the IGMMA shadow.
+                // Same addresses and values as the epilogue loads; only their
+                // issue point moves ahead of the WGMMA wait.
+                uint4 bz0 = reinterpret_cast<const uint4*>(b_tile)[0 * 4 + t];
+                uint4 bz1 = reinterpret_cast<const uint4*>(b_tile)[1 * 4 + t];
+#endif
                 cute::warpgroup_wait<0>();
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
@@ -470,7 +480,13 @@ embed_panel_v4_body(
                     uint32_t o0[4], o1[4];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        uint4 z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
+                        uint4 z;
+#if TPOW_EMB_PRE_LDS >= 2
+                        if (g == 0 && j == 0) z = bz0;
+                        else if (g == 0 && j == 1) z = bz1;
+                        else
+#endif
+                        z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
                         const uint32_t b0 = z.y, b1 = z.x, b2 = z.w, b3 = z.z;
                         const int a = g * 32 + j * 8;
                         o0[j] = pack_top(c[a + 0] * kQMul + b0, c[a + 1] * kQMul + b1,
@@ -620,6 +636,13 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
+#if TPOW_EMB_PRE_LDS >= 2
+                // Hoist the first two g=0 bias uint4 loads into the IGMMA shadow.
+                // Same addresses and values as the epilogue loads; only their
+                // issue point moves ahead of the WGMMA wait.
+                uint4 bz0 = reinterpret_cast<const uint4*>(b_tile)[0 * 4 + t];
+                uint4 bz1 = reinterpret_cast<const uint4*>(b_tile)[1 * 4 + t];
+#endif
                 cute::warpgroup_wait<0>();
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
@@ -630,7 +653,13 @@ embed_panel_v4_body(
                     uint32_t o0[4], o1[4];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        uint4 z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
+                        uint4 z;
+#if TPOW_EMB_PRE_LDS >= 2
+                        if (g == 0 && j == 0) z = bz0;
+                        else if (g == 0 && j == 1) z = bz1;
+                        else
+#endif
+                        z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
                         const uint32_t b0 = z.y, b1 = z.x, b2 = z.w, b3 = z.z;
                         const int a = g * 32 + j * 8;
                         o0[j] = pack_top(c[a + 0] * kQMul + b0, c[a + 1] * kQMul + b1,
