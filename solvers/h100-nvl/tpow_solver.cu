@@ -180,7 +180,7 @@
 #define TPOW_LATE_JOIN 1      // 1: defer final VNNI join until L4+head of pre-final bundle starts (+39 ms VNNI runtime, CPUmax <= 1.980)
 #endif
 #ifndef TPOW_PARC4
-#define TPOW_PARC4 2          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
+#define TPOW_PARC4 3          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
 #endif
 #ifndef TPOW_PARC4_EMB_PAIRS
 #if TPOW_W0_PERM
