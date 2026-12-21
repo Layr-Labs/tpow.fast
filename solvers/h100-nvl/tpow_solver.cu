@@ -216,6 +216,15 @@
 #ifndef TPOW_PIPE_L3_SPIN_NS
 #define TPOW_PIPE_L3_SPIN_NS 512u  // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
 #endif
+#ifndef TPOW_L4_SIDE_REFILL4
+#define TPOW_L4_SIDE_REFILL4 1     // 1: extend alternating LDS.128 refill4 to non-routed L4 (Side<1,2>)
+#endif
+#ifndef TPOW_TMA_POL_HOIST
+#define TPOW_TMA_POL_HOIST 1       // 1: hoist TMA createpolicy (pol_ef/pol_el/w5_pol) on issuer warp only
+#endif
+#ifndef TPOW_SPIN_ALL
+#define TPOW_SPIN_ALL 1            // 1: add TPOW_PIPE_L3_SPIN_NS backoff to remaining producer waits (L1 cons_done, L3 sup_cons_done)
+#endif
 #define TPOW_UGPU_PIPE_ACTIVE (TPOW_UGPU_PIPE > 0 && TPOW_UGPU_LOCAL && TPOW_MAIN_4X4 && \
                                TPOW_SIDE_TOPO == 2 && TPOW_ACT_RING9 && TPOW_BLOCK384 && \
                                TPOW_BLOCK_TILES == 2 && TPOW_TILES_PER_BLOCK == 128 && \
@@ -924,7 +933,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     cute::warpgroup_commit_batch();
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
 
-    if constexpr (Routed && kSplit == 96) {
+    if constexpr ((Routed || TPOW_L4_SIDE_REFILL4) && kSplit == 96) {
         #pragma unroll
         for (int i = kSplit; i < 128; i += 8) {
             refill4(next + i, hbar + 16);
@@ -965,7 +974,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
         asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;"
                      :: "l"(dst + idx * 32), "r"(h[idx]) : "memory");
 #endif
-        if constexpr (Routed && kSplit == 96) {
+        if constexpr ((Routed || TPOW_L4_SIDE_REFILL4) && kSplit == 96) {
             if ((idx & 1) == 0) refill4(next + 4 * idx, hbar + 16);
             else {
                 set_koff_pair<true, UseGprKoff>(next[4 * idx], next[4 * idx + 1], rkoff);
@@ -1247,8 +1256,13 @@ hidden(const int8_t* __restrict__ x,
             asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
                          :: "r"(empty + 16 + s * 8), "r"(consumers));
         }
-        if constexpr (HEAD && TPOW_HEAD_WGMMA)
+        if constexpr (HEAD && TPOW_HEAD_WGMMA) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset));
+            if constexpr (TPOW_L4_SIDE_REFILL4) {
+                *reinterpret_cast<uint4*>(storage + kHeadBarOffset + 16) =
+                    make_uint4(kOffset, kOffset, kOffset, kOffset);
+            }
+        }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -1705,6 +1719,11 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     const unsigned my_steps = (kStealL12 && M == 1)
         ? (((cta_meta & 2u) != 0u) ? (total_steps - 32u) : (total_steps + 1u))
         : total_steps;
+    uint64_t pol_ef_l12 = 0ull, pol_el_l12 = 0ull;
+    if constexpr (TPOW_TMA_POL_HOIST != 0) {
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef_l12));
+        asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el_l12));
+    }
     auto issue_step = [&](unsigned it, unsigned t) {
         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
@@ -1777,8 +1796,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                             "l"((is_L1 ? c_pipe.b1 : c_pipe.b2) + col), "r"(bar), "n"(kBiasBytes) : "memory");
         }
         if (tx.x) {
-            uint64_t pol_ef;
-            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
+            uint64_t pol_ef = pol_ef_l12;
+            if constexpr (TPOW_TMA_POL_HOIST == 0) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
             const int8_t* input = x_base_t + act_offset_tile(tx.panel, x_row_t);
             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                          "[%0], [%1], %5, [%2], %3, %4;"
@@ -1786,8 +1805,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                             "h"(x_mcast_c), "l"(pol_ef), "n"(kXSliceBytes) : "memory");
         }
         if (tx.w) {
-            uint64_t pol_el;
-            asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
+            uint64_t pol_el = pol_el_l12;
+            if constexpr (TPOW_TMA_POL_HOIST == 0) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
             const int8_t* mw = is_L1 ? c_pipe.w1 : c_pipe.w2;
             if constexpr (M == 1) {
                 #pragma unroll
@@ -1912,7 +1931,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                         const unsigned sup_idx = iter >> 3;
                         if ((iter & 7u) == 0u && sup_idx >= 2u) pipe_wait_ge<2u, TPOW_PIPE_L3_SPIN_NS>(c_pipe.sup_cons_done + (sup_idx - 2u));
                     } else {
-                        if (iter >= 2u) pipe_wait_ge<16u>(c_pipe.cons_done + ((iter - 2u) * 4u + rq_w));
+                        if (iter >= 2u) pipe_wait_ge<16u, (TPOW_SPIN_ALL ? TPOW_PIPE_L3_SPIN_NS : 0u)>(c_pipe.cons_done + ((iter - 2u) * 4u + rq_w));
                     }
                 } else if (iter + 1u < my_steps) {
                     if (!is_sup_w) {
@@ -2072,7 +2091,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
         }
         if (!is_L3) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset));
-            if constexpr (kRouted) {
+            if constexpr (kRouted || TPOW_L4_SIDE_REFILL4) {
                 *reinterpret_cast<uint4*>(storage + kHeadBarOffset + 16) =
                     make_uint4(kOffset, kOffset, kOffset, kOffset);
             }
@@ -2112,6 +2131,11 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
             const unsigned my_steps_l3 = (kStealL34 && M == 1)
                 ? ((!SwapAB || ((cta_meta & 2u) != 0u)) ? (total_steps - 32u) : (total_steps + 1u))
                 : total_steps;
+            uint64_t pol_ef_l3 = 0ull, pol_el_l3 = 0ull;
+            if constexpr (TPOW_TMA_POL_HOIST != 0) {
+                asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef_l3));
+                asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el_l3));
+            }
             auto issue_l3 = [&](unsigned it, unsigned t) {
                 const bool is_sup = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                 const unsigned rq = (cta_meta >> 2) & 3u, fc = (cta_meta >> 4) & 15u;
@@ -2149,8 +2173,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                     "l"(c_pipe.b3 + col), "r"(bar), "n"(kBiasBytes) : "memory");
                 }
                 if (tx.x) {
-                    uint64_t pol_ef;
-                    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
+                    uint64_t pol_ef = pol_ef_l3;
+                    if constexpr (TPOW_TMA_POL_HOIST == 0) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
                     const int8_t* input = c_pipe.act0 + size_t(slot_x) * kGridActBytes + act_offset_tile(tx.panel, x_row_t);
                     if constexpr (M == 1) {
                         const unsigned c_h = blockIdx.x & 1u;
@@ -2170,8 +2194,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     }
                 }
                 if (tx.w) {
-                    uint64_t pol_el;
-                    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
+                    uint64_t pol_el = pol_el_l3;
+                    if constexpr (TPOW_TMA_POL_HOIST == 0) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
                     if constexpr (M == 1) {
                         #pragma unroll
                         for (unsigned p = 0; p < 2; ++p) {
@@ -2258,7 +2282,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                             if (iter >= 2u) pipe_wait_ge<16u, TPOW_PIPE_L3_SPIN_NS>(c_pipe.cons_done + ((iter - 2u) * 4u + ((cta_meta >> 2) & 3u)));
                         } else {
                             const unsigned sup_idx = iter >> 3;
-                            if ((iter & 7u) == 0u && sup_idx >= 2u) pipe_wait_ge<2u>(c_pipe.sup_cons_done + (sup_idx - 2u));
+                            if ((iter & 7u) == 0u && sup_idx >= 2u) pipe_wait_ge<2u, (TPOW_SPIN_ALL ? TPOW_PIPE_L3_SPIN_NS : 0u)>(c_pipe.sup_cons_done + (sup_idx - 2u));
                         }
                     }
                     if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory");
@@ -2318,7 +2342,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 ? ((SwapAB || ((cta_meta & 2u) != 0u)) ? (total_steps - 32u) : (total_steps + 1u))
                 : total_steps;
             uint64_t pol_ef_h = 0ull, pol_el_h = 0ull;
-            if constexpr (M == 1) {
+            if constexpr (M == 1 || TPOW_TMA_POL_HOIST != 0) {
                 asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef_h));
                 asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el_h));
             }
@@ -2370,7 +2394,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 }
                 if (tx.x) {
                     uint64_t pol_ef = pol_ef_h;
-                    if constexpr (M != 1) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
+                    if constexpr (M != 1 && TPOW_TMA_POL_HOIST == 0) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
                     const int8_t* input = x_base_t + act_offset_tile(tx.panel, x_row_t);
                     if constexpr (M == 1) {
                         const unsigned c_h = blockIdx.x & 1u;
@@ -2391,7 +2415,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 }
                 if (tx.w) {
                     uint64_t pol_el = pol_el_h;
-                    if constexpr (M != 1) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
+                    if constexpr (M != 1 && TPOW_TMA_POL_HOIST == 0) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
                     if constexpr (M == 1) {
                         #pragma unroll
                         for (unsigned p = 0; p < 2; ++p) {
@@ -2518,8 +2542,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                             if constexpr (TPOW_PIPE_W5_TMA != 0) { \
                                 if (tid == 256) { \
                                     const unsigned hbar = base + kHeadBarOffset; \
-                                    uint64_t w5_pol; \
-                                    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(w5_pol)); \
+                                    uint64_t w5_pol = pol_el_h; \
+                                    if constexpr (M != 1 && TPOW_TMA_POL_HOIST == 0) asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(w5_pol)); \
                                     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;" \
                                                  :: "r"(hbar) : "memory"); \
                                     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint " \
