@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## Alternate the L2 eviction hint on two online input stores, 2026-12-21 UTC
+
+[Implementation, checks and limitations](summitcache.md). Compare against the parallel input control 24443192 on H100 NVL.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).
