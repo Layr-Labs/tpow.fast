@@ -2119,7 +2119,7 @@ hidden_pipe_front_side(unsigned steps, unsigned grids,
     } else {
         static_assert(kSmem >= tpow_embed_v4::embed_panel_v4_smem_bytes<2>() + (8 - TPOW_EMB_RING) * 8192 +
                                   tpow_embed_v4::kRunUnits * 132 * 4);
-        static_assert(kBatchUnits == 405504u && kBuffers == 2 && TPOW_DIG_IN_GRAPH && TPOW_HEAD_REDG);
+        static_assert(kBatchUnits == kLayerK * kGridUnits && (kBatchUnits % 32u == 0u) && kBuffers == 2 && TPOW_DIG_IN_GRAPH && TPOW_HEAD_REDG);
         tpow_embed_v4::embed_panel_v4_body<2, 0u, kFrontChunks>(input, &tmap, b0, c_pipe.ring_sup,
             int(grids * kRows), int(steps * 6u), 0, c_pipe.sup_prod_done, c_pipe.sup_cons_done,
             int(role - 4u), prev);
@@ -4260,7 +4260,7 @@ constexpr int kDigestSmem = kDigestUnits * 132 * sizeof(uint32_t);
 __global__ void __launch_bounds__(kDigestThreads)
 head_digest_graph_kernel(const DigestInput* __restrict__ din,
                          uint32_t* __restrict__ part, const uint32_t* __restrict__ b5,
-                         uint8_t* __restrict__ out) {
+                         uint8_t* __restrict__ out, uint32_t u_base = 0u) {
     extern __shared__ __align__(16) uint32_t sy[][132];
     __shared__ uint32_t sb[32];
     const int tid = threadIdx.x;
@@ -4268,7 +4268,7 @@ head_digest_graph_kernel(const DigestInput* __restrict__ din,
     __syncthreads();
     const uint32_t units = din->valid_b;
     const uint32_t padded_units = din->padded_b;
-    const uint32_t u0 = blockIdx.x * kDigestUnits;
+    const uint32_t u0 = u_base + blockIdx.x * kDigestUnits;
     const uint32_t cnt = (u0 < units) ? (units - u0 < kDigestUnits ? units - u0 : kDigestUnits) : 0u;
     const uint32_t zcnt = (u0 < padded_units) ? (padded_units - u0 < kDigestUnits ? padded_units - u0 : kDigestUnits) : 0u;
     uint4* src = reinterpret_cast<uint4*>(part) + size_t(u0) * 128u;
@@ -5077,7 +5077,8 @@ int run_bundle_direct(int buf, unsigned valid_b, bool skip_embed = false, bool r
         if (tail.run(S.stream, int(prefix_rows), int(total_rows - prefix_rows))) return -1;
     }
 #endif
-    if ((consume_prev || defer_digest) && (!front || valid_b != kBatchUnits)) return -1;
+    if (defer_digest && (!front || valid_b != kBatchUnits)) return -1;
+    if (consume_prev && (!front || n_full > kLayerK)) return -1;
     if (!skip_embed && !front) {
 #if TPOW_EMBED_V4
         if (S.embed_op[buf].run(S.stream, 0, int(total_rows)) != 0) return -1;
@@ -5099,6 +5100,13 @@ int run_bundle_direct(int buf, unsigned valid_b, bool skip_embed = false, bool r
             if (front ? launch_pipe_l12<true>(n_full, n_grids, buf, consume_prev)
                       : launch_pipe_l12<false>(n_full, n_grids, buf)) return -1;
             if (consume_prev) {
+                if (n_full < kLayerK) {
+                    const unsigned u_done = n_full * kGridUnits;
+                    const unsigned u_rem  = kBatchUnits - u_done;
+                    head_digest_graph_kernel<<<(u_rem + kDigestUnits - 1u) / kDigestUnits, kDigestThreads, kDigestSmem, S.stream>>>(
+                        S.d_dig[buf ^ 1], S.part[0], S.layers[5].b, S.hdig[buf ^ 1], u_done);
+                    CK(cudaGetLastError());
+                }
                 // A failed entry leaves the previous output unfinished.
                 CK(cudaMemcpyAsync(S.host_start[buf ^ 1] + 2, S.pipe_sync + kPipeSyncWords,
                                    sizeof(uint32_t), cudaMemcpyDeviceToHost, S.stream));
@@ -6158,9 +6166,10 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     const bool assist = S.use_host && n_units >= 202752ull && n_units >= 2ull * uint64_t(kGridUnits);
     const bool cpu_pack = assist && amx::uses_cpu_pack();
 
-    constexpr unsigned kObsBatch = (kBatchUnits > 101376u)
+    constexpr unsigned kObsBatchRaw = (kBatchUnits > 101376u)
         ? (kBatchUnits / 2u + 25344u)
         : (kBatchUnits > 50688u ? kBatchUnits : 50688u);
+    constexpr unsigned kObsBatch = (kObsBatchRaw > 228096u) ? 228096u : kObsBatchRaw;
 
     struct PendingEmit {
         bool valid = false;
@@ -6318,10 +6327,14 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
                     // keeps computing right up to the final ~1-grid tail with zero GPU bubble.
                     uint64_t safe_grids = (left - reserve - 1ull) / uint64_t(kGridUnits);
                     if (safe_grids > uint64_t(kLayerK)) safe_grids = uint64_t(kLayerK);
-                    want = safe_grids * uint64_t(kGridUnits);
+                    if (safe_grids > 4ull) {
+                        want = (safe_grids - 2ull) * uint64_t(kGridUnits);
+                    } else {
+                        want = safe_grids * uint64_t(kGridUnits);
 #if TPOW_LATE_JOIN
-                    rec_pre_tail = true;
+                        rec_pre_tail = true;
 #endif
+                    }
                 } else {
 #if TPOW_LATE_JOIN
                     if (have_pre_tail_l4) {
@@ -6353,8 +6366,16 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         // Deferred completion follows AbdelStark 15ad33b1. The input
         // returns after the final transfer, independent of L1 output.
         // 2. Launch entire layer-batched bundle (embed -> L1 -> L2 -> L3 -> L4+head) with zero mid-bundle syncs!
+        const uint64_t host_cap = host.running ? uint64_t(amx::planned_capacity(n_units)) : 0ull;
+#if TPOW_LATE_JOIN
+        if (host.running && !rec_pre_tail && valid_b <= 4u * kGridUnits &&
+            (left - uint64_t(valid_b)) > 0ull &&
+            (left - uint64_t(valid_b)) <= uint64_t(kGridUnits) + host_cap) {
+            rec_pre_tail = true;
+        }
+#endif
         const bool defer = S.use_ugpu_pipe && !rec_pre_tail && valid_b == kBatchUnits &&
-                           left > 2ull * kBatchUnits + uint64_t(amx::max_units);
+                           left > uint64_t(kBatchUnits) + uint64_t(kGridUnits) + host_cap + 4096ull;
         if (defer || deferred) {
             if (run_bundle_direct(buf, valid_b, false, rec_pre_tail, deferred, defer)) return -1;
         } else if (run_bundle(buf, valid_b, rec_pre_tail)) return -1;
