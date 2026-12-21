@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## Read the prefix early and combine adjacent bias pairs in the suffix, 2026-12-21 UTC
+
+[Implementation, checks and limitations](summitbiasoverlap.md). Compare against the parallel input control 24443192 on H100 NVL.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).
