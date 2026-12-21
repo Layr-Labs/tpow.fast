@@ -2006,6 +2006,9 @@ void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
     if (n - confirmed <= lead) approaching.store(true);
 }
 unsigned join() {
+    // A packer can leave before reaching phase two. Wake any peer
+    // waiting in synchronize() before the host joins the worker pool.
+    stop.store(true);
     closing.store(true);
     return wait_pool();
 }
