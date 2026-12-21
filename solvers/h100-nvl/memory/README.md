@@ -2368,3 +2368,12 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### Routed layer 4 tail on c7188b1
+
+Stages 12 and 13 are explicit to give the compiler constant stage indices
+around the next-strip wait. The loop retains stages 0 through 11. The
+activation layout and shared helper vector checks passed on ARM64. CUDA
+13.5.79 compiled and linked for sm_90a with a maximum of 168 registers per
+thread and no reported spills. Device instructions differ from the parent.
+GPU correctness, CPU usage on x86 and H100 throughput remain unmeasured.

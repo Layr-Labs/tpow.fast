@@ -2738,9 +2738,11 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
 
                 if constexpr (kRouted) {
                     #pragma unroll 2
-                    for (unsigned tt = 0; tt < 14u; ++tt) {
+                    for (unsigned tt = 0; tt < 12u; ++tt) {
                         TPOW_L4_STAGE_INLINE(tt, (TPOW_WGMMA_BATCH8 == 2));
                     }
+                    TPOW_L4_STAGE_INLINE(12u, (TPOW_WGMMA_BATCH8 == 2));
+                    TPOW_L4_STAGE_INLINE(13u, (TPOW_WGMMA_BATCH8 == 2));
                     TPOW_L4_STAGE_INLINE(14u, (TPOW_WGMMA_BATCH8 == 2));
                     TPOW_L4_STAGE_INLINE(15u, false);
                 } else {
