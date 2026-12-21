@@ -1,5 +1,12 @@
 # H100 NVL: solver notes
 
+## L3 output timing and L4 input reuse, 2026-12-21 UTC
+
+[Closing pair handoff](closinghandoff.md) moves the three independent
+L3 publications to the first commit. The routed L4 issuer returns its
+slot before polling for the next input. CUDA 12.8.93 compiled all 54
+kernels. Both host suites passed. GPU timing and validation are pending.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).

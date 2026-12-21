@@ -2236,7 +2236,9 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         }
                         if (!kBatch8En || i == 1) cute::warpgroup_commit_batch();
                     }
-                    if (t == 2u && iter > 0u) {
+                    // Publish each warpgroup's previous L3 stores at the first
+                    // commit. L4 still acquires all groups before issuing a read.
+                    if (t == 0u && iter > 0u) {
                         const bool is_sup_d = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                         if (!is_sup_d) {
                             asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory");
@@ -2437,6 +2439,10 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
 
                 // L4 stage macro and split final visit adapted from dadon 39498f23.
                 // Keep all 16 projection reductions local to this visit.
+                // On the routed path, keep polling out of the 14-stage loop.
+                // Return the current input after the final transfer, then acquire
+                // the next one before stage 15 issues its first read.
+                constexpr unsigned kAcquireStage = kRouted ? 14u : 13u;
 #define TPOW_L4_STAGE_INLINE(T_VAR, BATCH8_EXPR) do { \
                     const unsigned t = (T_VAR); \
                     int s = t % kStages; \
@@ -2481,7 +2487,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                          :: "l"(c_pipe.sup_cons_done + (iter >> 3)) : "memory"); \
                         } \
                     } \
-                    if (t == 13u && tid < 32u && elected && iter + 1u < my_steps_l4) { \
+                    if (t == kAcquireStage && tid < 32u && elected && iter + 1u < my_steps_l4) { \
                         if (!is_sup_c) { \
                             const uint32_t* pp = c_pipe.prod_done; \
                             if constexpr (TPOW_PIPE_L34_DIET != 0) asm volatile("" : "+l"(pp)); \
