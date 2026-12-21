@@ -408,16 +408,11 @@ embed_panel_v4_body(
             if constexpr (Pages) {
                 if (step >= 3 * Pages && step % 3 != 2) {
                     if (tid == 0) {
-                        // Retry delay as in dadon fa7fc20d. Keep the first read immediate.
-                        const uint32_t* credit = consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3;
                         uint32_t done;
-                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                     : "=r"(done) : "l"(credit) : "memory");
-                        while (done != 16u) {
-                            asm volatile("nanosleep.u32 %0;" :: "n"(512u) : "memory");
+                        do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(done) : "l"(credit) : "memory");
-                        }
+                                         : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
+                        } while (done != 16u);
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
