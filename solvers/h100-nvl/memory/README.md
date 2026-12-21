@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## Split the L1 waits across stages 12 and 13, 2026-12-21 UTC
+
+[Check reuse before input readiness](splitwaits.md). Move the old output poll one matrix stage earlier on the 4 by 4 online path. Only one compiled body differs from 24443192.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).

@@ -1898,7 +1898,16 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                     }
                 }
             }
-            // B) WGMMA-hidden acquire at t==13 (WG0 elected thread only, hidden behind t==13 WGMMA).
+            // Online L1 needs two independent credits. Check output reuse
+            // at t12, then acquire the next input at t13. Both checks
+            // precede the final transfer that gates all three groups.
+            if constexpr (Front && M == 4 && N == 4) {
+                if (t == 12u && tid < 32u && elected && (cta_meta & 1u) && iter >= 2u) {
+                    const unsigned strip = (cta_meta >> 2) & 3u;
+                    pipe_wait_ge<16u>(c_pipe.cons_done + 4u * (iter - 2u) + strip);
+                }
+            }
+            // Keep the input check at t13 on every path.
             if (t == 13u && tid < 32u && elected) {
                 const bool is_L1_w = (M == 4 && N == 2) ? false : ((cta_meta & 1u) != 0u);
                 const bool is_sup_w = (M == 1) ? ((cta_meta & 2u) != 0u) : false;
@@ -1911,7 +1920,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                     if constexpr (M == 1) {
                         const unsigned sup_idx = iter >> 3;
                         if ((iter & 7u) == 0u && sup_idx >= 2u) pipe_wait_ge<2u, TPOW_PIPE_L3_SPIN_NS>(c_pipe.sup_cons_done + (sup_idx - 2u));
-                    } else {
+                    } else if constexpr (!(Front && M == 4 && N == 4)) {
                         if (iter >= 2u) pipe_wait_ge<16u>(c_pipe.cons_done + ((iter - 2u) * 4u + rq_w));
                     }
                 } else if (iter + 1u < my_steps) {
