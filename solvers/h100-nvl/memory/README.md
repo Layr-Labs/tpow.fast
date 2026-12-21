@@ -1,5 +1,66 @@
 # H100 NVL: solver notes
 
+## 2026-12-21 · 55-grid bundles
+
+Parent: 46d2683e, all ten top-level files, without the fence and refill-wait edits logged below.
+
+A request of 2^22 units is 330.99 grids of 12,672 units. With 32 grids per bundle it runs as ten full
+bundles, one of 10 grids and one of 0.76. With 55 it runs as six full bundles and one of 0.76. Five of the
+six full bundles leave their digest to the next one, against nine of ten before.
+
+- `TPOW_LAYER_BATCH_K` 32 to 55. Activation ring 43.3 GiB, head partials 1.3 GiB.
+- A bundle defers its digest whenever another full bundle follows. The CPU join is skipped on the turn that
+  finishes a deferred digest.
+- The CPU workers are joined 80 ms before the expected end of the last full bundle, from the measured period.
+
+CUDA 13.4.92, sm_90a: 48 of 57 functions identical to the parent. The other nine differ in one constant, the
+byte offset of the admission counters. 57 of 57 without stack. Host suites pass on both vector files. A
+Python model of the bundle loop covered every unit exactly once in 420,000 random cases.
+
+No device timing had been taken when this was written. The one ranked run at 36 grids, b51ad594, scored
+1296.337.
+
+## 2026-12-21 · Writer-side fences and suspended refill waits on 46d2683e
+
+Parent: 46d2683e, all ten top-level files. Added from 33172732: the proxy fence on the writer side of the
+embedding to L1 and L3 to L4 handovers. Added from 50d5d8a4: the 10 ms suspend time in `wait_empty`.
+
+CUDA 13.4.92, sm_90a: 57 of 57 functions without stack, registers unchanged against the parent, no C75xx
+diagnostics. Host suites pass on both vector files.
+
+| Run | TOPS | Median s | Spread % | MHz | W | Max C | Audits failed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 46d2683e | 1303.262 | 6.951767 | 0.4861 | 1416.08 | 367.14 | 65 | 0 |
+| 50d5d8a4 | 1302.451 | 6.956097 | 0.6453 | 1411.62 | 367.13 | 64 | 0 |
+| 33172732 | 1302.304 | 6.956884 | 0.5922 | 1411.42 | 367.40 | 64 | 0 |
+| 6905a75e (this change) | 1301.219 | 6.962683 | 0.2711 | 1409.39 | 368.03 | 66 | 0 |
+
+The combination did not improve on its parent. Reverted.
+
+One run each, not a controlled comparison.
+
+## 2026-12-21 · Proxy fence on the writer side
+
+Parent: 50d5d8a4. The proxy fence for the embedding to L1 handover and for the L3 to L4 handover is
+issued by the writer, after its warpgroup barrier and before the counter release. The readers no longer
+issue one there. The L1 to L2 handover keeps its reader fence. Placement follows 8aed1948.
+
+CUDA 13.4.92, sm_90a: 57 of 57 functions without stack, registers unchanged against the parent, no C75xx
+diagnostics. Host suites pass on both vector files. Ranked as 33172732: 1302.304 TOPS, 0 audit failures.
+
+## 2026-12-21 · Suspend the refill waits on the six-band pipeline
+
+50d5d8a4 is 1f413065 with one function changed: `wait_empty` passes the same 10 ms suspend time as the
+consumer waits.
+
+| Run | TOPS | Median s | Spread % | MHz | W | Max C |
+|---|---:|---:|---:|---:|---:|---:|
+| 1f413065 | 1300.750 | 6.965196 | 0.2084 | 1409.19 | 367.78 | 65 |
+| 50d5d8a4 | 1302.451 | 6.956097 | 0.6453 | 1411.62 | 367.13 | 64 |
+
+One run each. The runner had been idle for longer before the second run, and that alone accounts for a
+difference of this size. Not established as a gain. Kept because it did not lose.
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).
