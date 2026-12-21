@@ -214,7 +214,7 @@
 #define TPOW_PIPE_SUP_STEAL 1      // 1: zero-reg final-step Sup tail steal (Main+Mid+SideReg take last 4 rows; Sup drops 32 steps / -1.28 ms in L12 & L34)
 #endif
 #ifndef TPOW_PIPE_L3_SPIN_NS
-#define TPOW_PIPE_L3_SPIN_NS 512u  // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
+#define TPOW_PIPE_L3_SPIN_NS 0u    // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
 #endif
 #define TPOW_UGPU_PIPE_ACTIVE (TPOW_UGPU_PIPE > 0 && TPOW_UGPU_LOCAL && TPOW_MAIN_4X4 && \
                                TPOW_SIDE_TOPO == 2 && TPOW_ACT_RING9 && TPOW_BLOCK384 && \

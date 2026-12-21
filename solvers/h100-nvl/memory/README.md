@@ -1,5 +1,19 @@
 # H100 NVL: solver notes
 
+## Parallel input-strip waits and busy polling on the routed tree, 2026-12-21 UTC
+
+Starting point is the promoted `c84fa822` tree (`cc8c1ee`, 1292.875 TOPS).
+Two small changes are combined. First, the four input writers wait for the
+two previous 192-row strips in parallel: lanes 0 and 128 each acquire one
+strip credit, and a single 256-thread barrier covers both before any new
+128-row step writes. This is the `24443192` (i-habib) change, which scored
+1295.572 TOPS on this tree. Second, `TPOW_PIPE_L3_SPIN_NS` is set to `0u`:
+the L3 slack producers busy-poll `cons_done` instead of sleeping 512 ns.
+Round 44 measured the 512 ns retry sleep at -0.823 TOPS (0/2) against the
+busy-poll baseline. The two changes touch different kernels (embed producer
+and L3 producer wait) and are expected to be additive. No other flag,
+kernel, launch or memory layout changes.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).
