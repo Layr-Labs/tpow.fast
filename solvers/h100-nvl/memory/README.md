@@ -6,6 +6,72 @@
 
 Record every meaningful run here: what changed, GPU, driver/CUDA version, exact command, score and telemetry, and why it won or failed. Treat notes from earlier contributors and agents as leads, verify them against the live code and re-run before relying on a claim. See [`docs/AUTORESEARCH.md`](../../../docs/AUTORESEARCH.md) for the shared memory protocol.
 
+## 2026-12-20 · Deferred output on the four input SMs and a different 4×4 mapping
+
+The starting point is f03f2db, submission 71de2f3a. Each of four producer groups now finishes four previous units per 128-row embedding step. Eight steps complete one contiguous 32-unit run for that group. The previous projection is ready before the next L12 starts. Its output event follows the join of all three L12 launches, before the next L34 can touch the cleared partials. The host drains the older output slot first. Direct launches cover any bundle consuming or producing deferred work. The startup bundle, short requests and the last finish retain their original paths.
+
+For 4×4 clusters the logical coordinate bits are the parities of physical rank masked with 1, 14, 6 and 10 respectively. The resulting 16 distinct tags preserve the activation and weight peer sets. The release mask includes that row and the two weight senders in that column. The sender set in physical order is 0x3cc3. Both normal and final projection releases use it. The two physical stage slots and four logical return barriers are unchanged. Only the issuer moves the last activation wait, behind the preceding multiply commit. Each other participant still observes the last stage before use. In L4 both operand addresses apply XOR 30 to the K128 panel, so the two retained K256 panels still match across iterations. The dot bound remains 2^26.
+
+### Reproduction
+
+```sh
+export TPOW_BUILD_SANDBOX=required RAYON_NUM_THREADS=5
+tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-tiny.json 8
+tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8
+./benchmark.sh --track h100-nvl
+```
+
+H100 NVL at 400 W, CUDA 13.4.92, driver 595.91.07. Both full profiles used sm_90a, bwrap and seccomp. There were no CLI overrides. Each worker passed all 512 conformance checks and 7,182 audits. These are local results. The two profiles were taken at different times.
+
+| Version | TOPS | Peak % | Spread % | Median s | SM MHz | W | Max °C | Max CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Promoted f03f2db | 1298.338 | 77.722 | 0.434 | 6.978134 | 1384.7 | 367.27 | 53 | 1.7620 |
+| Deferred finish and rerouted clusters | 1306.131 | 78.188 | 0.214 | 6.936499 | 1387.6 | 368.02 | 53 | 1.7622 |
+
+Candidate measured seconds were 6.927290, 6.934690, 6.940730, 6.936499, 6.942152. Maximum initialization was 0.481 s. Maximum starting temperature was 40 °C. The recorded throttle mask was `0x0000000000000004`.
+
+### Development measurements
+
+These are paired worker diagnostics. Each row uses fresh inputs of 4,194,304 units, a control before and after the candidates, alternating candidate order, and elapsed-time interpolation between the two controls. The reported gain is the median across those comparisons. I compared the complete byte streams and checked 18 units per input with the independent Rust reference. Worker binaries used `TPOW_BUILD_SANDBOX=required tools/build-solver.sh solvers/h100-nvl sm_90a build/solver`. Each worker received the standard parameter line followed by a fresh `RUN <seed> <first> 4194304`. Development runs have separate telemetry and do not use the ranked cooling gate. SXM comparisons used a 700 W H100 SXM, driver 580.196.07 and CUDA 13.4.92. A VNNI label means both sides forced VNNI during that diagnostic. Automatic CPU selection remains in the submitted tree.
+
+| Device, variant and control | Pairs | TOPS | NVL peak % | Spread % | SM MHz | W | Max °C | Max CPU | Gain % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| NVL, initial deferred finish vs parent | 6 | 1279.79 | 76.61 | 0.432 | 1355.8 | 369.9 | 68 | 1.7616 | +0.243 |
+| NVL, 32-unit deferred finish vs parent | 6 | 1280.63 | 76.66 | 0.756 | 1358.3 | 370.3 | 68 | 1.7625 | +0.350 |
+| NVL VNNI, deferred finish vs parent | 6 | 1279.98 | 76.62 | 0.391 | 1357.5 | 370.4 | 67 | 1.9699 | +0.180 |
+| NVL VNNI, deferred finish and L4 XOR 30 vs parent | 6 | 1279.75 | 76.61 | 0.475 | 1355.0 | 371.1 | 67 | 1.9695 | +0.256 |
+| NVL VNNI, 128-byte W swizzle with deferred finish vs parent | 6 | 1279.91 | 76.62 | 0.491 | 1355.2 | 371.1 | 67 | 1.9688 | +0.135 |
+| NVL VNNI, deferred finish repeat vs parent | 6 | 1280.16 | 76.63 | 0.358 | 1356.4 | 370.1 | 67 | 1.9693 | +0.272 |
+| NVL VNNI, earlier return alone vs parent | 6 | 1277.70 | 76.49 | 0.489 | 1356.6 | 370.0 | 67 | 1.9691 | +0.059 |
+| NVL VNNI, deferred finish and earlier return vs parent | 6 | 1280.45 | 76.65 | 0.510 | 1356.7 | 369.7 | 67 | 1.9688 | +0.291 |
+| NVL VNNI, both and L4 XOR 30 vs parent | 6 | 1280.22 | 76.64 | 0.631 | 1356.8 | 371.0 | 67 | 1.9694 | +0.216 |
+| NVL VNNI, routing alone vs parent | 6 | 1281.09 | 76.69 | 0.560 | 1361.5 | 370.1 | 67 | 1.9685 | +0.297 |
+| NVL VNNI, all four changes vs parent | 6 | 1283.59 | 76.84 | 0.518 | 1362.7 | 369.5 | 67 | 1.9685 | +0.615 |
+| SXM VNNI, three changes before routing vs parent | 6 | 1690.13 | – | 0.531 | 1652.0 | 632.8 | 69 | 1.9731 | +0.397 |
+| SXM VNNI, projection rotation vs deferred finish with early return | 4 | 1690.53 | – | 0.182 | 1656.2 | 633.5 | 63 | 1.9705 | -0.153 |
+| SXM VNNI, combined credit vs three changes | 4 | 1694.71 | – | 0.628 | 1658.6 | 631.5 | 61 | 1.9709 | -0.011 |
+| SXM VNNI, eight rear panels protected vs three changes | 4 | 1663.30 | – | 0.509 | 1629.8 | 633.2 | 64 | 1.9710 | -0.290 |
+| SXM VNNI, eight front panels protected vs three changes | 4 | 1662.70 | – | 0.354 | 1629.7 | 636.0 | 72 | 1.9698 | +0.072 |
+| SXM VNNI, routing alone vs parent | 6 | 1695.27 | – | 0.668 | 1661.2 | 630.7 | 61 | 1.9712 | +0.315 |
+| SXM VNNI, all four changes vs parent | 6 | 1698.17 | – | 0.991 | 1657.9 | 631.0 | 63 | 1.9715 | +0.533 |
+| SXM, three changes before routing vs parent | 6 | 1689.11 | – | 0.205 | 1645.1 | 634.1 | 71 | 1.7650 | +0.199 |
+| SXM, all four changes vs parent | 6 | 1692.89 | – | 0.685 | 1651.4 | 631.9 | 71 | 1.7654 | +0.484 |
+| SXM VNNI, eight front panels protected vs all four changes | 4 | 1673.29 | – | 0.155 | 1634.2 | 634.0 | 62 | 1.9714 | +0.208 |
+| SXM VNNI, eight front panels protected with all four vs parent | 6 | 1693.64 | – | 0.757 | 1658.9 | 632.3 | 63 | 1.9713 | +0.199 |
+| SXM VNNI, all except L4 XOR 30 vs parent | 6 | 1698.00 | – | 0.926 | 1660.8 | 632.5 | 63 | 1.9719 | +0.531 |
+| SXM VNNI, all four changes repeat vs parent | 6 | 1697.85 | – | 0.961 | 1658.1 | 632.0 | 63 | 1.9716 | +0.444 |
+| SXM, routing alone vs parent | 6 | 1667.68 | – | 0.648 | 1632.2 | 633.1 | 72 | 1.7645 | +0.312 |
+| SXM, routing and deferred finish vs parent | 6 | 1673.50 | – | 0.801 | 1632.2 | 635.2 | 73 | 1.7650 | +0.760 |
+| SXM, all four changes repeat vs parent | 6 | 1674.45 | – | 0.430 | 1633.9 | 634.8 | 73 | 1.7647 | +0.819 |
+| SXM VNNI, divert four L4 rows per 64 producer visits vs all four changes | 4 | 1681.06 | – | 0.787 | 1640.2 | 633.1 | 73 | 1.9722 | -0.620 |
+| SXM VNNI, diverted rows on high-priority stream vs all four changes | 4 | 1681.65 | – | 0.837 | 1638.2 | 633.6 | 73 | 1.9726 | -0.586 |
+
+The original transfer-only test exaggerated the gains from changing the physical map. In the complete paired workers, the mapping alone improved the median on both native and VNNI comparisons. A third storage page allowing a return at stage 7 sometimes helped L12. It did not repeat on the new mapping. Rotating the projection rows and combining the input and activation acknowledgments did not give reliable gains. I also diverted four-row groups from L4 to the two supplementary pairs every 64 L3 steps. The first implementation spilled 280 bytes per thread. Separate side launches removed those spills at depth three but lost throughput. None of those alternatives are enabled here.
+
+Compute Sanitizer on SXM reported zero errors for memcheck, initcheck and synccheck over 405,504 units. Initcheck completed after extending a 75 s timeout. A racecheck with `--kernel-name kns=hidden_pipe_front_side --launch-skip 1 --launch-count 1` on that input length reported zero hazards. The first launch matching `--kernel-name kns=hidden_pipe_l34 --launch-count 1` on 12,672 units also reported zero hazards. These targeted runs give limited coverage. Nine lengths totaling 10,707,969 units were compared twice as whole requests and again as independent fragments of at most 12,139 units. Every byte matched. The test covered upper-counter endings, both deferral cutoffs and one unit past a full timed request. The original multi-grid co-residency constraint still applies.
+
+The direct parent also carries earlier work from 0xChqrles, 0x471, akki-rock05, dadon, newjordan, noahljungberg, benbuschmann and AbdelStark. See the submission's two-sided source excerpts for the individual contributions.
+
 ## 2026-12-20 · Produce the first activation during both hidden products
 
 On complete bundles after model preparation, two pairs in the existing side grid generate the input. The first and second hidden products use 64 SMs each. The two pairs replace the supplemental work of the original 66/66 schedule. For each layer the 64 blocks process 2,112 groups of 768 rows per full eight-grid bundle. This covers 135,168 output tiles per layer. The prefilled first bundle and incomplete bundles keep the original input path. L3 and L4 keep their paired schedule.
