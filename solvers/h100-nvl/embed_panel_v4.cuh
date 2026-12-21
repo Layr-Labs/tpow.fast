@@ -418,10 +418,12 @@ embed_panel_v4_body(
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             }
             if constexpr (OnlineChunks) {
-                // Each physical half needs 2 rows x 16 reader returns.
-                if (seq>=chunks && lane==0) {
-                    if (tid==0) {
-                        const uint32_t* credit=consumed+2*(seq-chunks)+first;
+                // Both channel-half reader credits protect this 384-row reuse.
+                if (seq>=chunks && chunk==0 && lane==0) {
+                    if (tid==0 || tid==128) {
+                        const unsigned half = unsigned(tid == 128);
+                        const uint32_t* credit = consumed + 2u * (unsigned(seq - chunks) + half)
+                                                       + unsigned(first);
                         unsigned count;
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
