@@ -353,7 +353,19 @@ embed_panel_v4_body(
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
-            if (step >= kXSlots) wait_parity_short(empty_bar + slot * 8, phase ^ 1u);
+            if (step >= kXSlots) {
+                if constexpr (OnlineChunks) {
+                    // This local slot can be reused only after all readers finish.
+                    // Keep the first probe immediate and sleep only on a retry.
+                    if (tid == 256) asm volatile("{ .reg .pred p;\n"
+                                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                                 "@!p nanosleep.u32 64;\n"
+                                 "@!p bra again; }" :: "r"(empty_bar + slot * 8), "r"(phase ^ 1u) : "memory");
+                    asm volatile("barrier.sync 6, 128;" ::: "memory");
+                } else {
+                    wait_parity_short(empty_bar + slot * 8, phase ^ 1u);
+                }
+            }
             const unsigned local = unsigned(x0_row_base + mt * BM) * 2u + q;
             uint32_t w[8]{};
             if (local < fpr.blocks) fast_prg_block(fpr, fpr.first + local, w);
