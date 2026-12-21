@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## Issue the first four bias reads at stage 13 on the narrow L2 and L3 paths, 2026-12-21 UTC
+
+[Implementation, checks and limitations](summitprefetch.md). Compare against the parallel input control 24443192 on H100 NVL.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).

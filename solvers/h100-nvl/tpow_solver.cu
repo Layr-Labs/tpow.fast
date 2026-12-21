@@ -1929,7 +1929,9 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 else                     cute::warpgroup_wait<2>();
                 release_stage<M, N, kRouted>(release + 8u * (t & 2u), 0);
             }
-            if (t == 15) {
+            // The narrow front consumers have the bias by stage 2. Preload on
+            // an odd stage so all three warpgroups participate before the tail.
+            if (t == ((Front && N == 2) ? 13u : 15u)) {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
@@ -2268,7 +2270,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         else                     cute::warpgroup_wait<2>();
                         release_stage<M, N, kRouted>(release + 8u * (t & 2u), 0);
                     }
-                    if (t == 15) {
+                    // Give side tiles the same two-stage lead on the current bias bank.
+                    if (t == (M == 1 ? 13u : 15u)) {
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
