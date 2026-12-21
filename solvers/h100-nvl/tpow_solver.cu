@@ -654,15 +654,15 @@ struct PipeRoute44 {
 
 template<int M, int N> constexpr bool remote_only = (M == 1 && N == 2) || (M == 4 && N == 2);
 
-template<int M, int N, bool Routed = false>
-__device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
+template<int M, int N, bool Routed = false, bool UniformWarp = false>
+__device__ __forceinline__ void release_stage(unsigned empty, unsigned slot, unsigned warp_id = 0u) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
-    if (lane >= 32) return;
+    if (UniformWarp ? (warp_id & 3u) != 0u : lane >= 32) return;
     // A group can finish slot 1 while another still reads slot 0.
     // Count their first warps independently per slot, then signal peers once.
     const unsigned gate = 6 + slot;
-    if (threadIdx.x >= 128) {
+    if (UniformWarp ? warp_id >= 4u : threadIdx.x >= 128) {
         asm volatile("barrier.arrive %0, 96;" :: "r"(gate) : "memory");
         return;
     }
@@ -1855,7 +1855,9 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     uint32_t next[128];
     #pragma unroll
     for (auto& v : next) v = kOffset;
-    const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
+    // Broadcast the warp index once so the group and release predicates agree.
+    const unsigned warp_id = kRouted ? __shfl_sync(0xffffffffu, unsigned(tid) >> 5, 0) : 0u;
+    const int wg = kRouted ? int(warp_id >> 2) : __shfl_sync(0xffffffff, tid / 128, 0);
     const uint32_t low = (base >> 4) + (1u << 16);
     const uint32_t ax = low + wg * (64 * 8);
     const uint32_t bw = low + 192 * 8;
@@ -1991,7 +1993,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 if (!(t & 1)) continue; \
                 if constexpr (kBatch8En) cute::warpgroup_wait<1>(); \
                 else                     cute::warpgroup_wait<2>(); \
-                release_stage<M, N, kRouted>(release + 8u * (t & 2u), 0); \
+                release_stage<M, N, kRouted, kRouted>(release + 8u * (t & 2u), 0, warp_id); \
             } \
             if (t == 15) { \
                 for (int j = 0; j < kFirstBiasPairs; ++j) { \
@@ -2002,7 +2004,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             } \
             cute::warpgroup_wait<0>(); \
             for (auto& v : c) cute::warpgroup_fence_operand(v); \
-            release_stage<M, N, kRouted>(release + 8u * (t & 2u), s); \
+            release_stage<M, N, kRouted, kRouted>(release + 8u * (t & 2u), s, warp_id); \
         } while (0)
         if constexpr (kPeel) {
             TPOW_L12_STAGE_INLINE(0u);
