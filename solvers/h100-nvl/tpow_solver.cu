@@ -182,13 +182,21 @@
 #ifndef TPOW_PARC4
 #define TPOW_PARC4 2          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
 #endif
+#ifndef TPOW_PAR32_MODE
+#define TPOW_PAR32_MODE 1     // 0: stock Dual-ParC4; 1: 1-launch persistent uint4-vectorized (LDG.E.128) exact PR #668 (~0.36ms, 128 CTAs <= 132 SMs)
+#endif
+#define TPOW_PAR32_FAST668_ACTIVE (TPOW_PARC4 >= 2 && TPOW_PAR32_MODE == 1)
 #ifndef TPOW_PARC4_EMB_PAIRS
-#if TPOW_W0_PERM
+#if TPOW_PAR32_FAST668_ACTIVE
+#define TPOW_PARC4_EMB_PAIRS 0  // 0: run persistent 128-CTA Par32 uncontended on S.stream before embed(0)
+#elif TPOW_W0_PERM
 #define TPOW_PARC4_EMB_PAIRS 66 // 66 (full device): with S.side W0 overlap, W1..W4 Dual-ParC4 starts at bmma_done so full-device embed(0) finishes earliest
 #else
 #define TPOW_PARC4_EMB_PAIRS 42 // 0: serial perm_graph -> embed(0); >0: overlap perm_graph on S.aux w/ embed(0) on N TPC pairs
 #endif
 #endif
+static_assert(!TPOW_PAR32_FAST668_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
+              "Persistent 128-CTA Par32 kernel requires TPOW_PARC4_EMB_PAIRS == 0");
 #if TPOW_PARC4
 #include "parc4_perm.cuh"
 #endif
@@ -531,13 +539,27 @@ __device__ __forceinline__ void set_koff_pair(uint32_t& a, uint32_t& b, uint32_t
     }
 }
 
-template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, int BiasPairs = 4, bool YPolEN = false>
+// Each lane supplies one aligned row address. A quartet of
+// registers receives one 32-bit word from each of four copies.
+// The loop condition selecting this helper is warp uniform.
+__device__ __forceinline__ void load_offset4(uint32_t* v, unsigned address) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(address));
+}
+
+template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, int BiasPairs = 4, bool YPolEN = false, bool MatrixInit = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr,
                                          uint64_t y_pol_in = 0ull, uint32_t rkoff = 0u) {
     int tid = threadIdx.x;
     int r = (Preload ? 0 : row) + tid / 32 * 16 + (tid & 31) / 4;
     int lane = tid & 3;
+    constexpr unsigned kInitMask = 0x55u;
+    unsigned src_init = 0u;
+    if constexpr (MatrixInit) {
+        static_assert(Preload);
+        src_init = __cvta_generic_to_shared(bias + 256) + 16 * (tid & 31);
+    }
 #if TPOW_SASS_DIET
     int8_t* dst0 = Preload
         ? (y + act_offset_tile_sel<WideAct>(unsigned(col) >> 7, unsigned(row)) + unsigned(r & ~63) * 128u + wire::xvec<64>(r & 63, lane))
@@ -558,8 +580,13 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                 v[i][j * 2] = c[a] * tpow::Q_MUL + b0_val;
                 v[i][j * 2 + 1] = c[a + 1] * tpow::Q_MUL + b1_val;
                 if constexpr (Preload) {
-                    set_koff_pair<false, UseGprKoff>(next[a], next[a + 1], rkoff);
+                    if (!MatrixInit || ((kInitMask >> j) & 1u) == 0)
+                        set_koff_pair<false, UseGprKoff>(next[a], next[a + 1], rkoff);
                 }
+            }
+            if constexpr (MatrixInit) {
+                if ((kInitMask >> j) & 1u)
+                    load_offset4(next + g * 32 + j * 4, src_init + (g * 8 + j) * 16);
             }
         }
         #pragma unroll
@@ -1717,6 +1744,16 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     constexpr bool kRouted = Front && M == 4 && N == 4;
     const unsigned row_bit = kRouted ? PipeRoute44::row(blockIdx.x) : (blockIdx.x % M);
     const int consumers = ((kAsymInit && ((row_bit & 2u) != 0u)) ? N : (M + N - 1)) - int(remote_only<M, N>);
+    // Live regular clusters keep all their biases in bank zero.
+    // The second bank provides a 1 KiB constant table for all warps.
+    constexpr bool kMatrixInit = kRouted;
+    static_assert(kBiasBytes == 64 * sizeof(uint4));
+    if constexpr (kMatrixInit) {
+        static_assert(Front);
+        if (tid < 64u)
+            reinterpret_cast<uint4*>(storage + kBiasOffset + kBiasBytes)[tid] =
+                make_uint4(kOffset, kOffset, kOffset, kOffset);
+    }
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -2062,7 +2099,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         }
         uint64_t epi_pol = 0ull;
         if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol));
-        epilogue<true, false, kUseGprKoff, kFirstBiasPairs>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
+        epilogue<true, false, kUseGprKoff, kFirstBiasPairs, false, kMatrixInit>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
                                            first_bias, next, epi_pol, rkoff);
     }
 
@@ -4578,6 +4615,10 @@ struct State {
 #if TPOW_PARC4
     tpow_parc4::Workspace* pc4_ws = nullptr;
     bool has_perm_graph = false;
+#if TPOW_PAR32_FAST668_ACTIVE
+    bool par32_all4_ok = false;
+    bool par32_one_ok = false;
+#endif
     cudaGraphExec_t perm_graph = nullptr;
 #endif
 #if TPOW_LATE_JOIN
@@ -4747,7 +4788,13 @@ int make_model_front_bmma(const SeedWords& sw, cudaStream_t st) {
 
 #if TPOW_PARC4
 int make_model_back_perm_direct(cudaStream_t st) {
-#if TPOW_PARC4 == 1
+#if TPOW_PAR32_FAST668_ACTIVE
+    if (S.par32_one_ok) {
+        tpow_parc4::launch_par32_fast668<4>(S.dist, S.pc4_ws, S.perm, S.par32_all4_ok, st);
+    } else {
+        tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
+    }
+#elif TPOW_PARC4 == 1
     tpow_parc4::launch_parc4_d4_steps<2048, 12, 11, 5, false>(S.dist, S.pc4_ws, S.perm, st);
 #elif TPOW_PARC4 == 2
     tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
@@ -4774,13 +4821,19 @@ int make_model_back_perm_direct(cudaStream_t st) {
 int make_model_back_perm(cudaStream_t st, bool cluster2) {
     (void)cluster2;
 #if TPOW_PARC4
+#if TPOW_W0_PERM_ACTIVE && TPOW_PAR32_FAST668_ACTIVE
+    // Ensure S.side W0 perm is 100% idle before launching persistent 128-CTA kernel (0 ms: hidden behind BMMA)
+    CK(cudaStreamWaitEvent(st, S.w0_perm_done, 0));
+#endif
     if (S.has_perm_graph) {
         CK(cudaGraphLaunch(S.perm_graph, st));
     } else {
         if (make_model_back_perm_direct(st)) return -1;
     }
 #if TPOW_W0_PERM_ACTIVE
+#if !TPOW_PAR32_FAST668_ACTIVE
     CK(cudaStreamWaitEvent(st, S.w0_perm_done, 0));
+#endif
     repack_hidden_sw128_4_kernel<<<dim3(4096, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, S.perm_w0,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
@@ -6046,6 +6099,14 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         }
     }
 #endif
+#if TPOW_PAR32_FAST668_ACTIVE
+    {
+        int sm_count = 132;
+        (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0);
+        S.par32_all4_ok = tpow_parc4::query_par32_fast668_ok(sm_count, 4);
+        S.par32_one_ok  = tpow_parc4::query_par32_fast668_ok(sm_count, 1);
+    }
+#endif
     constexpr unsigned kWarmUnits = (TPOW_FAST_WARMUP && TPOW_EMBED_V4) ? 792u : kGridUnits;
     uint8_t warm[32] = {0};
     SeedWords sw = tpow::seed_words(warm);
@@ -6229,7 +6290,13 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         // 2. Fork at bmma_done: QF + D4 (4 TPCs) + repack + pack_w5s on S.aux overlapped w/ embed(0) on S.stream!
 #if TPOW_PARC4 && (TPOW_PARC4_EMB_PAIRS == 0)
         if (make_model_back_perm(S.stream, false)) return -1;
-        if (assist && !cpu_pack && prepare_host(sw)) return -1;
+        if (assist && !cpu_pack) {
+#if TPOW_PAR32_FAST668_ACTIVE
+            CK(cudaEventRecord(S.model_ready, S.stream));
+            CK(cudaStreamWaitEvent(S.aux, S.model_ready, 0));
+#endif
+            if (prepare_host(sw)) return -1;
+        }
 #if TPOW_CUDA_H2D_INPUT
         CK(cudaStreamWaitEvent(S.stream, S.x0_ready[0], 0));
 #endif
@@ -6300,7 +6367,13 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         }
 #endif
         if (make_model(sw, S.stream)) return -1;
-        if (assist && !cpu_pack && prepare_host(sw)) return -1;
+        if (assist && !cpu_pack) {
+#if TPOW_PAR32_FAST668_ACTIVE && TPOW_MM_OVERLAP
+            CK(cudaEventRecord(S.model_ready, S.stream));
+            CK(cudaStreamWaitEvent(S.aux, S.model_ready, 0));
+#endif
+            if (prepare_host(sw)) return -1;
+        }
     }
 
     while (gpu_done_scheduled < gpu_units) {
