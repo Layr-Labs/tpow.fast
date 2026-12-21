@@ -1,5 +1,47 @@
 # H100 NVL: solver notes
 
+## Share weights across two fixed rows, 2026-12-21 UTC
+
+[Change the orientation of the regular side pairs](verticalweights.md)
+tests whether the two rows can share their column weights
+profitably. This cuts requested input and weight bytes by
+five percent on repeat visits to those pairs. All moving
+roles keep the prior layout. Official timing is pending.
+
+## Counter polling measured, 2026-12-21 UTC
+
+[f813dd81 reached 1298.135 TOPS](counteracquireresult.md).
+The median fell between two runs of the unmodified control.
+All 7182 audits passed. Keep the existing acquire loads.
+
+## Side column packing measured, 2026-12-21 UTC
+
+[3ac2d0db measured 1296.513 TOPS](sideimagesresult.md).
+All 7182 audits passed. The two-column duplicate images did
+not raise the median above either identical control. Revert.
+
+## Dedicated senders measured, 2026-12-21 UTC
+
+[23c5b96f measured 1296.506 TOPS](pairedpublishersresult.md).
+All 7182 audits passed. Separate runs of the identical
+ten-file control measured 1300.247 and 1297.073.
+Retain the original transfer assignment on the large clusters.
+
+## Routed square returns measured, 2026-12-21 UTC
+
+[1436d078 measured 1296.216 TOPS](squarereturnsresult.md).
+All 7182 audits passed. The ten-file setup-only control
+327415e6 reached 1300.247 TOPS. Drop self exclusion alone
+from the two main squares.
+
+## Routed projection retention measured, 2026-12-21 UTC
+
+[158a5f83 measured 1290.793 TOPS](residentprojectionresult.md).
+All 7182 audits passed. Even the fastest timed trial
+took longer than the slowest in d8afc2b6. Revert to
+the split final stage with a bulk copy. The new
+promoted control is 7d18ca44 at 1299.391 TOPS.
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).
@@ -86,6 +128,17 @@ All 4,194,304 records matched their controls for every run above. Each run check
 3. +0.428%, +0.596%, +0.625%, +0.365%, +0.518%, +0.766%
 
 Across 41 lengths and offsets the automatic and VNNI versions matched repeated and fragmented requests, 22,885,969 units each before repetition. Separate fault builds exercised 18 real admission cancellations over nine cases and a forced topology fallback. I checked the next requests too. On SXM, initcheck, memcheck and synccheck reported zero errors for a 405,395-unit run. I repeated memcheck and synccheck on a later live front in a 1,013,760-unit request to exercise the previous output. These are tests of specific schedules. The admission guard and independent fallback remain necessary.
+
+## First place on H100 NVL, 2026-12-21 UTC
+
+[Yukon promoted c84fa822 at 1292.875 TOPS](jointpairsresult.md).
+[PR 653](https://github.com/Layr-Labs/tpow.fast/pull/653)
+merged as `cc8c1ee99647e83463b99fd1225296f61bcf3ffe`.
+The median cleared the promotion threshold by 4.119 ms.
+The [submitted note](jointpairs.md) explains the two changes
+and the checks on the generated code. Keep this worker as
+the baseline. See the [leaderboard findings and four local
+experiments](followupchecks.md) for what we held back.
 
 ## Test the two pair changes together, 2026-12-21 UTC
 
