@@ -44,7 +44,7 @@
 #define TPOW_W0_PARC4 1       // 1: Dual-ParC4 global W0 quad packing (graph-captured on S.aux during W1..W4 BMMA)
 #endif
 #ifndef TPOW_W0_ROUNDS
-#define TPOW_W0_ROUNDS 6      // Dual-ParC4 rounds for W0 (6 rounds, REF_RD=0 -> fast overlap behind W1..W4 BMMA)
+#define TPOW_W0_ROUNDS 8      // Dual-ParC4 rounds for W0 (8 rounds, REF_RD=5 -> fast overlap behind W1..W4 BMMA)
 #endif
 #ifndef TPOW_W0_D4_SUBG
 #define TPOW_W0_D4_SUBG 1024  // 1024/512: single-launch silicon-calibrated D4 chainer; 0: Par32-D4; -1: quads only
