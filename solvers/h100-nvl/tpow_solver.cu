@@ -220,7 +220,7 @@
 #define TPOW_PIPE_SUP_STEAL 1      // The regular groups take 4 final strips on prefilled L12 and 8 on L34.
 #endif
 #ifndef TPOW_PIPE_L3_SPIN_NS
-#define TPOW_PIPE_L3_SPIN_NS 512u  // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
+#define TPOW_PIPE_L3_SPIN_NS 256u  // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
 #endif
 #ifndef TPOW_L34_BIAS_PAIRS
 #define TPOW_L34_BIAS_PAIRS 8      // 4..8: preloaded uint2 bias pairs at t==15 in routed L3/L4 Main (mirrors Front L12 6-bias win)
