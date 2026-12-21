@@ -1,3 +1,26 @@
+## 2026-12-21 — L34 L3-slack offload (`kOff=2`, iterations 253/254 of each grid)
+
+- **Base:** `f2bb9f58` (`e3c1b6a`, 1,295.272 TOPS on `cc8c1ee`).
+- **Idea:** In `hidden_pipe_l34`, the L3 CTAs (H0, 49,743 cyc/tile) finish ~1.9% before the L4+head CTAs (H1, 50,695 cyc/tile). Offload the last two L4 iterations of each grid (253 and 254) from the 64 regular L4 Main<4,4> CTAs to the 64 regular L3 CTAs (3 Main<4,4> clusters, Mid<4,2>, 4 Side<1,2> pairs), which run the existing L4 path for their own `(rq, fc)` tiles after the L3 body for `iter = j + 1`.
+- **Balance:** kOff=2 gives L3 = 256×H0 + 2×H1 = 12.835M cyc/grid and L4 = 254×H1 = 12.877M vs 12.978M, i.e. −0.101M cyc/grid = −0.81M cyc/bundle = −0.39% → ~+5.0 TOPS. kOff=3 is worse (L3 12.886M); a 2/3 mix is worse. Offloaded iterations 253/254 (not 254/255) keep the L3 `t==2` prod_done release timing: L4 253 needs prod_done[253] released at t=2 of L3 254, L4 254 needs prod_done[254] at t=2 of L3 255, and L3 256 waits cons_done[254] released by L4 254.
+- **Sync:** L4 regular CTAs skip 253/254 and jump the t=15 TMA issue / t=13 prod_done wait to `next_iter` (252→255, 255→next grid 0). L3 CTAs run the L4 body for `j = iter-1` after L3 `iter` when `j ∈ {253,254}`; the L3 body suppresses its t=15 next-iteration prefetch when an L4 body follows, and the L4 body's t=15 issues the L3 next-iteration prefetch. L3 CTAs wait prod_done[j] themselves before `issue_l4(j,0)`, suppress the next-iteration TMA issue, use bias bank 1 for b4 (L3 b3 stays in bank 0), disable W reuse on both sides of the offloaded body (stages hold W3/W4), and use `hbar_par = (j&1)^1` for the two W5 TMAs per grid. `hbar` and the `kOffset` vector are initialized for L3 CTAs too. Mid<4,2> L4 path is enabled.
+- **Risk:** HIGH — no local CUDA compiler; deadlock/spill risk in the 2-slot ring interleave. Expected combined score with `f2bb9f5` ~1300.3 (bar 1299.339).
+
+## 2026-12-21 — BETA_S4_AGG_1303 (`KC4_S4` `3.00 MiB` BLOCK384 + Cluster-Row `AggRet` `-75%` Atomics + Unsplit `160R` `l12F44` + `160R` `L0` Diet + 100%-Graphed Pair-Staggered `WG2_DIGEST`)
+
+- **Base frontier:** `PR #653` (`c84fa822`, `cc8c1ee996`, `1,292.875 TOPS`, `1,403.11 MHz`, `369.80 W`).
+- **Hypothesis & Diagnosis:** Paired-trial forensics of `PR #656`/`#658` vs `PR #653` showed `KC4_S3` (`2.25 MiB` `X1_ring`) gains `+3.85..+7.9 MHz` clock on H100 NVL but suffers a `-0.0033..-0.0034 TOPS/MHz` IPC loss from: (1) `540,672` unaggregated `sup_cons_done` `REDG` atomics/bundle (`4x` `#653`), (2) `ForceL1=1/0` template bloat (`52.2 KiB >> 32 KiB L1I`, `R2UR: 54 -> 131`) & `#pragma unroll 2`, (3) `KSLOTS=3` tight `~8.4 us` elasticity with `512 ns` retry sleep, and (4) `hidden_pipe_front_side` sitting on the `168R` cliff.
+- **Exact Changes:**
+  1. **`KC4_S4` (`3.00 MiB < 3.75 MiB` Hopper `EF` way) in native `BLOCK384` layout (`xp = tx.panel ^ ((it & 1u) ? 24u : 0u)`):** Zero `% 3` modulo, doubles `L0 -> L1` elasticity (`~22 us` slack), and drops `L1` addressing overhead (`UIMAD.WIDE = 1`).
+  2. **Rotated Cluster-Row `AggRet` (`-75%` `sup_cons_done` atomics: `540,672 -> 135,152`/bundle, target `8` instead of `32`):** Fires at `(t & 3u) == 0u` (`t = 4, 8, 12`, and `iter > 0, t = 0`) right after `issue_step` completes `wait_empty(empty[3])` across all 4 logical columns of each `PipeRoute44` row, with zero extra DSMEM barriers, while restoring early `t == 14u` `ready[1]` wait on `L1`.
+  3. **Unsplit `hidden_pipe_l12<4,4,true>` (`160R`, `28.25 KiB < 32 KiB L1I`, full `#pragma unroll 4`, `IGMMA = 32`, `R2UR = 54`, `FAG = 0` on `L1`, `SAT = 1`):** Eliminates `ForceL1=1/0` duplication while keeping `PR #653`'s `PipeRoute44`, `L1 t==0` pub, `L2/L4 t==14` ack, `L4` `15x` batch-8 + `refill4`-only untouched.
+  4. **`L0` Register Diet (`hidden_pipe_front_side` `168R -> 160R`, `-8R` vs `#656`, `-1R` vs `#653`):** Flat `ml=0..5` loop, 64B SMEM `L0Meta`, 32-bit `off32`, `TPOW_EMB_CONS_NS = 64u`, `TPOW_EMB_WG2_SLEEP = 1`, `TPOW_FRONT_PFENCE = 2`.
+  5. **100%-Graphed Pair-Staggered `WG2_DIGEST` (`kBuffers = 3`, `U = 48, MLP = 16`, `(s & 3) == 1 + 2*first`) + Dedicated `bundle0_front_graph` (`prev_dig = nullptr`):** Eliminates `PR #656`'s `B0` slot-2 sentinel race, ungraphed `run_bundle_direct` launches, and `start_pair()` admission overhead.
+- **Verification (offline Atom CPU + CUDA `13.0.88` / `PTX 8.7` — no local H100 timing run; ranked validation pending):**
+  - Dual-toolchain SASS audit (`CUDA 13.0.88` & `PTX 8.7`): `55/55` functions `STACK=0, SPILL=0, ALL_STL=0, ALL_LDL=0, c7519=0, bad_ptx13_ops=0`.
+  - 132-CTA discrete-event sim (`2,112` strips + jitter/skew + fault-injection) + `253`-trial host ring/graph sim + `101,376/101,376` digest bijection PASS.
+  - `tools/build-solver.sh solvers/h100-nvl sm_90a` PASS; `tools/run-host-test.sh` (`tpow-v1.json 8` & `tpow-tiny.json 8`) `HOST TEST OK`.
+
 # H100 NVL: solver notes
 
 ## Test the two pair changes together, 2026-12-21 UTC
