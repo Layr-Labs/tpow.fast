@@ -1846,7 +1846,7 @@ void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
     cpu_start=now(CLOCK_PROCESS_CPUTIME_ID);
     wall_start=now(CLOCK_MONOTONIC);
 #if TPOW_LATE_JOIN
-    if (vnni_mode && !cpuOnly && cap > 16384u) cap = 16384u;
+    if (vnni_mode && !cpuOnly && cap > 24576u) cap = 24576u;
 #endif
     capacity=cpu_start && wall_start ? cap : 0;
     end_unit=end;
