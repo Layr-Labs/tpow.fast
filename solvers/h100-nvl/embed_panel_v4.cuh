@@ -28,6 +28,21 @@
 #ifndef TPOW_EMB_U8S8
 #define TPOW_EMB_U8S8 1 // 1: unsigned X0 (x^0x80) + U8xS8 IGMMA on K=64 L0 (-2.1 W embed power; -128*rowsum(W0)*Q_MUL folded in w0_apply_perm_kernel)
 #endif
+#ifndef TPOW_EMB_WG2_SLEEP
+#define TPOW_EMB_WG2_SLEEP 1 // 1: hardware-suspended wait_parity on L0 WG2 empty_bar wait (Pages > 0); 0: tight wait_parity_short spin
+#endif
+#ifndef TPOW_FRONT_PFENCE
+#define TPOW_FRONT_PFENCE 0 // 2: producer-side fence.proxy.async.global on 4 slack L0 SMs (zero consumer fences on 64 L1 SMs); 0: legacy consumer fence
+#endif
+#ifndef TPOW_WG2_DIGEST
+#define TPOW_WG2_DIGEST 0 // 1: batched __noinline__ wg2_digest_chunk<48,16> (16x-MLP LDG.E.NA.EF.128, STG.E.NA.EF.128, hoisted b5, warp-split S.part zero)
+#endif
+#ifndef TPOW_WG2_DIG_U
+#define TPOW_WG2_DIG_U 48
+#endif
+#ifndef TPOW_WG2_DIG_MLP
+#define TPOW_WG2_DIG_MLP 16
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -216,6 +231,76 @@ struct DeferredDigest {
     uint8_t* result;
 };
 
+#if TPOW_WG2_DIGEST
+// Fused bundle b-1 head_digest + S.part zeroing executed exclusively by L0's idle WG2 (128T/CTA x 4 CTAs).
+// Kept __noinline__ so WG0/WG1 keep zero register/spill impact (hidden_pipe_front_side <=163r/0B spills).
+// Phase 1 batches MLP units of coalesced LDG.E.NA.EF.128 -> quantize (hoisted b5) -> sy[U][132] in free SMEM.
+// Phase 2 overlaps SHA-256 + STG.E.NA.EF.128 (ltid < U) with 100%-coalesced S.part zeroing on warps 2..3.
+template <int U, int MLP>
+__device__ __noinline__ void wg2_digest_chunk(
+    const DigestInput* __restrict__ din,
+    uint32_t* __restrict__ part,
+    const uint32_t* __restrict__ b5,
+    uint8_t* __restrict__ out,
+    uint32_t (*sy)[132],
+    uint32_t u0,
+    uint32_t ltid)
+{
+    uint64_t ef_pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
+    const uint32_t slice = ltid >> 3, g = ltid & 7u;
+    const uint32_t n = slice >> 2, e = slice & 3u;
+    const uint32_t c0 = n * 8u + (e & 1u);
+    const uint32_t b0 = b5[c0 + 0u], b2 = b5[c0 + 2u], b4 = b5[c0 + 4u], b6 = b5[c0 + 6u];
+    const uint32_t row_u = g + ((e >> 1) << 3);
+    const uint32_t sy_idx = row_u * 4u + n;
+    uint4* src_base = reinterpret_cast<uint4*>(part) + size_t(u0) * 128ull;
+    uint4* src = src_base + ltid;
+    static_assert(U % MLP == 0);
+    #pragma unroll 1
+    for (uint32_t u = 0; u < uint32_t(U); u += uint32_t(MLP)) {
+        uint4 v[MLP];
+        #pragma unroll
+        for (int k = 0; k < MLP; ++k) {
+            const uint4* p = src + size_t(u + k) * 128ull;
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(v[k].x), "=r"(v[k].y), "=r"(v[k].z), "=r"(v[k].w) : "l"(p), "l"(ef_pol) : "memory");
+        }
+        #pragma unroll
+        for (int k = 0; k < MLP; ++k) {
+            const uint32_t q = detail::pack_top(
+                v[k].x * kQMul + b0, v[k].y * kQMul + b2,
+                v[k].z * kQMul + b4, v[k].w * kQMul + b6);
+            const uint32_t q_peer = __shfl_xor_sync(0xffffffffu, q, 8);
+            if ((e & 1u) == 0u) {
+                const uint32_t w0 = __byte_perm(q, q_peer, 0x5140);
+                const uint32_t w1 = __byte_perm(q, q_peer, 0x7362);
+                reinterpret_cast<uint2*>(&sy[u + k][0])[sy_idx] = make_uint2(w0, w1);
+            }
+        }
+    }
+    asm volatile("barrier.sync 3, 128;" ::: "memory");
+    constexpr uint32_t kZeroStart = (uint32_t(U) + 31u) & ~31u;
+    constexpr uint32_t kZeroThreads = 128u - kZeroStart;
+    if (ltid < uint32_t(U)) {
+        alignas(16) uint8_t dig[16];
+        tpow::unit_digest_512_mid(din->mid, din->first + u0 + ltid, &sy[ltid][0], dig);
+        const uint4 d4 = *reinterpret_cast<const uint4*>(dig);
+        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                     :: "l"(reinterpret_cast<uint4*>(out) + u0 + ltid),
+                        "r"(d4.x), "r"(d4.y), "r"(d4.z), "r"(d4.w), "l"(ef_pol) : "memory");
+    } else if (ltid >= kZeroStart) {
+        const uint32_t ztid = ltid - kZeroStart;
+        const uint32_t z0 = 0u;
+        #pragma unroll 4
+        for (uint32_t i = ztid; i < uint32_t(U) * 128u; i += kZeroThreads) {
+            asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                         :: "l"(src_base + i), "r"(z0), "r"(z0), "r"(z0), "r"(z0), "l"(ef_pol) : "memory");
+        }
+    }
+    asm volatile("barrier.sync 3, 128;" ::: "memory");
+}
+#else
 constexpr int kRunUnits = 32;
 constexpr int kRunPeriod = kRunUnits / 4;
 
@@ -274,6 +359,7 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
     // The following PRG strip's 128-thread barrier completes all reads
     // of sy before the next digest invocation. Last strip joins the cluster.
 }
+#endif
 
 template <int CN = 2>
 constexpr int embed_panel_v4_smem_bytes() {
@@ -351,7 +437,12 @@ embed_panel_v4_body(
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
-            if (step >= kXSlots) wait_parity_short(empty_bar + slot * 8, phase ^ 1u);
+            if (step >= kXSlots) {
+                if constexpr (Pages > 0 && TPOW_EMB_WG2_SLEEP != 0)
+                    wait_parity(empty_bar + slot * 8, phase ^ 1u);
+                else
+                    wait_parity_short(empty_bar + slot * 8, phase ^ 1u);
+            }
             const unsigned local = unsigned(x0_row_base + mt * BM) * 2u + q;
             uint32_t w[8]{};
             if (local < fpr.blocks) fast_prg_block(fpr, fpr.first + local, w);
@@ -386,9 +477,21 @@ embed_panel_v4_body(
             }
             if constexpr (Pages) {
                 if (prev.input) {
+#if TPOW_WG2_DIGEST
+                    constexpr int kDigStepMod = TPOW_WG2_DIG_U / 4;
+                    static_assert(TPOW_WG2_DIG_U % 4 == 0 && 6336 % kDigStepMod == 0);
+                    if ((step % kDigStepMod) == (kDigStepMod - 1)) {
+                        const uint32_t cta_id = (uint32_t(first) << 1) | uint32_t(col);
+                        const uint32_t u0 = cta_id * (101376u / 4u) + uint32_t(step / kDigStepMod) * uint32_t(TPOW_WG2_DIG_U);
+                        auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
+                        wg2_digest_chunk<TPOW_WG2_DIG_U, TPOW_WG2_DIG_MLP>(
+                            prev.input, prev.partials, prev.bias, prev.result, sy, u0, uint32_t(tid - 256));
+                    }
+#else
                     const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
                     auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
                     reduce_digest(prev, run, unsigned(step % kRunPeriod), sy, unsigned(tid - 256));
+#endif
                 }
             }
         }
@@ -402,15 +505,16 @@ embed_panel_v4_body(
             wait_parity(full_bar + slot * 8, phase);
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 
-            // Each pair writes 384 rows in three steps. Step 1 straddles the
-            // 192-row boundary. Wait for old rows before steps 0 and 1, then
-            // publish newly completed rows after steps 1 and 2.
+            // The previous two 192-row strips have distinct consumers.
+            // Two lead lanes wait in parallel. The 256-thread barrier
+            // covers both strips before any new 128-row step writes.
             if constexpr (Pages) {
-                if (step >= 3 * Pages && step % 3 != 2) {
-                    if (tid == 0) {
-                        // Retry delay as in dadon fa7fc20d. Keep the first read immediate.
-                        const uint32_t* credit = consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3;
+                if (step >= 3 * Pages && step % 3 == 0) {
+                    if (tid == 0 || tid == 128) {
+                        const unsigned half = unsigned(tid != 0);
+                        const uint32_t* credit = consumed + 4 * (step / 3 - Pages) + first * 2 + half;
                         uint32_t done;
+                        // Keep the first read immediate; delay only retries.
                         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                      : "=r"(done) : "l"(credit) : "memory");
                         while (done != 16u) {
@@ -485,6 +589,9 @@ embed_panel_v4_body(
                 }
                 b_tile += 256;
                 dst0 += 4u * tpow_schedule::kActStride;
+            }
+            if constexpr (Pages > 0 && TPOW_FRONT_PFENCE >= 1) {
+                if (step % 3 != 0) asm volatile("fence.proxy.async.global;" ::: "memory");
             }
             asm volatile("barrier.sync 4, 256;" ::: "memory");
             if (tid == 0) {
