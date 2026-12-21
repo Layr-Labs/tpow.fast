@@ -130,6 +130,15 @@ SCHED_HD constexpr auto act_offset_tile_sel(unsigned panel, unsigned tile_row) {
     }
 }
 
+// The H4 visit starts from the high K bands on even visits and the low
+// bands on odd visits. The prefix covers exactly the panels the next visit can overwrite.
+constexpr unsigned kY3Overlap = 10u, kY3Prefix = kY3Overlap;
+SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
+    static_assert(TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2 && TPOW_KREUSE);
+    constexpr unsigned pitch = 32u - 2u * kY3Overlap;
+    return ((row >> 1u) * (32u + pitch) + (visit & 1u) * pitch) * kActStride;
+}
+
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
     bool load_bias, reuse_w, reuse_x, x_evict_first;
@@ -204,6 +213,36 @@ SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
             (x ? 2 * kXBytes : 0) + (w ? 2 * kWBytes : 0) + (bias ? kBiasBytes : 0),
             x, w, bias};
 }
+
+SCHED_HD constexpr unsigned y3_read_panel(unsigned panel) {
+    return panel ^ 30u;
+}
+
+// The L4 issuer acquires slot one at the end of each even-length prefix.
+// Check both visit parities against the physical pitches used by L3 and L4.
+// The two rows of a pair use disjoint 192-row halves of each 384-row panel.
+constexpr bool y3_prefix_covers_overlap() {
+    if (kY3Prefix < 2u || kY3Prefix > 14u || (kY3Prefix & 1u)) return false;
+    for (unsigned v = 0; v < 2; ++v) {
+        const unsigned base = y3_regular_base(0, v) / kActStride;
+        const unsigned next = y3_regular_base(0, v + 1u) / kActStride;
+        if ((base + 32u) * kActStride > y3_regular_base(2, 0)) return false;
+        if (y3_regular_base(2, v) + 32u * kActStride > 128u * kActStride) return false;
+        unsigned seen = 0;
+        for (unsigned t = 0; t < 16; ++t) {
+            const unsigned p = y3_read_panel(transfer<true>(Tile{}, v, t).panel);
+            if ((p & 1u) || p >= 32u || (seen & (3u << p))) return false;
+            seen |= 3u << p;
+            for (unsigned j = 0; j < 2; ++j) {
+                const unsigned addr = base + p + j;
+                if ((addr >= next && addr < next + 32u) != (t < kY3Prefix)) return false;
+            }
+        }
+        if (seen != 0xffffffffu) return false;
+    }
+    return true;
+}
+static_assert(y3_prefix_covers_overlap(), "Y3 reuse precedes the final overlapping read");
 
 #ifdef __CUDACC__
 // Only consumer waits may sleep. Producer empty[] waits use the short form.
