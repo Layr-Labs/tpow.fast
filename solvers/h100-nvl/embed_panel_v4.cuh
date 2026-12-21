@@ -78,10 +78,23 @@ inline int make_tmap_sw64(CUtensorMap* out_tmap, const void* ptr,
 __device__ __forceinline__ void wait_parity(uint32_t bar, uint32_t parity) {
     tpow_schedule::wait_stage(bar, parity);
 }
+template<bool Live>
 __device__ __forceinline__ void wait_parity_short(uint32_t bar, uint32_t parity) {
-    asm volatile("{ .reg .pred p;\n"
-                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
-                 "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
+    // Keep an immediate first attempt. Only the live eight-slot
+    // producer backs off on a failed check of a returned slot.
+    if constexpr (Live) {
+        asm volatile("{ .reg .pred p;\n"
+                     "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                     "@p bra full_returned;\n"
+                     "more: nanosleep.u32 64;\n"
+                     "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                     "@!p bra more;\n"
+                     "full_returned: }" :: "r"(bar), "r"(parity) : "memory");
+    } else {
+        asm volatile("{ .reg .pred p;\n"
+                     "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                     "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
+    }
 }
 #if TPOW_EMB_FASTPRG
 __device__ __forceinline__ uint32_t emb_sha_s0(uint32_t x) { return tpow::rotr(x, 7) ^ tpow::rotr(x, 18) ^ (x >> 3); }
@@ -353,7 +366,7 @@ embed_panel_v4_body(
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
-            if (step >= kXSlots) wait_parity_short(empty_bar + slot * 8, phase ^ 1u);
+            if (step >= kXSlots) wait_parity_short<(OnlineChunks != 0)>(empty_bar + slot * 8, phase ^ 1u);
             const unsigned local = unsigned(x0_row_base + mt * BM) * 2u + q;
             uint32_t w[8]{};
             if (local < fpr.blocks) fast_prg_block(fpr, fpr.first + local, w);
@@ -426,7 +439,7 @@ embed_panel_v4_body(
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                          : "=r"(count) : "l"(credit) : "memory");
-                            if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                            if (count != 32) asm volatile("nanosleep.u32 512;" ::: "memory");
                         } while (count != 32);
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
