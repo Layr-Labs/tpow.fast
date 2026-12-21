@@ -2368,3 +2368,13 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — Wave #39 Paradigm Break (`TPOW_L4_DSMEM_RED=1` + `TPOW_L3_SIDE21=1` + 2-wave L2 `MQ8W2` + fixed `NO_B0=1/K=33`)
+- **Base:** `c7188b1b` (`PR #741`, `1,299.391 TOPS`).
+- **Environment:** Offline Linux AArch64 build (`nvcc` CUDA 13.0.88, pinned CUTLASS `v3.9.2`, `sm_90a`, no local GPU; live GPU timing/power to be measured on Yukon `h100-nvl`).
+- **Changes:**
+  1. `TPOW_L4_DSMEM_RED=1`: Zero-stall `t=0`-overlapped `4->1` cluster-row `st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.u32` (`STAS.128`) DSMEM reduction of `S.part` partials in `L4 Main<4,4>`, reusing `stage 1, panel 0 X` (`24,576 B`, disjoint from `W5` `bsm` and `KREUSE` weights) and draining inside `t=0` WGMMA shadow to eliminate `-75%` of `Main<4,4>` `REDG.E.ADD.EF` (`-93.09 GiB/trial` logical reductions).
+  2. `TPOW_L3_SIDE21=1`: Transposes `L3` regular `SideReg` (`SwapAB=1`, roles `0..3`) from `<1,2>` to `<2,1>` (`2x W3` multicast, private `X2`), cutting `W3` L2 reads `-50%` and peak stage TMA `88 -> 80 KiB`.
+  3. 2-wave L2-resident `W30=0 par32_mq8w2_fast_persistent_kernel` (`dim3(32,2)`, `62R / 0` spills, `sav233 = 210.05`) + fixed `TPOW_PAR32_NO_B0=1` / `TPOW_LAYER_BATCH_K=33` (`rec_pre_tail` late-join guard + deferred `amx::launch_cpu` after `make_model`) + uniform-register diet (`-564 R2UR`) + `head_digest` `48R` + `DEFER_PIPE_GRAPHS=1` + `28R` paired `repack` + `%globaltimer`. `TPOW_RED_EF=1`, `TPOW_Y1_EN_PURE=0`.
+- **Offline Gates:** `tools/run-host-test.sh` PASS (`2/2` KAT units), `tools/build-solver.sh solvers/h100-nvl sm_90a` PASS (`L3_side<2,1> 166R / 0 spills`, `L4_main 168R / 0 in-loop STL/LDL`, `par32_mq8w2 62R / 0 spills`), C++ cluster emulator bit-exact (`417,792` `u32`s across `steps in {1,2,3,5,17}`).
+- **Status:** Submitted for live `h100-nvl` verification.
