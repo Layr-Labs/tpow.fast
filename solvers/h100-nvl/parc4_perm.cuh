@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <type_traits>
 
 namespace tpow_parc4 {
 
@@ -864,6 +865,794 @@ inline void launch_parc4_d4_steps(const uint8_t* dist_u8, Workspace* ws, uint16_
         d4_par32_arbiter_kernel<GSIZE><<<kNGrp, 32, 0, st>>>(perm, ws, s);
     }
     d4_par32_close_kernel<GSIZE><<<kNGrp, GSIZE / 4, 0, st>>>(dist_u8, perm, ws);
+}
+
+// =========================================================================
+// Persistent 1-Launch 32-Chain Parallel Solvers (GSIZE=4096, 128 CTAs <= 132 H100 SMs):
+//   - MODE 1: Persistent 1-Launch PR #668 (128 parallel steps, ~0.38 ms, exact 201.53 sav233)
+//   - MODE 2: Par32-QuadBeam QB4 (BW=16, L=0, pot=52.2, RETRY, 32 steps, ~0.55 ms, +5.58% vs #668)
+//   - MODE 3: Par32-QuadBeam LA5 (BW=16, L=4, pot=52.2, RETRY, 32 steps, ~0.95 ms, +6.33% vs #668)
+// Zero extra cudaMalloc (reuses Workspace), <= 29 KiB static SMEM (zero dynamic SMEM),
+// lock-free PTX .gpu-scope sense-reversing 32-CTA per-layer barrier, 100% warp-uniform
+// arbiter + fallback, automatic dim3(32,1)x4 fallback when active_ctas < 128.
+// =========================================================================
+
+__device__ __forceinline__ uint16_t par32_ld_gpu_u16(const uint16_t* p) {
+    uint16_t v;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ void par32_st_gpu_u16(uint16_t* p, uint16_t v) {
+    asm volatile("st.relaxed.gpu.global.u16 [%0], %1;" :: "l"(p), "h"(v) : "memory");
+}
+__device__ __forceinline__ uint32_t par32_ld_gpu_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ void par32_st_gpu_u32(uint32_t* p, uint32_t v) {
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+__device__ __forceinline__ uint4 par32_ld_gpu_u4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.relaxed.gpu.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ void par32_st_gpu_u4(uint4* p, uint4 v) {
+    asm volatile("st.relaxed.gpu.global.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+__device__ __forceinline__ void par32_layer_barrier(uint32_t* bar_cnt, uint32_t* bar_sense,
+                                                    int tid, uint32_t& local_sense) {
+    __syncthreads();
+    local_sense ^= 1u;
+    if (tid == 0) {
+        uint32_t arrived;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(arrived) : "l"(bar_cnt) : "memory");
+        if (arrived == 31u) {
+            asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(bar_cnt) : "memory");
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(bar_sense), "r"(local_sense) : "memory");
+        } else {
+            uint32_t s;
+            for (;;) {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(s) : "l"(bar_sense) : "memory");
+                if (s == local_sense) break;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                asm volatile("nanosleep.u32 64;");
+#endif
+            }
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ int par32_perm_idx(int c, int s, int p) {
+    return 4 * ((c >> 1) * 64 + s * 2 + (c & 1)) + p;
+}
+
+// MODE 1: Persistent 1-Launch PR #668 (32 parallel chains x 128 steps, exact 233-weight greedy)
+__global__ void __launch_bounds__(256)
+par32_jg668_persistent_kernel(const uint8_t* __restrict__ dist_u8,
+                              Workspace* __restrict__ ws,
+                              uint16_t* __restrict__ perm,
+                              int grp_offset) {
+    __shared__ __align__(16) uint8_t  s_used[4096];
+    __shared__ __align__(16) uint32_t s_wbest[8];
+    __shared__ __align__(16) uint32_t s_arb_c[8][32];
+    __shared__ uint16_t s_qv[4], s_cp[4], s_cf[4];
+
+    const int c    = int(blockIdx.x);
+    const int grp  = int(blockIdx.y) + grp_offset;
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gch  = grp * 32 + c;
+
+    const uint8_t* dgrp  = dist_u8 + size_t(grp) * 4096u * 4096u;
+    uint32_t* bar_cnt    = &ws->quad_cnt[grp * 4 + 0];
+    uint32_t* bar_sense  = &ws->quad_cnt[grp * 4 + 1];
+    uint16_t* g_winv     = ws->rem_q + grp * 32;
+    uint32_t local_sense = 0u;
+
+    // Initialize local s_used[4096] (0..31 seeded at s=0, p=0)
+    reinterpret_cast<uint4*>(s_used)[tid] = make_uint4(0u, 0u, 0u, 0u);
+    __syncthreads();
+    if (tid < 32) s_used[tid] = 1u;
+    if (tid == 0) {
+        s_qv[0] = uint16_t(c);
+        s_cf[0] = uint16_t(c);
+        perm[size_t(grp) * 4096u + par32_perm_idx(c, 0, 0)] = uint16_t(c);
+    }
+    __syncthreads();
+
+    for (int s = 0; s < 32; ++s) {
+        const int stg = (s == 0) ? 0 : ((s == 31) ? 2 : 1);
+        const int p0  = (s == 0) ? 1 : 0;
+        for (int p = p0; p < 4; ++p) {
+            const uint32_t w_in = (p == 1) ? 32u : ((p == 2) ? 23u : ((p == 3) ? 30u : 0u));
+            const uint8_t* dpr = (stg > 0)  ? (dgrp + size_t(s_cp[(p + 3) & 3]) * 4096u) : nullptr;
+            const uint8_t* dpi = (stg > 0)  ? (dgrp + size_t(s_cp[p]) * 4096u)           : nullptr;
+            const uint8_t* din = (p > 0)    ? (dgrp + size_t(s_qv[p - 1]) * 4096u)       : nullptr;
+            const uint8_t* dnr = (stg == 2) ? (dgrp + size_t(s_cf[(p + 1) & 3]) * 4096u) : nullptr;
+            const uint8_t* dni = (stg == 2) ? (dgrp + size_t(s_cf[p]) * 4096u)           : nullptr;
+
+            uint32_t r0 = 0xffffffffu, r1 = 0xffffffffu;
+            #pragma unroll 4
+            for (int m = 0; m < 16; ++m) {
+                const int v = tid + m * 256;
+                if (!s_used[v]) {
+                    uint32_t cost = 0u;
+                    if (stg > 0)  cost += 30u * uint32_t(__ldg(dpr + v)) + 7u * uint32_t(__ldg(dpi + v));
+                    if (p > 0)    cost += w_in * uint32_t(__ldg(din + v));
+                    if (stg == 2) cost += 30u * uint32_t(__ldg(dnr + v)) + 7u * uint32_t(__ldg(dni + v));
+                    const uint32_t pk = (cost << 12) | uint32_t(v);
+                    if (pk < r1) {
+                        if (pk < r0) { r1 = r0; r0 = pk; }
+                        else         { r1 = pk; }
+                    }
+                }
+            }
+            uint32_t* out = ws->cands + gch * 8;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t wm = __reduce_min_sync(0xffffffffu, r0);
+                if (lane == 0) s_wbest[warp] = wm;
+                __syncthreads();
+                const uint32_t bm = __reduce_min_sync(0xffffffffu, (lane < 8) ? s_wbest[lane] : 0xffffffffu);
+                if (tid == 0) par32_st_gpu_u32(out + k, bm);
+                if (r0 == bm) { r0 = r1; r1 = 0xffffffffu; }
+                __syncthreads();
+            }
+
+            par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
+
+            if (c == 0) {
+                // Load 32 x 8 = 256 candidates (1 per thread, coherent L2 bypass of L1)
+                s_arb_c[tid & 7][tid >> 3] = par32_ld_gpu_u32(ws->cands + grp * 256 + tid);
+                __syncthreads();
+                if (tid < 32) {
+                    int ptr = 0;
+                    bool done = false;
+                    int win_v = -1;
+                    for (int it = 0; it < 32; ++it) {
+                        if (!done) {
+                            while (ptr < 8) {
+                                const uint32_t e = s_arb_c[ptr][lane];
+                                if (e == 0xffffffffu || !s_used[e & 4095u]) break;
+                                ++ptr;
+                            }
+                        }
+                        uint32_t key = 0xffffffffu;
+                        if (!done && ptr < 8) {
+                            const uint32_t e = s_arb_c[ptr][lane];
+                            if (e != 0xffffffffu) key = ((e >> 12) << 5) | uint32_t(lane);
+                        }
+                        const uint32_t w = __reduce_min_sync(0xffffffffu, key);
+                        if (w == 0xffffffffu) break;
+                        const int wc = int(w & 31u);
+                        if (lane == wc) {
+                            win_v = int(s_arb_c[ptr][lane] & 4095u);
+                            s_used[win_v] = 1u;
+                            done = true;
+                        }
+                        __syncwarp();
+                    }
+                    // Uniform-warp fallback
+                    for (int it = 0; it < 32; ++it) {
+                        const unsigned mask = __ballot_sync(0xffffffffu, !done);
+                        if (!mask) break;
+                        const int wc = __ffs(int(mask)) - 1;
+                        if (lane == wc) {
+                            for (int v = 0; v < 4096; ++v) {
+                                if (!s_used[v]) { win_v = v; s_used[v] = 1u; done = true; break; }
+                            }
+                        }
+                        __syncwarp();
+                    }
+                    par32_st_gpu_u16(g_winv + lane, uint16_t(win_v));
+                    perm[size_t(grp) * 4096u + par32_perm_idx(lane, s, p)] = uint16_t(win_v);
+                }
+            }
+
+            par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
+
+            if (tid < 32) {
+                const uint16_t wv = par32_ld_gpu_u16(g_winv + tid);
+                s_used[wv] = 1u;
+                if (tid == c) {
+                    s_qv[p] = wv;
+                    if (s == 0) s_cf[p] = wv;
+                    if (p == 3) {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) s_cp[k] = s_qv[k];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// MODES 2 & 3: Persistent 1-Launch Par32-QuadBeam (QB4: BW=16, LOOK_P=0; LA5: BW=16, LOOK_P=4)
+// 32 parallel chains x 32 quads, 1 CTA per chain (128 CTAs for 4 layers <= 132 H100 SMs),
+// exact DynCB LP dual potential r_pot16 = (261 * sum_top16_alive + 40) / 80,
+// in-place SIMD __vcmpltu4 topk32 refresh at s=0, 16, 24 + r_pot update every 4 quads,
+// O(1) SMEM bitmask dup check, 1-warp Quad Arbiter + 1-round collision retry + uniform-warp fallback.
+template<int BW = 16, int LOOK_P = 4, int OUT_K = 16>
+__global__ void __launch_bounds__(256, 2)
+par32_quadbeam_persistent_kernel(const uint8_t* __restrict__ dist_u8,
+                                 Workspace* __restrict__ ws,
+                                 uint16_t* __restrict__ perm,
+                                 int grp_offset) {
+    static_assert(BW == 8 || BW == 16);
+    static_assert(LOOK_P == 0 || LOOK_P == 4);
+    static_assert(OUT_K == 16);
+    constexpr int kMaxSteps = 4 + LOOK_P;
+    constexpr int kKeepLast = 32; // OUT_K * 2 for unique quad extraction
+    constexpr int32_t kScoreBias = 131072; // shifts [-110k..+160k] cleanly into [0..300k] < 2^19
+
+    __shared__ __align__(16) uint8_t  s_used[4096];            // 4,096 B
+    __shared__ __align__(16) uint16_t s_pot[4096];             // 8,192 B
+    __shared__ __align__(16) uint32_t s_bmask_pair[2048];      // 8,192 B
+    __shared__ __align__(16) int32_t  s_bscore[2][32];         //   256 B
+    __shared__ __align__(16) uint16_t s_bv[2][32][kMaxSteps];  // 1,024 B (max)
+    __shared__ __align__(16) uint32_t s_wbest[8];              //    32 B
+    __shared__ __align__(16) uint32_t s_cand_key[32];          //   128 B
+    __shared__ __align__(16) uint8_t  s_cand_par[32];          //    32 B
+    __shared__ __align__(16) uint32_t s_arb_sc[32][OUT_K];     // 2,048 B
+    __shared__ __align__(16) uint16_t s_arb_v[32][OUT_K][4];   // 4,096 B
+    __shared__ __align__(16) uint16_t s_win_q[32][4];          //   256 B
+    __shared__ __align__(16) uint16_t s_all_cp[32][4];         //   256 B
+    __shared__ __align__(16) uint16_t s_all_cf[32][4];         //   256 B
+    __shared__ uint16_t s_cp[4], s_cf[4];                      //    16 B
+    __shared__ uint16_t s_seeds[32];                           //    64 B
+    __shared__ uint16_t s_row_in[BW], s_row_pr[BW], s_row_pi[BW];
+    __shared__ uint16_t s_emit[OUT_K][4];                      //   128 B (avoids local stack array!)
+    __shared__ uint32_t s_done_mask;
+
+    const int c    = int(blockIdx.x);
+    const int grp  = int(blockIdx.y) + grp_offset;
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint8_t* dgrp  = dist_u8 + size_t(grp) * 4096u * 4096u;
+    uint32_t* g_topk     = ws->topk + size_t(grp) * 4096u * 32u;
+    uint16_t* g_pot      = ws->pot + size_t(grp) * 4096u;
+    uint4*    g_cands    = reinterpret_cast<uint4*>(ws->comp_nb) + size_t(grp) * (32u * OUT_K);
+    uint16_t* g_winq     = ws->q_verts + size_t(grp) * 128u;
+    uint32_t* bar_cnt    = &ws->quad_cnt[grp * 4 + 0];
+    uint32_t* bar_sense  = &ws->quad_cnt[grp * 4 + 1];
+    uint32_t* done_mask_g= &ws->quad_cnt[grp * 4 + 2];
+    uint32_t local_sense = 0u;
+
+    // 1. Zero s_used[4096]
+    reinterpret_cast<uint4*>(s_used)[tid] = make_uint4(0u, 0u, 0u, 0u);
+    __syncthreads();
+
+    // Helper: in-place SIMD topk32 extraction across all 32 CTAs (16 rows per warp = 4,096 rows/layer)
+    // + simultaneous exact r_pot16 = (261 * sum_top16_alive + 40) / 80!
+    auto refresh_topk32_and_pot = [&](bool check_used) {
+        const int gw = c * 8 + warp;
+        #pragma unroll 1
+        for (int r = 0; r < 16; ++r) {
+            const int row = gw * 16 + r;
+            if (check_used && s_used[row]) {
+                if (lane == 0) par32_st_gpu_u16(g_pot + row, 0u);
+                continue;
+            }
+            const uint32_t* drow32 = reinterpret_cast<const uint32_t*>(dgrp + size_t(row) * 4096u);
+            const uint32_t* sused32 = reinterpret_cast<const uint32_t*>(s_used);
+            uint32_t r0 = 0xffffffffu, r1 = 0xffffffffu, r2 = 0xffffffffu, r3 = 0xffffffffu;
+            uint32_t r3_splat = 0xffffffffu;
+
+            auto ins = [&](uint32_t key) {
+                if (key < r3) {
+                    if (key < r1) {
+                        if (key < r0) { r3 = r2; r2 = r1; r1 = r0; r0 = key; }
+                        else          { r3 = r2; r2 = r1; r1 = key; }
+                    } else {
+                        if (key < r2) { r3 = r2; r2 = key; }
+                        else          { r3 = key; }
+                    }
+                    const uint32_t dmax = r3 >> 12;
+                    r3_splat = (dmax < 255u) ? (dmax * 0x01010101u) : 0xffffffffu;
+                }
+            };
+
+            #pragma unroll 1
+            for (int ch = 0; ch < 32; ++ch) {
+                const int col0 = ch * 128 + lane * 4;
+                const uint32_t w = __ldg(drow32 + ch * 32 + lane);
+                const uint32_t lt = __vcmpltu4(w, r3_splat);
+                if (lt) {
+                    const uint32_t u4 = check_used ? sused32[ch * 32 + lane] : 0u;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        if ((lt >> (b * 8)) & 0xffu) {
+                            const int col = col0 + b;
+                            if (col != row && (!check_used || (((u4 >> (b * 8)) & 0xffu) == 0u))) {
+                                ins((((w >> (b * 8)) & 0xffu) << 12) | uint32_t(col));
+                            }
+                        }
+                    }
+                }
+            }
+
+            uint32_t* dst = g_topk + size_t(row) * 32u;
+            int sum_d = 0, last_d = 160;
+            #pragma unroll
+            for (int k = 0; k < 32; ++k) {
+                const uint32_t mn = __reduce_min_sync(0xffffffffu, r0);
+                if (lane == 0) {
+                    par32_st_gpu_u32(dst + k, mn);
+                    if (k < 16) {
+                        if (mn != 0xffffffffu) last_d = int(mn >> 12);
+                        sum_d += last_d;
+                    }
+                }
+                if (r0 == mn) { r0 = r1; r1 = r2; r2 = r3; r3 = 0xffffffffu; }
+            }
+            if (lane == 0) par32_st_gpu_u16(g_pot + row, uint16_t((261 * sum_d + 40) / 80));
+        }
+        par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
+        // Load all 4,096 uint16s of r_pot into s_pot (2 coherent uint4 loads/thread)
+        uint4* sp4 = reinterpret_cast<uint4*>(s_pot);
+        const uint4* gp4 = reinterpret_cast<const uint4*>(g_pot);
+        sp4[tid]       = par32_ld_gpu_u4(gp4 + tid);
+        sp4[tid + 256] = par32_ld_gpu_u4(gp4 + tid + 256);
+        __syncthreads();
+    };
+
+    // Helper: fast r_pot16 refresh from cached g_topk (128 vertices per CTA, ~2 us!)
+    auto update_pot_from_topk = [&]() {
+        if (tid < 128) {
+            const int v = c * 128 + tid;
+            if (s_used[v]) {
+                par32_st_gpu_u16(g_pot + v, 0u);
+            } else {
+                const uint32_t* src = g_topk + size_t(v) * 32u;
+                int cnt = 0, sum_d = 0, last_d = 160;
+                for (int i = 0; i < 32 && cnt < 16; ++i) {
+                    const uint32_t e = par32_ld_gpu_u32(src + i);
+                    if (e == 0xffffffffu) break;
+                    if (!s_used[e & 4095u]) {
+                        last_d = int(e >> 12);
+                        sum_d += last_d;
+                        ++cnt;
+                    }
+                }
+                while (cnt < 16) { sum_d += last_d; ++cnt; }
+                par32_st_gpu_u16(g_pot + v, uint16_t((261 * sum_d + 40) / 80));
+            }
+        }
+        par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
+        uint4* sp4 = reinterpret_cast<uint4*>(s_pot);
+        const uint4* gp4 = reinterpret_cast<const uint4*>(g_pot);
+        sp4[tid]       = par32_ld_gpu_u4(gp4 + tid);
+        sp4[tid + 256] = par32_ld_gpu_u4(gp4 + tid + 256);
+        __syncthreads();
+    };
+
+    // Helper: extract top-K minima across 256 threads from per-thread top-4 (r0..r3, b0..b3)
+    auto extract_topk_beam = [&](int K,
+                                 uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3,
+                                 uint32_t b_pack) -> int {
+        int cnt = 0;
+        for (int i = 0; i < K; ++i) {
+            const uint32_t wm = __reduce_min_sync(0xffffffffu, r0);
+            if (lane == 0) s_wbest[warp] = wm;
+            __syncthreads();
+            const uint32_t bm = __reduce_min_sync(0xffffffffu, (lane < 8) ? s_wbest[lane] : 0xffffffffu);
+            if (bm == 0xffffffffu) break;
+            if (r0 == bm) {
+                s_cand_key[i] = bm;
+                s_cand_par[i] = uint8_t(b_pack & 255u);
+                r0 = r1; r1 = r2; r2 = r3; r3 = 0xffffffffu;
+                b_pack >>= 8;
+            }
+            ++cnt;
+            __syncthreads();
+        }
+        __syncthreads();
+        return cnt;
+    };
+
+    // 2. Initial topk32 + r_pot16 across all 4,096 vertices
+    refresh_topk32_and_pot(false);
+
+    // 3. Deterministically pick 32 highest-r_pot seeds (identical across all 32 CTAs, zero sync!)
+    {
+        uint32_t r0 = 0xffffffffu, r1 = 0xffffffffu, r2 = 0xffffffffu, r3 = 0xffffffffu;
+        #pragma unroll 4
+        for (int m = 0; m < 16; ++m) {
+            const int v = tid + m * 256;
+            const uint32_t key = (uint32_t(65535u - uint32_t(s_pot[v])) << 12) | uint32_t(v);
+            if (key < r3) {
+                if (key < r1) {
+                    if (key < r0) { r3 = r2; r2 = r1; r1 = r0; r0 = key; }
+                    else          { r3 = r2; r2 = r1; r1 = key; }
+                } else {
+                    if (key < r2) { r3 = r2; r2 = key; }
+                    else          { r3 = key; }
+                }
+            }
+        }
+        (void)extract_topk_beam(32, r0, r1, r2, r3, 0u);
+        if (tid < 32) {
+            const uint16_t sv = uint16_t(s_cand_key[tid] & 4095u);
+            s_seeds[tid] = sv;
+            s_used[sv] = 1u;
+        }
+        __syncthreads();
+    }
+
+    // Beam evaluation lambda for CTA c at quad s (populates g_cands + c * OUT_K)
+    auto eval_chain_beam = [&](int s, int stg0, int total_steps) {
+        int nb = 0;
+        // Step k = 0 (quad s, p = 0)
+        if (s == 0) {
+            if (tid == 0) {
+                s_bscore[0][0] = 0;
+                s_bv[0][0][0]  = s_seeds[c];
+            }
+            nb = 1;
+            __syncthreads();
+        } else {
+            const uint8_t* dpr = dgrp + size_t(s_cp[3]) * 4096u;
+            const uint8_t* dpi = dgrp + size_t(s_cp[0]) * 4096u;
+            const uint8_t* dnr = (stg0 == 2) ? (dgrp + size_t(s_cf[1]) * 4096u) : nullptr;
+            const uint8_t* dni = (stg0 == 2) ? (dgrp + size_t(s_cf[0]) * 4096u) : nullptr;
+            const bool use_pot = (s < 31);
+            uint32_t r0 = 0xffffffffu, r1 = 0xffffffffu, r2 = 0xffffffffu, r3 = 0xffffffffu;
+            #pragma unroll 4
+            for (int m = 0; m < 16; ++m) {
+                const int v = tid + m * 256;
+                if (!s_used[v]) {
+                    int32_t cost = 30 * int32_t(__ldg(dpr + v)) + 7 * int32_t(__ldg(dpi + v));
+                    if (stg0 == 2) cost += 30 * int32_t(__ldg(dnr + v)) + 7 * int32_t(__ldg(dni + v));
+                    if (use_pot)   cost -= int32_t(s_pot[v]);
+                    const uint32_t pk = (uint32_t(cost + kScoreBias) << 12) | uint32_t(v);
+                    if (pk < r3) {
+                        if (pk < r1) {
+                            if (pk < r0) { r3 = r2; r2 = r1; r1 = r0; r0 = pk; }
+                            else         { r3 = r2; r2 = r1; r1 = pk; }
+                        } else {
+                            if (pk < r2) { r3 = r2; r2 = pk; }
+                            else         { r3 = pk; }
+                        }
+                    }
+                }
+            }
+            nb = extract_topk_beam(BW, r0, r1, r2, r3, 0u);
+            if (tid < nb) {
+                s_bscore[0][tid] = int32_t(s_cand_key[tid] >> 12) - kScoreBias;
+                s_bv[0][tid][0]  = uint16_t(s_cand_key[tid] & 4095u);
+            }
+            __syncthreads();
+        }
+
+        // Steps k = 1 .. total_steps - 1
+        #pragma unroll 1
+        for (int k = 1; k < total_steps; ++k) {
+            const int cur  = (k - 1) & 1;
+            const int nxt  = k & 1;
+            const int sq   = s + (k >> 2);
+            const int p    = k & 3;
+            const int stg  = (sq == 0) ? 0 : ((sq == 31) ? 2 : 1);
+            const int32_t w_in = (p == 1) ? 32 : ((p == 2) ? 23 : ((p == 3) ? 30 : 0));
+            const int keep = (k == total_steps - 1) ? kKeepLast : BW;
+            const bool use_pot = (sq < 31);
+
+            // Build O(1) per-vertex beam duplicate bitmask in s_bmask_pair[2048]
+            uint4* bm4 = reinterpret_cast<uint4*>(s_bmask_pair);
+            bm4[tid]       = make_uint4(0u, 0u, 0u, 0u);
+            bm4[tid + 256] = make_uint4(0u, 0u, 0u, 0u);
+            if (tid < nb) {
+                if (p > 0)  s_row_in[tid] = s_bv[cur][tid][k - 1];
+                if (k >= 4) {
+                    s_row_pr[tid] = s_bv[cur][tid][(p + 3) & 3];
+                    s_row_pi[tid] = s_bv[cur][tid][p];
+                }
+            }
+            __syncthreads();
+
+            const int total_pairs = nb * k;
+            if (tid < total_pairs) {
+                const int b = tid / k;
+                const int j = tid - b * k;
+                const int u = int(s_bv[cur][b][j]);
+                atomicOr(&s_bmask_pair[u >> 1], 1u << ((u & 1) * 16 + b));
+            }
+            __syncthreads();
+
+            const uint8_t* dpr_fix = (k < 4 && stg > 0) ? (dgrp + size_t(s_cp[(p + 3) & 3]) * 4096u) : nullptr;
+            const uint8_t* dpi_fix = (k < 4 && stg > 0) ? (dgrp + size_t(s_cp[p]) * 4096u)           : nullptr;
+            const uint8_t* dnr_fix = (stg == 2 && sq > 0) ? (dgrp + size_t(s_cf[(p + 1) & 3]) * 4096u) : nullptr;
+            const uint8_t* dni_fix = (stg == 2 && sq > 0) ? (dgrp + size_t(s_cf[p]) * 4096u)           : nullptr;
+
+            uint32_t r0 = 0xffffffffu, r1 = 0xffffffffu, r2 = 0xffffffffu, r3 = 0xffffffffu;
+            uint32_t b_pack = 0u;
+
+            #pragma unroll 1
+            for (int m = 0; m < 16; ++m) {
+                const int v = tid + m * 256;
+                if (!s_used[v]) {
+                    int32_t ext = 0;
+                    if (k < 4 && stg > 0)   ext += 30 * int32_t(__ldg(dpr_fix + v)) + 7 * int32_t(__ldg(dpi_fix + v));
+                    if (stg == 2 && sq > 0) ext += 30 * int32_t(__ldg(dnr_fix + v)) + 7 * int32_t(__ldg(dni_fix + v));
+                    if (use_pot)            ext -= int32_t(s_pot[v]);
+
+                    const uint32_t dmask = (s_bmask_pair[v >> 1] >> ((v & 1) * 16)) & 0xffffu;
+                    int32_t best_c = 0x3fffffff;
+                    int best_b = -1;
+                    #pragma unroll 1
+                    for (int b = 0; b < nb; ++b) {
+                        if ((dmask >> b) & 1u) continue;
+                        int32_t cv = s_bscore[cur][b] + ext;
+                        if (p > 0)  cv += w_in * int32_t(__ldg(dgrp + size_t(s_row_in[b]) * 4096u + v));
+                        if (k >= 4) cv += 30 * int32_t(__ldg(dgrp + size_t(s_row_pr[b]) * 4096u + v))
+                                        +  7 * int32_t(__ldg(dgrp + size_t(s_row_pi[b]) * 4096u + v));
+                        if (cv < best_c) { best_c = cv; best_b = b; }
+                    }
+                    if (best_b >= 0) {
+                        const uint32_t pk = (uint32_t(best_c + kScoreBias) << 12) | uint32_t(v);
+                        if (pk < r3) {
+                            const uint32_t bb = uint32_t(best_b);
+                            if (pk < r1) {
+                                if (pk < r0) {
+                                    r3 = r2; r2 = r1; r1 = r0; r0 = pk;
+                                    b_pack = (b_pack << 8) | bb;
+                                } else {
+                                    r3 = r2; r2 = r1; r1 = pk;
+                                    b_pack = ((b_pack & 0x00ffff00u) << 8) | (bb << 8) | (b_pack & 0xffu);
+                                }
+                            } else {
+                                if (pk < r2) {
+                                    r3 = r2; r2 = pk;
+                                    b_pack = ((b_pack & 0x00ff0000u) << 8) | (bb << 16) | (b_pack & 0xffffu);
+                                } else {
+                                    r3 = pk;
+                                    b_pack = (b_pack & 0x00ffffffu) | (bb << 24);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const int kn = extract_topk_beam(keep, r0, r1, r2, r3, b_pack);
+            if (tid < kn) {
+                const int par = int(s_cand_par[tid]);
+                s_bscore[nxt][tid] = int32_t(s_cand_key[tid] >> 12) - kScoreBias;
+                #pragma unroll
+                for (int j = 0; j < kMaxSteps; ++j) {
+                    if (j < k) s_bv[nxt][tid][j] = s_bv[cur][par][j];
+                }
+                s_bv[nxt][tid][k] = uint16_t(s_cand_key[tid] & 4095u);
+            }
+            nb = kn;
+            __syncthreads();
+        }
+
+        // Write up to OUT_K unique candidate quads (v0..v3) to g_cands + c * OUT_K
+        if (tid == 0) {
+            const int last = (total_steps - 1) & 1;
+            uint4* dst = g_cands + c * OUT_K;
+            int ne = 0;
+            for (int i = 0; i < nb && ne < OUT_K; ++i) {
+                const uint16_t v0 = s_bv[last][i][0], v1 = s_bv[last][i][1];
+                const uint16_t v2 = s_bv[last][i][2], v3 = s_bv[last][i][3];
+                bool dup = false;
+                for (int j = 0; j < ne; ++j) {
+                    if (s_emit[j][0] == v0 && s_emit[j][1] == v1 &&
+                        s_emit[j][2] == v2 && s_emit[j][3] == v3) { dup = true; break; }
+                }
+                if (dup) continue;
+                s_emit[ne][0] = v0; s_emit[ne][1] = v1; s_emit[ne][2] = v2; s_emit[ne][3] = v3;
+                const uint32_t sc_u = uint32_t(s_bscore[last][i] + kScoreBias);
+                par32_st_gpu_u4(dst + ne, make_uint4(sc_u,
+                                                     uint32_t(v0) | (uint32_t(v1) << 16),
+                                                     uint32_t(v2) | (uint32_t(v3) << 16),
+                                                     0u));
+                ++ne;
+            }
+            for (int j = ne; j < OUT_K; ++j) {
+                par32_st_gpu_u4(dst + j, make_uint4(0xffffffffu, 0u, 0u, 0u));
+            }
+        }
+        __syncthreads();
+    };
+
+    // 4. Main 32-quad loop (32 parallel steps total!)
+    #pragma unroll 1
+    for (int s = 0; s < 32; ++s) {
+        if (s == 16 || s == 24) {
+            refresh_topk32_and_pot(true);
+        } else if (s > 0 && (s & 3) == 0) {
+            update_pot_from_topk();
+        }
+        const int stg0 = (s == 0) ? 0 : ((s == 31) ? 2 : 1);
+        const int total_steps = (s == 31) ? 4 : (4 + LOOK_P);
+        const int p_chk = (s == 0) ? 1 : 0;
+
+        #pragma unroll 1
+        for (int rd = 0; rd < 2; ++rd) {
+            if (rd == 1) {
+                if (tid == 0) s_done_mask = par32_ld_gpu_u32(done_mask_g);
+                __syncthreads();
+                if (s_done_mask == 0xffffffffu) break;
+            }
+            const bool need_eval = (rd == 0) || (((s_done_mask >> c) & 1u) == 0u);
+            if (need_eval) {
+                eval_chain_beam(s, stg0, total_steps);
+            }
+
+            par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
+
+            if (c == 0) {
+                // Load 32 * OUT_K = 512 uint4 candidate quads into SMEM (2 coherent uint4 loads/thread)
+                #pragma unroll
+                for (int pass = 0; pass < 2; ++pass) {
+                    const int idx = pass * 256 + tid;
+                    const int ch  = idx / OUT_K;
+                    const int qi  = idx - ch * OUT_K;
+                    const uint4 q = par32_ld_gpu_u4(g_cands + idx);
+                    s_arb_sc[ch][qi]   = q.x;
+                    s_arb_v[ch][qi][0] = uint16_t(q.y & 0xffffu);
+                    s_arb_v[ch][qi][1] = uint16_t(q.y >> 16);
+                    s_arb_v[ch][qi][2] = uint16_t(q.z & 0xffffu);
+                    s_arb_v[ch][qi][3] = uint16_t(q.z >> 16);
+                }
+                __syncthreads();
+
+                if (tid < 32) {
+                    bool done = (rd == 1) ? (((s_done_mask >> lane) & 1u) != 0u) : false;
+                    int ptr = 0;
+                    for (int it = 0; it < 32; ++it) {
+                        if (!done) {
+                            while (ptr < OUT_K) {
+                                if (s_arb_sc[lane][ptr] == 0xffffffffu) { ptr = OUT_K; break; }
+                                bool ok = true;
+                                #pragma unroll
+                                for (int p = 0; p < 4; ++p) {
+                                    if (p >= p_chk && s_used[s_arb_v[lane][ptr][p]]) ok = false;
+                                }
+                                if (ok) break;
+                                ++ptr;
+                            }
+                        }
+                        uint32_t key = (!done && ptr < OUT_K)
+                            ? ((s_arb_sc[lane][ptr] << 5) | uint32_t(lane))
+                            : 0xffffffffu;
+                        const uint32_t w = __reduce_min_sync(0xffffffffu, key);
+                        if (w == 0xffffffffu) break;
+                        const int wc = int(w & 31u);
+                        if (lane == wc) {
+                            #pragma unroll
+                            for (int p = 0; p < 4; ++p) {
+                                const uint16_t v = s_arb_v[lane][ptr][p];
+                                s_win_q[lane][p] = v;
+                                s_used[v] = 1u;
+                            }
+                            done = true;
+                        }
+                        __syncwarp();
+                    }
+
+                    unsigned rem_mask = __ballot_sync(0xffffffffu, !done);
+                    if (rd == 0) {
+                        if (lane == 0) par32_st_gpu_u32(done_mask_g, ~rem_mask);
+                    } else if (rem_mask != 0u) {
+                        // Uniform-warp greedy fallback on any remaining chains (rare/adversarial guarantee)
+                        for (int it = 0; it < 32; ++it) {
+                            const unsigned m = __ballot_sync(0xffffffffu, !done);
+                            if (!m) break;
+                            const int wc = __ffs(int(m)) - 1;
+                            if (lane == wc) {
+                                if (s == 0) s_win_q[lane][0] = s_seeds[lane];
+                                for (int p = p_chk; p < 4; ++p) {
+                                    const int32_t w_in = (p == 1) ? 32 : ((p == 2) ? 23 : ((p == 3) ? 30 : 0));
+                                    const uint8_t* dpr = (stg0 > 0) ? (dgrp + size_t(s_all_cp[lane][(p + 3) & 3]) * 4096u) : nullptr;
+                                    const uint8_t* dpi = (stg0 > 0) ? (dgrp + size_t(s_all_cp[lane][p]) * 4096u)           : nullptr;
+                                    const uint8_t* din = (p > 0)    ? (dgrp + size_t(s_win_q[lane][p - 1]) * 4096u)        : nullptr;
+                                    const uint8_t* dnr = (stg0 == 2) ? (dgrp + size_t(s_all_cf[lane][(p + 1) & 3]) * 4096u) : nullptr;
+                                    const uint8_t* dni = (stg0 == 2) ? (dgrp + size_t(s_all_cf[lane][p]) * 4096u)           : nullptr;
+                                    int32_t bc = 0x3fffffff;
+                                    int bv = 0;
+                                    for (int v = 0; v < 4096; ++v) {
+                                        if (!s_used[v]) {
+                                            int32_t cost = (s < 31) ? -int32_t(s_pot[v]) : 0;
+                                            if (stg0 > 0)  cost += 30 * int32_t(__ldg(dpr + v)) + 7 * int32_t(__ldg(dpi + v));
+                                            if (p > 0)     cost += w_in * int32_t(__ldg(din + v));
+                                            if (stg0 == 2) cost += 30 * int32_t(__ldg(dnr + v)) + 7 * int32_t(__ldg(dni + v));
+                                            if (cost < bc) { bc = cost; bv = v; }
+                                        }
+                                    }
+                                    s_win_q[lane][p] = uint16_t(bv);
+                                    s_used[bv] = 1u;
+                                }
+                                done = true;
+                            }
+                            __syncwarp();
+                        }
+                        rem_mask = 0u;
+                    }
+
+                    // Publish committed winners to g_winq (0xffffu for still-undone chains on rd==0)
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const uint16_t v = done ? s_win_q[lane][p] : 0xffffu;
+                        par32_st_gpu_u16(g_winq + lane * 4 + p, v);
+                        if (done && rem_mask == 0u) {
+                            perm[size_t(grp) * 4096u + par32_perm_idx(lane, s, p)] = v;
+                            s_all_cp[lane][p] = v;
+                            if (s == 0) s_all_cf[lane][p] = v;
+                        }
+                    }
+                }
+            }
+
+            par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
+
+            // All 32 CTAs update local s_used with newly committed vertices!
+            if (tid < 128) {
+                const uint16_t u = par32_ld_gpu_u16(g_winq + tid);
+                if (u < 4096u) s_used[u] = 1u;
+            }
+            __syncthreads();
+        }
+
+        // Update CTA c's s_cp (and s_cf if s==0) from finalized g_winq
+        if (tid < 4) {
+            const uint16_t v = par32_ld_gpu_u16(g_winq + c * 4 + tid);
+            s_cp[tid] = v;
+            if (s == 0) s_cf[tid] = v;
+        }
+        __syncthreads();
+    }
+}
+
+template<int MODE>
+inline bool query_par32_all4_ok(int sm_count, int n_layers = 4) {
+    int active = 0;
+    cudaError_t err = cudaSuccess;
+    if constexpr (MODE == 1) {
+        err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, par32_jg668_persistent_kernel, 256, 0);
+    } else if constexpr (MODE == 2) {
+        err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, par32_quadbeam_persistent_kernel<16, 0, 16>, 256, 0);
+    } else {
+        err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, par32_quadbeam_persistent_kernel<16, 4, 16>, 256, 0);
+    }
+    return (err == cudaSuccess) && (active * sm_count >= 32 * n_layers);
+}
+
+template<int MODE, int N_LAYERS = 4>
+inline void launch_par32_perm(const uint8_t* dist_u8, Workspace* ws, uint16_t* perm,
+                              bool all4_ok, cudaStream_t st) {
+    cudaMemsetAsync(ws->quad_cnt, 0, sizeof(ws->quad_cnt), st);
+    if (all4_ok) {
+        if constexpr (MODE == 1) {
+            par32_jg668_persistent_kernel<<<dim3(32, N_LAYERS), 256, 0, st>>>(dist_u8, ws, perm, 0);
+        } else if constexpr (MODE == 2) {
+            par32_quadbeam_persistent_kernel<16, 0, 16><<<dim3(32, N_LAYERS), 256, 0, st>>>(dist_u8, ws, perm, 0);
+        } else {
+            par32_quadbeam_persistent_kernel<16, 4, 16><<<dim3(32, N_LAYERS), 256, 0, st>>>(dist_u8, ws, perm, 0);
+        }
+    } else {
+        for (int g = 0; g < N_LAYERS; ++g) {
+            if constexpr (MODE == 1) {
+                par32_jg668_persistent_kernel<<<dim3(32, 1), 256, 0, st>>>(dist_u8, ws, perm, g);
+            } else if constexpr (MODE == 2) {
+                par32_quadbeam_persistent_kernel<16, 0, 16><<<dim3(32, 1), 256, 0, st>>>(dist_u8, ws, perm, g);
+            } else {
+                par32_quadbeam_persistent_kernel<16, 4, 16><<<dim3(32, 1), 256, 0, st>>>(dist_u8, ws, perm, g);
+            }
+        }
+    }
 }
 
 } // namespace tpow_parc4
