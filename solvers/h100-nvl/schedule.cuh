@@ -23,8 +23,11 @@
 #ifndef TPOW_STAGGER_T
 #define TPOW_STAGGER_T 15
 #endif
+#ifndef TPOW_PR627_KOFF
+#define TPOW_PR627_KOFF 0
+#endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 0
+#define TPOW_USE_SAT (TPOW_PR627_KOFF ? 1 : 0)
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1

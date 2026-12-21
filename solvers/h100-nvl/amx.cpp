@@ -1,69 +1,226 @@
 #include "amx_policy.h"
 #include "tpow_device.cuh"
 
+#include <stdlib.h>
+#include <string.h>
+
 #if defined(__linux__) && defined(__x86_64__) && !defined(T8_EMULATE) && \
     ((defined(__GNUC__) && __GNUC__ >= 11) || (defined(__clang__) && __clang_major__ >= 15))
-#define T8_NATIVE 1
+#define VNNI_NATIVE 1
 #include <cpuid.h>
 #include <immintrin.h>
 #else
-#define T8_NATIVE 0
+#define VNNI_NATIVE 0
 #endif
 
-#if defined(T8_EMULATE) && defined(__ARM_FEATURE_DOTPROD)
-#include <arm_neon.h>
-#endif
-#if T8_NATIVE || defined(T8_EMULATE)
-#ifndef T8_FREESTANDING
+#if VNNI_NATIVE || defined(T8_EMULATE)
 #include <pthread.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
-#if T8_NATIVE
+#if VNNI_NATIVE
 #include <sched.h>
+#if defined(__linux__)
 #include <sys/mman.h>
-#include <sys/syscall.h>
-#if defined(TPOW_AMX_BENCH) && defined(TPOW_PERF)
-#include <linux/perf_event.h>
-#endif
 #endif
 #endif
 
-#if T8_NATIVE
-// SHA extensions compute the same SHA-256 words as the scalar helpers.
-// Include only in the x86 host translation unit, after tpow_device.cuh.
+#include "engine.cuh"
+
+#if VNNI_NATIVE
+// 2-way pipelined SHA-NI PRG & unit digest with 10-round precomputed midstates.
+// All SHA-NI functions are explicitly target-attributed and entry points are noinline
+// so zero SHA-NI instructions can execute before runtime CPUID verification.
 namespace amx_sha {
 
-#define AMX_HASH __attribute__((target("sha,ssse3")))
+#define SHA_INLINE __attribute__((always_inline, target("sha,sse4.1,ssse3"))) inline
+#define SHA_TARGET __attribute__((noinline, target("sha,sse4.1,ssse3")))
 
 struct State {
     __m128i abef, cdgh;
 };
 
-AMX_HASH inline State initial() {
+struct alignas(16) Midstate {
+    uint32_t w_raw[11];
+    uint32_t pad;
+    uint32_t abef_raw[4];
+    uint32_t cdgh_raw[4];
+    uint32_t msg1_01_raw[4];
+};
+
+SHA_INLINE State initial() {
     return {_mm_setr_epi32(0x9b05688cu, 0x510e527fu, 0xbb67ae85u, 0x6a09e667u),
             _mm_setr_epi32(0x5be0cd19u, 0x1f83d9abu, 0xa54ff53au, 0x3c6ef372u)};
 }
 
-AMX_HASH inline __m128i byteswap(__m128i a) {
-    return _mm_shuffle_epi8(a, _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12));
+SHA_INLINE __m128i byteswap(__m128i a) {
+    return _mm_shuffle_epi8(a, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
 }
 
-// Each input register holds four consecutive big-endian SHA words.
-AMX_HASH inline void block(State& s, __m128i a, __m128i b, __m128i c, __m128i d) {
-    alignas(16) static constexpr uint32_t constants[64] = TPOW_SHA256_K;
-    __m128i w[4] = {a, b, c, d};
+SHA_INLINE __m128i load128(const uint32_t* p) {
+    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+}
+
+SHA_INLINE __m128i pack_rev(__m128i words) {
+    return _mm_shuffle_epi8(words, _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0));
+}
+
+SHA_INLINE void write16(uint8_t* out, __m128i words) {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), pack_rev(words));
+}
+
+SHA_INLINE void write16_xor80(uint8_t* out, __m128i words, __m128i mask80) {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_xor_si128(pack_rev(words), mask80));
+}
+
+// Precompute the first 10 invariant rounds (t=0, t=1, first half of t=2) and msg1(w0, w1).
+// Works for both PRG ("tpow/v1P" || seed || le32(stream)) and Digest block 0 ("tpow/v1D" || seed).
+SHA_TARGET void make_midstate(const uint32_t* w10_or_11, bool has_w10, Midstate* out) {
+    alignas(16) static constexpr uint32_t K[64] = TPOW_SHA256_K;
+    for (int i = 0; i < 10; ++i) out->w_raw[i] = w10_or_11[i];
+    out->w_raw[10] = has_w10 ? w10_or_11[10] : 0u;
+    out->pad = 0u;
+
+    const __m128i w0 = load128(out->w_raw);
+    const __m128i w1 = load128(out->w_raw + 4);
+    const __m128i w2 = _mm_setr_epi32(int(out->w_raw[8]), int(out->w_raw[9]), int(out->w_raw[10]), 0);
+
+    State s = initial();
+    __m128i wk = _mm_add_epi32(w0, load128(K + 0));
+    s.cdgh = _mm_sha256rnds2_epu32(s.cdgh, s.abef, wk);
+    s.abef = _mm_sha256rnds2_epu32(s.abef, s.cdgh, _mm_srli_si128(wk, 8));
+
+    wk = _mm_add_epi32(w1, load128(K + 4));
+    s.cdgh = _mm_sha256rnds2_epu32(s.cdgh, s.abef, wk);
+    s.abef = _mm_sha256rnds2_epu32(s.abef, s.cdgh, _mm_srli_si128(wk, 8));
+
+    wk = _mm_add_epi32(w2, load128(K + 8));
+    s.cdgh = _mm_sha256rnds2_epu32(s.cdgh, s.abef, wk);
+
+    const __m128i m1 = _mm_sha256msg1_epu32(w0, w1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out->abef_raw), s.abef);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out->cdgh_raw), s.cdgh);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out->msg1_01_raw), m1);
+}
+
+// Shared core macro for 2-way interleaved SHA-NI PRG with 10-round precomputed midstate.
+// Outputs 2 x 32 bytes directly in 4 XMM registers (hi0, lo0, hi1, lo1) in big-endian byte order.
+#define AMX_SHA_PRG2_REGS(MID, CTR0, CTR1, HI0, LO0, HI1, LO1)                                     \
+    do {                                                                                           \
+        alignas(16) static constexpr uint32_t K_[64] = TPOW_SHA256_K;                              \
+        const __m128i init_abef_ =                                                                 \
+            _mm_setr_epi32(0x9b05688cu, 0x510e527fu, 0xbb67ae85u, 0x6a09e667u);                    \
+        const __m128i init_cdgh_ =                                                                 \
+            _mm_setr_epi32(0x5be0cd19u, 0x1f83d9abu, 0xa54ff53au, 0x3c6ef372u);                    \
+        __m128i abef0_ = _mm_loadu_si128(reinterpret_cast<const __m128i*>((MID).abef_raw));        \
+        __m128i cdgh0_ = _mm_loadu_si128(reinterpret_cast<const __m128i*>((MID).cdgh_raw));        \
+        __m128i abef1_ = abef0_, cdgh1_ = cdgh0_;                                                  \
+        const __m128i w1_init_ =                                                                   \
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>((MID).w_raw + 4));                    \
+        const __m128i msg1_01_ =                                                                   \
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>((MID).msg1_01_raw));                  \
+        __m128i a_[4], b_[4];                                                                      \
+        a_[1] = w1_init_;                                                                          \
+        b_[1] = w1_init_;                                                                          \
+        a_[2] = _mm_setr_epi32(int((MID).w_raw[8]), int((MID).w_raw[9]), int((MID).w_raw[10]),     \
+                               int(tpow::bswap32(uint32_t(CTR0))));                                \
+        b_[2] = _mm_setr_epi32(int((MID).w_raw[8]), int((MID).w_raw[9]), int((MID).w_raw[10]),     \
+                               int(tpow::bswap32(uint32_t(CTR1))));                                \
+        a_[3] = _mm_setr_epi32(int(tpow::bswap32(uint32_t((CTR0) >> 32))), int(0x80000000u), 0,    \
+                               52 * 8);                                                            \
+        b_[3] = _mm_setr_epi32(int(tpow::bswap32(uint32_t((CTR1) >> 32))), int(0x80000000u), 0,    \
+                               52 * 8);                                                            \
+        {                                                                                          \
+            const __m128i k2_ = _mm_load_si128(reinterpret_cast<const __m128i*>(K_ + 8));          \
+            const __m128i wk0_ = _mm_add_epi32(a_[2], k2_);                                        \
+            const __m128i wk1_ = _mm_add_epi32(b_[2], k2_);                                        \
+            abef0_ = _mm_sha256rnds2_epu32(abef0_, cdgh0_, _mm_srli_si128(wk0_, 8));               \
+            abef1_ = _mm_sha256rnds2_epu32(abef1_, cdgh1_, _mm_srli_si128(wk1_, 8));               \
+        }                                                                                          \
+        {                                                                                          \
+            const __m128i k3_ = _mm_load_si128(reinterpret_cast<const __m128i*>(K_ + 12));         \
+            const __m128i wk0_ = _mm_add_epi32(a_[3], k3_);                                        \
+            const __m128i wk1_ = _mm_add_epi32(b_[3], k3_);                                        \
+            cdgh0_ = _mm_sha256rnds2_epu32(cdgh0_, abef0_, wk0_);                                  \
+            cdgh1_ = _mm_sha256rnds2_epu32(cdgh1_, abef1_, wk1_);                                  \
+            abef0_ = _mm_sha256rnds2_epu32(abef0_, cdgh0_, _mm_srli_si128(wk0_, 8));               \
+            abef1_ = _mm_sha256rnds2_epu32(abef1_, cdgh1_, _mm_srli_si128(wk1_, 8));               \
+        }                                                                                          \
+        {                                                                                          \
+            __m128i x0_ = _mm_add_epi32(msg1_01_, _mm_alignr_epi8(a_[3], a_[2], 4));               \
+            __m128i x1_ = _mm_add_epi32(msg1_01_, _mm_alignr_epi8(b_[3], b_[2], 4));               \
+            a_[0] = _mm_sha256msg2_epu32(x0_, a_[3]);                                              \
+            b_[0] = _mm_sha256msg2_epu32(x1_, b_[3]);                                              \
+            const __m128i k4_ = _mm_load_si128(reinterpret_cast<const __m128i*>(K_ + 16));         \
+            const __m128i wk0_ = _mm_add_epi32(a_[0], k4_);                                        \
+            const __m128i wk1_ = _mm_add_epi32(b_[0], k4_);                                        \
+            cdgh0_ = _mm_sha256rnds2_epu32(cdgh0_, abef0_, wk0_);                                  \
+            cdgh1_ = _mm_sha256rnds2_epu32(cdgh1_, abef1_, wk1_);                                  \
+            abef0_ = _mm_sha256rnds2_epu32(abef0_, cdgh0_, _mm_srli_si128(wk0_, 8));               \
+            abef1_ = _mm_sha256rnds2_epu32(abef1_, cdgh1_, _mm_srli_si128(wk1_, 8));               \
+        }                                                                                          \
+        for (int t_ = 5; t_ < 16; ++t_) {                                                          \
+            const int i_ = t_ & 3;                                                                 \
+            const int i1_ = (i_ + 1) & 3, i2_ = (i_ + 2) & 3, i3_ = (i_ + 3) & 3;                  \
+            __m128i x0_ = _mm_sha256msg1_epu32(a_[i_], a_[i1_]);                                   \
+            __m128i x1_ = _mm_sha256msg1_epu32(b_[i_], b_[i1_]);                                   \
+            x0_ = _mm_add_epi32(x0_, _mm_alignr_epi8(a_[i3_], a_[i2_], 4));                        \
+            x1_ = _mm_add_epi32(x1_, _mm_alignr_epi8(b_[i3_], b_[i2_], 4));                        \
+            a_[i_] = _mm_sha256msg2_epu32(x0_, a_[i3_]);                                           \
+            b_[i_] = _mm_sha256msg2_epu32(x1_, b_[i3_]);                                           \
+            const __m128i kt_ = _mm_load_si128(reinterpret_cast<const __m128i*>(K_ + 4 * t_));     \
+            const __m128i wk0_ = _mm_add_epi32(a_[i_], kt_);                                       \
+            const __m128i wk1_ = _mm_add_epi32(b_[i_], kt_);                                       \
+            cdgh0_ = _mm_sha256rnds2_epu32(cdgh0_, abef0_, wk0_);                                  \
+            cdgh1_ = _mm_sha256rnds2_epu32(cdgh1_, abef1_, wk1_);                                  \
+            abef0_ = _mm_sha256rnds2_epu32(abef0_, cdgh0_, _mm_srli_si128(wk0_, 8));               \
+            abef1_ = _mm_sha256rnds2_epu32(abef1_, cdgh1_, _mm_srli_si128(wk1_, 8));               \
+        }                                                                                          \
+        abef0_ = _mm_add_epi32(init_abef_, abef0_);                                                \
+        cdgh0_ = _mm_add_epi32(init_cdgh_, cdgh0_);                                                \
+        abef1_ = _mm_add_epi32(init_abef_, abef1_);                                                \
+        cdgh1_ = _mm_add_epi32(init_cdgh_, cdgh1_);                                                \
+        const __m128i rev_ =                                                                       \
+            _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);                   \
+        (HI0) = _mm_shuffle_epi8(_mm_unpackhi_epi64(cdgh0_, abef0_), rev_);                        \
+        (LO0) = _mm_shuffle_epi8(_mm_unpacklo_epi64(cdgh0_, abef0_), rev_);                        \
+        (HI1) = _mm_shuffle_epi8(_mm_unpackhi_epi64(cdgh1_, abef1_), rev_);                        \
+        (LO1) = _mm_shuffle_epi8(_mm_unpacklo_epi64(cdgh1_, abef1_), rev_);                        \
+    } while (0)
+
+// 2-way interleaved SHA-NI PRG: computes two 32-byte blocks in parallel.
+template <bool Xor80>
+SHA_TARGET void prg2_impl(const Midstate& mid, uint64_t ctr0, uint8_t* out0,
+                          uint64_t ctr1, uint8_t* out1) {
+    __m128i hi0, lo0, hi1, lo1;
+    AMX_SHA_PRG2_REGS(mid, ctr0, ctr1, hi0, lo0, hi1, lo1);
+    if constexpr (Xor80) {
+        const __m128i m80 = _mm_set1_epi8(char(0x80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out0), _mm_xor_si128(hi0, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out0 + 16), _mm_xor_si128(lo0, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out1), _mm_xor_si128(hi1, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out1 + 16), _mm_xor_si128(lo1, m80));
+    } else {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out0), hi0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out0 + 16), lo0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out1), hi1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out1 + 16), lo1);
+    }
+}
+
+SHA_INLINE void compress1(State& s, __m128i w0, __m128i w1, __m128i w2, __m128i w3) {
+    alignas(16) static constexpr uint32_t K[64] = TPOW_SHA256_K;
+    __m128i w[4] = {w0, w1, w2, w3};
     __m128i abef = s.abef, cdgh = s.cdgh;
     #pragma GCC unroll 16
     for (int t = 0; t < 16; ++t) {
         const int i = t & 3;
         if (t >= 4) {
-            __m128i x = _mm_sha256msg1_epu32(w[i], w[(i+1)&3]);
-            x = _mm_add_epi32(x, _mm_alignr_epi8(w[(i+3)&3], w[(i+2)&3], 4));
-            w[i] = _mm_sha256msg2_epu32(x, w[(i+3)&3]);
+            __m128i x = _mm_sha256msg1_epu32(w[i], w[(i + 1) & 3]);
+            x = _mm_add_epi32(x, _mm_alignr_epi8(w[(i + 3) & 3], w[(i + 2) & 3], 4));
+            w[i] = _mm_sha256msg2_epu32(x, w[(i + 3) & 3]);
         }
-        const auto k = _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 4 * t));
-        const auto wk = _mm_add_epi32(w[i], k);
+        const __m128i wk = _mm_add_epi32(w[i], load128(K + 4 * t));
         cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
         abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(wk, 8));
     }
@@ -71,2014 +228,853 @@ AMX_HASH inline void block(State& s, __m128i a, __m128i b, __m128i c, __m128i d)
     s.cdgh = _mm_add_epi32(s.cdgh, cdgh);
 }
 
-AMX_HASH inline __m128i load(const uint32_t* p) {
-    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
-}
-
-AMX_HASH inline void write16(uint8_t* out, __m128i words) {
-    // Registers contain D,C,B,A (or H,G,F,E), least-significant lane first.
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out),
-                     _mm_shuffle_epi8(words, _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0)));
-}
-
-AMX_HASH inline void prg(const tpow::PrgMidstate& prefix, uint64_t ctr, uint8_t* out) {
-    State s = initial();
-    block(s, load(prefix.w), load(prefix.w + 4),
-          _mm_setr_epi32(prefix.w[8], prefix.w[9], prefix.w[10], tpow::bswap32(uint32_t(ctr))),
-          _mm_setr_epi32(tpow::bswap32(uint32_t(ctr >> 32)), 0x80000000u, 0, 52 * 8));
-    write16(out, _mm_unpackhi_epi64(s.cdgh, s.abef));
-    write16(out + 16, _mm_unpacklo_epi64(s.cdgh, s.abef));
-}
-
-// 10-round midstate + 2-way interleaved pure-SSE SHA-NI PRG (zero AVX/ZMM state touched).
-struct alignas(16) PrgShaMid {
-    uint32_t w0[4], w1[4], w0_msg1[4];
-    uint32_t abef_r10[4], cdgh_r10[4];
-    uint32_t m8, m9, m10, pad;
-};
-
-AMX_HASH __attribute__((noinline))
-PrgShaMid make_prg_sha_mid(const tpow::PrgMidstate& prefix) {
-    alignas(16) static constexpr uint32_t constants[64] = TPOW_SHA256_K;
-    PrgShaMid r{};
-    __m128i w0 = load(prefix.w);
-    __m128i w1 = load(prefix.w + 4);
-    __m128i w0m1 = _mm_sha256msg1_epu32(w0, w1);
-    r.m8 = prefix.w[8]; r.m9 = prefix.w[9]; r.m10 = prefix.w[10];
-    State s = initial();
-    __m128i abef = s.abef, cdgh = s.cdgh;
-    __m128i wk0 = _mm_add_epi32(w0, _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 0)));
-    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk0);
-    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(wk0, 8));
-    __m128i wk1 = _mm_add_epi32(w1, _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 4)));
-    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk1);
-    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(wk1, 8));
-    __m128i wk2 = _mm_add_epi32(_mm_setr_epi32(r.m8, r.m9, r.m10, 0),
-                                _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 8)));
-    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk2);
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.w0), w0);
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.w1), w1);
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.w0_msg1), w0m1);
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.abef_r10), abef);
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.cdgh_r10), cdgh);
-    return r;
-}
-
-template<bool Xor80>
-AMX_HASH inline void prg2_inline(const PrgShaMid& mid, uint64_t ctr0, uint64_t ctr1, uint8_t* out0, uint8_t* out1) {
-    alignas(16) static constexpr uint32_t constants[64] = TPOW_SHA256_K;
-    const __m128i mw0 = _mm_load_si128(reinterpret_cast<const __m128i*>(mid.w0));
-    const __m128i mw1 = _mm_load_si128(reinterpret_cast<const __m128i*>(mid.w1));
-    const __m128i mw0m1 = _mm_load_si128(reinterpret_cast<const __m128i*>(mid.w0_msg1));
-    __m128i wa[4] = {
-        mw0, mw1,
-        _mm_setr_epi32(mid.m8, mid.m9, mid.m10, tpow::bswap32(uint32_t(ctr0))),
-        _mm_setr_epi32(tpow::bswap32(uint32_t(ctr0 >> 32)), 0x80000000u, 0, 52 * 8)
-    };
-    __m128i wb[4] = {
-        mw0, mw1,
-        _mm_setr_epi32(mid.m8, mid.m9, mid.m10, tpow::bswap32(uint32_t(ctr1))),
-        _mm_setr_epi32(tpow::bswap32(uint32_t(ctr1 >> 32)), 0x80000000u, 0, 52 * 8)
-    };
-    __m128i abef_a = _mm_load_si128(reinterpret_cast<const __m128i*>(mid.abef_r10));
-    __m128i cdgh_a = _mm_load_si128(reinterpret_cast<const __m128i*>(mid.cdgh_r10));
-    __m128i abef_b = abef_a, cdgh_b = cdgh_a;
-    {
-        const __m128i k2 = _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 8));
-        abef_a = _mm_sha256rnds2_epu32(abef_a, cdgh_a, _mm_srli_si128(_mm_add_epi32(wa[2], k2), 8));
-        abef_b = _mm_sha256rnds2_epu32(abef_b, cdgh_b, _mm_srli_si128(_mm_add_epi32(wb[2], k2), 8));
-    }
-    {
-        const __m128i k3 = _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 12));
-        __m128i wka = _mm_add_epi32(wa[3], k3), wkb = _mm_add_epi32(wb[3], k3);
-        cdgh_a = _mm_sha256rnds2_epu32(cdgh_a, abef_a, wka);
-        cdgh_b = _mm_sha256rnds2_epu32(cdgh_b, abef_b, wkb);
-        abef_a = _mm_sha256rnds2_epu32(abef_a, cdgh_a, _mm_srli_si128(wka, 8));
-        abef_b = _mm_sha256rnds2_epu32(abef_b, cdgh_b, _mm_srli_si128(wkb, 8));
-    }
-    {
-        wa[0] = _mm_sha256msg2_epu32(_mm_add_epi32(mw0m1, _mm_alignr_epi8(wa[3], wa[2], 4)), wa[3]);
-        wb[0] = _mm_sha256msg2_epu32(_mm_add_epi32(mw0m1, _mm_alignr_epi8(wb[3], wb[2], 4)), wb[3]);
-        const __m128i k4 = _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 16));
-        __m128i wka = _mm_add_epi32(wa[0], k4), wkb = _mm_add_epi32(wb[0], k4);
-        cdgh_a = _mm_sha256rnds2_epu32(cdgh_a, abef_a, wka);
-        cdgh_b = _mm_sha256rnds2_epu32(cdgh_b, abef_b, wkb);
-        abef_a = _mm_sha256rnds2_epu32(abef_a, cdgh_a, _mm_srli_si128(wka, 8));
-        abef_b = _mm_sha256rnds2_epu32(abef_b, cdgh_b, _mm_srli_si128(wkb, 8));
-    }
-    #pragma GCC unroll 11
-    for (int t = 5; t < 16; ++t) {
-        const int i = t & 3, ip1 = (i + 1) & 3, ip2 = (i + 2) & 3, ip3 = (i + 3) & 3;
-        wa[i] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(wa[i], wa[ip1]), _mm_alignr_epi8(wa[ip3], wa[ip2], 4)), wa[ip3]);
-        wb[i] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(wb[i], wb[ip1]), _mm_alignr_epi8(wb[ip3], wb[ip2], 4)), wb[ip3]);
-        const __m128i kt = _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 4 * t));
-        __m128i wka = _mm_add_epi32(wa[i], kt), wkb = _mm_add_epi32(wb[i], kt);
-        cdgh_a = _mm_sha256rnds2_epu32(cdgh_a, abef_a, wka);
-        cdgh_b = _mm_sha256rnds2_epu32(cdgh_b, abef_b, wkb);
-        abef_a = _mm_sha256rnds2_epu32(abef_a, cdgh_a, _mm_srli_si128(wka, 8));
-        abef_b = _mm_sha256rnds2_epu32(abef_b, cdgh_b, _mm_srli_si128(wkb, 8));
-    }
-    const State iv = initial();
-    abef_a = _mm_add_epi32(iv.abef, abef_a); cdgh_a = _mm_add_epi32(iv.cdgh, cdgh_a);
-    abef_b = _mm_add_epi32(iv.abef, abef_b); cdgh_b = _mm_add_epi32(iv.cdgh, cdgh_b);
-    const __m128i shuf = _mm_setr_epi8(15,14,13,12, 11,10,9,8, 7,6,5,4, 3,2,1,0);
-    __m128i a0 = _mm_shuffle_epi8(_mm_unpackhi_epi64(cdgh_a, abef_a), shuf);
-    __m128i a1 = _mm_shuffle_epi8(_mm_unpacklo_epi64(cdgh_a, abef_a), shuf);
-    __m128i b0 = _mm_shuffle_epi8(_mm_unpackhi_epi64(cdgh_b, abef_b), shuf);
-    __m128i b1 = _mm_shuffle_epi8(_mm_unpacklo_epi64(cdgh_b, abef_b), shuf);
-    if constexpr (Xor80) {
-        const __m128i x80 = _mm_set1_epi8(char(0x80));
-        a0 = _mm_xor_si128(a0, x80); a1 = _mm_xor_si128(a1, x80);
-        b0 = _mm_xor_si128(b0, x80); b1 = _mm_xor_si128(b1, x80);
-    }
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out0), a0);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out0 + 16), a1);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out1), b0);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out1 + 16), b1);
-}
-
-AMX_HASH __attribute__((noinline))
-void gen_16x64(const PrgShaMid& mw, unsigned row_base, unsigned stripes, unsigned k64, uint32_t* out16x16) {
-    for (unsigned r = 0; r < 16; ++r) {
-        const uint64_t c0 = uint64_t(row_base + r) * stripes + uint64_t(k64) * 2ull;
-        uint8_t* dst = reinterpret_cast<uint8_t*>(out16x16 + r * 16);
-        prg2_inline<false>(mw, c0, c0 + 1ull, dst, dst + 32);
-    }
-}
-
-AMX_HASH __attribute__((noinline))
-void gen_biases_16(const PrgShaMid& mb, unsigned j0, uint32_t* out16) {
-    const uint64_t bc = uint64_t(j0) / 8ull;
-    uint8_t* dst = reinterpret_cast<uint8_t*>(out16);
-    prg2_inline<false>(mb, bc, bc + 1ull, dst, dst + 32);
-}
-
-AMX_HASH __attribute__((noinline))
-void gen_x0_xor80(const PrgShaMid& xsha, uint64_t first_unit, unsigned n_units, uint8_t* out) {
-    for (unsigned i = 0; i < n_units * 32u; i += 2) {
-        const uint64_t ctr = first_unit * 32ull + i;
-        prg2_inline<true>(xsha, ctr, ctr + 1ull, out + size_t(i) * 32u, out + size_t(i + 1u) * 32u);
-    }
-}
-
-AMX_HASH inline void digest(const tpow::DigestMidstate& prefix, uint64_t unit,
-                            const uint32_t* y, uint8_t* out) {
-    State s = initial();
-    block(s, load(prefix.w), load(prefix.w + 4),
-          _mm_setr_epi32(prefix.w[8], prefix.w[9], tpow::bswap32(uint32_t(unit)),
-                         tpow::bswap32(uint32_t(unit >> 32))),
-          byteswap(load(y)));
-    y += 4;
-    for (int i = 0; i < 7; ++i, y += 16)
-        block(s, byteswap(load(y)), byteswap(load(y + 4)), byteswap(load(y + 8)), byteswap(load(y + 12)));
-    block(s, byteswap(load(y)), byteswap(load(y + 4)), byteswap(load(y + 8)),
-          _mm_setr_epi32(0x80000000u, 0, 0, 560 * 8));
-    write16(out, _mm_unpackhi_epi64(s.cdgh, s.abef));
-}
-
-// 8-round midstate + 2-way interleaved pure-SSE SHA-NI unit digest (rsp_vec=0, vzeroupper=0).
-struct alignas(16) DigestShaMid {
-    uint32_t w0[4], w1[4], w0_msg1[4];
-    uint32_t abef_r8[4], cdgh_r8[4];
-    uint32_t m8, m9, pad0, pad1;
-};
-
-AMX_HASH __attribute__((noinline))
-DigestShaMid make_digest_sha_mid(const tpow::DigestMidstate& m) {
-    alignas(16) static constexpr uint32_t constants[64] = TPOW_SHA256_K;
-    DigestShaMid r{};
-    __m128i w0 = load(m.w);
-    __m128i w1 = load(m.w + 4);
-    __m128i w0m1 = _mm_sha256msg1_epu32(w0, w1);
-    r.m8 = m.w[8]; r.m9 = m.w[9];
-    State s = initial();
-    __m128i abef = s.abef, cdgh = s.cdgh;
-    __m128i wk0 = _mm_add_epi32(w0, _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 0)));
-    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk0);
-    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(wk0, 8));
-    __m128i wk1 = _mm_add_epi32(w1, _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 4)));
-    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk1);
-    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(wk1, 8));
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.w0), w0);
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.w1), w1);
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.w0_msg1), w0m1);
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.abef_r8), abef);
-    _mm_store_si128(reinterpret_cast<__m128i*>(r.cdgh_r8), cdgh);
-    return r;
-}
-
-AMX_HASH inline void block2(__m128i& abef_a, __m128i& cdgh_a, __m128i& abef_b, __m128i& cdgh_b,
-                            __m128i wa0, __m128i wa1, __m128i wa2, __m128i wa3,
-                            __m128i wb0, __m128i wb1, __m128i wb2, __m128i wb3) {
-    alignas(16) static constexpr uint32_t constants[64] = TPOW_SHA256_K;
-    __m128i wa[4] = {wa0, wa1, wa2, wa3}, wb[4] = {wb0, wb1, wb2, wb3};
-    __m128i sa0 = abef_a, sc0 = cdgh_a, sb0 = abef_b, sd0 = cdgh_b;
+SHA_INLINE void compress2(State& s0, State& s1,
+                          __m128i a0, __m128i a1, __m128i a2, __m128i a3,
+                          __m128i b0, __m128i b1, __m128i b2, __m128i b3) {
+    alignas(16) static constexpr uint32_t K[64] = TPOW_SHA256_K;
+    __m128i a[4] = {a0, a1, a2, a3};
+    __m128i b[4] = {b0, b1, b2, b3};
+    __m128i abef0 = s0.abef, cdgh0 = s0.cdgh;
+    __m128i abef1 = s1.abef, cdgh1 = s1.cdgh;
     #pragma GCC unroll 16
     for (int t = 0; t < 16; ++t) {
         const int i = t & 3;
         if (t >= 4) {
-            wa[i] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(wa[i], wa[(i+1)&3]),
-                                                       _mm_alignr_epi8(wa[(i+3)&3], wa[(i+2)&3], 4)), wa[(i+3)&3]);
-            wb[i] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(wb[i], wb[(i+1)&3]),
-                                                       _mm_alignr_epi8(wb[(i+3)&3], wb[(i+2)&3], 4)), wb[(i+3)&3]);
+            const int i1 = (i + 1) & 3, i2 = (i + 2) & 3, i3 = (i + 3) & 3;
+            __m128i x0 = _mm_sha256msg1_epu32(a[i], a[i1]);
+            __m128i x1 = _mm_sha256msg1_epu32(b[i], b[i1]);
+            x0 = _mm_add_epi32(x0, _mm_alignr_epi8(a[i3], a[i2], 4));
+            x1 = _mm_add_epi32(x1, _mm_alignr_epi8(b[i3], b[i2], 4));
+            a[i] = _mm_sha256msg2_epu32(x0, a[i3]);
+            b[i] = _mm_sha256msg2_epu32(x1, b[i3]);
         }
-        const __m128i k = _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 4 * t));
-        __m128i wka = _mm_add_epi32(wa[i], k), wkb = _mm_add_epi32(wb[i], k);
-        cdgh_a = _mm_sha256rnds2_epu32(cdgh_a, abef_a, wka);
-        cdgh_b = _mm_sha256rnds2_epu32(cdgh_b, abef_b, wkb);
-        abef_a = _mm_sha256rnds2_epu32(abef_a, cdgh_a, _mm_srli_si128(wka, 8));
-        abef_b = _mm_sha256rnds2_epu32(abef_b, cdgh_b, _mm_srli_si128(wkb, 8));
+        const __m128i kt = load128(K + 4 * t);
+        const __m128i wk0 = _mm_add_epi32(a[i], kt);
+        const __m128i wk1 = _mm_add_epi32(b[i], kt);
+        cdgh0 = _mm_sha256rnds2_epu32(cdgh0, abef0, wk0);
+        cdgh1 = _mm_sha256rnds2_epu32(cdgh1, abef1, wk1);
+        abef0 = _mm_sha256rnds2_epu32(abef0, cdgh0, _mm_srli_si128(wk0, 8));
+        abef1 = _mm_sha256rnds2_epu32(abef1, cdgh1, _mm_srli_si128(wk1, 8));
     }
-    abef_a = _mm_add_epi32(sa0, abef_a); cdgh_a = _mm_add_epi32(sc0, cdgh_a);
-    abef_b = _mm_add_epi32(sb0, abef_b); cdgh_b = _mm_add_epi32(sd0, cdgh_b);
+    s0.abef = _mm_add_epi32(s0.abef, abef0);
+    s0.cdgh = _mm_add_epi32(s0.cdgh, cdgh0);
+    s1.abef = _mm_add_epi32(s1.abef, abef1);
+    s1.cdgh = _mm_add_epi32(s1.cdgh, cdgh1);
 }
 
-AMX_HASH __attribute__((noinline))
-void digest_batch_sha2(const DigestShaMid& mid, const tpow::DigestMidstate& raw_mid,
-                       uint64_t first_u, unsigned count, const uint32_t* head_base, uint8_t* out_base) {
-    alignas(16) static constexpr uint32_t constants[64] = TPOW_SHA256_K;
-    const State iv = initial();
-    unsigned i = 0;
-    for (; i + 1u < count; i += 2u) {
-        const uint64_t u0 = first_u + i, u1 = first_u + i + 1u;
-        const uint32_t* ya = head_base + size_t(i) * 128u;
-        const uint32_t* yb = head_base + size_t(i + 1u) * 128u;
-        __m128i wa[4] = {
-            _mm_load_si128(reinterpret_cast<const __m128i*>(mid.w0)),
-            _mm_load_si128(reinterpret_cast<const __m128i*>(mid.w1)),
-            _mm_setr_epi32(mid.m8, mid.m9, tpow::bswap32(uint32_t(u0)), tpow::bswap32(uint32_t(u0 >> 32))),
-            byteswap(load(ya))
-        };
-        __m128i wb[4] = {
-            wa[0], wa[1],
-            _mm_setr_epi32(mid.m8, mid.m9, tpow::bswap32(uint32_t(u1)), tpow::bswap32(uint32_t(u1 >> 32))),
-            byteswap(load(yb))
-        };
-        __m128i abef_a = _mm_load_si128(reinterpret_cast<const __m128i*>(mid.abef_r8));
-        __m128i cdgh_a = _mm_load_si128(reinterpret_cast<const __m128i*>(mid.cdgh_r8));
-        __m128i abef_b = abef_a, cdgh_b = cdgh_a;
-        const __m128i mw0m1 = _mm_load_si128(reinterpret_cast<const __m128i*>(mid.w0_msg1));
-        #pragma GCC unroll 14
-        for (int t = 2; t < 16; ++t) {
-            const int k = t & 3;
-            if (t == 4) {
-                wa[0] = _mm_sha256msg2_epu32(_mm_add_epi32(mw0m1, _mm_alignr_epi8(wa[3], wa[2], 4)), wa[3]);
-                wb[0] = _mm_sha256msg2_epu32(_mm_add_epi32(mw0m1, _mm_alignr_epi8(wb[3], wb[2], 4)), wb[3]);
-            } else if (t > 4) {
-                wa[k] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(wa[k], wa[(k+1)&3]),
-                                                           _mm_alignr_epi8(wa[(k+3)&3], wa[(k+2)&3], 4)), wa[(k+3)&3]);
-                wb[k] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(wb[k], wb[(k+1)&3]),
-                                                           _mm_alignr_epi8(wb[(k+3)&3], wb[(k+2)&3], 4)), wb[(k+3)&3]);
-            }
-            const __m128i kt = _mm_load_si128(reinterpret_cast<const __m128i*>(constants + 4 * t));
-            __m128i wka = _mm_add_epi32(wa[k], kt), wkb = _mm_add_epi32(wb[k], kt);
-            cdgh_a = _mm_sha256rnds2_epu32(cdgh_a, abef_a, wka);
-            cdgh_b = _mm_sha256rnds2_epu32(cdgh_b, abef_b, wkb);
-            abef_a = _mm_sha256rnds2_epu32(abef_a, cdgh_a, _mm_srli_si128(wka, 8));
-            abef_b = _mm_sha256rnds2_epu32(abef_b, cdgh_b, _mm_srli_si128(wkb, 8));
-        }
-        abef_a = _mm_add_epi32(iv.abef, abef_a); cdgh_a = _mm_add_epi32(iv.cdgh, cdgh_a);
-        abef_b = _mm_add_epi32(iv.abef, abef_b); cdgh_b = _mm_add_epi32(iv.cdgh, cdgh_b);
-        ya += 4; yb += 4;
-        for (int blk = 0; blk < 7; ++blk, ya += 16, yb += 16) {
-            block2(abef_a, cdgh_a, abef_b, cdgh_b,
-                   byteswap(load(ya + 0)), byteswap(load(ya + 4)), byteswap(load(ya + 8)), byteswap(load(ya + 12)),
-                   byteswap(load(yb + 0)), byteswap(load(yb + 4)), byteswap(load(yb + 8)), byteswap(load(yb + 12)));
-        }
-        const __m128i pad = _mm_setr_epi32(0x80000000u, 0, 0, 560 * 8);
-        block2(abef_a, cdgh_a, abef_b, cdgh_b,
-               byteswap(load(ya + 0)), byteswap(load(ya + 4)), byteswap(load(ya + 8)), pad,
-               byteswap(load(yb + 0)), byteswap(load(yb + 4)), byteswap(load(yb + 8)), pad);
-        write16(out_base + size_t(i) * 16u,      _mm_unpackhi_epi64(cdgh_a, abef_a));
-        write16(out_base + size_t(i + 1u) * 16u, _mm_unpackhi_epi64(cdgh_b, abef_b));
+SHA_TARGET void digest1(const Midstate& mid, uint64_t unit, const uint32_t* y, uint8_t* out) {
+    State s = initial();
+    compress1(s, load128(mid.w_raw), load128(mid.w_raw + 4),
+              _mm_setr_epi32(int(mid.w_raw[8]), int(mid.w_raw[9]),
+                             int(tpow::bswap32(uint32_t(unit))),
+                             int(tpow::bswap32(uint32_t(unit >> 32)))),
+              byteswap(load128(y)));
+    y += 4;
+    for (int i = 0; i < 7; ++i, y += 16) {
+        compress1(s, byteswap(load128(y)), byteswap(load128(y + 4)),
+                  byteswap(load128(y + 8)), byteswap(load128(y + 12)));
     }
-    if (i < count) {
-        digest(raw_mid, first_u + i, head_base + size_t(i) * 128u, out_base + size_t(i) * 16u);
+    compress1(s, byteswap(load128(y)), byteswap(load128(y + 4)), byteswap(load128(y + 8)),
+              _mm_setr_epi32(int(0x80000000u), 0, 0, 560 * 8));
+    write16(out, _mm_unpackhi_epi64(s.cdgh, s.abef));
+}
+
+// 2-way interleaved SHA-NI unit digest: hashes two 560-byte units simultaneously.
+SHA_TARGET void digest2(const Midstate& mid,
+                        uint64_t u0, const uint32_t* y0, uint8_t* out0,
+                        uint64_t u1, const uint32_t* y1, uint8_t* out1) {
+    State s0 = initial(), s1 = initial();
+    const __m128i w0 = load128(mid.w_raw);
+    const __m128i w1 = load128(mid.w_raw + 4);
+    compress2(s0, s1,
+              w0, w1,
+              _mm_setr_epi32(int(mid.w_raw[8]), int(mid.w_raw[9]),
+                             int(tpow::bswap32(uint32_t(u0))),
+                             int(tpow::bswap32(uint32_t(u0 >> 32)))),
+              byteswap(load128(y0)),
+              w0, w1,
+              _mm_setr_epi32(int(mid.w_raw[8]), int(mid.w_raw[9]),
+                             int(tpow::bswap32(uint32_t(u1))),
+                             int(tpow::bswap32(uint32_t(u1 >> 32)))),
+              byteswap(load128(y1)));
+    y0 += 4;
+    y1 += 4;
+    for (int i = 0; i < 7; ++i, y0 += 16, y1 += 16) {
+        compress2(s0, s1,
+                  byteswap(load128(y0)), byteswap(load128(y0 + 4)),
+                  byteswap(load128(y0 + 8)), byteswap(load128(y0 + 12)),
+                  byteswap(load128(y1)), byteswap(load128(y1 + 4)),
+                  byteswap(load128(y1 + 8)), byteswap(load128(y1 + 12)));
+    }
+    const __m128i tail = _mm_setr_epi32(int(0x80000000u), 0, 0, 560 * 8);
+    compress2(s0, s1,
+              byteswap(load128(y0)), byteswap(load128(y0 + 4)), byteswap(load128(y0 + 8)), tail,
+              byteswap(load128(y1)), byteswap(load128(y1 + 4)), byteswap(load128(y1 + 8)), tail);
+    write16(out0, _mm_unpackhi_epi64(s0.cdgh, s0.abef));
+    write16(out1, _mm_unpackhi_epi64(s1.cdgh, s1.abef));
+}
+
+// Batched pure-SSE/SHA-NI PRG chunk generator (16 rows x n_blks blocks -> L1D buffer).
+// Strictly separated from AVX-512 so zero SSE/AVX-512 state-transition penalties occur.
+SHA_TARGET void prg_chunk(const Midstate& mid, uint64_t row0, uint64_t blocks_per_row,
+                          int blk0, int n_blks, uint8_t (*out)[16][32]) {
+    for (int b = 0; b < n_blks; ++b) {
+        const uint64_t blk = uint64_t(blk0 + b);
+        for (int r = 0; r < 16; r += 2) {
+            const uint64_t c0 = (row0 + uint64_t(r)) * blocks_per_row + blk;
+            const uint64_t c1 = (row0 + uint64_t(r + 1)) * blocks_per_row + blk;
+            __m128i hi0, lo0, hi1, lo1;
+            AMX_SHA_PRG2_REGS(mid, c0, c1, hi0, lo0, hi1, lo1);
+            _mm_store_si128(reinterpret_cast<__m128i*>(out[b][r] + 0), hi0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(out[b][r] + 16), lo0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(out[b][r + 1] + 0), hi1);
+            _mm_store_si128(reinterpret_cast<__m128i*>(out[b][r + 1] + 16), lo1);
+        }
     }
 }
 
-#undef AMX_HASH
-} // namespace amx_sha
+SHA_TARGET void prg_x0_batch(const Midstate& mid, uint64_t ctr0, unsigned n_blocks, uint8_t* out) {
+    const __m128i m80 = _mm_set1_epi8(char(0x80));
+    for (unsigned i = 0; i < n_blocks; i += 2) {
+        __m128i hi0, lo0, hi1, lo1;
+        AMX_SHA_PRG2_REGS(mid, ctr0 + i, ctr0 + i + 1, hi0, lo0, hi1, lo1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(i) * 32u + 0), _mm_xor_si128(hi0, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(i) * 32u + 16), _mm_xor_si128(lo0, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(i + 1) * 32u + 0), _mm_xor_si128(hi1, m80));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(i + 1) * 32u + 16), _mm_xor_si128(lo1, m80));
+    }
+}
 
-#endif
+#undef SHA_INLINE
+#undef SHA_TARGET
+
+}  // namespace amx_sha
+#endif  // VNNI_NATIVE
+
 namespace amx {
 namespace {
-constexpr unsigned grain=policy::grain;
-#ifdef TPOW_AMX_BENCH
-Plan plan=defaults;
-constexpr unsigned max_job=24, max_batch=8;
-constexpr int max_threads=threads;
-Mode mode=Mode::exact;
-int allowed=0;
-#else
-constexpr Plan plan=defaults;
-constexpr unsigned max_job=(defaults.big+1)&~1u, max_batch=defaults.batch;
-constexpr int max_threads=threads;
-struct Profile { uint64_t part[5]; };
-#endif
-template<bool active> inline uint64_t tick() {
-    if constexpr(!active) return 0;
-#if T8_NATIVE
-    unsigned a,d;
-    asm volatile("lfence; rdtsc; lfence" : "=a"(a),"=d"(d) :: "memory");
-    return uint64_t(d)<<32|a;
-#else
-    timespec t{}; clock_gettime(CLOCK_MONOTONIC,&t);
-    return uint64_t(t.tv_sec)*1000000000ull+t.tv_nsec;
-#endif
-}
-constexpr int rows=16*max_job;
 
-// All shared state accessed by multiple workers uses acquire/release.
-// Use the compiler primitives so the worker also builds freestanding.
-template<class T> struct Atomic {
+constexpr int max_threads = threads;
+constexpr unsigned max_chunk = chunk_units;
+constexpr int max_rows = int(max_chunk) * 16;
+
+// 261 balanced model-generation tasks across layers 0..5:
+//   0..3     : L0 (16 panels of 64x64 each = 64 panels total)
+//   4..259   : L1..L4 (4 * 64 = 256 panels of 64x4096 each)
+//   260      : L5 (1 panel of 32x4096)
+constexpr unsigned kModelTasks = 261;
+
+template <class T>
+struct Atomic {
     T x{};
-    T load() const { return __atomic_load_n(&x,__ATOMIC_ACQUIRE); }
-    void store(T v) { __atomic_store_n(&x,v,__ATOMIC_RELEASE); }
-    bool claim(T& expected,T value) {
-        return __atomic_compare_exchange_n(&x,&expected,value,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+    T load() const { return __atomic_load_n(&x, __ATOMIC_ACQUIRE); }
+    void store(T v) { __atomic_store_n(&x, v, __ATOMIC_RELEASE); }
+    T fetch_add(T v) { return __atomic_fetch_add(&x, v, __ATOMIC_ACQ_REL); }
+    T fetch_sub(T v) { return __atomic_fetch_sub(&x, v, __ATOMIC_ACQ_REL); }
+    bool claim(T& expected, T value) {
+        return __atomic_compare_exchange_n(&x, &expected, value, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
 };
+
 struct alignas(64) Scratch {
-    int8_t buf[max_batch+1][rows*width];
-    uint32_t head[max_job * 128];
-    int32_t sums[2][32*32];
+    alignas(64) uint8_t x0[max_rows * 64];
+    alignas(64) uint8_t buf0[max_rows * row_stride];
+    alignas(64) uint8_t buf1[max_rows * row_stride];
+    alignas(64) uint32_t head[max_chunk * 128];
 };
+
 struct alignas(64) Args {
-    bool reverse;
-    int cpu;
-    unsigned id, physical;
+    int cpu = -1;
+    unsigned id = 0;
     Atomic<unsigned> phase;
-    uint64_t cost;
-    Profile stats;
-    Scratch batch;
+    Scratch* scratch = nullptr;
 };
-struct Job { unsigned delta,count; };
+
+struct Job {
+    unsigned delta = 0;
+    unsigned count = 0;
+};
+
+// Persistent host allocations (created once in amx::init(), 0 GPU memory).
+Model* g_model = nullptr;
+Scratch* g_scratch[max_threads] = {};
+bool g_initialized = false;
+bool g_sha_ni = false;
+int g_worker_count = 0;
+
 Args args[max_threads];
 pthread_t pool[max_threads];
-int active;
-const Model* model;
-Model* mutable_model;
-tpow::SeedWords cpu_seed;
-bool do_cpu_pack;
-bool vnni_mode;
-tpow::PrgMidstate inputs;
-#if T8_NATIVE
-amx_sha::PrgShaMid inputs_sha;
-amx_sha::DigestShaMid digest_sha;
-#endif
-tpow::DigestMidstate digest;
-uint64_t end_unit, wall_start, cpu_start, deadline;
-unsigned capacity;
-bool unlimited;
-alignas(64) Atomic<bool> stop, closing, approaching;
-#if TPOW_LATE_JOIN
-alignas(64) Atomic<unsigned> drain_stage;
-#endif
-alignas(64) Atomic<unsigned> next;
-Atomic<unsigned> ready[max_units / grain];
-alignas(64) uint8_t results[max_units*16];
+int active = 0;
 
+// Per-run state.
+tpow::SeedWords g_seed_words;
+tpow::PrgMidstate g_w_mid[6];
+tpow::PrgMidstate g_b_mid[6];
+tpow::PrgMidstate g_x_mid;
+tpow::DigestMidstate g_d_mid;
+#if VNNI_NATIVE
+amx_sha::Midstate g_sha_w[6];
+amx_sha::Midstate g_sha_b[6];
+amx_sha::Midstate g_sha_x;
+amx_sha::Midstate g_sha_d;
+#endif
+
+uint64_t end_unit = 0;
+uint64_t wall_start = 0;
+uint64_t cpu_start = 0;
+uint64_t deadline = 0;
+uint64_t model_done_wall = 0;
+unsigned capacity = 0;
+bool unlimited = false;
+bool skip_model_gen = false;
+
+alignas(64) Atomic<bool> stop, closing, approaching;
+alignas(64) Atomic<unsigned> drain_stage;   // 0: 48u, 1: 24u, 2: 6u, 3: 1u drain
+alignas(64) Atomic<unsigned> big_inflight;  // multi-unit claims currently owned by workers
+alignas(64) Atomic<unsigned> next_unit;
+alignas(64) Atomic<unsigned> model_task;
+Atomic<unsigned> ready[max_units / grain];
+alignas(64) uint8_t results[size_t(max_units) * 16];
 
 uint64_t now(clockid_t id) {
     timespec ts{};
-    if (clock_gettime(id,&ts)) return 0;
-    return uint64_t(ts.tv_sec)*1000000000ull+uint64_t(ts.tv_nsec);
+    if (clock_gettime(id, &ts)) return 0;
+    return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
 }
-bool cancel() { stop.store(true); return false; }
 
-bool budget() {
+bool cancel() {
+    stop.store(true);
+    return false;
+}
+
+// allow_finish_on_closing: true only for 1-unit drain jobs so join() completes in <= 4 ms
+// without discarding nearly-finished drain work, while multi-unit jobs abort immediately.
+bool budget(bool allow_finish_on_closing) {
     while (!stop.load()) {
-        const uint64_t wall=now(CLOCK_MONOTONIC);
-        if (deadline && wall>=deadline) return cancel();
+        if (closing.load() && !allow_finish_on_closing) return false;
+        const uint64_t wall = now(CLOCK_MONOTONIC);
+        if (deadline && wall >= deadline) return cancel();
         if (unlimited) return true;
-        int delay=policy::pause_ns(wall_start,cpu_start,wall,now(CLOCK_PROCESS_CPUTIME_ID),vnni_mode);
-        if (delay<0) return cancel();
+        const int delay = policy::pause_ns(wall_start, cpu_start, wall,
+                                           now(CLOCK_PROCESS_CPUTIME_ID));
+        if (delay < 0) return cancel();
         if (!delay) return true;
         if (closing.load()) return false;
-        if (vnni_mode && approaching.load() && delay > 20000) delay = 20000;
-        const timespec ts={0,delay};
-        if (nanosleep(&ts,nullptr)!=0) return cancel();
+        const timespec ts = {0, delay};
+        if (nanosleep(&ts, nullptr) != 0) return cancel();
     }
     return false;
 }
 
 bool synchronize(Args& arg) {
-    // One writer per monotone phase counter. Reaching generation g+1
-    // requires observing every worker at g. Acquire of any later value
-    // still sees that worker's writes before g. No wrap in max_units.
-    const unsigned phase=arg.phase.load()+1;
+    const unsigned phase = arg.phase.load() + 1;
     arg.phase.store(phase);
-    for(int i=0;i<plan.workers;++i) {
-        auto& peer=args[i];
-        unsigned spins=0;
-        while (peer.phase.load()<phase) {
+    for (int i = 0; i < g_worker_count; ++i) {
+        auto& peer = args[i];
+        unsigned spins = 0;
+        while (peer.phase.load() < phase) {
             if (stop.load()) return false;
-#if T8_NATIVE
+#if VNNI_NATIVE
             _mm_pause();
 #endif
-            if (++spins==65536) {
-                spins=0;
-                if (!budget()) return false;
+            if (++spins == 4096) {
+                spins = 0;
+                if (!budget(false)) return false;
             }
         }
     }
     return !stop.load();
 }
 
-#if T8_NATIVE
-bool sha_ni;
-struct alignas(64) TileConfig {
-    uint8_t palette=1, start=0, reserved[14]={};
-    uint16_t cols[16]={64,64,64,64,64,64,64,64};
-    uint8_t height[16]={16,16,16,16,16,16,16,16};
-};
-static_assert(sizeof(TileConfig)==64);
-alignas(64) constexpr TileConfig config{};
-#else
-inline void emulated_dot(const int8_t* a,const int8_t* b,int blocks,int32_t* sums) {
-    constexpr bool reset=true;
-#if defined(__ARM_FEATURE_DOTPROD)
-    // Each 4-byte VNNI group is a lane. Emulate the four AMX
-    // accumulator tiles with independent 4-row by 16-column NEON dots.
-    for (int r=0;r<32;r+=4) for (int j=0;j<32;j+=16) {
-        int32x4_t d[4][4];
-        #pragma GCC unroll 4
-        for(int i=0;i<4;++i) {
-            #pragma GCC unroll 4
-            for(int l=0;l<4;++l)
-                d[i][l]=reset ? vdupq_n_s32(0) : vld1q_s32(sums+(r+i)*32+j+4*l);
-        }
-        for(int k=0;k<blocks;++k) for(int q=0;q<4;++q) {
-            auto* x=a+k*2048+r*64+16*q;
-            auto* w=b+k*2048+(j/16)*1024+256*q;
-            int8x16_t z[4]={vld1q_s8(x),vld1q_s8(x+64),vld1q_s8(x+128),vld1q_s8(x+192)};
-            #pragma GCC unroll 4
-            for(int t=0;t<4;++t) {
-                #pragma GCC unroll 4
-                for(int l=0;l<4;++l) {
-                    auto y=vld1q_s8(w+64*t+16*l);
-                    #pragma GCC unroll 4
-                    for(int i=0;i<4;++i) {
-                        // Lane intrinsics require immediate arguments.
-                        switch(t) {
-#define DOT_LANE(L) case L: d[i][l]=vdotq_laneq_s32(d[i][l],y,z[i],L); break
-                            DOT_LANE(0); DOT_LANE(1); DOT_LANE(2); DOT_LANE(3);
-#undef DOT_LANE
-                        }
+inline void prg_block_scalar(const tpow::PrgMidstate& mid, uint64_t ctr, uint8_t* out, bool xor80) {
+    uint32_t w[8];
+    tpow::prg_block_mid(mid, ctr, w);
+    for (int i = 0; i < 8; ++i) {
+        uint32_t v = tpow::bswap32(w[i]);
+        if (xor80) v ^= 0x80808080u;
+        __builtin_memcpy(out + 4 * i, &v, 4);
+    }
+}
+
+inline void prg2(int layer_or_neg1_for_x, bool is_bias, uint64_t c0, uint8_t* o0,
+                 uint64_t c1, uint8_t* o1, bool xor80) {
+#if VNNI_NATIVE
+    if (g_sha_ni) {
+        const amx_sha::Midstate& m =
+            (layer_or_neg1_for_x < 0) ? g_sha_x : (is_bias ? g_sha_b[layer_or_neg1_for_x] : g_sha_w[layer_or_neg1_for_x]);
+        if (xor80) amx_sha::prg2_impl<true>(m, c0, o0, c1, o1);
+        else amx_sha::prg2_impl<false>(m, c0, o0, c1, o1);
+        return;
+    }
+#endif
+    const tpow::PrgMidstate& m =
+        (layer_or_neg1_for_x < 0) ? g_x_mid : (is_bias ? g_b_mid[layer_or_neg1_for_x] : g_w_mid[layer_or_neg1_for_x]);
+    prg_block_scalar(m, c0, o0, xor80);
+    prg_block_scalar(m, c1, o1, xor80);
+}
+
+// Generate and VNNI-pack one panel of layer `l` (panel width P = 64 for l=0..4, 32 for l=5),
+// computing exact row sums and folding -128 * S_l[j] (+ 0x80000000u output shift for l < 5) into b_l.
+// Keeps legacy-SSE SHA-NI and AVX-512 strictly separated across an 8 KiB L1D chunk buffer so GCC
+// emits clean vzeroupper boundaries (zero SSE/AVX-512 transition penalties and zero ZMM spills).
+void pack_panel(int l, int panel_idx) {
+    constexpr int kBlkChunk = 16;  // 16 blocks x 16 rows x 32 B = 8 KiB (L1D resident)
+    const int K = in_width(l);
+    const int P = panel_cols(l);
+    const int j0 = panel_idx * P;
+    const int blocks_per_row = K / 32;
+    uint32_t* panel_dst = reinterpret_cast<uint32_t*>(
+        g_model->w + start(l) + size_t(panel_idx) * size_t(P) * size_t(K));
+    uint32_t* bias_dst = g_model->b + bias_start(l) + j0;
+
+    alignas(64) int32_t sums[64] = {};
+    alignas(64) uint8_t tmp[kBlkChunk][16][32];
+
+    for (int c_base = 0; c_base < P; c_base += 16) {
+        int32_t* s16 = sums + c_base;
+        for (int blk0 = 0; blk0 < blocks_per_row; blk0 += kBlkChunk) {
+            const int n_blks = (blocks_per_row - blk0 < kBlkChunk) ? (blocks_per_row - blk0) : kBlkChunk;
+#if VNNI_NATIVE
+            if (g_sha_ni) {
+                amx_sha::prg_chunk(g_sha_w[l], uint64_t(j0 + c_base), uint64_t(blocks_per_row),
+                                   blk0, n_blks, tmp);
+            } else
+#endif
+            {
+                for (int b = 0; b < n_blks; ++b) {
+                    const uint64_t blk = uint64_t(blk0 + b);
+                    for (int r = 0; r < 16; r += 2) {
+                        const uint64_t c0 = uint64_t(j0 + c_base + r) * uint64_t(blocks_per_row) + blk;
+                        const uint64_t c1 = uint64_t(j0 + c_base + r + 1) * uint64_t(blocks_per_row) + blk;
+                        prg2(l, false, c0, tmp[b][r], c1, tmp[b][r + 1], false);
                     }
                 }
             }
+            amx_vnni::scatter_and_sum_chunk(tmp, n_blks, panel_dst, P, c_base, blk0, s16);
         }
-        for(int i=0;i<4;++i) for(int l=0;l<4;++l)
-            vst1q_s32(sums+(r+i)*32+j+4*l,d[i][l]);
     }
-#else
-    if (reset) __builtin_memset(sums,0,4096);
-    for (int k=0;k<blocks;++k,a+=2048,b+=2048)
-        for (int r=0;r<32;++r) for (int j=0;j<32;++j) {
-            const int8_t* x=a+r*64;
-            const int8_t* w=b+j/16*1024+j%16*4;
-            int z=0;
-            for (int q=0;q<16;++q) for (int p=0;p<4;++p) z+=x[q*4+p]*w[q*64+p];
-            sums[r*32+j]+=z;
-        }
-#endif
-}
-#endif
-struct Pending {const int32_t* sums;const uint32_t* bias;int8_t* dst;};
-#if TPOW_AMX_REQ_AVX2
-#define T11_ENGINE narrow
-#define T11_AVX2 1
-#if T8_NATIVE
-#define T11_ISA __attribute__((target("amx-int8,amx-tile,avx2")))
-#else
-#define T11_ISA
-#endif
-#include "engine.cuh"
-#endif
-#if !TPOW_AMX_REQ_AVX2
-#define T11_ENGINE wide
-#define T11_AVX2 0
-#if T8_NATIVE
-#define T11_ISA __attribute__((target("amx-int8,amx-tile,avx512f,avx512bw,avx512vl")))
-#else
-#define T11_ISA
-#endif
-#include "engine.cuh"
-#endif
-template<int K,int N,bool profile=false>
-bool layer(Args& arg,int count,const int8_t* a,const int8_t* w,const uint32_t* bias,int8_t* y) {
-#if TPOW_AMX_REQ_AVX2
-    return narrow::dispatch<K,N,profile>(arg,count,a,w,bias,y);
-#else
-    return wide::dispatch<K,N,profile>(arg,count,a,w,bias,y);
-#endif
-}
-#if T8_NATIVE && TPOW_VNNI_SUFFIX
-#define VNNI_ISA __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
 
-static constexpr uint32_t kVnniQMul = tpow::Q_MUL;
-
-inline void prg_block_scalar(const tpow::PrgMidstate& mid, uint64_t ctr, uint8_t* out) {
-    uint32_t words[8];
-    tpow::prg_block_mid(mid, ctr, words);
-    for (auto& v : words) v = tpow::bswap32(v);
-    __builtin_memcpy(out, words, 32);
+    // Generate P canonical biases (P / 8 PRG blocks, always even: 8 for P=64, 4 for P=32).
+    alignas(64) uint8_t raw_b[64 * 4];
+    const int b_blocks = P / 8;
+    const uint64_t b_ctr0 = uint64_t(j0) / 8u;
+    for (int i = 0; i < b_blocks; i += 2) {
+        prg2(l, true, b_ctr0 + uint64_t(i), raw_b + i * 32,
+             b_ctr0 + uint64_t(i + 1), raw_b + (i + 1) * 32, false);
+    }
+    const uint32_t flip = (l < 5) ? 0x80000000u : 0u;
+    for (int c = 0; c < P; ++c) {
+        uint32_t b_raw;
+        __builtin_memcpy(&b_raw, raw_b + c * 4, 4);
+        bias_dst[c] = ((b_raw - 128u * uint32_t(sums[c])) * tpow::Q_MUL) ^ flip;
+    }
 }
 
-#if TPOW_VNNI_PACK16
-static inline uint32_t vnni_s0_32(uint32_t x) { return tpow::rotr(x, 7) ^ tpow::rotr(x, 18) ^ (x >> 3); }
-static inline uint32_t vnni_s1_32(uint32_t x) { return tpow::rotr(x, 17) ^ tpow::rotr(x, 19) ^ (x >> 10); }
-
-// Precomputed 11-round + w[12]==0 constant-folded schedule for weight PRG (ctr < 2^19 << 2^32).
-// Precomputes idx_stripes[16] = i * stripes to eliminate inner-loop vpmulld and ensure rsp_vec = 0.
-struct alignas(64) FastWeightPrg512 {
-    uint32_t idx_stripes[16];
-    uint32_t act[8];
-    uint32_t wk11, wk12, wk13, wk14, wk15, wk16, wk17, wk19, wk21, wk23;
-    uint32_t c18, c20, c22, c23, c24, c25, c26, c28, c29, c30, c31, c32, c33;
-    uint32_t w19_val, w21_val;
-};
-
-static inline FastWeightPrg512 make_fast_wprg512(const tpow::PrgMidstate& m, uint32_t stripes) {
-    static constexpr uint32_t K[64] = TPOW_SHA256_K;
-    FastWeightPrg512 f{};
-    for (uint32_t i = 0; i < 16; ++i) f.idx_stripes[i] = i * stripes;
-    for (int i = 0; i < 8; ++i) f.act[i] = m.act[i];
-    const uint32_t w19 = m.w[3] + vnni_s0_32(m.w[4]) + vnni_s1_32(m.w17);
-    const uint32_t w21 = m.w[5] + vnni_s0_32(m.w[6]) + vnni_s1_32(w19);
-    const uint32_t w23 = m.w[7] + vnni_s0_32(m.w[8]) + m.w16 + vnni_s1_32(w21);
-    f.w19_val = w19;
-    f.w21_val = w21;
-    f.wk11 = K[11];
-    f.wk12 = K[12];
-    f.wk13 = K[13] + 0x80000000u;
-    f.wk14 = K[14];
-    f.wk15 = K[15] + (52u * 8u);
-    f.wk16 = K[16] + m.w16;
-    f.wk17 = K[17] + m.w17;
-    f.wk19 = K[19] + w19;
-    f.wk21 = K[21] + w21;
-    f.wk23 = K[23] + w23;
-    f.c18  = m.w[2] + vnni_s0_32(m.w[3]) + vnni_s1_32(m.w16);
-    f.c20  = m.w[4] + vnni_s0_32(m.w[5]) + 0x80000000u;
-    f.c22  = m.w[6] + vnni_s0_32(m.w[7]) + (52u * 8u);
-    f.c23  = w23;
-    f.c24  = m.w[8] + vnni_s0_32(m.w[9]) + m.w17;
-    f.c25  = m.w[9] + vnni_s0_32(m.w[10]) + vnni_s1_32(w23);
-    f.c26  = m.w[10] + w19;
-    f.c28  = vnni_s0_32(0x80000000u) + w21;
-    f.c29  = 0x80000000u;
-    f.c30  = vnni_s0_32(52u * 8u) + w23;
-    f.c31  = (52u * 8u) + vnni_s0_32(m.w16);
-    f.c32  = m.w16 + vnni_s0_32(m.w17);
-    f.c33  = m.w17;
-    return f;
-}
-
-// Precomputed 11-round schedule for 16-way AVX-512 X0 input PRG (arbitrary 64-bit counter).
-struct alignas(64) FastX0Prg512 {
-    uint32_t idx[16];
-    uint32_t act[8];
-    uint32_t w9, w10, w16, w17;
-    uint32_t w18_c, w19_c, w20_c, w21_c, w22_c, w23_c, w24_c;
-    uint32_t wk11, wk13, wk14, wk15, wk16, wk17;
-};
-
-static inline FastX0Prg512 make_fast_x0prg512(const tpow::PrgMidstate& m) {
-    static constexpr uint32_t K[64] = TPOW_SHA256_K;
-    FastX0Prg512 f{};
-    for (uint32_t i = 0; i < 16; ++i) f.idx[i] = i;
-    for (int i = 0; i < 8; ++i) f.act[i] = m.act[i];
-    f.w9 = m.w[9]; f.w10 = m.w[10]; f.w16 = m.w16; f.w17 = m.w17;
-    f.w18_c = m.w[2] + vnni_s0_32(m.w[3]) + vnni_s1_32(m.w16);
-    f.w19_c = m.w[3] + vnni_s0_32(m.w[4]) + vnni_s1_32(m.w17);
-    f.w20_c = m.w[4] + vnni_s0_32(m.w[5]) + 0x80000000u;
-    f.w21_c = m.w[5] + vnni_s0_32(m.w[6]);
-    f.w22_c = m.w[6] + vnni_s0_32(m.w[7]) + (52u * 8u);
-    f.w23_c = m.w[7] + vnni_s0_32(m.w[8]) + m.w16;
-    f.w24_c = m.w[8] + vnni_s0_32(m.w[9]) + m.w17;
-    f.wk11 = K[11];
-    f.wk13 = K[13] + 0x80000000u;
-    f.wk14 = K[14];
-    f.wk15 = K[15] + (52u * 8u);
-    f.wk16 = K[16] + m.w16;
-    f.wk17 = K[17] + m.w17;
-    return f;
-}
-
-FastX0Prg512 inputs_fast512;
-
-static inline VNNI_ISA __m512i vnni_add_bcst32(__m512i v, const uint32_t* p) {
-    __m512i out;
-    asm("vpaddd %2%{1to16%}, %1, %0" : "=v"(out) : "v"(v), "m"(*p));
-    return out;
-}
-static inline VNNI_ISA __m512i vnni_load_bcst32(const uint32_t* p) {
-    __m512i out;
-    asm("vpbroadcastd %1, %0" : "=v"(out) : "m"(*p));
-    return out;
-}
-static inline VNNI_ISA __m512i vnni_add_reg32(__m512i v, uint32_t scalar) {
-    __m512i b;
-    asm("vpbroadcastd %1, %0" : "=v"(b) : "r"(scalar));
-    return _mm512_add_epi32(v, b);
-}
-
-#define VNNI_S0_512(x) _mm512_ternarylogic_epi32(_mm512_ror_epi32(x, 7),  _mm512_ror_epi32(x, 18), _mm512_srli_epi32(x, 3),  0x96)
-#define VNNI_S1_512(x) _mm512_ternarylogic_epi32(_mm512_ror_epi32(x, 17), _mm512_ror_epi32(x, 19), _mm512_srli_epi32(x, 10), 0x96)
-// Critical-path-reassociated SHA-256 round: hw = (h + K[i]) + w is ready before e,
-// overlapping (hw + ch) with S1 to cut serial round latency by 1 cycle.
-#define VNNI_RND_W_512(a,b,c,d,e,f,g,h, wv, kp) do { \
-    const __m512i hw_ = _mm512_add_epi32(vnni_add_bcst32(h, kp), wv); \
-    const __m512i ch_ = _mm512_ternarylogic_epi32(e, f, g, 0xCA); \
-    const __m512i S1_ = _mm512_ternarylogic_epi32(_mm512_ror_epi32(e, 6), _mm512_ror_epi32(e, 11), _mm512_ror_epi32(e, 25), 0x96); \
-    const __m512i t1_ = _mm512_add_epi32(_mm512_add_epi32(hw_, ch_), S1_); \
-    const __m512i S0_ = _mm512_ternarylogic_epi32(_mm512_ror_epi32(a, 2), _mm512_ror_epi32(a, 13), _mm512_ror_epi32(a, 22), 0x96); \
-    const __m512i mj_ = _mm512_ternarylogic_epi32(a, b, c, 0xE8); \
-    h = g; g = f; f = e; e = _mm512_add_epi32(d, t1_); \
-    d = c; c = b; b = a; a = _mm512_add_epi32(t1_, _mm512_add_epi32(S0_, mj_)); \
-} while (0)
-#define VNNI_RND_C_512(a,b,c,d,e,f,g,h, kp) do { \
-    const __m512i hw_ = vnni_add_bcst32(h, kp); \
-    const __m512i ch_ = _mm512_ternarylogic_epi32(e, f, g, 0xCA); \
-    const __m512i S1_ = _mm512_ternarylogic_epi32(_mm512_ror_epi32(e, 6), _mm512_ror_epi32(e, 11), _mm512_ror_epi32(e, 25), 0x96); \
-    const __m512i t1_ = _mm512_add_epi32(_mm512_add_epi32(hw_, ch_), S1_); \
-    const __m512i S0_ = _mm512_ternarylogic_epi32(_mm512_ror_epi32(a, 2), _mm512_ror_epi32(a, 13), _mm512_ror_epi32(a, 22), 0x96); \
-    const __m512i mj_ = _mm512_ternarylogic_epi32(a, b, c, 0xE8); \
-    h = g; g = f; f = e; e = _mm512_add_epi32(d, t1_); \
-    d = c; c = b; b = a; a = _mm512_add_epi32(t1_, _mm512_add_epi32(S0_, mj_)); \
-} while (0)
-#define VNNI_RND_SC_512(a,b,c,d,e,f,g,h, sc) do { \
-    const __m512i hw_ = vnni_add_reg32(h, sc); \
-    const __m512i ch_ = _mm512_ternarylogic_epi32(e, f, g, 0xCA); \
-    const __m512i S1_ = _mm512_ternarylogic_epi32(_mm512_ror_epi32(e, 6), _mm512_ror_epi32(e, 11), _mm512_ror_epi32(e, 25), 0x96); \
-    const __m512i t1_ = _mm512_add_epi32(_mm512_add_epi32(hw_, ch_), S1_); \
-    const __m512i S0_ = _mm512_ternarylogic_epi32(_mm512_ror_epi32(a, 2), _mm512_ror_epi32(a, 13), _mm512_ror_epi32(a, 22), 0x96); \
-    const __m512i mj_ = _mm512_ternarylogic_epi32(a, b, c, 0xE8); \
-    h = g; g = f; f = e; e = _mm512_add_epi32(d, t1_); \
-    d = c; c = b; b = a; a = _mm512_add_epi32(t1_, _mm512_add_epi32(S0_, mj_)); \
-} while (0)
-
-// Zero-spill (rsp_vec=0) 16-way vertical AVX-512 SHA-256 weight panel packer + direct VNNI store
-// + vpdpbusd row-sum. Loops over the entire panel inside one VNNI_ISA function so GCC emits exactly
-// 1 vzeroupper per panel (256 total vs 131,072 per-call transitions) before pure-SSE bias SHA-NI.
-VNNI_ISA __attribute__((noinline))
-void pack_vnni_panel_fast512(const FastWeightPrg512& fm, unsigned j0, uint32_t stripes,
-                             unsigned k64_blocks, unsigned g16_cnt, size_t k4_stride_bytes,
-                             uint8_t* panel_w, int32_t rsum[4][16]) {
-    alignas(64) static constexpr uint32_t K[64] = TPOW_SHA256_K;
-    alignas(16) static constexpr uint8_t kBswap[16] = {3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12};
-    alignas(64) static constexpr uint32_t kIv[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-
-    for (unsigned k64 = 0; k64 < k64_blocks; ++k64) {
-        uint8_t* k64_dst = panel_w + size_t(k64) * 16u * k4_stride_bytes;
-        for (unsigned g = 0; g < g16_cnt; ++g) {
-            int32_t* rsum16 = rsum[g];
-            for (unsigned h2 = 0; h2 < 2u; ++h2) {
-                const uint32_t base_c = (j0 + g * 16u) * stripes + k64 * 2u + h2;
-                uint8_t* dst_base = k64_dst + size_t(h2 * 8u) * k4_stride_bytes + size_t(g) * 64u;
-
-                __m512i w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15;
-                {
-                    const __m512i c_vec = vnni_add_reg32(_mm512_load_si512(fm.idx_stripes), base_c);
-                    w11 = _mm512_shuffle_epi8(c_vec, _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kBswap))));
-                }
-
-                __m512i a = vnni_load_bcst32(&fm.act[0]), b = vnni_load_bcst32(&fm.act[1]);
-                __m512i c = vnni_load_bcst32(&fm.act[2]), d = vnni_load_bcst32(&fm.act[3]);
-                __m512i e = vnni_load_bcst32(&fm.act[4]), f = vnni_load_bcst32(&fm.act[5]);
-                __m512i g_s = vnni_load_bcst32(&fm.act[6]), h = vnni_load_bcst32(&fm.act[7]);
-
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w11, &fm.wk11);
-                VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fm.wk12);
-                VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fm.wk13);
-                VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fm.wk14);
-                VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fm.wk15);
-                VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fm.wk16);
-                VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fm.wk17);
-
-                w2  = vnni_add_bcst32(w11, &fm.c18);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w2, &K[18]);
-                VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fm.wk19);
-                w4  = vnni_add_bcst32(VNNI_S1_512(w2), &fm.c20);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w4, &K[20]);
-                VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fm.wk21);
-                w6  = vnni_add_bcst32(VNNI_S1_512(w4), &fm.c22);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w6, &K[22]);
-                VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fm.wk23);
-                w8  = vnni_add_bcst32(VNNI_S1_512(w6), &fm.c24);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w8, &K[24]);
-                w9  = vnni_add_bcst32(w2, &fm.c25);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w9, &K[25]);
-                w10 = vnni_add_bcst32(_mm512_add_epi32(VNNI_S0_512(w11), VNNI_S1_512(w8)), &fm.c26);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w10, &K[26]);
-                w11 = _mm512_add_epi32(w11, _mm512_add_epi32(w4, VNNI_S1_512(w9)));
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w11, &K[27]);
-                w12 = vnni_add_bcst32(VNNI_S1_512(w10), &fm.c28);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w12, &K[28]);
-                w13 = vnni_add_bcst32(_mm512_add_epi32(w6, VNNI_S1_512(w11)), &fm.c29);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w13, &K[29]);
-                w14 = vnni_add_bcst32(VNNI_S1_512(w12), &fm.c30);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w14, &K[30]);
-                w15 = vnni_add_bcst32(_mm512_add_epi32(w8, VNNI_S1_512(w13)), &fm.c31);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w15, &K[31]);
-                w0  = vnni_add_bcst32(_mm512_add_epi32(w9, VNNI_S1_512(w14)), &fm.c32);
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w0, &K[32]);
-                w1  = _mm512_add_epi32(vnni_add_bcst32(VNNI_S0_512(w2), &fm.c33), _mm512_add_epi32(w10, VNNI_S1_512(w15)));
-                VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w1, &K[33]);
-
-                w3 = vnni_load_bcst32(&fm.w19_val);
-                w5 = vnni_load_bcst32(&fm.w21_val);
-                w7 = vnni_load_bcst32(&fm.c23);
-
-                #define VNNI_STEP34(idx, wi, wm15, wm7, wm2) \
-                    wi = _mm512_add_epi32(_mm512_add_epi32(wi, VNNI_S0_512(wm15)), _mm512_add_epi32(wm7, VNNI_S1_512(wm2))); \
-                    VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, wi, &K[idx])
-
-                VNNI_STEP34(34, w2,  w3,  w11, w0);  VNNI_STEP34(35, w3,  w4,  w12, w1);
-                VNNI_STEP34(36, w4,  w5,  w13, w2);  VNNI_STEP34(37, w5,  w6,  w14, w3);
-                VNNI_STEP34(38, w6,  w7,  w15, w4);  VNNI_STEP34(39, w7,  w8,  w0,  w5);
-                VNNI_STEP34(40, w8,  w9,  w1,  w6);  VNNI_STEP34(41, w9,  w10, w2,  w7);
-                VNNI_STEP34(42, w10, w11, w3,  w8);  VNNI_STEP34(43, w11, w12, w4,  w9);
-                VNNI_STEP34(44, w12, w13, w5,  w10); VNNI_STEP34(45, w13, w14, w6,  w11);
-                VNNI_STEP34(46, w14, w15, w7,  w12); VNNI_STEP34(47, w15, w0,  w8,  w13);
-                VNNI_STEP34(48, w0,  w1,  w9,  w14); VNNI_STEP34(49, w1,  w2,  w10, w15);
-                VNNI_STEP34(50, w2,  w3,  w11, w0);  VNNI_STEP34(51, w3,  w4,  w12, w1);
-                VNNI_STEP34(52, w4,  w5,  w13, w2);  VNNI_STEP34(53, w5,  w6,  w14, w3);
-                VNNI_STEP34(54, w6,  w7,  w15, w4);  VNNI_STEP34(55, w7,  w8,  w0,  w5);
-                VNNI_STEP34(56, w8,  w9,  w1,  w6);  VNNI_STEP34(57, w9,  w10, w2,  w7);
-                VNNI_STEP34(58, w10, w11, w3,  w8);  VNNI_STEP34(59, w11, w12, w4,  w9);
-                VNNI_STEP34(60, w12, w13, w5,  w10); VNNI_STEP34(61, w13, w14, w6,  w11);
-                VNNI_STEP34(62, w14, w15, w7,  w12); VNNI_STEP34(63, w15, w0,  w8,  w13);
-                #undef VNNI_STEP34
-
-                const __m512i bswap_mask = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kBswap)));
-                const __m512i ones = _mm512_set1_epi8(1);
-                __m512i rs = _mm512_load_si512(rsum16);
-
-                const __m512i o0 = _mm512_shuffle_epi8(vnni_add_bcst32(a,   &kIv[0]), bswap_mask);
-                const __m512i o1 = _mm512_shuffle_epi8(vnni_add_bcst32(b,   &kIv[1]), bswap_mask);
-                const __m512i o2 = _mm512_shuffle_epi8(vnni_add_bcst32(c,   &kIv[2]), bswap_mask);
-                const __m512i o3 = _mm512_shuffle_epi8(vnni_add_bcst32(d,   &kIv[3]), bswap_mask);
-                const __m512i o4 = _mm512_shuffle_epi8(vnni_add_bcst32(e,   &kIv[4]), bswap_mask);
-                const __m512i o5 = _mm512_shuffle_epi8(vnni_add_bcst32(f,   &kIv[5]), bswap_mask);
-                const __m512i o6 = _mm512_shuffle_epi8(vnni_add_bcst32(g_s, &kIv[6]), bswap_mask);
-                const __m512i o7 = _mm512_shuffle_epi8(vnni_add_bcst32(h,   &kIv[7]), bswap_mask);
-
-                rs = _mm512_dpbusd_epi32(rs, ones, o0); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 0u * k4_stride_bytes), o0);
-                rs = _mm512_dpbusd_epi32(rs, ones, o1); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 1u * k4_stride_bytes), o1);
-                rs = _mm512_dpbusd_epi32(rs, ones, o2); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 2u * k4_stride_bytes), o2);
-                rs = _mm512_dpbusd_epi32(rs, ones, o3); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 3u * k4_stride_bytes), o3);
-                rs = _mm512_dpbusd_epi32(rs, ones, o4); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 4u * k4_stride_bytes), o4);
-                rs = _mm512_dpbusd_epi32(rs, ones, o5); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 5u * k4_stride_bytes), o5);
-                rs = _mm512_dpbusd_epi32(rs, ones, o6); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 6u * k4_stride_bytes), o6);
-                rs = _mm512_dpbusd_epi32(rs, ones, o7); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 7u * k4_stride_bytes), o7);
-                _mm512_store_si512(rsum16, rs);
+bool build_model(Args& arg) {
+    if (!skip_model_gen) {
+        for (;;) {
+            if (!budget(false)) return false;
+            const unsigned task = model_task.fetch_add(1);
+            if (task >= kModelTasks) break;
+            if (task < 4u) {
+                const int p0 = int(task) * 16;
+                for (int p = p0; p < p0 + 16; ++p) pack_panel(0, p);
+            } else if (task < 260u) {
+                const unsigned idx = task - 4u;
+                const int l = 1 + int(idx / 64u);
+                const int p = int(idx % 64u);
+                pack_panel(l, p);
+            } else {
+                pack_panel(5, 0);
             }
         }
     }
-}
-
-// Zero-spill (rsp_vec=0) 16-way vertical AVX-512 SHA-256 X0 input generator + fused ^0x80
-// + in-register 8x16 ZMM transpose directly into 64B-aligned [row][0..63] layout.
-// Every 16-block group starts at ctr = first_unit * 32 + g16 * 16 (divisible by 16), so
-// lo32(ctr) + [0..15] never carries into hi32(ctr) across the entire 64-bit domain.
-VNNI_ISA __attribute__((noinline))
-void gen_x0_fast512(const FastX0Prg512& fx, uint64_t first_unit, unsigned n_units, uint8_t* out) {
-    alignas(64) static constexpr uint32_t K[64] = TPOW_SHA256_K;
-    alignas(16) static constexpr uint8_t kBswap[16] = {3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12};
-    alignas(64) static constexpr uint32_t kIv[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-    const unsigned total_g16 = n_units * 2u;
-    for (unsigned g16 = 0; g16 < total_g16; ++g16) {
-        const uint64_t ctr = first_unit * 32ull + uint64_t(g16) * 16ull;
-        const uint32_t lo32 = uint32_t(ctr);
-        const uint32_t w12_s  = tpow::bswap32(uint32_t(ctr >> 32));
-        const uint32_t wk12_s = K[12] + w12_s;
-        const uint32_t w19_s  = fx.w19_c + w12_s;
-        const uint32_t wk19_s = K[19] + w19_s;
-        const uint32_t w21_s  = fx.w21_c + vnni_s1_32(w19_s);
-        const uint32_t wk21_s = K[21] + w21_s;
-        const uint32_t w23_s  = fx.w23_c + vnni_s1_32(w21_s);
-        const uint32_t wk23_s = K[23] + w23_s;
-        const uint32_t c25_s  = fx.w9 + vnni_s0_32(fx.w10) + vnni_s1_32(w23_s);
-        const uint32_t c26_s  = fx.w10 + w19_s;
-        const uint32_t c27_s  = vnni_s0_32(w12_s);
-        const uint32_t c28_s  = w12_s + vnni_s0_32(0x80000000u) + w21_s;
-        const uint32_t c29_s  = 0x80000000u;
-        const uint32_t c30_s  = vnni_s0_32(52u * 8u) + w23_s;
-        const uint32_t c31_s  = (52u * 8u) + vnni_s0_32(fx.w16);
-        const uint32_t c32_s  = fx.w16 + vnni_s0_32(fx.w17);
-        const uint32_t c33_s  = fx.w17;
-
-        __m512i w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15;
-        {
-            const __m512i c_vec = vnni_add_reg32(_mm512_load_si512(fx.idx), lo32);
-            w11 = _mm512_shuffle_epi8(c_vec, _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kBswap))));
-        }
-
-        __m512i a = vnni_load_bcst32(&fx.act[0]), b = vnni_load_bcst32(&fx.act[1]);
-        __m512i c = vnni_load_bcst32(&fx.act[2]), d = vnni_load_bcst32(&fx.act[3]);
-        __m512i e = vnni_load_bcst32(&fx.act[4]), f = vnni_load_bcst32(&fx.act[5]);
-        __m512i g_s = vnni_load_bcst32(&fx.act[6]), h = vnni_load_bcst32(&fx.act[7]);
-
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w11, &fx.wk11);
-        VNNI_RND_SC_512(a,b,c,d,e,f,g_s,h, wk12_s);
-        VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fx.wk13);
-        VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fx.wk14);
-        VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fx.wk15);
-        VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fx.wk16);
-        VNNI_RND_C_512(a,b,c,d,e,f,g_s,h, &fx.wk17);
-
-        w2  = vnni_add_bcst32(w11, &fx.w18_c);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w2, &K[18]);
-        VNNI_RND_SC_512(a,b,c,d,e,f,g_s,h, wk19_s);
-        w4  = vnni_add_bcst32(VNNI_S1_512(w2), &fx.w20_c);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w4, &K[20]);
-        VNNI_RND_SC_512(a,b,c,d,e,f,g_s,h, wk21_s);
-        w6  = vnni_add_bcst32(VNNI_S1_512(w4), &fx.w22_c);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w6, &K[22]);
-        VNNI_RND_SC_512(a,b,c,d,e,f,g_s,h, wk23_s);
-        w8  = vnni_add_bcst32(VNNI_S1_512(w6), &fx.w24_c);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w8, &K[24]);
-        w9  = vnni_add_reg32(w2, c25_s);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w9, &K[25]);
-        w10 = vnni_add_reg32(_mm512_add_epi32(VNNI_S0_512(w11), VNNI_S1_512(w8)), c26_s);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w10, &K[26]);
-        w11 = vnni_add_reg32(_mm512_add_epi32(w11, _mm512_add_epi32(w4, VNNI_S1_512(w9))), c27_s);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w11, &K[27]);
-        w12 = vnni_add_reg32(VNNI_S1_512(w10), c28_s);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w12, &K[28]);
-        w13 = vnni_add_reg32(_mm512_add_epi32(w6, VNNI_S1_512(w11)), c29_s);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w13, &K[29]);
-        w14 = vnni_add_reg32(VNNI_S1_512(w12), c30_s);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w14, &K[30]);
-        w15 = vnni_add_reg32(_mm512_add_epi32(w8, VNNI_S1_512(w13)), c31_s);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w15, &K[31]);
-        w0  = vnni_add_reg32(_mm512_add_epi32(w9, VNNI_S1_512(w14)), c32_s);
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w0, &K[32]);
-        w1  = _mm512_add_epi32(vnni_add_reg32(VNNI_S0_512(w2), c33_s), _mm512_add_epi32(w10, VNNI_S1_512(w15)));
-        VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, w1, &K[33]);
-
-        asm("vpbroadcastd %1, %0" : "=v"(w3) : "r"(w19_s));
-        asm("vpbroadcastd %1, %0" : "=v"(w5) : "r"(w21_s));
-        asm("vpbroadcastd %1, %0" : "=v"(w7) : "r"(w23_s));
-
-        #define VNNI_STEP34(idx, wi, wm15, wm7, wm2) \
-            wi = _mm512_add_epi32(_mm512_add_epi32(wi, VNNI_S0_512(wm15)), _mm512_add_epi32(wm7, VNNI_S1_512(wm2))); \
-            VNNI_RND_W_512(a,b,c,d,e,f,g_s,h, wi, &K[idx])
-
-        VNNI_STEP34(34, w2,  w3,  w11, w0);  VNNI_STEP34(35, w3,  w4,  w12, w1);
-        VNNI_STEP34(36, w4,  w5,  w13, w2);  VNNI_STEP34(37, w5,  w6,  w14, w3);
-        VNNI_STEP34(38, w6,  w7,  w15, w4);  VNNI_STEP34(39, w7,  w8,  w0,  w5);
-        VNNI_STEP34(40, w8,  w9,  w1,  w6);  VNNI_STEP34(41, w9,  w10, w2,  w7);
-        VNNI_STEP34(42, w10, w11, w3,  w8);  VNNI_STEP34(43, w11, w12, w4,  w9);
-        VNNI_STEP34(44, w12, w13, w5,  w10); VNNI_STEP34(45, w13, w14, w6,  w11);
-        VNNI_STEP34(46, w14, w15, w7,  w12); VNNI_STEP34(47, w15, w0,  w8,  w13);
-        VNNI_STEP34(48, w0,  w1,  w9,  w14); VNNI_STEP34(49, w1,  w2,  w10, w15);
-        VNNI_STEP34(50, w2,  w3,  w11, w0);  VNNI_STEP34(51, w3,  w4,  w12, w1);
-        VNNI_STEP34(52, w4,  w5,  w13, w2);  VNNI_STEP34(53, w5,  w6,  w14, w3);
-        VNNI_STEP34(54, w6,  w7,  w15, w4);  VNNI_STEP34(55, w7,  w8,  w0,  w5);
-        VNNI_STEP34(56, w8,  w9,  w1,  w6);  VNNI_STEP34(57, w9,  w10, w2,  w7);
-        VNNI_STEP34(58, w10, w11, w3,  w8);  VNNI_STEP34(59, w11, w12, w4,  w9);
-        VNNI_STEP34(60, w12, w13, w5,  w10); VNNI_STEP34(61, w13, w14, w6,  w11);
-        VNNI_STEP34(62, w14, w15, w7,  w12); VNNI_STEP34(63, w15, w0,  w8,  w13);
-        #undef VNNI_STEP34
-
-        const __m512i bswap_mask = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kBswap)));
-        const __m512i x80 = _mm512_set1_epi32(int(0x80808080u));
-        const __m512i o0 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(a,   &kIv[0]), bswap_mask), x80);
-        const __m512i o1 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(b,   &kIv[1]), bswap_mask), x80);
-        const __m512i o2 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(c,   &kIv[2]), bswap_mask), x80);
-        const __m512i o3 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(d,   &kIv[3]), bswap_mask), x80);
-        const __m512i o4 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(e,   &kIv[4]), bswap_mask), x80);
-        const __m512i o5 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(f,   &kIv[5]), bswap_mask), x80);
-        const __m512i o6 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(g_s, &kIv[6]), bswap_mask), x80);
-        const __m512i o7 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(h,   &kIv[7]), bswap_mask), x80);
-
-        const __m512i t0 = _mm512_unpacklo_epi32(o0, o1), t1 = _mm512_unpackhi_epi32(o0, o1);
-        const __m512i t2 = _mm512_unpacklo_epi32(o2, o3), t3 = _mm512_unpackhi_epi32(o2, o3);
-        const __m512i t4 = _mm512_unpacklo_epi32(o4, o5), t5 = _mm512_unpackhi_epi32(o4, o5);
-        const __m512i t6 = _mm512_unpacklo_epi32(o6, o7), t7 = _mm512_unpackhi_epi32(o6, o7);
-
-        const __m512i u0 = _mm512_unpacklo_epi64(t0, t2), u1 = _mm512_unpackhi_epi64(t0, t2);
-        const __m512i u2 = _mm512_unpacklo_epi64(t1, t3), u3 = _mm512_unpackhi_epi64(t1, t3);
-        const __m512i u4 = _mm512_unpacklo_epi64(t4, t6), u5 = _mm512_unpackhi_epi64(t4, t6);
-        const __m512i u6 = _mm512_unpacklo_epi64(t5, t7), u7 = _mm512_unpackhi_epi64(t5, t7);
-
-        uint8_t* dst = out + size_t(g16) * 512u;
-        {
-            const __m512i a04 = _mm512_shuffle_i32x4(u0, u4, 0x44);
-            const __m512i b15 = _mm512_shuffle_i32x4(u1, u5, 0x44);
-            _mm512_store_si512(reinterpret_cast<__m512i*>(dst + 0u * 64u), _mm512_shuffle_i32x4(a04, b15, 0x88));
-            _mm512_store_si512(reinterpret_cast<__m512i*>(dst + 2u * 64u), _mm512_shuffle_i32x4(a04, b15, 0xDD));
-            const __m512i a8c = _mm512_shuffle_i32x4(u0, u4, 0xEE);
-            const __m512i b9d = _mm512_shuffle_i32x4(u1, u5, 0xEE);
-            _mm512_store_si512(reinterpret_cast<__m512i*>(dst + 4u * 64u), _mm512_shuffle_i32x4(a8c, b9d, 0x88));
-            _mm512_store_si512(reinterpret_cast<__m512i*>(dst + 6u * 64u), _mm512_shuffle_i32x4(a8c, b9d, 0xDD));
-        }
-        {
-            const __m512i a26 = _mm512_shuffle_i32x4(u2, u6, 0x44);
-            const __m512i b37 = _mm512_shuffle_i32x4(u3, u7, 0x44);
-            _mm512_store_si512(reinterpret_cast<__m512i*>(dst + 1u * 64u), _mm512_shuffle_i32x4(a26, b37, 0x88));
-            _mm512_store_si512(reinterpret_cast<__m512i*>(dst + 3u * 64u), _mm512_shuffle_i32x4(a26, b37, 0xDD));
-            const __m512i aae = _mm512_shuffle_i32x4(u2, u6, 0xEE);
-            const __m512i bbf = _mm512_shuffle_i32x4(u3, u7, 0xEE);
-            _mm512_store_si512(reinterpret_cast<__m512i*>(dst + 5u * 64u), _mm512_shuffle_i32x4(aae, bbf, 0x88));
-            _mm512_store_si512(reinterpret_cast<__m512i*>(dst + 7u * 64u), _mm512_shuffle_i32x4(aae, bbf, 0xDD));
-        }
-    }
-}
-#undef VNNI_S0_512
-#undef VNNI_S1_512
-#undef VNNI_RND_W_512
-#undef VNNI_RND_C_512
-#undef VNNI_RND_SC_512
-#endif
-
-VNNI_ISA __attribute__((noinline))
-void transpose16x16_accum(const uint32_t* src16x16, uint8_t* dst_base,
-                          size_t k4_stride_bytes, int32_t* rsum16) {
-    __m512i r[16];
-    #pragma GCC unroll 16
-    for (int i = 0; i < 16; ++i) r[i] = _mm512_load_si512(src16x16 + i * 16);
-    __m512i t0[16];
-    #pragma GCC unroll 8
-    for (int i = 0; i < 16; i += 2) {
-        t0[i]     = _mm512_unpacklo_epi32(r[i], r[i + 1]);
-        t0[i + 1] = _mm512_unpackhi_epi32(r[i], r[i + 1]);
-    }
-    __m512i u[16];
-    #pragma GCC unroll 4
-    for (int g = 0; g < 16; g += 4) {
-        u[g + 0] = _mm512_unpacklo_epi64(t0[g + 0], t0[g + 2]);
-        u[g + 1] = _mm512_unpackhi_epi64(t0[g + 0], t0[g + 2]);
-        u[g + 2] = _mm512_unpacklo_epi64(t0[g + 1], t0[g + 3]);
-        u[g + 3] = _mm512_unpackhi_epi64(t0[g + 1], t0[g + 3]);
-    }
-    __m512i rs = _mm512_load_si512(rsum16);
-    const __m512i ones = _mm512_set1_epi8(1);
-    #pragma GCC unroll 4
-    for (int c = 0; c < 4; ++c) {
-        __m512i v0 = _mm512_shuffle_i32x4(u[0 + c],  u[4 + c],  0x44);
-        __m512i v1 = _mm512_shuffle_i32x4(u[0 + c],  u[4 + c],  0xEE);
-        __m512i v2 = _mm512_shuffle_i32x4(u[8 + c],  u[12 + c], 0x44);
-        __m512i v3 = _mm512_shuffle_i32x4(u[8 + c],  u[12 + c], 0xEE);
-        __m512i w0 = _mm512_shuffle_i32x4(v0, v2, 0x88);
-        __m512i w1 = _mm512_shuffle_i32x4(v0, v2, 0xDD);
-        __m512i w2 = _mm512_shuffle_i32x4(v1, v3, 0x88);
-        __m512i w3 = _mm512_shuffle_i32x4(v1, v3, 0xDD);
-        rs = _mm512_dpbusd_epi32(rs, ones, w0);
-        rs = _mm512_dpbusd_epi32(rs, ones, w1);
-        rs = _mm512_dpbusd_epi32(rs, ones, w2);
-        rs = _mm512_dpbusd_epi32(rs, ones, w3);
-        _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + size_t(0 + c)  * k4_stride_bytes), w0);
-        _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + size_t(4 + c)  * k4_stride_bytes), w1);
-        _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + size_t(8 + c)  * k4_stride_bytes), w2);
-        _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + size_t(12 + c) * k4_stride_bytes), w3);
-    }
-    _mm512_store_si512(rsum16, rs);
-    _mm256_zeroupper();
-}
-
-VNNI_ISA __attribute__((noinline)) void vnni_zeroupper() { _mm256_zeroupper(); }
-
-// Contiguous 64-col panel packer (32-col for L5): 16-way zero-spill AVX-512 SHA-256 + direct VNNI store
-// + vpdpbusd row-sum + hoisted vzeroupper once per panel (zero AVX-SSE transition penalty).
-bool pack_vnni_worker(Model* dst, const tpow::SeedWords& sw, unsigned worker_id, unsigned n_workers) {
-    // Pack in reverse layer order (L5 -> L0) so W1 (16 MiB) and W0 (256 KiB) finish last and
-    // stay hot in each worker's 32 MiB Zen 4 CCD L3 cache right as Claim 0 starts L0 -> L1.
-    for (int l = 5; l >= 0; --l) {
-        const unsigned in = in_width(l), out = out_width(l);
-        const unsigned stripes = in / 32u, k64_blocks = in / 64u;
-        const unsigned nr_layer = (l == 5) ? 32u : 64u;
-        const unsigned n_panels = out / nr_layer;
-        const unsigned g16_cnt = nr_layer / 16u;
-        const size_t k4_stride = size_t(nr_layer) * 4u;
-        const auto mw_raw = tpow::make_prg_midstate(sw, tpow::stream_w(l));
-        const auto mb_raw = tpow::make_prg_midstate(sw, tpow::stream_b(l));
-        const auto mb_sha = sha_ni ? amx_sha::make_prg_sha_mid(mb_raw) : amx_sha::PrgShaMid{};
-        uint8_t* dst_w = reinterpret_cast<uint8_t*>(dst->w + start(l));
-        uint32_t* dst_b = dst->b + size_t(l) * width;
-#if TPOW_VNNI_PACK16
-        const auto fm_w = make_fast_wprg512(mw_raw, stripes);
-#else
-        const auto mw_sha = sha_ni ? amx_sha::make_prg_sha_mid(mw_raw) : amx_sha::PrgShaMid{};
-#endif
-        for (unsigned p = worker_id; p < n_panels; p += n_workers) {
-            if (closing.load() || stop.load()) return false;
-            const unsigned j0 = p * nr_layer;
-            uint8_t* panel_w = dst_w + size_t(j0) * in;
-            alignas(64) int32_t rsum[4][16]{};
-#if TPOW_VNNI_PACK16
-            pack_vnni_panel_fast512(fm_w, j0, stripes, k64_blocks, g16_cnt, k4_stride, panel_w, rsum);
-#else
-            alignas(64) uint32_t tmp[16][16];
-            for (unsigned k64 = 0; k64 < k64_blocks; ++k64) {
-                uint8_t* k64_dst = panel_w + size_t(k64) * 16u * k4_stride;
-                for (unsigned g = 0; g < g16_cnt; ++g) {
-                    const unsigned row_base = j0 + g * 16u;
-                    if (sha_ni) {
-                        amx_sha::gen_16x64(mw_sha, row_base, stripes, k64, &tmp[0][0]);
-                    } else {
-                        for (unsigned r = 0; r < 16; ++r) {
-                            const uint64_t c0 = uint64_t(row_base + r) * stripes + uint64_t(k64) * 2ull;
-                            uint8_t* row_dst = reinterpret_cast<uint8_t*>(tmp[r]);
-                            prg_block_scalar(mw_raw, c0, row_dst);
-                            prg_block_scalar(mw_raw, c0 + 1ull, row_dst + 32);
-                        }
-                    }
-                    transpose16x16_accum(&tmp[0][0], k64_dst + size_t(g) * 64u, k4_stride, rsum[g]);
-                }
-            }
-#endif
-            for (unsigned g = 0; g < g16_cnt; ++g) {
-                alignas(64) uint32_t braw[16];
-                const unsigned jb = j0 + g * 16u;
-                if (sha_ni) {
-                    amx_sha::gen_biases_16(mb_sha, jb, braw);
-                } else {
-                    const uint64_t bc = uint64_t(jb) / 8ull;
-                    prg_block_scalar(mb_raw, bc, reinterpret_cast<uint8_t*>(braw));
-                    prg_block_scalar(mb_raw, bc + 1ull, reinterpret_cast<uint8_t*>(braw + 8));
-                }
-                for (unsigned r = 0; r < 16; ++r) {
-                    uint32_t b_mul = (braw[r] - uint32_t(128 * rsum[g][r])) * tpow::Q_MUL;
-                    if (l < 5) b_mul += 0x80000000u;
-                    dst_b[jb + r] = b_mul;
-                }
-            }
-        }
-    }
+    if (!synchronize(arg)) return false;
+    if (arg.id == 0) model_done_wall = now(CLOCK_MONOTONIC);
     return true;
 }
 
-VNNI_ISA __attribute__((noinline))
-void xor80_inplace(uint8_t* ptr, size_t n_bytes) {
-    const __m512i mask = _mm512_set1_epi8(char(0x80));
-    for (size_t i = 0; i < n_bytes; i += 64) {
-        __m512i v = _mm512_loadu_si512(ptr + i);
-        _mm512_storeu_si512(ptr + i, _mm512_xor_si512(v, mask));
-    }
-    _mm256_zeroupper();
-}
+bool calculate(Args& arg, uint64_t first, unsigned units, uint8_t* output) {
+    Scratch& s = *arg.scratch;
+    const int rows = int(units) * 16;
+    const bool drain_job = (units == 1);
 
-// Zero-spill (rsp_vec = 0) panel-level 6x64 B-streamed AVX-512 VNNI microkernels:
-//   zmm0..zmm23  = 6 rows x 4 ZMMs (64 cols) int32 accumulators
-//   zmm24..zmm29 = 6 broadcast A rows from contiguous [p_i][k64][r][0..63] (0 4K aliasing!)
-//   zmm30..zmm31 = 2 ping-pong W ZMMs from contiguous 256B/k4 linear W stream
-//   64B-aligned single-store q(c,b) epilogue (vpmulld + vpaddd + vpsrld + vpackusdw/wb + vpermd + vmovdqa64,
-//   0 microcoded vpmovdb-to-mem) + pi_cnt panel loop inside asm (1 vzeroupper/panel instead of 32/panel).
-alignas(64) static constexpr uint32_t kVnniPermDeint[16] = {
-    0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15
-};
-
-#define VNNI_STEP_6x64_BSTR(QOFF, WOFF, PF_STR) \
-    "vpbroadcastd " #QOFF "+0(%[ap]), %%zmm24\n\t" \
-    "vpbroadcastd " #QOFF "+64(%[ap]), %%zmm25\n\t" \
-    "vpbroadcastd " #QOFF "+128(%[ap]), %%zmm26\n\t" \
-    "vpbroadcastd " #QOFF "+192(%[ap]), %%zmm27\n\t" \
-    "vpbroadcastd " #QOFF "+256(%[ap]), %%zmm28\n\t" \
-    "vpbroadcastd " #QOFF "+320(%[ap]), %%zmm29\n\t" \
-    "vmovdqa64 " #WOFF "+0(%[wp]), %%zmm30\n\t" \
-    "vmovdqa64 " #WOFF "+64(%[wp]), %%zmm31\n\t" \
-    PF_STR \
-    "vpdpbusd %%zmm30, %%zmm24, %%zmm0\n\t" \
-    "vpdpbusd %%zmm30, %%zmm25, %%zmm4\n\t" \
-    "vpdpbusd %%zmm30, %%zmm26, %%zmm8\n\t" \
-    "vpdpbusd %%zmm30, %%zmm27, %%zmm12\n\t" \
-    "vpdpbusd %%zmm30, %%zmm28, %%zmm16\n\t" \
-    "vpdpbusd %%zmm30, %%zmm29, %%zmm20\n\t" \
-    "vmovdqa64 " #WOFF "+128(%[wp]), %%zmm30\n\t" \
-    "vpdpbusd %%zmm31, %%zmm24, %%zmm1\n\t" \
-    "vpdpbusd %%zmm31, %%zmm25, %%zmm5\n\t" \
-    "vpdpbusd %%zmm31, %%zmm26, %%zmm9\n\t" \
-    "vpdpbusd %%zmm31, %%zmm27, %%zmm13\n\t" \
-    "vpdpbusd %%zmm31, %%zmm28, %%zmm17\n\t" \
-    "vpdpbusd %%zmm31, %%zmm29, %%zmm21\n\t" \
-    "vmovdqa64 " #WOFF "+192(%[wp]), %%zmm31\n\t" \
-    "vpdpbusd %%zmm30, %%zmm24, %%zmm2\n\t" \
-    "vpdpbusd %%zmm30, %%zmm25, %%zmm6\n\t" \
-    "vpdpbusd %%zmm30, %%zmm26, %%zmm10\n\t" \
-    "vpdpbusd %%zmm30, %%zmm27, %%zmm14\n\t" \
-    "vpdpbusd %%zmm30, %%zmm28, %%zmm18\n\t" \
-    "vpdpbusd %%zmm30, %%zmm29, %%zmm22\n\t" \
-    "vpdpbusd %%zmm31, %%zmm24, %%zmm3\n\t" \
-    "vpdpbusd %%zmm31, %%zmm25, %%zmm7\n\t" \
-    "vpdpbusd %%zmm31, %%zmm26, %%zmm11\n\t" \
-    "vpdpbusd %%zmm31, %%zmm27, %%zmm15\n\t" \
-    "vpdpbusd %%zmm31, %%zmm28, %%zmm19\n\t" \
-    "vpdpbusd %%zmm31, %%zmm29, %%zmm23\n\t"
-
-#define VNNI_PF_W_T0(OFF) \
-    "prefetcht0 " #OFF "+0(%[wp])\n\t" \
-    "prefetcht0 " #OFF "+64(%[wp])\n\t" \
-    "prefetcht0 " #OFF "+128(%[wp])\n\t" \
-    "prefetcht0 " #OFF "+192(%[wp])\n\t"
-
-#define VNNI_EPILOGUE_PACK64_ROW_64(R, C0, C1, C2, C3) \
-    "vpmulld %%zmm24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpmulld %%zmm24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpmulld %%zmm24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpmulld %%zmm24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpaddd  %%zmm25, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpaddd  %%zmm26, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpaddd  %%zmm27, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpaddd  %%zmm28, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpsrld  $24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpsrld  $24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpsrld  $24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpsrld  $24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpackusdw %%" #C1 ", %%" #C0 ", %%" #C0 "\n\t" \
-    "vpackusdw %%" #C3 ", %%" #C2 ", %%" #C2 "\n\t" \
-    "vpackuswb %%" #C2 ", %%" #C0 ", %%" #C0 "\n\t" \
-    "vpermd %%" #C0 ", %%zmm29, %%" #C0 "\n\t" \
-    "vmovdqa64 %%" #C0 ", " #R "*64(%[y])\n\t"
-
-#define VNNI_EPILOGUE_ROW_64(R, C0, C1, C2, C3) \
-    "vpmulld %%zmm24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpmulld %%zmm24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpmulld %%zmm24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpmulld %%zmm24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpaddd  %%zmm25, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpaddd  %%zmm26, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpaddd  %%zmm27, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpaddd  %%zmm28, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpsrld  $24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpsrld  $24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpsrld  $24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpsrld  $24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpmovdb %%" #C0 ", " #R "*64+0(%[y])\n\t" \
-    "vpmovdb %%" #C1 ", " #R "*64+16(%[y])\n\t" \
-    "vpmovdb %%" #C2 ", " #R "*64+32(%[y])\n\t" \
-    "vpmovdb %%" #C3 ", " #R "*64+48(%[y])\n\t"
-
-#define VNNI_ZERO_0_23 \
-    "vpxord %%zmm0, %%zmm0, %%zmm0\n\t"   "vpxord %%zmm1, %%zmm1, %%zmm1\n\t" \
-    "vpxord %%zmm2, %%zmm2, %%zmm2\n\t"   "vpxord %%zmm3, %%zmm3, %%zmm3\n\t" \
-    "vpxord %%zmm4, %%zmm4, %%zmm4\n\t"   "vpxord %%zmm5, %%zmm5, %%zmm5\n\t" \
-    "vpxord %%zmm6, %%zmm6, %%zmm6\n\t"   "vpxord %%zmm7, %%zmm7, %%zmm7\n\t" \
-    "vpxord %%zmm8, %%zmm8, %%zmm8\n\t"   "vpxord %%zmm9, %%zmm9, %%zmm9\n\t" \
-    "vpxord %%zmm10, %%zmm10, %%zmm10\n\t" "vpxord %%zmm11, %%zmm11, %%zmm11\n\t" \
-    "vpxord %%zmm12, %%zmm12, %%zmm12\n\t" "vpxord %%zmm13, %%zmm13, %%zmm13\n\t" \
-    "vpxord %%zmm14, %%zmm14, %%zmm14\n\t" "vpxord %%zmm15, %%zmm15, %%zmm15\n\t" \
-    "vpxord %%zmm16, %%zmm16, %%zmm16\n\t" "vpxord %%zmm17, %%zmm17, %%zmm17\n\t" \
-    "vpxord %%zmm18, %%zmm18, %%zmm18\n\t" "vpxord %%zmm19, %%zmm19, %%zmm19\n\t" \
-    "vpxord %%zmm20, %%zmm20, %%zmm20\n\t" "vpxord %%zmm21, %%zmm21, %%zmm21\n\t" \
-    "vpxord %%zmm22, %%zmm22, %%zmm22\n\t" "vpxord %%zmm23, %%zmm23, %%zmm23\n\t"
-
-#define VNNI_CLOBBER_ALL_ZMM \
-    "zmm0","zmm1","zmm2","zmm3","zmm4","zmm5","zmm6","zmm7", \
-    "zmm8","zmm9","zmm10","zmm11","zmm12","zmm13","zmm14","zmm15", \
-    "zmm16","zmm17","zmm18","zmm19","zmm20","zmm21","zmm22","zmm23", \
-    "zmm24","zmm25","zmm26","zmm27","zmm28","zmm29","zmm30","zmm31", \
-    "cc","memory"
-
-// Branchless K=64 panel-level L0 embed microkernel (16 k4 steps fully unrolled, rsp_vec = 0).
-VNNI_ISA __attribute__((noinline))
-void panel_l0_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp,
-                   const uint32_t* bias, uint8_t* y) {
-    if (!pi_cnt) return;
-    const uint32_t* qm = &kVnniQMul;
-    const uint32_t* pm = kVnniPermDeint;
-    asm volatile(
-        ".p2align 5\n\t"
-        "0:\n\t"
-        VNNI_ZERO_0_23
-        VNNI_STEP_6x64_BSTR(0,  0,    "") VNNI_STEP_6x64_BSTR(4,  256,  "")
-        VNNI_STEP_6x64_BSTR(8,  512,  "") VNNI_STEP_6x64_BSTR(12, 768,  "")
-        VNNI_STEP_6x64_BSTR(16, 1024, "") VNNI_STEP_6x64_BSTR(20, 1280, "")
-        VNNI_STEP_6x64_BSTR(24, 1536, "") VNNI_STEP_6x64_BSTR(28, 1792, "")
-        VNNI_STEP_6x64_BSTR(32, 2048, "") VNNI_STEP_6x64_BSTR(36, 2304, "")
-        VNNI_STEP_6x64_BSTR(40, 2560, "") VNNI_STEP_6x64_BSTR(44, 2816, "")
-        VNNI_STEP_6x64_BSTR(48, 3072, "") VNNI_STEP_6x64_BSTR(52, 3328, "")
-        VNNI_STEP_6x64_BSTR(56, 3584, "") VNNI_STEP_6x64_BSTR(60, 3840, "")
-        "vpbroadcastd (%[qm]), %%zmm24\n\t"
-        "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-        "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-        "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-        "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-        "vmovdqa64 (%[pm]), %%zmm29\n\t"
-        VNNI_EPILOGUE_PACK64_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-        VNNI_EPILOGUE_PACK64_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-        VNNI_EPILOGUE_PACK64_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-        VNNI_EPILOGUE_PACK64_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-        VNNI_EPILOGUE_PACK64_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-        VNNI_EPILOGUE_PACK64_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
-        "addq $384, %[ap]\n\t"
-        "addq $24576, %[y]\n\t"
-        "decq %[pic]\n\t"
-        "jnz 0b\n\t"
-        : [ap]"+r"(ap), [y]"+r"(y), [pic]"+r"(pi_cnt)
-        : [wp]"r"(wp), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
-        : VNNI_CLOBBER_ALL_ZMM
-    );
-}
-
-// Panel-level K=4096 hidden microkernel (rsp_vec = 0, 1 vzeroupper/panel).
-// PfMode: 0 = no next-panel prefetch, 1 = 256B/k64 (16 pi taps = 256 KiB), 2 = 512B/k64 (8 pi taps = 256 KiB in 3u drain).
-template<int PfMode>
-VNNI_ISA __attribute__((noinline))
-void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_base,
-                       const uint32_t* bias, uint8_t* y, const uint8_t* pf_nxt) {
-    if (!pi_cnt) return;
-    uint64_t kcnt, qcnt;
-    const uint8_t* wp;
-    const uint32_t* qm = &kVnniQMul;
-    if constexpr (PfMode == 0) {
-        asm volatile(
-            ".p2align 5\n\t"
-            "0:\n\t"
-            "movq %[wpb], %[wp]\n\t"
-            "movq $64, %[kcnt]\n\t"
-            VNNI_ZERO_0_23
-            ".p2align 5\n\t"
-            "1:\n\t"
-            "movq $4, %[qcnt]\n\t"
-            ".p2align 4\n\t"
-            "2:\n\t"
-            VNNI_STEP_6x64_BSTR(0, 0, "")
-            VNNI_STEP_6x64_BSTR(4, 256, "")
-            VNNI_STEP_6x64_BSTR(8, 512, "")
-            VNNI_STEP_6x64_BSTR(12, 768, "")
-            "addq $16, %[ap]\n\t"
-            "addq $1024, %[wp]\n\t"
-            "decq %[qcnt]\n\t"
-            "jnz 2b\n\t"
-            "addq $320, %[ap]\n\t"
-            "decq %[kcnt]\n\t"
-            "jnz 1b\n\t"
-            "vpbroadcastd (%[qm]), %%zmm24\n\t"
-            "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-            "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-            "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-            "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
-            "addq $24576, %[y]\n\t"
-            "decq %[pic]\n\t"
-            "jnz 0b\n\t"
-            : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
-            : VNNI_CLOBBER_ALL_ZMM
-        );
-    } else if constexpr (PfMode == 1) {
-        asm volatile(
-            ".p2align 5\n\t"
-            "0:\n\t"
-            "movq %[wpb], %[wp]\n\t"
-            "movq $64, %[kcnt]\n\t"
-            VNNI_ZERO_0_23
-            ".p2align 5\n\t"
-            "1:\n\t"
-            "prefetcht1   0(%[pfn])\n\t"
-            "prefetcht1  64(%[pfn])\n\t"
-            "prefetcht1 128(%[pfn])\n\t"
-            "prefetcht1 192(%[pfn])\n\t"
-            "addq $256, %[pfn]\n\t"
-            "movq $4, %[qcnt]\n\t"
-            ".p2align 4\n\t"
-            "2:\n\t"
-#if TPOW_VNNI_PACK16
-            VNNI_STEP_6x64_BSTR(0, 0,   "")
-            VNNI_STEP_6x64_BSTR(4, 256, "")
-            VNNI_STEP_6x64_BSTR(8, 512, "")
-            VNNI_STEP_6x64_BSTR(12, 768, "")
-#else
-            VNNI_STEP_6x64_BSTR(0, 0,   VNNI_PF_W_T0(1024))
-            VNNI_STEP_6x64_BSTR(4, 256, VNNI_PF_W_T0(1280))
-            VNNI_STEP_6x64_BSTR(8, 512, VNNI_PF_W_T0(1536))
-            VNNI_STEP_6x64_BSTR(12, 768, VNNI_PF_W_T0(1792))
+    // 1. Input PRG -> u8 shifted activations (x0 ^ 0x80), 32 blocks/unit (always even).
+    const unsigned x_blocks = units * 32u;
+    const uint64_t x_ctr0 = first * 32ull;
+#if VNNI_NATIVE
+    if (g_sha_ni) {
+        amx_sha::prg_x0_batch(g_sha_x, x_ctr0, x_blocks, s.x0);
+    } else
 #endif
-            "addq $16, %[ap]\n\t"
-            "addq $1024, %[wp]\n\t"
-            "decq %[qcnt]\n\t"
-            "jnz 2b\n\t"
-            "addq $320, %[ap]\n\t"
-            "decq %[kcnt]\n\t"
-            "jnz 1b\n\t"
-            "vpbroadcastd (%[qm]), %%zmm24\n\t"
-            "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-            "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-            "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-            "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
-            "addq $24576, %[y]\n\t"
-            "decq %[pic]\n\t"
-            "jnz 0b\n\t"
-            : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
-            : VNNI_CLOBBER_ALL_ZMM
-        );
-    } else {
-        asm volatile(
-            ".p2align 5\n\t"
-            "0:\n\t"
-            "movq %[wpb], %[wp]\n\t"
-            "movq $64, %[kcnt]\n\t"
-            VNNI_ZERO_0_23
-            ".p2align 5\n\t"
-            "1:\n\t"
-            "prefetcht1   0(%[pfn])\n\t"
-            "prefetcht1  64(%[pfn])\n\t"
-            "prefetcht1 128(%[pfn])\n\t"
-            "prefetcht1 192(%[pfn])\n\t"
-            "prefetcht1 256(%[pfn])\n\t"
-            "prefetcht1 320(%[pfn])\n\t"
-            "prefetcht1 384(%[pfn])\n\t"
-            "prefetcht1 448(%[pfn])\n\t"
-            "addq $512, %[pfn]\n\t"
-            "movq $4, %[qcnt]\n\t"
-            ".p2align 4\n\t"
-            "2:\n\t"
-            VNNI_STEP_6x64_BSTR(0, 0,   "")
-            VNNI_STEP_6x64_BSTR(4, 256, "")
-            VNNI_STEP_6x64_BSTR(8, 512, "")
-            VNNI_STEP_6x64_BSTR(12, 768, "")
-            "addq $16, %[ap]\n\t"
-            "addq $1024, %[wp]\n\t"
-            "decq %[qcnt]\n\t"
-            "jnz 2b\n\t"
-            "addq $320, %[ap]\n\t"
-            "decq %[kcnt]\n\t"
-            "jnz 1b\n\t"
-            "vpbroadcastd (%[qm]), %%zmm24\n\t"
-            "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-            "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-            "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-            "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
-            "addq $24576, %[y]\n\t"
-            "decq %[pic]\n\t"
-            "jnz 0b\n\t"
-            : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
-            : VNNI_CLOBBER_ALL_ZMM
-        );
+    {
+        for (unsigned i = 0; i < x_blocks; i += 2) {
+            prg2(-1, false, x_ctr0 + i, s.x0 + size_t(i) * 32u,
+                 x_ctr0 + i + 1, s.x0 + size_t(i + 1) * 32u, true);
+        }
     }
-}
 
-#undef VNNI_STEP_6x64_BSTR
-#undef VNNI_PF_W_T0
-#undef VNNI_EPILOGUE_PACK64_ROW_64
-#undef VNNI_EPILOGUE_ROW_64
-#undef VNNI_ZERO_0_23
-#undef VNNI_CLOBBER_ALL_ZMM
+    // 2. Layer 0 (embed: K=64, N=4096): 64 panels -> s.buf0 (u8 shifted).
+    if (!budget(drain_job)) return false;
+    {
+        const int8_t* w0 = g_model->w + start(0);
+        const uint32_t* b0 = g_model->b + bias_start(0);
+        for (int p = 0; p < 64; ++p) {
+            amx_vnni::run_panel_64<64, 64, row_stride>(
+                rows, s.x0, w0 + size_t(p) * 64u * 64u, b0 + p * 64, s.buf0 + p * 64);
+        }
+    }
 
-template<int depth>
-bool vnni_layer_6x64(int count_rows, const uint8_t* a, const int8_t* w,
-                     const uint32_t* bias, uint8_t* y, bool reverse) {
-    const int n_pi = (count_rows + 5) / 6;
-    constexpr int n_panels = width / 64;
-    if constexpr (depth == 64) {
-        (void)reverse;
-        for (int p = 0; p < n_panels; ++p) {
-            if (closing.load() || stop.load()) return false;
-            const int j = p * 64;
-            const uint8_t* wp_panel = reinterpret_cast<const uint8_t*>(w) + size_t(j) * 64u;
-            panel_l0_6x64(uint64_t(n_pi), a, wp_panel, bias + j, y + size_t(p) * 384u);
+    // 3. Layers 1..4 (hidden: K=4096, N=4096): ping-pong s.buf0 <-> s.buf1.
+    // Check budget every ~0.4-0.5 ms of work (every panel for 24-48u, 4 panels for 6u, 16 for 1u)
+    // to keep CLOCK_PROCESS_CPUTIME_ID syscall overhead < 0.1% while pacing tightly.
+    const int check_mask = (units >= 24u) ? 0 : ((units >= 3u) ? 3 : 15);
+    uint8_t* src_buf = s.buf0;
+    uint8_t* dst_buf = s.buf1;
+    for (int l = 1; l <= 4; ++l) {
+        const int8_t* wl = g_model->w + start(l);
+        const uint32_t* bl = g_model->b + bias_start(l);
+        for (int p = 0; p < 64; ++p) {
+            if ((p & check_mask) == 0 && !budget(drain_job)) return false;
+            amx_vnni::run_panel_64<4096, row_stride, row_stride>(
+                rows, src_buf, wl + size_t(p) * 64u * 4096u, bl + p * 64, dst_buf + p * 64);
+        }
+        uint8_t* tmp = src_buf;
+        src_buf = dst_buf;
+        dst_buf = tmp;
+    }
+
+    // 4. Layer 5 (head: K=4096, N=32): 8x32 microkernel -> unshifted canonical int8 in s.head.
+    if (!budget(drain_job)) return false;
+    {
+        const int8_t* w5 = g_model->w + start(5);
+        const uint32_t* b5 = g_model->b + bias_start(5);
+        uint8_t* head_bytes = reinterpret_cast<uint8_t*>(s.head);
+        for (int r = 0; r < rows; r += 8) {
+            amx_vnni::tile_8x32<row_stride>(src_buf + size_t(r) * row_stride, w5, b5,
+                                            head_bytes + size_t(r) * 32u);
+        }
+    }
+
+    // 5. Unit digests (9-block SHA-256, 2-way interleaved SHA-NI when available).
+    unsigned i = 0;
+#if VNNI_NATIVE
+    if (g_sha_ni) {
+        for (; i + 1 < units; i += 2) {
+            amx_sha::digest2(g_sha_d,
+                             first + i, s.head + size_t(i) * 128u, output + size_t(i) * 16u,
+                             first + i + 1, s.head + size_t(i + 1) * 128u, output + size_t(i + 1) * 16u);
+        }
+        if (i < units) {
+            amx_sha::digest1(g_sha_d, first + i, s.head + size_t(i) * 128u, output + size_t(i) * 16u);
         }
         return true;
     }
-    for (int jp = 0; jp < n_panels; ++jp) {
-        if (closing.load() || stop.load()) return false;
-        if ((jp & 15) == 0 && !budget()) return false;
-        const int p = reverse ? (n_panels - 1 - jp) : jp;
-        const int j = p * 64;
-        const uint8_t* wp_panel = reinterpret_cast<const uint8_t*>(w) + size_t(j) * width;
-        uint8_t* y0 = y + size_t(p) * 384u;
-#if TPOW_VNNI_PACK16
-        if (jp + 1 < n_panels) {
-            const int pn = reverse ? (n_panels - 2 - jp) : (jp + 1);
-            const uint8_t* wp_next = reinterpret_cast<const uint8_t*>(w) + size_t(pn * 64) * width;
-            if (n_pi >= 16) {
-                const int pf_start = n_pi - 16;
-                if (pf_start > 0) {
-                    panel_hidden_6x64<0>(uint64_t(pf_start), a, wp_panel, bias + j, y0, nullptr);
-                }
-                panel_hidden_6x64<1>(16ull, a + size_t(pf_start) * 24576u, wp_panel,
-                                     bias + j, y0 + size_t(pf_start) * 24576u, wp_next);
-            } else if (n_pi >= 8) {
-                const int pf_start = n_pi - 8;
-                if (pf_start > 0) {
-                    panel_hidden_6x64<0>(uint64_t(pf_start), a, wp_panel, bias + j, y0, nullptr);
-                }
-                panel_hidden_6x64<2>(8ull, a + size_t(pf_start) * 24576u, wp_panel,
-                                     bias + j, y0 + size_t(pf_start) * 24576u, wp_next);
-            } else {
-                panel_hidden_6x64<1>(uint64_t(n_pi), a, wp_panel, bias + j, y0, wp_next);
-            }
-        } else {
-            panel_hidden_6x64<0>(uint64_t(n_pi), a, wp_panel, bias + j, y0, nullptr);
-        }
-#else
-        const int pn = (jp + 1 < n_panels) ? (reverse ? (n_panels - 2 - jp) : (jp + 1)) : p;
-        const uint8_t* wp_next = reinterpret_cast<const uint8_t*>(w) + size_t(pn * 64) * width;
-        const int pf_taps = (n_pi >= 16) ? 16 : n_pi;
-        const int pf_start = n_pi - pf_taps;
-        for (int pi = 0; pi < n_pi; ++pi) {
-            const uint8_t* pfn = (pi >= pf_start) ? (wp_next + size_t(pi - pf_start) * 16384u) : wp_panel;
-            panel_hidden_6x64<1>(1ull, a + size_t(pi) * 24576u, wp_panel, bias + j,
-                                 y0 + size_t(pi) * 24576u, pfn);
-        }
 #endif
+    for (; i < units; ++i) {
+        tpow::unit_digest_512_mid(g_d_mid, first + i, s.head + size_t(i) * 128u,
+                                  output + size_t(i) * 16u);
     }
     return true;
 }
 
-VNNI_ISA __attribute__((noinline))
-bool vnni_head_6x32(int count_rows, const uint8_t* a, const int8_t* w,
-                    const uint32_t* bias, uint8_t* y) {
-    const __m512i vqmul = _mm512_set1_epi32(int(tpow::Q_MUL));
-    const __m512i b0 = _mm512_loadu_si512(bias);
-    const __m512i b1 = _mm512_loadu_si512(bias + 16);
-    const int n_pi = (count_rows + 5) / 6;
-    typedef int32_t i32_a __attribute__((__may_alias__));
-    for (int pi = 0; pi < n_pi; ++pi) {
-        if (closing.load() || stop.load()) { _mm256_zeroupper(); return false; }
-        __m512i c0[6], c1[6];
-        #pragma GCC unroll 6
-        for (int r = 0; r < 6; ++r) { c0[r] = _mm512_setzero_si512(); c1[r] = _mm512_setzero_si512(); }
-        const uint8_t* ap = a + size_t(pi) * (6u * width);
-        const uint8_t* wp = reinterpret_cast<const uint8_t*>(w);
-        for (int k64 = 0; k64 < width / 64; ++k64, ap += 384, wp += 2048) {
-            const i32_a* a32 = reinterpret_cast<const i32_a*>(ap);
-            #pragma GCC unroll 4
-            for (int q = 0; q < 16; ++q) {
-                const __m512i bv0 = _mm512_load_si512(wp + q * 128 + 0);
-                const __m512i bv1 = _mm512_load_si512(wp + q * 128 + 64);
-                #pragma GCC unroll 6
-                for (int r = 0; r < 6; ++r) {
-                    const __m512i av = _mm512_set1_epi32(a32[r * 16 + q]);
-                    c0[r] = _mm512_dpbusd_epi32(c0[r], av, bv0);
-                    c1[r] = _mm512_dpbusd_epi32(c1[r], av, bv1);
-                }
-            }
-        }
-        const int row0 = pi * 6;
-        for (int r = 0; r < 6; ++r) {
-            if (row0 + r >= count_rows) break;
-            const __m512i m0 = _mm512_add_epi32(_mm512_mullo_epi32(c0[r], vqmul), b0);
-            const __m512i m1 = _mm512_add_epi32(_mm512_mullo_epi32(c1[r], vqmul), b1);
-            uint8_t* dst_r = y + size_t(row0 + r) * 32u;
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_r),      _mm512_cvtepi32_epi8(_mm512_srli_epi32(m0, 24)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_r + 16), _mm512_cvtepi32_epi8(_mm512_srli_epi32(m1, 24)));
-        }
-    }
-    _mm256_zeroupper();
-    return true;
-}
-
-constexpr unsigned kVnniChunk = 12u; // 192 rows -> 768 KiB A + 256 KiB W = 1 MiB Zen 4 L2
-constexpr unsigned kVnniBatch = 2u;  // 24 units/claim (384 rows) -> W_l (16 MiB) stays hot in 32 MiB CCD L3!
-static_assert(size_t(kVnniBatch + 1u) * size_t(kVnniChunk * 16u) * width <= sizeof(Scratch::buf));
-static_assert(kVnniChunk <= max_job);
-
-bool calculate_vnni(Args& arg, uint64_t first, unsigned units, uint8_t* output) {
-    auto& s = arg.batch;
-    constexpr size_t kSlotBytes = size_t(kVnniChunk * 16u) * width;
-    uint8_t* base_arena = reinterpret_cast<uint8_t*>(s.buf[0]);
-    for (unsigned u0 = 0; u0 < units; u0 += kVnniChunk * kVnniBatch) {
-        if (closing.load() || stop.load()) return false;
-        const unsigned rem = (units - u0 < kVnniChunk * kVnniBatch) ? (units - u0) : (kVnniChunk * kVnniBatch);
-        const unsigned chunks = (rem + kVnniChunk - 1u) / kVnniChunk;
-        unsigned csz[4];
-        policy::Slots slots(chunks);
-        for (unsigned b = 0; b < chunks; ++b) {
-            const unsigned off = b * kVnniChunk;
-            const unsigned n = (rem - off < kVnniChunk) ? (rem - off) : kVnniChunk;
-            csz[b] = n;
-            uint8_t* xbuf = base_arena + size_t(slots.spare) * kSlotBytes;
-#if TPOW_VNNI_PACK16
-            gen_x0_fast512(inputs_fast512, first + u0 + off, n, xbuf);
-#else
-            if (sha_ni) {
-                amx_sha::gen_x0_xor80(inputs_sha, first + u0 + off, n, xbuf);
-            } else {
-                for (unsigned i = 0; i < n * 32u; ++i)
-                    prg_block_scalar(inputs, (first + u0 + off) * 32ull + i, xbuf + size_t(i) * 32u);
-                xor80_inplace(xbuf, size_t(n) * 1024u);
-            }
-#endif
-            if (!vnni_layer_6x64<64>(int(n * 16u), xbuf, model->w, model->b,
-                                     base_arena + size_t(slots.live[b]) * kSlotBytes, false))
-                return false;
-#if !TPOW_VNNI_PACK16
-            if (b + 1u < chunks && sha_ni) vnni_zeroupper();
-#endif
-        }
-        for (int l = 1; l <= 4; ++l) {
-            for (unsigned b = 0; b < chunks; ++b) {
-                if (!vnni_layer_6x64<width>(int(csz[b] * 16u),
-                                            base_arena + size_t(slots.live[b]) * kSlotBytes,
-                                            model->w + start(l), model->b + size_t(l) * width,
-                                            base_arena + size_t(slots.spare) * kSlotBytes,
-                                            (b & 1u) != 0u))
-                    return false;
-                slots.publish(b);
-            }
-        }
-        for (unsigned b = 0; b < chunks; ++b) {
-            const unsigned off = b * kVnniChunk;
-            if (!vnni_head_6x32(int(csz[b] * 16u), base_arena + size_t(slots.live[b]) * kSlotBytes,
-                                model->w + start(5), model->b + 5u * width,
-                                reinterpret_cast<uint8_t*>(s.head)))
-                return false;
-            if (sha_ni) {
-                amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, csz[b],
-                                           s.head, output + (u0 + off) * 16u);
-            } else {
-                for (unsigned i = 0; i < csz[b]; ++i)
-                    tpow::unit_digest_512_mid(digest, first + u0 + off + i, s.head + i * 128u, output + (u0 + off + i) * 16u);
-            }
-        }
-    }
-    return true;
-}
-#undef VNNI_ISA
-#endif
-
-// One worker owns one suffix interval and its B+1 independent slots.
-// Input PRG bytes occupy the free slot only during L0. Odd-sized claims
-// receive a zero-padded 16-row half tile, with no extra counter or digest.
-template<bool profile>
-bool calculate(Args& arg,uint64_t first,unsigned units,uint8_t* output) {
-    auto& s=arg.batch;
-    unsigned chunks=(units+plan.big-1)/plan.big;
-    policy::Slots slots(chunks);
-    unsigned size[8];
-    arg.reverse=false;
-    for (unsigned b=0;b<chunks;++b) {
-        unsigned offset=b*plan.big, n=units-offset;
-        if (n>plan.big) n=plan.big;
-        size[b]=n;
-        auto t=tick<profile>();
-        auto* x=s.buf[slots.spare];
-        for (unsigned i=0;i<n*32;++i) {
-            uint64_t ctr=(first+offset)*32+i;
-#if T8_NATIVE
-            if (sha_ni) {
-                amx_sha::prg(inputs,ctr,reinterpret_cast<uint8_t*>(x)+32*i);
-                continue;
-            }
-#endif
-            uint32_t words[8];
-            tpow::prg_block_mid(inputs,ctr,words);
-            for (auto& v:words) v=tpow::bswap32(v);
-            __builtin_memcpy(x+32*i,words,32);
-        }
-        if (n&1) __builtin_memset(x+n*1024,0,1024);
-        if constexpr(profile) arg.stats.part[0]+=tick<true>()-t;
-        if (!layer<64,width,profile>(arg,16*int((n+1)&~1u),x,model->w,model->b,s.buf[b])) return false;
-    }
-    for (int l=1;l<=4;++l) for (unsigned b=0;b<chunks;++b) {
-        arg.reverse=plan.serp && (b&1);
-        int count=int((size[b]+1)&~1u)*16;
-        if (!layer<width,width,profile>(arg,count,s.buf[slots.live[b]],model->w+start(l),
-                                        model->b+l*width,s.buf[slots.spare])) return false;
-        slots.publish(b);
-    }
-    arg.reverse=false;
-    for (unsigned b=0;b<chunks;++b) {
-        int count=int((size[b]+1)&~1u)*16;
-        if (!layer<width,32,profile>(arg,count,s.buf[slots.live[b]],model->w+start(5),
-                                  model->b+5*width,reinterpret_cast<int8_t*>(s.head))) return false;
-        auto t=tick<profile>();
-        for (unsigned i=0;i<size[b];++i) {
-            unsigned off=b*plan.big+i;
-#if T8_NATIVE
-            if (sha_ni) amx_sha::digest(digest,first+off,s.head+i*128,output+off*16);
-            else
-#endif
-                tpow::unit_digest_512_mid(digest,first+off,s.head+i*128,output+off*16);
-        }
-        if constexpr(profile) arg.stats.part[4]+=tick<true>()-t;
-    }
-    return true;
-}
-
-Job claim(const Args& arg) {
-    unsigned before=next.load();
-    while (before<capacity && !closing.load() && budget()) {
-#if TPOW_LATE_JOIN
-        unsigned n;
-        if (vnni_mode) {
-            const unsigned ds = drain_stage.load();
-            n = (ds >= 2u) ? 3u : ((ds == 1u) ? 12u : 24u);
-        } else {
-            n = plan.big*(approaching.load() ? 1 : plan.batch);
-        }
-#else
-        unsigned n = vnni_mode ? (approaching.load() ? 3u : 24u)
-                               : (plan.big*(approaching.load() ? 1 : plan.batch));
-#endif
-        if (n>capacity-before) n=capacity-before;
+Job claim() {
+    unsigned before = next_unit.load();
+    while (before < capacity && !closing.load() && budget(false)) {
+        unsigned stage = approaching.load() ? 3u : drain_stage.load();
+        unsigned n = (stage == 0u) ? chunk_units
+                   : (stage == 1u ? 24u : (stage == 2u ? 6u : drain));
+        if (n > chunk_units) n = chunk_units;
+        if (n > capacity - before) n = capacity - before;
         if (!n) break;
-        if (next.claim(before,before+n)) return {before+n,n};
+        // Register a multi-unit claim BEFORE the CAS so join_settled() never observes a
+        // zero in-flight count while a worker is about to start a long claim.
+        if (n > 1) big_inflight.fetch_add(1);
+        if (next_unit.claim(before, before + n)) return {before + n, n};
+        if (n > 1) big_inflight.fetch_sub(1);
     }
     return {};
 }
 
-void consume(Args& arg) {
-    while (!stop.load() && !closing.load()) {
-        auto job=claim(arg);
-        if (!job.count) break;
-        auto* dst=results+(max_units-job.delta)*16;
-#if T8_NATIVE && TPOW_VNNI_SUFFIX
-        if (vnni_mode) {
-            if (!calculate_vnni(arg, end_unit - job.delta, job.count, dst)) break;
-            ready[(job.delta - job.count) / grain].store(job.count);
-            continue;
-        }
-#endif
-#ifdef TPOW_AMX_BENCH
-        if(mode==Mode::profile) {
-            if(!calculate<true>(arg,end_unit-job.delta,job.count,dst)) break;
-        } else
-#endif
-        if(!calculate<false>(arg,end_unit-job.delta,job.count,dst)) break;
-        ready[(job.delta-job.count)/grain].store(job.count);
-    }
+#if VNNI_NATIVE
+int read_sysfs_int(const char* path) {
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
+    int value = -1;
+    if (fscanf(f, "%d", &value) != 1) value = -1;
+    fclose(f);
+    return value;
 }
 
-#if T8_NATIVE
-bool permission() { return syscall(SYS_arch_prctl,0x1023ul,18ul)==0; }
-int topology(int cpu,const char* key) {
+int topology(int cpu, const char* key) {
     char path[128];
-    snprintf(path,sizeof(path),"/sys/devices/system/cpu/cpu%d/topology/%s",cpu,key);
-    FILE* f=fopen(path,"r");
-    if (!f) return -1;
-    int value=-1;
-    if (fscanf(f,"%d",&value)!=1) value=-1;
-    fclose(f);
-    return value;
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, key);
+    return read_sysfs_int(path);
 }
-int l3_domain(int cpu) {
-    char path[160];
-    snprintf(path,sizeof(path),"/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list",cpu);
-    FILE* f=fopen(path,"r");
-    if (f) {
-        int value=-1;
-        if (fscanf(f,"%d",&value)!=1) value=-1;
-        fclose(f);
-        if (value>=0) return value;
-    }
-    snprintf(path,sizeof(path),"/sys/devices/system/cpu/cpu%d/cache/index3/id",cpu);
-    f=fopen(path,"r");
-    if (!f) return -1;
-    int value=-1;
-    if (fscanf(f,"%d",&value)!=1) value=-1;
-    fclose(f);
-    return value;
+
+int l3_cache_id(int cpu) {
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index3/id", cpu);
+    return read_sysfs_int(path);
 }
-bool bind(Args& arg) {
+
+void bind_best_effort(const Args& arg) {
+    if (arg.cpu < 0) return;
     cpu_set_t mask;
     CPU_ZERO(&mask);
-    CPU_SET(arg.cpu,&mask);
-    if (vnni_mode) {
-        (void)pthread_setaffinity_np(pthread_self(),sizeof(mask),&mask);
-        unsigned a,b,c,d;
-        if (((__get_cpuid_count(0x1f,0,&a,&b,&c,&d) && b) ||
-             (__get_cpuid_count(0x0b,0,&a,&b,&c,&d) && b)) &&
-            (((c>>8)&255)==1)) {
-            arg.physical=d>>(a&31);
-        } else {
-            arg.physical=arg.id;
-        }
-        return true;
-    }
-    if (pthread_setaffinity_np(pthread_self(),sizeof(mask),&mask) || !permission()) return false;
-    unsigned a,b,c,d;
-    if ((!__get_cpuid_count(0x1f,0,&a,&b,&c,&d) || !b) &&
-        (!__get_cpuid_count(0x0b,0,&a,&b,&c,&d) || !b)) return false;
-    if (((c>>8)&255)!=1) return false;
-    arg.physical=d>>(a&31);
-    return true;
-}
-#endif
-
-#ifdef TPOW_AMX_BENCH
-// This is a standalone, per-thread counter. The solver never calls perf.
-int open_cycles() {
-#if T8_NATIVE && defined(TPOW_PERF)
-    perf_event_attr attr{};
-    attr.type=PERF_TYPE_HARDWARE;
-    attr.size=sizeof(attr);
-    attr.config=PERF_COUNT_HW_CPU_CYCLES;
-    attr.exclude_kernel=1;attr.exclude_hv=1;
-    attr.pinned=1;
-    return int(syscall(SYS_perf_event_open,&attr,0,-1,-1,0));
-#else
-    return -1;
-#endif
+    CPU_SET(arg.cpu, &mask);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
 }
 #endif
 
 void* worker(void* p) {
-    auto& arg=*static_cast<Args*>(p);
-#if T8_NATIVE
-    if (!bind(arg)) { cancel(); return nullptr; }
-#else
-    arg.physical=arg.id;
+    auto& arg = *static_cast<Args*>(p);
+#if VNNI_NATIVE
+    bind_best_effort(arg);
 #endif
-    if (!synchronize(arg)) return nullptr;
-    for (int i=0;i<plan.workers;++i)
-        if (&args[i]!=&arg && args[i].physical==arg.physical) { cancel(); return nullptr; }
-#if T8_NATIVE && TPOW_VNNI_SUFFIX
-    if (do_cpu_pack) {
-        if (!pack_vnni_worker(mutable_model, cpu_seed, arg.id, unsigned(plan.workers))) return nullptr;
-        if (!synchronize(arg)) return nullptr;
+    if (!build_model(arg)) return nullptr;
+
+    while (!stop.load()) {
+        const Job job = claim();
+        if (!job.count) break;
+        uint8_t* dst = results + size_t(max_units - job.delta) * 16u;
+        const bool ok = calculate(arg, end_unit - job.delta, job.count, dst);
+        if (ok) ready[(job.delta - job.count) / grain].store(job.count);
+        if (job.count > 1) big_inflight.fetch_sub(1);
+        if (!ok) break;
     }
-#endif
-#ifdef TPOW_AMX_BENCH
-    if(mode==Mode::panel) {
-        policy::Slots slots(plan.batch);
-        for (unsigned b=0;b<plan.batch;++b) {
-            arg.reverse=plan.serp && (b&1);
-            if (!layer<width,width>(arg,16*int((plan.big+1)&~1u),arg.batch.buf[b],
-                model->w+start(1),model->b+width,arg.batch.buf[slots.spare])) {
-                cancel();
-                break;
-            }
-            slots.publish(b);
-        }
-        return nullptr;
-    }
-    if(mode==Mode::profile || mode==Mode::counters) {
-        int fd=mode==Mode::counters?open_cycles():-1;
-        auto cpu=now(CLOCK_THREAD_CPUTIME_ID),start=tick<true>();
-        consume(arg);
-        arg.stats.total=tick<true>()-start;
-        arg.stats.thread_ns=now(CLOCK_THREAD_CPUTIME_ID)-cpu;
-        if(fd>=0) {
-            if(read(fd,&arg.stats.cycles,8)!=8) arg.stats.cycles=0;
-            close(fd);
-        }
-        return nullptr;
-    }
-#endif
-    consume(arg);
     return nullptr;
 }
 
-void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
-    cpu_start=now(CLOCK_PROCESS_CPUTIME_ID);
-    wall_start=now(CLOCK_MONOTONIC);
-#if TPOW_LATE_JOIN
-    if (vnni_mode && !cpuOnly && cap > 16384u) cap = 16384u;
-#endif
-    capacity=cpu_start && wall_start ? cap : 0;
-    end_unit=end;
-    unlimited=cpuOnly;
-    deadline=0;
-    auto sw=tpow::seed_words(seed);
-    inputs=tpow::make_prg_midstate(sw,tpow::STREAM_X);
-    digest=tpow::make_digest_midstate(sw);
-#if T8_NATIVE
-#if TPOW_VNNI_SUFFIX && TPOW_VNNI_PACK16
-    inputs_fast512=make_fast_x0prg512(inputs);
-#endif
-    if (sha_ni) {
-        inputs_sha=amx_sha::make_prg_sha_mid(inputs);
-        digest_sha=amx_sha::make_digest_sha_mid(digest);
+void prepare_seed(const uint8_t* seed) {
+    g_seed_words = tpow::seed_words(seed);
+    for (int l = 0; l < 6; ++l) {
+        g_w_mid[l] = tpow::make_prg_midstate(g_seed_words, tpow::stream_w(uint32_t(l)));
+        g_b_mid[l] = tpow::make_prg_midstate(g_seed_words, tpow::stream_b(uint32_t(l)));
+    }
+    g_x_mid = tpow::make_prg_midstate(g_seed_words, tpow::STREAM_X);
+    g_d_mid = tpow::make_digest_midstate(g_seed_words);
+#if VNNI_NATIVE
+    if (g_sha_ni) {
+        for (int l = 0; l < 6; ++l) {
+            amx_sha::make_midstate(g_w_mid[l].w, true, &g_sha_w[l]);
+            amx_sha::make_midstate(g_b_mid[l].w, true, &g_sha_b[l]);
+        }
+        amx_sha::make_midstate(g_x_mid.w, true, &g_sha_x);
+        amx_sha::make_midstate(g_d_mid.w, false, &g_sha_d);
     }
 #endif
-    next.store(0); stop.store(false); closing.store(false); approaching.store(false);
-#if TPOW_LATE_JOIN
+}
+
+void start_pool(const uint8_t* seed, uint64_t end, unsigned cap, bool cpu_only,
+                uint64_t ns_deadline, bool reuse_model) {
+    wall_start = now(CLOCK_MONOTONIC);
+    cpu_start = now(CLOCK_PROCESS_CPUTIME_ID);
+    model_done_wall = wall_start;
+    capacity = (wall_start && cpu_start && g_initialized && g_worker_count > 0) ? cap : 0;
+    end_unit = end;
+    unlimited = cpu_only;
+    deadline = ns_deadline ? (wall_start + ns_deadline) : 0;
+    skip_model_gen = reuse_model;
+
+    if (!capacity) return;
+
+    prepare_seed(seed);
+    next_unit.store(0);
+    model_task.store(0);
+    big_inflight.store(0);
+    stop.store(false);
+    closing.store(false);
+    approaching.store(false);
     drain_stage.store(0u);
-#endif
-    for (unsigned i=0;i<capacity/grain;++i) ready[i].store(0);
-    for (int i=0;i<plan.workers;++i) {
-        args[i].id=i;
+    for (unsigned i = 0; i < capacity / grain; ++i) ready[i].store(0);
+    for (int i = 0; i < g_worker_count; ++i) {
+        args[i].id = unsigned(i);
         args[i].phase.store(0);
-#ifdef TPOW_AMX_BENCH
-        args[i].stats={};
-#endif
+    }
+
+    for (active = 0; active < g_worker_count; ++active) {
+        if (pthread_create(&pool[active], nullptr, worker, &args[active]) != 0) {
+            cancel();
+            break;
+        }
     }
 }
+
 unsigned wait_pool() {
-    for (int i=0;i<active;++i) pthread_join(pool[i],nullptr);
-    active=0;
+    for (int i = 0; i < active; ++i) pthread_join(pool[i], nullptr);
+    active = 0;
     return completed();
 }
-unsigned cpu_run(const Model* weights,const uint8_t* seed,uint64_t end,unsigned n,uint64_t ns) {
-    if (!n || n>max_units || n>end || n%grain) return 0;
-    reset(seed,end,n,true);
-    if (ns) deadline=wall_start+ns;
-    launch(weights);
-    return wait_pool();
-}
-} // namespace
 
-bool supported() {
-#if T8_NATIVE
-    vnni_mode = false;
-    unsigned a,b,c,d;
-    if (!__get_cpuid(1,&a,&b,&c,&d) || !(c&bit_OSXSAVE) || !(c&bit_SSSE3)) return false;
-    if (!__get_cpuid_count(7,0,&a,&b,&c,&d)) return false;
-    sha_ni=(b&(1u<<29))!=0;
-    if(!(b&(1u<<5))) return false;
-    unsigned lo,hi;
-    asm volatile("xgetbv" : "=a"(lo),"=d"(hi) : "c"(0));
-    bool ok = false;
-#if !TPOW_FORCE_VNNI
-    {
-#if TPOW_AMX_REQ_AVX2
-        constexpr unsigned zmm=0;
-#else
-        constexpr unsigned zmm=(1u<<16)|(1u<<30)|(1u<<31);
-#endif
-        const unsigned required=zmm?0x600e6u:0x60006u;
-        if ((b&zmm)==zmm && (d&0x03000000u)==0x03000000u && permission() && (lo&required)==required) {
-            vnni_mode = false;
-            ok = true;
-        }
+void* alloc_aligned64(size_t bytes) {
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, 64, bytes) != 0) return nullptr;
+    return ptr;
+}
+
+void* alloc_huge_or_64(size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    constexpr size_t kHpAlign = 2ull << 20;
+    const size_t padded = (bytes + kHpAlign - 1u) & ~(kHpAlign - 1u);
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, kHpAlign, padded) == 0 && ptr) {
+        (void)madvise(ptr, padded, MADV_HUGEPAGE);
+        return ptr;
     }
 #endif
-#if TPOW_VNNI_SUFFIX
-    if (!ok) {
-        constexpr unsigned avx512_b = (1u<<16)|(1u<<30)|(1u<<31); // AVX512F | AVX512BW | AVX512VL
-        constexpr unsigned avx512_c = (1u<<11);                   // AVX512_VNNI
-        if ((b & avx512_b) == avx512_b && (c & avx512_c) == avx512_c && (lo & 0xe6u) == 0xe6u) {
-            vnni_mode = true;
-            ok = true;
-        }
+    return alloc_aligned64(bytes);
+}
+
+bool self_test() {
+    // Official tpow-v1 KAT vectors (seed = 00 01 02 ... 1f, tests/vectors/tpow-v1.json):
+    uint8_t seed[32];
+    for (int i = 0; i < 32; ++i) seed[i] = uint8_t(i);
+    static constexpr uint8_t kWantD03[4][16] = {
+        {0x76, 0x94, 0x0d, 0x52, 0xe4, 0xc2, 0xde, 0xe6,
+         0x22, 0x32, 0xba, 0x4f, 0x78, 0x24, 0x91, 0xb6},  // D_0
+        {0x5a, 0x64, 0xd5, 0xd8, 0x87, 0xb4, 0xcd, 0x86,
+         0xcb, 0x3a, 0x84, 0x3c, 0x63, 0xc3, 0x6d, 0xe3},  // D_1
+        {0x98, 0xc1, 0x49, 0x60, 0xbc, 0x04, 0x2d, 0x57,
+         0x01, 0x75, 0x35, 0x20, 0x94, 0x7f, 0x12, 0x3a},  // D_2
+        {0x7f, 0x8e, 0x80, 0x43, 0x8e, 0x15, 0xea, 0xf2,
+         0x5c, 0xc8, 0xc1, 0xa8, 0xd9, 0x66, 0x72, 0x0a},  // D_3
+    };
+    static constexpr uint8_t kWantD240[16] = {
+        0xed, 0x42, 0xcc, 0x12, 0x66, 0x05, 0x0c, 0x5a,
+        0xe1, 0xf5, 0x15, 0x7b, 0x81, 0x66, 0x45, 0xd6};
+
+    // Pass 1: build model + compute units [0, 7):
+    //   - 6-unit claim [1, 7) exercises pure 6x64 steady-state + digest2 (checked on D_1, D_2, D_3)
+    //   - 1-unit claim [0, 1) exercises 6+6+4 drain + digest1 (checked on D_0)
+    //   - Both threads execute concurrently and publish contiguous suffix.
+    start_pool(seed, 7ull, 7u, true, 0, false);
+    if (wait_pool() != 7u) return false;
+    const uint8_t* got = suffix(7u);
+    for (int u = 0; u < 4; ++u) {
+        if (memcmp(got + size_t(u) * 16u, kWantD03[u], 16) != 0) return false;
     }
-#endif
-    if (!ok) return false;
-    cpu_set_t mask;
-    if (sched_getaffinity(0,sizeof(mask),&mask)) return false;
-    policy::Core cores[CPU_SETSIZE];
-    int ids[max_threads], n=0;
-    for (int i=0;i<CPU_SETSIZE;++i)
-        if (CPU_ISSET(i,&mask)) cores[n++]={i,topology(i,"physical_package_id"),topology(i,"core_id"),l3_domain(i)};
-    int found=max_threads;
-    while(found>=2 && !policy::select(cores,n,ids,found)) --found;
-    if(found<threads) return false;
-    for (int i=0;i<found;++i) args[i].cpu=ids[i];
-#ifdef MADV_HUGEPAGE
-    {
-        const uintptr_t p0 = reinterpret_cast<uintptr_t>(&args[0]) & ~uintptr_t(4095u);
-        const uintptr_t p1 = (reinterpret_cast<uintptr_t>(&args[0]) + sizeof(args) + 4095u) & ~uintptr_t(4095u);
-        (void)madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_HUGEPAGE);
-    }
-#endif
-#ifdef TPOW_AMX_BENCH
-    allowed=found;
-#endif
-#elif defined(TPOW_AMX_BENCH)
-    allowed=max_threads;
-#endif
+
+    // Pass 2: reuse model + compute unit 2^40 (exercises 64-bit counter in PRG & digest).
+    constexpr uint64_t kHighUnit = 1ull << 40;
+    start_pool(seed, kHighUnit + 1ull, 1u, true, 0, true);
+    if (wait_pool() != 1u) return false;
+    if (memcmp(suffix(1u), kWantD240, 16) != 0) return false;
+
     return true;
 }
 
-bool uses_cpu_pack() { return vnni_mode; }
+}  // namespace
 
-void begin(const uint8_t* seed,uint64_t end,uint64_t units) {
-    reset(seed,end,policy::capacity(units),false);
+bool supported() {
+#if VNNI_NATIVE
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+    constexpr unsigned kLeaf1Ecx = (1u << 9) | (1u << 19) | (1u << 27);  // SSSE3 | SSE4.1 | OSXSAVE
+    if ((c & kLeaf1Ecx) != kLeaf1Ecx) return false;
+
+    // Verify OS enabled SSE + AVX + AVX-512 opmask/ZMM state in XCR0 (0xE6).
+    // Does NOT require Intel AMX XCR0 bits — runs natively on AMD EPYC 9654 & Intel Xeon!
+    unsigned lo = 0, hi = 0;
+    asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 0xE6u) != 0xE6u) return false;
+
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
+    constexpr unsigned kAvx512Ebx = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);  // F|DQ|BW|VL
+    constexpr unsigned kVnniEcx = (1u << 11);                                            // AVX512_VNNI
+    if ((b & kAvx512Ebx) != kAvx512Ebx || (c & kVnniEcx) != kVnniEcx) return false;
+
+    g_sha_ni = (b & (1u << 29)) != 0;
+
+    cpu_set_t mask;
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0) return false;
+    policy::Core cores[CPU_SETSIZE];
+    int n = 0;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (CPU_ISSET(i, &mask)) {
+            cores[n++] = {i, topology(i, "physical_package_id"),
+                          topology(i, "core_id"), l3_cache_id(i)};
+        }
+    }
+    if (n <= 0) return false;
+
+    int caller_cpu = sched_getcpu();
+    policy::Core exclude = {caller_cpu,
+                            caller_cpu >= 0 ? topology(caller_cpu, "physical_package_id") : -1,
+                            caller_cpu >= 0 ? topology(caller_cpu, "core_id") : -1,
+                            caller_cpu >= 0 ? l3_cache_id(caller_cpu) : -1};
+    int ids[max_threads] = {-1, -1};
+    int wanted = (n >= max_threads) ? max_threads : n;
+    if (policy::select(cores, n, ids, wanted, exclude)) {
+        for (int i = 0; i < wanted; ++i) args[i].cpu = ids[i];
+    } else {
+        for (int i = 0; i < wanted; ++i) args[i].cpu = cores[i].cpu;
+    }
+    g_worker_count = wanted;
+    return g_worker_count > 0;
+#else
+    g_sha_ni = false;
+    g_worker_count = max_threads;
+    for (int i = 0; i < g_worker_count; ++i) args[i].cpu = -1;
+    return true;
+#endif
 }
-void launch(const Model* weights) {
-    do_cpu_pack = false;
-    model=weights;
-    for (active=0;active<plan.workers;++active)
-        if (pthread_create(&pool[active],nullptr,worker,&args[active])) { cancel(); break; }
+
+bool init() {
+    if (g_initialized) return true;
+    if (!supported()) return false;
+    if (!g_model) {
+        g_model = static_cast<Model*>(alloc_huge_or_64(sizeof(Model)));
+        if (!g_model) return false;
+    }
+    for (int i = 0; i < g_worker_count; ++i) {
+        if (!g_scratch[i]) {
+            g_scratch[i] = static_cast<Scratch*>(alloc_huge_or_64(sizeof(Scratch)));
+            if (!g_scratch[i]) return false;
+        }
+        args[i].scratch = g_scratch[i];
+    }
+    g_initialized = true;
+    if (!self_test()) {
+        g_initialized = false;
+        return false;
+    }
+    return true;
 }
-void launch_cpu(Model* weights, const uint8_t* seed) {
-    do_cpu_pack = true;
-    mutable_model = weights;
-    model = weights;
-    cpu_seed = tpow::seed_words(seed);
-    for (active=0;active<plan.workers;++active)
-        if (pthread_create(&pool[active],nullptr,worker,&args[active])) { cancel(); break; }
+
+void begin(const uint8_t* seed, uint64_t end, uint64_t units) {
+    if (!g_initialized) return;
+    start_pool(seed, end, policy::capacity(units), false, 0, false);
 }
+
 unsigned completed() {
-    unsigned n=0;
-    while (n<capacity) {
-        unsigned size=ready[n/grain].load();
+    unsigned n = 0;
+    while (n < capacity) {
+        const unsigned size = ready[n / grain].load();
         if (!size) break;
-        n+=size;
+        n += size;
     }
     return n;
 }
-void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
+
+void observe(uint64_t n, uint64_t confirmed, unsigned batch, unsigned grid) {
     if (stop.load()) return;
-    uint64_t nowWall=now(CLOCK_MONOTONIC);
-    if (nowWall<wall_start || confirmed>n) { cancel(); return; }
-    unsigned done=completed();
-    // Two full GPU batches remain queued or about to be queued at
-    // the penultimate observation. Use small claims for the drain.
-    const uint64_t lead = vnni_mode ? (uint64_t(3) * batch + done + grid)
-                                    : (uint64_t(2) * batch + done + grid + 2 * plan.big * plan.batch * threads);
-#if TPOW_LATE_JOIN
-    if (vnni_mode) {
-        const uint64_t rem = n - confirmed;
-        if (rem <= uint64_t(2) * batch + done + grid) {
-            drain_stage.store(2u);
-            approaching.store(true);
-        } else if (rem <= lead) {
-            if (drain_stage.load() < 1u) drain_stage.store(1u);
-            approaching.store(true);
-        }
+    const uint64_t now_wall = now(CLOCK_MONOTONIC);
+    if (now_wall < wall_start || confirmed > n) {
+        cancel();
         return;
     }
-#endif
-    if (n - confirmed <= lead) approaching.store(true);
+    const unsigned done = completed();
+    const uint64_t rem_gpu = n - confirmed;
+    const uint64_t tail_buf = uint64_t(done) + uint64_t(grid);
+    // Smooth 48 -> 24 -> 6 -> 1 drain ramp so 93% of run stays at 48u (8x L3/DRAM W reuse)
+    // while both workers are guaranteed in 1u drain mode ~170 ms before LATE_JOIN.
+    if (rem_gpu <= uint64_t(batch) + tail_buf + uint64_t(grid)) {
+        drain_stage.store(3u);
+        approaching.store(true);
+    } else if (rem_gpu <= uint64_t(2) * batch + tail_buf) {
+        if (drain_stage.load() < 2u) drain_stage.store(2u);
+    } else if (rem_gpu <= uint64_t(3) * batch + tail_buf) {
+        if (drain_stage.load() < 1u) drain_stage.store(1u);
+    }
 }
+
 unsigned join() {
     closing.store(true);
     return wait_pool();
 }
-const uint8_t* suffix(unsigned n) { return results+(max_units-n)*16; }
-bool check(const Model* weights,const uint8_t* seed,const uint8_t* reference) {
-    const unsigned count=plan.big*plan.batch*plan.workers+grain;
-    return cpu_run(weights,seed,count,count,0)==count &&
-           __builtin_memcmp(suffix(count),reference,count*16)==0;
+
+unsigned join_settled(uint64_t max_wait_ns) {
+    approaching.store(true);
+    const uint64_t t0 = now(CLOCK_MONOTONIC);
+    while (!stop.load() && big_inflight.load() != 0) {
+        if (now(CLOCK_MONOTONIC) - t0 >= max_wait_ns) break;
+        const timespec ts = {0, 500000};  // 0.5 ms of sleep = 0 CPU cores
+        if (nanosleep(&ts, nullptr) != 0) break;
+    }
+    return join();
 }
-bool check_cpu(Model* weights,const uint8_t* seed,const uint8_t* reference) {
-    // 32 units tests both worker threads, 2x12 serpentine chunks, AND an 8-unit non-multiple-of-6 tail!
-    const unsigned count = 32u;
-    reset(seed, count, count, true);
-    launch_cpu(weights, seed);
-    return wait_pool() == count && __builtin_memcmp(suffix(count), reference, count * 16u) == 0;
+
+unsigned join_aligned(uint64_t max_suffix, unsigned align_grain, uint64_t max_wait_ns) {
+    if (align_grain > 1u && max_wait_ns > 0 && !stop.load()) {
+        approaching.store(true);
+        const uint64_t t0 = now(CLOCK_MONOTONIC);
+        const unsigned cur = completed();
+        if (uint64_t(cur) < max_suffix) {
+            const unsigned rem = unsigned((max_suffix - uint64_t(cur)) % uint64_t(align_grain));
+            // Snap across a fine-tail GPU step cliff when within 12 units (<= 6 ms, hidden behind L4+head).
+            if (rem > 0u && rem <= 12u) {
+                const uint64_t target_done = uint64_t(cur) + uint64_t(rem);
+                while (!stop.load() && uint64_t(completed()) < target_done) {
+                    const uint64_t elapsed = now(CLOCK_MONOTONIC) - t0;
+                    if (elapsed >= max_wait_ns) break;
+                    const timespec ts = {0, 500000};  // 0.5 ms sleep (0 CPU cores)
+                    if (nanosleep(&ts, nullptr) != 0) break;
+                }
+            }
+        }
+    }
+    return join();
 }
-#ifdef TPOW_AMX_BENCH
-int available() { return allowed; }
-bool configure(Plan p) {
-    if (active || !p.valid() || p.workers>allowed) return false;
-    plan=p;
+
+void abort() {
+    stop.store(true);
+    closing.store(true);
+    (void)wait_pool();
+}
+
+const uint8_t* suffix(unsigned count) {
+    return results + size_t(max_units - count) * 16u;
+}
+
+#ifdef TPOW_VNNI_BENCH
+bool bench_run(const uint8_t* seed, uint64_t first_unit, unsigned n_units,
+               uint64_t deadline_ns, bool paced, BenchStats* stats, uint8_t* out_digests) {
+    if (!init()) return false;
+    if (n_units == 0 || n_units > unsigned(max_units)) return false;
+    const uint64_t w0 = now(CLOCK_MONOTONIC);
+    const uint64_t p0 = now(CLOCK_PROCESS_CPUTIME_ID);
+    start_pool(seed, first_unit + n_units, n_units, !paced, deadline_ns, false);
+    const unsigned done = wait_pool();
+    const uint64_t w1 = now(CLOCK_MONOTONIC);
+    const uint64_t p1 = now(CLOCK_PROCESS_CPUTIME_ID);
+    if (out_digests && done > 0) {
+        memcpy(out_digests, suffix(done), size_t(done) * 16u);
+    }
+    if (stats) {
+        stats->model_ns = (model_done_wall >= w0) ? (model_done_wall - w0) : 0;
+        stats->total_ns = w1 - w0;
+        stats->cpu_ns = p1 - p0;
+        stats->units = done;
+        stats->sha_ni = g_sha_ni;
+        stats->vnni = (VNNI_NATIVE != 0);
+        for (int i = 0; i < g_worker_count && i < 4; ++i) stats->cpus[i] = args[i].cpu;
+    }
     return true;
 }
-Profile profile() {
-    Profile q{};
-    bool valid=true;
-    for(int i=0;i<plan.workers;++i) {
-        auto& r=args[i].stats;
-        q.total+=r.total; q.cycles+=r.cycles; q.thread_ns+=r.thread_ns;
-        valid=valid && r.cycles!=0;
-        for(int j=0;j<5;++j) q.part[j]+=r.part[j];
-    }
-    if(!valid) q.cycles=0;
-    return q;
-}
-unsigned run(const Model* weights,const uint8_t* seed,uint64_t end,unsigned n,Mode m,uint64_t ns) {
-    mode=m;
-    if(m==Mode::exact || m==Mode::profile || m==Mode::counters) return cpu_run(weights,seed,end,n,0);
-    reset(seed,end,max_units,m==Mode::panel);
-    if(m==Mode::timed) {
-        deadline=wall_start+ns;
-    }
-    launch(weights);
-    const unsigned done=wait_pool();
-    return m==Mode::panel ? (stop.load()?0:plan.big*plan.batch*plan.workers) : done;
-}
-void prepare_panel(const Model* weights) {
-    for(int i=0;i<plan.workers;++i) for(unsigned b=0;b<plan.batch;++b)
-        __builtin_memcpy(args[i].batch.buf[b],weights->w+start(2)+i*rows*width,rows*width);
-}
-const int8_t* panel_output(int i,unsigned b) { return args[i].batch.buf[b ? b-1 : plan.batch]; }
 #endif
-} // namespace amx
-#else
+
+}  // namespace amx
+
+#else  // unsupported platform
+
 namespace amx {
 bool supported() { return false; }
-bool uses_cpu_pack() { return false; }
-bool check(const Model*,const uint8_t*,const uint8_t*) { return false; }
-bool check_cpu(Model*,const uint8_t*,const uint8_t*) { return false; }
-void begin(const uint8_t*,uint64_t,uint64_t) {}
-void launch(const Model*) {}
-void launch_cpu(Model*,const uint8_t*) {}
+bool init() { return false; }
+void begin(const uint8_t*, uint64_t, uint64_t) {}
 unsigned completed() { return 0; }
-void observe(uint64_t,uint64_t,unsigned,unsigned) {}
+void observe(uint64_t, uint64_t, unsigned, unsigned) {}
 unsigned join() { return 0; }
+unsigned join_aligned(uint64_t, unsigned, uint64_t) { return 0; }
+unsigned join_settled(uint64_t) { return 0; }
+void abort() {}
 const uint8_t* suffix(unsigned) { return nullptr; }
-#ifdef TPOW_AMX_BENCH
-int available() {return 0;}
-bool configure(Plan) {return false;}
-Profile profile() {return {};}
-unsigned run(const Model*,const uint8_t*,uint64_t,unsigned,Mode,uint64_t) {return 0;}
-void prepare_panel(const Model*) {}
-const int8_t* panel_output(int,unsigned) {return nullptr;}
-#endif
+#ifdef TPOW_VNNI_BENCH
+bool bench_run(const uint8_t*, uint64_t, unsigned, uint64_t, bool, BenchStats*, uint8_t*) {
+    return false;
 }
+#endif
+}  // namespace amx
+
 #endif
