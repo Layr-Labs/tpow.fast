@@ -2368,3 +2368,13 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — Wave #40 Zero-Stall 4-Warp-Parallel `DSMEM v3-C` (`TPOW_L4_DSMEM_RED=1`, `L3_SIDE21=0`, `K=32/B0` intact)
+- **Base:** `c7188b1b` (`PR #741`, `1,299.391 TOPS`).
+- **Forensics from `PR #803` (`1,279.699 TOPS`, `7.0798 s`, `1,434.87 MHz`, `0/7,182` audits):** Disassembly identified `MEMBAR.ALL.CTA` emitted *after* 16 contended `REDG.E.ADD.EF` atomics inside `drain_dsmem_red`, delaying `empty[3]` release and `issue_l4(iter, 1)` past `t=0` WGMMA (`~107 ms`), plus `K=33/NO_B0=1` early `S.pre_tail_l4` join (`cpu_cores_max = 1.8766`).
+- **Changes (`DSMEM v3-C`):**
+  1. Per-WG `peer_ready_bar[0..2]` (`kSmem = 231,584 <= 232,448 B`) removes `barrier.sync 9, 96` and preserves `WG2` stagger.
+  2. Commutative count-2 `dsmem_rx_bar[0..2]` (local `STS.128` arrival + remote `6,144 B` `STAS.128` `expect_tx`) feeds all 4 warps per WG in parallel (`g_w = (tid >> 5) & 3`, 4 registers `s0..s3`).
+  3. Moves `fence.proxy.async.shared::cta` + `kRxDoneBarOff` + `empty[3]` release + `issue_l4(iter, 1)` **strictly before** all `4x REDG.E.ADD.EF` atomics (`0` GMEM ops before fence; `~1,650-2,050` cyc slack before `t=0` WGMMA completes), retaining `-75%` `Main<4,4>` `REDG` (`-93.09 GiB/trial`).
+  4. Isolates `DSMEM v3-C` cleanly (`TPOW_L3_SIDE21=0`, `K=32`, `TPOW_PAR32_NO_B0=0` restoring `cpu_cores_max ~ 1.955`) atop 2-wave L2-resident `62R` `W30=0 MQ8W2`, Uniform Diet (`-564 R2UR`), `48R` `head_digest`, `DEFER_PIPE_GRAPHS=1`, `28R` paired `repack`, `%globaltimer`.
+- **Offline Gates (no local GPU; CUDA 13.0.88 `sm_90a`):** `host_test` PASS (`2/2`), `build-solver.sh sm_90a` PASS (`0` spills across all kernels: `L34<4,4> 168R/STACK:0`, `MQ8W2 62R/STACK:0`), C++ cluster emulator bit-exact (`steps in {1,2,3,5,17,33}`).
