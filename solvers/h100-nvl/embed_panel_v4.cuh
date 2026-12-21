@@ -202,6 +202,79 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 
 } // namespace detail
 
+struct DigestInput {
+    tpow::DigestMidstate mid;
+    uint64_t first;
+    uint32_t valid_b;
+    uint32_t padded_b;
+};
+
+struct DeferredDigest {
+    const DigestInput* input;
+    uint32_t* partials;
+    const uint32_t* bias;
+    uint8_t* result;
+};
+
+constexpr int kRunUnits = 32;
+constexpr int kRunPeriod = kRunUnits / 4;
+
+__device__ __noinline__ void single_digest(const DigestInput* input, unsigned offset,
+                                           const uint32_t* row, uint8_t* result) {
+    alignas(16) uint8_t dig[16];
+    tpow::unit_digest_512_mid(input->mid, input->first + offset, row, dig);
+    reinterpret_cast<uint4*>(result)[offset] = *reinterpret_cast<const uint4*>(dig);
+}
+
+__device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsigned run, unsigned phase,
+                                             uint32_t (*sy)[132], unsigned lane) {
+    constexpr unsigned readers = 128;
+    const unsigned begin = run * kRunUnits;
+    constexpr unsigned chunk = 4;
+    const unsigned start = phase * chunk;
+    uint4* src = reinterpret_cast<uint4*>(prev.partials) + (begin + start) * 128u;
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    if (lane < readers) {
+        uint4 readback[4];
+        #pragma unroll 4
+        for (unsigned word = 0; word < 4u; ++word) {
+            const unsigned i = lane + word * readers;
+            uint4& v = readback[word];
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src+i), "l"(policy) : "memory");
+        }
+        #pragma unroll 4
+        for (unsigned word = 0; word < 4u; ++word) {
+            const unsigned i = lane + word * readers;
+            uint4 v = readback[word];
+            asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
+                         :: "l"(src+i), "r"(0u), "l"(policy) : "memory");
+            const uint32_t u = start + word, f = lane;
+            const uint32_t slice = f >> 3, g = f & 7u;
+            const uint32_t n = slice >> 2, e = slice & 3u;
+            const uint32_t c0 = n * 8u + (e & 1u);
+            const uint32_t q = detail::pack_top(
+                v.x * kQMul + prev.bias[c0 + 0], v.y * kQMul + prev.bias[c0 + 2],
+                v.z * kQMul + prev.bias[c0 + 4], v.w * kQMul + prev.bias[c0 + 6]);
+            const uint32_t q_peer = __shfl_xor_sync(0xffffffffu, q, 8);
+            if ((e & 1u) == 0u) {
+                const uint32_t w0 = __byte_perm(q, q_peer, 0x5140);
+                const uint32_t w1 = __byte_perm(q, q_peer, 0x7362);
+                const uint32_t row_u = g + ((e >> 1) << 3);
+                reinterpret_cast<uint2*>(&sy[u][0])[row_u * 4u + n] = make_uint2(w0, w1);
+            }
+        }
+    }
+    if (start + chunk != kRunUnits) return;
+    asm volatile("barrier.sync 8, 128;" ::: "memory");
+    if (lane < kRunUnits) {
+        single_digest(prev.input, begin + lane, &sy[lane][0], prev.result);
+    }
+    // The following PRG strip's 128-thread barrier completes all reads
+    // of sy before the next digest invocation. Last strip joins the cluster.
+}
+
 template <int CN = 2>
 constexpr int embed_panel_v4_smem_bytes() {
     constexpr int kXSlots = (TPOW_EMB_RING > 0) ? TPOW_EMB_RING : 2;
@@ -219,7 +292,7 @@ embed_panel_v4_body(
     int M_rows,
     int M_tiles,
     int x0_row_base,
-    uint32_t* produced, uint32_t* consumed, int feed_pair)
+    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {})
 {
     using namespace detail;
     static_assert(CN == 2 && (Pages == 0 || Pages >= 2));
@@ -311,6 +384,13 @@ embed_panel_v4_body(
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
                              :: "r"(full_bar + slot * 8) : "memory");
             }
+            if constexpr (Pages) {
+                if (prev.input) {
+                    const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
+                    auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
+                    reduce_digest(prev, run, unsigned(step % kRunPeriod), sy, unsigned(tid - 256));
+                }
+            }
         }
     } else {
         wait_parity(weights, 0);
@@ -328,11 +408,16 @@ embed_panel_v4_body(
             if constexpr (Pages) {
                 if (step >= 3 * Pages && step % 3 != 2) {
                     if (tid == 0) {
+                        // Retry delay as in dadon fa7fc20d. Keep the first read immediate.
+                        const uint32_t* credit = consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3;
                         uint32_t done;
-                        do {
+                        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                     : "=r"(done) : "l"(credit) : "memory");
+                        while (done != 16u) {
+                            asm volatile("nanosleep.u32 %0;" :: "n"(512u) : "memory");
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
-                        } while (done != 16u);
+                                         : "=r"(done) : "l"(credit) : "memory");
+                        }
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
