@@ -2368,3 +2368,8 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — Wave #41 All-10-Role Specialized & Peeled Champion (`wave41_champ`, `0/55` spills, `JG668`, `K=32/B0`)
+- **Base:** `c7188b1b` (`PR #741`, `1,299.391 TOPS`).
+- **Changes:** Extends compile-time role specialization, `0, 1, [2..11], 12..15` loop peeling, `kAdv`, `8B` bias preload, `FirstIter` fold, Uniform-Register Diet, and hoisted `R37_release` across all 10 Front & Rear roles (`L12 Main 158R/0`, `L2 Mid` inner `362->285`, `L2 Side` inner `309->264`, **`L4 Main` pacemaker `161R/0` inner `[2..11]` `396->279` / `-60% R2UR`**, `L3 Mid 158R/0`, **`L3 Side` inner `402->248` / `-82.6% R2UR`**, `L3 Sup` & `L4 Sup` `15/16 BATCH8` `389->255`), paired with `PR #715` `46R` `par32_jg668` (`0.36 ms`, `sav233 = 201.48`), `K=32 / NO_B0=0` (`~1.955` cores), `TPOW_RED_EF=1`, `TPOW_Y1_EN_PURE=0`, `48R` `head_digest`, `28R` paired `repack`, `DEFER_PIPE_GRAPHS=1`, and `%globaltimer`.
+- **Offline Gates (no local GPU; CUDA 13.0.88 `sm_90a`):** `host_test` PASS (`2/2`), `build-solver.sh sm_90a` PASS (`0/55` spills: `STACK:0, LOCAL:0`, `0 STL/LDL` globally).
