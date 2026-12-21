@@ -2368,3 +2368,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — Wave #42B Triple-Crown + `TPOW_Y3_EN_PURE=1` (`3.75 MiB` L2-Resident `Y3` Ring + `L3 Side Regular==1` + `46R JG668`, `K=32`)
+- **Base:** Pure `c7188b1b` (`PR #741`, `1,299.391 TOPS`).
+- **Context:** `PR #850` (`4ac7cb6a`, `STRIKE_W42_TRIPLE_Y3`) achieved `1,298.799 TOPS` (`tops_max = 1,302.714`, `cpu_cores_max = 1.9555`, `0/7,182` audits) on a warm `1,403.72 MHz` runner — our highest recorded clock-normalized efficiency **`0.92526 TOPS/MHz`** (vs `#741` `0.92341`, `#745` `0.92216`, `#826` `0.92070`), with `TPOW_Y3_EN_PURE=0`.
+- **Change:** Single 1-line flip `TPOW_Y3_EN_PURE = 0 -> 1` so the shrunk `3.75 MiB` overlapped `Y3` ring (`-2.25 MiB` smaller than `#741`'s `6.0 MiB`) stays permanently `evict_normal` in L2 alongside `W3/W4` (eliminating `Y3` HBM3 writeback without crowding `W3/W4`).
+- **Offline Gates (no local GPU; CUDA 13.0.88 `sm_90a`):** `host_test` PASS (`8/8`), `build-solver.sh sm_90a` PASS (`rc=0`).
