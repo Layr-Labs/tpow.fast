@@ -6,6 +6,9 @@
 #ifndef TPOW_W_SWIZZLE
 #define TPOW_W_SWIZZLE 32
 #endif
+#ifndef TPOW_ADJ_W
+#define TPOW_ADJ_W 1
+#endif
 #ifdef __CUDACC__
 #define WIRE_HD __host__ __device__
 #else
@@ -24,7 +27,13 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
+#if TPOW_ADJ_W
+    const unsigned panel = packed_k / 128u;
+    const unsigned col_tile = row / 256u;
+    return (((panel >> 1) * 16u + col_tile) * 2u + (panel & 1u)) * 32768u + panel_byte<W>(row % 256u, packed_k % 128u);
+#else
     return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+#endif
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
