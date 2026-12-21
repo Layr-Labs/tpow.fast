@@ -2368,3 +2368,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — Wave #43 `PR #850` Triple-Crown + Alternating Routed Weight Issuers (`kAlternateWeight`, `shot_w43_best`)
+- **Base:** Pure `c7188b1b` (`PR #741`, `1,299.391 TOPS`).
+- **Context:** 39-run live H100 NVL regression (`dTOPS/dMHz = +0.3561`, `dW/dMHz = -0.1024`) confirmed our `PR #850` (`4ac7cb6a`, `1,298.799 @ 1,403.72 MHz`, `368.18 W`, `0.92526 TOPS/MHz`) ranks #1 in both iso-MHz throughput (`ResTOPS@MHz = +1.835`) and iso-MHz cooling (`ResW@MHz = -0.77 W`). `PR #854` (`TPOW_Y3_EN_PURE=1`) burned `+0.66 W`, so `TPOW_Y3_EN_PURE=0` is kept. Wave #43 closed `pi_0 -> W1^T`, cyclic `K`-phase staggering, and Stage-B `P14/P16`.
+- **Changes:** Stacks `kAlternateWeight` (alternating routed `4x4` weight TMA issuers between rows `{0,1}` (`0x3cc3`, slot 0) and `{2,3}` (`0xc33c`, slot 1), cutting peak SM warm-visit TMA volume `640 -> 416 KiB` (`-35%`) across `112/132` SMs) cleanly atop `PR #850` (`46R JG668` at `K=32`, `L3 Side Regular==1`, Stage-B `3.75 MiB` Overlapped `Y3` with `TPOW_Y3_EN_PURE=0`, `R37_release`, `KOFF=2`, `10B`, `EpiRefill4=2`). Modifies only `2/55` kernel bodies, shortens `L34<4,4>` by `-32` insns (`0/256` QMUL conflicts), and reduces `L12<4,4>` stack `72 -> 48 B` on CUDA 13.0.
+- **Offline Gates (no local GPU; CUDA 13.0.88 `sm_90a`):** `host_test` PASS (`8/8 tpow-v1`, `8/8 tpow-tiny`), `build-solver.sh sm_90a` PASS (`rc=0`), C++ DAG/WAR/48-WG verifier (`65,536` events, `401,152` DAG edges, `188,160` multicast WAR checks, `840/840` Y3 schedules, `12/12` fault controls caught).
