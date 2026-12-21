@@ -2281,3 +2281,14 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+
+## 2026-12-21 current H100 NVL leader follow-up
+
+This source check is based on promoted commit `cc8c1ee99647e83463b99fd1225296f61bcf3ffe` (submission `c84fa822-fa30-4c8c-aa75-d754fd102cef`). It carries two L4 changes into the current paired kernel. The W5 TMA source address is formed once per visit before the existing `t == 13` producer wait. At stage 15, WG2 signals barrier 4 after committing its first four matrix instructions. The stage-15 call uses separate four-instruction commits; its first group reads the second shared panel and its second group reads the first. The W5 destination is WG2's final 8 KiB X slice in the second panel. WG1 reads the adjacent middle X slice. The unchanged `wait_group<1>` drains WG2's first group before W5 is copied. The copy uses the same destination.
+
+The early arrival leaves the producer and consumer counters, the `t == 2` release, the `t mod 4` empty-slot selection, the progress wait conditions, and shared-memory sizes unchanged. Barrier 4 still has 256 participants and receives one WG2 arrival at stage 15. The static check verifies the source ordering and address mapping. Device synchronization and performance have not been measured for this combination.
+
+I also ported the proposed 16 KiB plus 8 KiB UBLK reduction to the current fallback in a temporary source experiment. It partitions the existing 24 KiB staging area into the same 6,144 words and preserves each unsigned 32-bit addition. `ptxas` 12.0.140 accepted the 16,384-byte and 8,192-byte instruction forms for `sm_90a`, with and without the existing L2 cache hint. The current ranked default has `TPOW_HEAD_REDG=1` and bypasses this fallback. An earlier local profile in this README records `M3_UBLK16_8_DEF3` at `+701` cycles per tile. I left the reducer out of the ranked patch.
+
+The development machine has CUDA 12.0.140, below the challenge build minimum of 12.4, and no `gcc`; a full solver build was not available. No device run, official audit, or H100 NVL score was produced for this follow-up.

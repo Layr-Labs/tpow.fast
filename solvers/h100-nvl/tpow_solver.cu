@@ -2433,6 +2433,14 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 const bool is_sup_c = (M == 1) ? (SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                 const unsigned bank_cur = is_sup_c ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
+                // The routed W5 slice is fixed for this visit. Form its TMA
+                // source before the independent producer wait at t == 13.
+                const char* src5_tma = nullptr;
+                if constexpr (TPOW_PIPE_W5_TMA != 0) {
+                    const unsigned fc_w5 = (cta_meta >> 4) & 15u;
+                    const unsigned col_w5 = is_sup_c ? (2u * (iter & 7u) + fc_w5) : fc_w5;
+                    src5_tma = reinterpret_cast<const char*>(c_pipe.w5p) + size_t(col_w5) * 8192u;
+                }
                 uint2 first_bias[4];
 
                 // L4 stage macro and split final visit adapted from dadon 39498f23.
@@ -2461,6 +2469,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                 std::make_index_sequence<128>{}); \
                         } \
                         if (!batch8_step || i == 1) cute::warpgroup_commit_batch(); \
+                        if (i == 0 && t == TPOW_STAGGER_T && wg == 2 && !batch8_step) \
+                            asm volatile("barrier.arrive 4, 256;" ::: "memory"); \
                         if constexpr (kHeadUblkDefer) { \
                             if (i == 0 && t == 0 && iter > 0 && wg == 1 && (tid & 127) < 32) { \
                                 if (elected) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory"); \
@@ -2490,7 +2500,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                             pipe_wait_ge<6u>(c_pipe.sup_prod_done + ((iter + 1u) >> 3)); \
                         } \
                     } \
-                    if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory"); \
+                    if (t == TPOW_STAGGER_T && wg == 2 && batch8_step) \
+                        asm volatile("barrier.arrive 4, 256;" ::: "memory"); \
                     if constexpr (kHeadUblkDefer) { \
                         if (t == 0 && iter > 0 && wg == 2 && (tid & 127) < 32) { \
                             if (elected) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory"); \
@@ -2511,9 +2522,6 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
-                            const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
-                            const unsigned col_w5 = is_sup_c ? (2u * (iter & 7u) + fc_w5) : fc_w5; \
-                            const auto* src5 = reinterpret_cast<const char*>(c_pipe.w5p) + size_t(col_w5) * 8192u; \
                             const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192; \
                             if constexpr (TPOW_PIPE_W5_TMA != 0) { \
                                 if (tid == 256) { \
@@ -2524,13 +2532,16 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                                  :: "r"(hbar) : "memory"); \
                                     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint " \
                                                  "[%0], [%1], 8192, [%2], %3;" \
-                                                 :: "r"(dst5), "l"(src5), "r"(hbar), "l"(w5_pol) : "memory"); \
+                                                 :: "r"(dst5), "l"(src5_tma), "r"(hbar), "l"(w5_pol) : "memory"); \
                                 } \
                             } else { \
+                                const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
+                                const unsigned col_w5 = is_sup_c ? (2u * (iter & 7u) + fc_w5) : fc_w5; \
+                                const auto* src5_cp = reinterpret_cast<const char*>(c_pipe.w5p) + size_t(col_w5) * 8192u; \
                                 for (int n = 0; n < 4; ++n) { \
                                     const unsigned off = n * 2048 + (tid & 127) * 16; \
                                     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" \
-                                                 :: "r"(dst5 + off), "l"(src5 + off) : "memory"); \
+                                                 :: "r"(dst5 + off), "l"(src5_cp + off) : "memory"); \
                                 } \
                                 asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory"); \
                                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); \
