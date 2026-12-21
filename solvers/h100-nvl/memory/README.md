@@ -1,5 +1,321 @@
 # H100 NVL: solver notes
 
+## Specialize the last matrix step in L4 by warpgroup, 2026-12-21 UTC
+
+[Commit eight operations together in groups zero and one](lastcommit.md)
+leaves the two partial waits and the split commit
+in group two. Timing pending.
+
+## Return L4 before acquiring the next visit, 2026-12-21 UTC
+
+[1297.157 TOPS, 0.7028 percent spread](returnfirstresult.md).
+All 7182 audits passed. The quickest trial at
+1304.397 TOPS did not translate to a median
+gain. Restored the step thirteen poll.
+
+## Twelve shared bands on the 32-grid worker, 2026-12-21 UTC
+
+[1298.386 TOPS, 0.1832 percent spread](twelvebandsresult.md).
+All 7182 audits passed. The measured median
+trailed the eight-band version by 0.228 TOPS
+and the 6 MiB parent by 2.233 TOPS. Reverted.
+
+## Live opening with fixed addresses, 2026-12-21 UTC
+
+[1298.072 TOPS with 7182 successful audits](pagepanelresult.md).
+Removing forty uniform constant loads in the main
+opening body left the median between the two setup
+controls. Reverted.
+
+## Move the previous projection after the next commit, 2026-12-21 UTC
+
+[1294.202 TOPS with all 7182 audits passing](warmprojectionresult.md).
+The median lost 6.417 TOPS from 8f1f10ea at a
+higher clock. Reverted.
+
+## Split each weight issuer pair across slots, 2026-12-21 UTC
+
+[1298.786 TOPS with 0.0730 percent spread](splitissuersresult.md).
+All 7182 audits passed. The gain of 1.493 TOPS over the
+combined parent leaves it below the individual side loop.
+Reverted.
+
+## Alternate weight issuers with the separate L3 loop, 2026-12-21 UTC
+
+[1297.293 TOPS in the combined build](joinedroutesresult.md).
+The three changed kernels matched their respective individual
+builds. All 7182 audits passed, but even the fastest trial
+trailed both individual medians. Reverted.
+
+## Alternate ownership of the last L2 columns, 2026-12-21 UTC
+
+[1292.898 TOPS with eight handoffs per grid](openingbalanceresult.md).
+All 7182 audits passed. The shorter schedule for the narrow
+clusters did not improve the median. Reverted.
+
+## Split the additional projections, 2026-12-21 UTC
+
+[1290.132 TOPS on the H100 NVL](splitstripsresult.md).
+The two pairs now take half the columns each on inserted
+strips, with less intermediate storage. All 7182 audits
+passed. Reverted the additional closing launch.
+
+## One producer checks the local slot, 2026-12-21 UTC
+
+[9381ae3e reached 1298.194 TOPS](oneproducerresult.md). All
+7182 audits passed. The first trial reached 1303.017 TOPS and
+the median fell between the controls. Restored the original check.
+
+## Lower priority for extra projection weights, 2026-12-21 UTC
+
+[ded15fec scored 1289.329 TOPS](deferredweightsresult.md) with
+7182 clean audits. The median improved on 41e4240f by 3.088 TOPS,
+within the measured spread, and trailed 8f1f10ea by 11.290 TOPS.
+Restored the original division of work.
+
+## Complete strips on the large L3 producers, 2026-12-21 UTC
+
+[41e4240f scored 1286.241 TOPS](delayedgroupsresult.md). All
+7182 audits passed, but the median took 77.866 ms longer than
+8f1f10ea. The extra pair can bring W4 onto the producer half.
+Keep the source for an isolated hint test and use the original
+work distribution as the baseline.
+
+## Alternating weight issues, 2026-12-21 UTC
+
+[28d67730 measured 1299.660 TOPS](alternateweightsresult.md) with
+7182 clean audits. The median fell between two control measurements
+and missed the required margin over 1299.391. Restore the original
+issuers for the next individual comparison.
+
+## Middle weight suppliers, 2026-12-21 UTC
+
+[The four-pair issue pattern measured 1295.219 TOPS](middleissuersresult.md)
+in ed301a5e. All 7182 audits passed. The first timed trial reached
+1300.436 TOPS but the median trailed both controls. Reverted.
+
+## Eight shared L1 bands, 2026-12-21 UTC
+
+[The compact opening measured 1297.716 TOPS](sharedopeningresult.md)
+in efc9d94c. All 7182 audits passed. The best timed trial reached
+1299.328 TOPS. Restore the original opening for further comparisons.
+
+## Isolated 38-grid capacity, 2026-12-21 UTC
+
+[The larger batch measured 1297.022 TOPS](widerbundleresult.md)
+in 86447364. All 7182 audits passed. The median
+was 19.316 ms slower than the 32-grid parent. I
+restored that size.
+
+## Specialization with twelve common bands, 2026-12-21 UTC
+
+[The PR 834 combination measured 1296.015 TOPS](sharedpairsresult.md)
+in f162c91b. All 7182 audits passed. The median
+was 22.572 ms slower than d39d7db9, so I dropped
+the combination.
+
+## Eight shared L3 bands, 2026-12-21 UTC
+
+[The 4.5 MiB layout measured 1298.614 TOPS](commonbandsresult.md)
+in c1e12310. All 7182 audits passed. The median
+exceeded the time of 8f1f10ea by 10.750 ms. I
+dropped this layout for the closing products.
+
+## Narrow L2 paths, 2026-12-21 UTC
+
+[Separating both retained steps measured 1298.186 TOPS](retainedstepsresult.md)
+in bc709f1a. All 7182 audits passed. The median
+was 13.052 ms slower than 8f1f10ea. I restored
+the original loop for the two narrow L2 shapes.
+
+## Final L4 slot collection, 2026-12-21 UTC
+
+[Moving the projection credit to group one measured 1296.117 TOPS](lastcreditresult.md)
+in 047661aa. All 7182 audits passed. The tight
+0.1103 percent spread was entirely below the
+two original control medians. I restored group zero.
+
+## Closing pair schedule, 2026-12-21 UTC
+
+[Combining the earlier L4 stagger and the regular L3 pairs measured 1297.865 TOPS](closingpairresult.md)
+in 40594c61. All 7182 audits passed. Neither
+change benefited measurably from the other.
+
+## Earlier signal in the live opening, 2026-12-21 UTC
+
+[Moving the opening signal ahead by one panel scored 1292.944 TOPS](firstpanelresult.md)
+in 2799ec0a. All 7182 audits passed. The run
+fell below both controls. I restored the original
+stagger in both opening products.
+
+## Dedicated L3 pairs for the final two columns, 2026-12-21 UTC
+
+[The specialized producer reached 1300.619 TOPS](regularproducerresult.md)
+in 8f1f10ea with all 7182 audits passing. This
+exceeded the controls. The 0.5 percent promotion
+threshold still requires a further 5.269 TOPS.
+
+## The last two columns at step twelve, 2026-12-21 UTC
+
+[Fixed interior order reached 1297.823 TOPS](twelfthstepresult.md)
+in 6ead2b28. The 7182 audits passed. The earlier
+split threshold run was 0.425 TOPS faster.
+
+## Computing the projection destination earlier, 2026-12-21 UTC
+
+[Moving the address and eviction hint reached 1295.329 TOPS](partialbaseresult.md)
+in 9e1ab9e2. All 7182 audits passed, but the
+1301.750 TOPS first call did not hold across trials.
+
+## Resetting all four fixed-column accumulators, 2026-12-21 UTC
+
+[Sixteen shared reads in each epilogue reached 1294.734 TOPS](fourresetsresult.md)
+in 5cd997c7. All 7182 audits passed. The two
+control medians were higher, so I reverted this.
+
+## Combined publication and retry experiment, 2026-12-21 UTC
+
+[Combining the earlier start with the other scheduling changes measured 1296.191 TOPS](stagedacquireresult.md)
+in eae44600 with all 7182 audits passing. I restored
+the original checks, preload and addresses.
+
+## L3 adjacent activations, 2026-12-21 UTC
+
+[Combining activation panels on the regular L3 pairs measured 1296.794 TOPS](adjacentactivationsresult.md)
+in a944612e with all 7182 audits passing. I restored
+the original L2 output and L3 input layouts.
+
+## Last-step stagger signal, 2026-12-21 UTC
+
+[Moving group two's arrival to the first commit measured 1298.796 TOPS](midcommitresult.md)
+in af01e894. All 7182 audits passed. I restored the
+second-commit timing in the routed closing kernel.
+
+## Routed opening queue, 2026-12-21 UTC
+
+[Pairing the odd step with the next even step measured 1293.775 TOPS](secondqueueresult.md)
+in 692ed49f with all 7182 audits passing. I restored
+the original waits in group one.
+
+## Last two routed returns, 2026-12-21 UTC
+
+[Reducing the final return masks measured 1295.274 TOPS](rowreturnresult.md)
+in 67a88a19. All 7182 audits passed. I restored
+the regular four-step counter schedule.
+
+## First product stage return, 2026-12-21 UTC
+
+[Moving the even return to group two measured 1296.477 TOPS](evenleaderresult.md)
+in 4f706d97 with all 7182 audits passing. I restored
+group zero as collector for both slots.
+
+## Alternate reduction order, 2026-12-21 UTC
+
+[Sending the upper half first on odd columns measured 1297.138 TOPS](separatewritesresult.md)
+in f4bc36b0. All 7182 audits passed. The result fell inside
+the range of the controls. I restored the original order.
+
+## Earlier L3 page check, 2026-12-21 UTC
+
+[Moving the wait to step five gave 1297.103 TOPS](fifthstepreturnresult.md)
+in db81cfd6. All 7182 audits passed. The result was
+within 0.030 TOPS of the slower unchanged run. I
+restored the original wait.
+
+## Cache policy on the shared L3 input, 2026-12-21 UTC
+
+[Normal input priority measured 1297.323 TOPS](inputpriorityresult.md)
+in 86395748. All 7182 audits passed. The result fell
+between the unchanged runs. Original hints restored.
+
+## Four-step groups in the closing pair, 2026-12-21 UTC
+
+[Moving the first two L4 steps outside the repeated region scored 1295.804 TOPS](fourstepclosingresult.md)
+in be2a1fe3. The 7182 audits passed. The shorter
+expanded loop trailed both controls. Reverted.
+
+## Two register fences in the routed projection, 2026-12-21 UTC
+
+[Five early fragments and three late ones scored 1296.649 TOPS](secondfenceresult.md)
+in da3cdffb. All 7182 audits passed. The earlier first
+issue did not improve the median. Reverted.
+
+## L3 input prefetch from the middle cluster, 2026-12-21 UTC
+
+[Sending L2 hints four steps early scored 1295.371 TOPS](middleprefetchresult.md)
+in 9dda1e93. All 7182 audits passed. The best timed
+trial fell below both control medians. Reverted.
+
+## Matrix load resets measured, 2026-12-21 UTC
+
+[9fed76e2 reached 1289.603 TOPS](matrixoriginresult.md).
+All five trials finished below both controls. Keep the
+original opening reset despite the longer native tail.
+
+## Two publication thresholds measured, 2026-12-21 UTC
+
+[ab73aa92 reached 1298.248 TOPS](fourteenfirstresult.md).
+All audits passed. The gain against one control fell
+inside the variation between controls. The original
+L4 panel order and single wait were restored.
+
+## Two issuing warps measured, 2026-12-21 UTC
+
+[4bb30751 passed the audits at 1294.822 TOPS](twosendersresult.md).
+Both controls were faster. The original issue path was restored.
+
+## Sixteen independent L4 loads measured, 2026-12-21 UTC
+
+[41e00916 reached 1297.833 TOPS](resetvectorsresult.md)
+and passed all audits. Its median was inside the range
+of the two identical controls. The change was reverted.
+
+## Moving seven requests behind commits measured, 2026-12-21 UTC
+
+[7f8f9354 reached 1253.980 TOPS](oddcommitresult.md).
+All 7182 audits passed, but the slowdown was substantial
+despite a higher median clock. Restore the early requests.
+
+## Two-row clusters measured, 2026-12-21 UTC
+
+[b15c2435 scored 1297.271 TOPS](verticalweightsresult.md).
+All 7182 audits passed. The result fell inside the range
+of the two unchanged controls. Retain the horizontal pairs.
+
+## Counter polling measured, 2026-12-21 UTC
+
+[f813dd81 reached 1298.135 TOPS](counteracquireresult.md).
+The median fell between two runs of the unmodified control.
+All 7182 audits passed. Keep the existing acquire loads.
+
+## Side column packing measured, 2026-12-21 UTC
+
+[3ac2d0db measured 1296.513 TOPS](sideimagesresult.md).
+All 7182 audits passed. The two-column duplicate images did
+not raise the median above either identical control. Revert.
+
+## Dedicated senders measured, 2026-12-21 UTC
+
+[23c5b96f measured 1296.506 TOPS](pairedpublishersresult.md).
+All 7182 audits passed. Separate runs of the identical
+ten-file control measured 1300.247 and 1297.073.
+Retain the original transfer assignment on the large clusters.
+
+## Routed square returns measured, 2026-12-21 UTC
+
+[1436d078 measured 1296.216 TOPS](squarereturnsresult.md).
+All 7182 audits passed. The ten-file setup-only control
+327415e6 reached 1300.247 TOPS. Drop self exclusion alone
+from the two main squares.
+
+## Routed projection retention measured, 2026-12-21 UTC
+
+[158a5f83 measured 1290.793 TOPS](residentprojectionresult.md).
+All 7182 audits passed. Even the fastest timed trial
+took longer than the slowest in d8afc2b6. Revert to
+the split final stage with a bulk copy. The new
+promoted control is 7d18ca44 at 1299.391 TOPS.
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).
@@ -86,6 +402,17 @@ All 4,194,304 records matched their controls for every run above. Each run check
 3. +0.428%, +0.596%, +0.625%, +0.365%, +0.518%, +0.766%
 
 Across 41 lengths and offsets the automatic and VNNI versions matched repeated and fragmented requests, 22,885,969 units each before repetition. Separate fault builds exercised 18 real admission cancellations over nine cases and a forced topology fallback. I checked the next requests too. On SXM, initcheck, memcheck and synccheck reported zero errors for a 405,395-unit run. I repeated memcheck and synccheck on a later live front in a 1,013,760-unit request to exercise the previous output. These are tests of specific schedules. The admission guard and independent fallback remain necessary.
+
+## First place on H100 NVL, 2026-12-21 UTC
+
+[Yukon promoted c84fa822 at 1292.875 TOPS](jointpairsresult.md).
+[PR 653](https://github.com/Layr-Labs/tpow.fast/pull/653)
+merged as `cc8c1ee99647e83463b99fd1225296f61bcf3ffe`.
+The median cleared the promotion threshold by 4.119 ms.
+The [submitted note](jointpairs.md) explains the two changes
+and the checks on the generated code. Keep this worker as
+the baseline. See the [leaderboard findings and four local
+experiments](followupchecks.md) for what we held back.
 
 ## Test the two pair changes together, 2026-12-21 UTC
 
