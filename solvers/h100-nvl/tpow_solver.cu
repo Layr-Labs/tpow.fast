@@ -199,7 +199,7 @@
 #define TPOW_MAIN_4X4 1       // 1: Main<4,4> + Mid<4,2> + Side<1,2> (-50% W L2 reads, unified 12 KiB X TMA; +2.72 TOPS / -1.30 W / +0.00224 eff on Yukon!)
 #endif
 #ifndef TPOW_GPR_KOFF
-#define TPOW_GPR_KOFF 1       // 0: UR17 mov+lop3; 1: H0 (!HEAD) loop-hoisted 1-GPR rkoff MOV refill (-73->9 UR17 port collisions, -42..-69 cyc/tile, -0.05..-0.18W Pss / -0.07..-0.87W Pej, +1.07 med TOPS NVL); 2: H0+H1
+#define TPOW_GPR_KOFF 2       // 0: UR17 mov+lop3; 1: H0 (!HEAD) loop-hoisted 1-GPR rkoff MOV refill (-73->9 UR17 port collisions, -42..-69 cyc/tile, -0.05..-0.18W Pss / -0.07..-0.87W Pej, +1.07 med TOPS NVL); 2: H0+H1
 #endif
 #ifndef TPOW_ASYM_REL
 #define TPOW_ASYM_REL 1       // 1: M==4 non-W-issuer rows (r_c=2,3) wait on N row consumers only (-21.8% cluster DSMEM mbarrier arrives & wait_empty stalls; 0 extra regs)
