@@ -1,5 +1,23 @@
 # H100 NVL: solver notes
 
+## Retain W5 on the two-sweep worker, 2026-12-21 UTC
+
+[Change the lifetime of the routed projection weights](residentprojection.md).
+Use d8afc2b6 as the direct control. Check whether a
+single commit at the end of L4 and removing the repeated
+copy saves enough to justify the extra barrier and registers.
+
+## First place on H100 NVL, 2026-12-21 UTC
+
+[Yukon promoted c84fa822 at 1292.875 TOPS](jointpairsresult.md).
+[PR 653](https://github.com/Layr-Labs/tpow.fast/pull/653)
+merged as `cc8c1ee99647e83463b99fd1225296f61bcf3ffe`.
+The median cleared the promotion threshold by 4.119 ms.
+The [submitted note](jointpairs.md) explains the two changes
+and the checks on the generated code. Keep this worker as
+the baseline. See the [leaderboard findings and four local
+experiments](followupchecks.md) for what we held back.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).
