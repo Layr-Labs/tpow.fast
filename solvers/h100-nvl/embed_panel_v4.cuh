@@ -83,6 +83,8 @@ __device__ __forceinline__ void wait_parity_short(uint32_t bar, uint32_t parity)
                  "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
 }
+__constant__ uint32_t kFeedShaK[64] = TPOW_SHA256_K;
+
 #if TPOW_EMB_FASTPRG
 __device__ __forceinline__ uint32_t emb_sha_s0(uint32_t x) { return tpow::rotr(x, 7) ^ tpow::rotr(x, 18) ^ (x >> 3); }
 __device__ __forceinline__ uint32_t emb_sha_s1(uint32_t x) { return tpow::rotr(x, 17) ^ tpow::rotr(x, 19) ^ (x >> 10); }
@@ -111,6 +113,7 @@ __device__ __forceinline__ FastPrgRegs make_fast_prg(const EmbedInput& in) {
     f.blocks = in.blocks;
     return f;
 }
+
 __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ctr, uint32_t out[8]) {
     constexpr uint32_t K[64] = TPOW_SHA256_K;
     uint32_t w[16];
@@ -146,11 +149,15 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
     w[14] = kS0_416 + w[7] + emb_sha_s1(w[12]); rnd(K[30] + w[14]);
     w[15] = f.c31 + w[8] + emb_sha_s1(w[13]); rnd(K[31] + w[15]);
     w[0] = f.c32 + w[9] + emb_sha_s1(w[14]); rnd(K[32] + w[0]);
-    #pragma unroll
-    for (int i = 33; i < 64; ++i) {
-        uint32_t wi = w[i & 15] + emb_sha_s0(w[(i - 15) & 15]) + w[(i - 7) & 15] + emb_sha_s1(w[(i - 2) & 15]);
-        w[i & 15] = wi;
-        rnd(K[i] + wi);
+    #pragma unroll 1
+    for (int t = 32; t < 64; t += 16) {
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (t == 32 && j == 0) continue;
+            uint32_t wi = w[j] + emb_sha_s0(w[(j + 1) & 15]) + w[(j + 9) & 15] + emb_sha_s1(w[(j + 14) & 15]);
+            w[j] = wi;
+            rnd(kFeedShaK[t + j] + wi);
+        }
     }
     out[0] = __byte_perm(0x6a09e667u + a, 0u, 0x0123u);
     out[1] = __byte_perm(0xbb67ae85u + b, 0u, 0x0123u);
@@ -219,11 +226,100 @@ struct DeferredDigest {
 constexpr int kRunUnits = 32;
 constexpr int kRunPeriod = kRunUnits / 4;
 
-__device__ __noinline__ void single_digest(const DigestInput* input, unsigned offset,
-                                           const uint32_t* row, uint8_t* result) {
-    alignas(16) uint8_t dig[16];
-    tpow::unit_digest_512_mid(input->mid, input->first + offset, row, dig);
-    reinterpret_cast<uint4*>(result)[offset] = *reinterpret_cast<const uint4*>(dig);
+__device__ __forceinline__ void feed_compress(uint32_t st[8], uint32_t w[16]) {
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+    auto rnd = [&](uint32_t kw) {
+        uint32_t S1 = tpow::rotr(e, 6) ^ tpow::rotr(e, 11) ^ tpow::rotr(e, 25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + S1 + ch + kw;
+        uint32_t S0 = tpow::rotr(a, 2) ^ tpow::rotr(a, 13) ^ tpow::rotr(a, 22);
+        uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+        h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + S0 + mj;
+    };
+    #pragma unroll 1
+    for (int t = 0; t < 64; t += 16) {
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (t != 0) {
+                uint32_t u = w[(j + 1) & 15], v = w[(j + 14) & 15];
+                uint32_t s0 = tpow::rotr(u, 7) ^ tpow::rotr(u, 18) ^ (u >> 3);
+                uint32_t s1 = tpow::rotr(v, 17) ^ tpow::rotr(v, 19) ^ (v >> 10);
+                w[j] += s0 + w[(j + 9) & 15] + s1;
+            }
+            rnd(kFeedShaK[t + j] + w[j]);
+        }
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+__device__ __forceinline__ void single_digest(const DigestInput* input, unsigned offset,
+                                              const uint32_t* y32, uint8_t* result) {
+    const tpow::DigestMidstate& mid = input->mid;
+    const uint64_t unit = input->first + offset;
+    uint32_t st[8];
+    {
+        uint32_t w[16];
+        #pragma unroll
+        for (int i = 0; i < 10; ++i) w[i] = mid.w[i];
+        w[10] = tpow::bswap32(static_cast<uint32_t>(unit));
+        w[11] = tpow::bswap32(static_cast<uint32_t>(unit >> 32));
+        const uint4 v0 = reinterpret_cast<const uint4*>(y32)[0];
+        w[12] = tpow::bswap32(v0.x); w[13] = tpow::bswap32(v0.y);
+        w[14] = tpow::bswap32(v0.z); w[15] = tpow::bswap32(v0.w);
+
+        uint32_t a = mid.act[0], b = mid.act[1], c = mid.act[2], d = mid.act[3];
+        uint32_t e = mid.act[4], f = mid.act[5], g = mid.act[6], h = mid.act[7];
+        auto rnd = [&](uint32_t kw) {
+            uint32_t S1 = tpow::rotr(e, 6) ^ tpow::rotr(e, 11) ^ tpow::rotr(e, 25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = h + S1 + ch + kw;
+            uint32_t S0 = tpow::rotr(a, 2) ^ tpow::rotr(a, 13) ^ tpow::rotr(a, 22);
+            uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+            h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + S0 + mj;
+        };
+        #pragma unroll
+        for (int j = 10; j < 16; ++j) rnd(kFeedShaK[j] + w[j]);
+        #pragma unroll 1
+        for (int t = 16; t < 64; t += 16) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                uint32_t u = w[(j + 1) & 15], v = w[(j + 14) & 15];
+                uint32_t s0 = tpow::rotr(u, 7) ^ tpow::rotr(u, 18) ^ (u >> 3);
+                uint32_t s1 = tpow::rotr(v, 17) ^ tpow::rotr(v, 19) ^ (v >> 10);
+                w[j] += s0 + w[(j + 9) & 15] + s1;
+                rnd(kFeedShaK[t + j] + w[j]);
+            }
+        }
+        st[0] = 0x6a09e667u + a; st[1] = 0xbb67ae85u + b;
+        st[2] = 0x3c6ef372u + c; st[3] = 0xa54ff53au + d;
+        st[4] = 0x510e527fu + e; st[5] = 0x9b05688cu + f;
+        st[6] = 0x1f83d9abu + g; st[7] = 0x5be0cd19u + h;
+    }
+
+    uint32_t m[16];
+    #pragma unroll 1
+    for (int blk = 0; blk < 8; ++blk) {
+        const uint4* pv = reinterpret_cast<const uint4*>(y32 + 4 + blk * 16);
+        #pragma unroll
+        for (int q = 0; q < 3; ++q) {
+            const uint4 v = pv[q];
+            m[4 * q + 0] = tpow::bswap32(v.x); m[4 * q + 1] = tpow::bswap32(v.y);
+            m[4 * q + 2] = tpow::bswap32(v.z); m[4 * q + 3] = tpow::bswap32(v.w);
+        }
+        if (blk < 7) {
+            const uint4 v = pv[3];
+            m[12] = tpow::bswap32(v.x); m[13] = tpow::bswap32(v.y);
+            m[14] = tpow::bswap32(v.z); m[15] = tpow::bswap32(v.w);
+        } else {
+            m[12] = 0x80000000u; m[13] = 0u; m[14] = 0u; m[15] = 560u * 8u;
+        }
+        feed_compress(st, m);
+    }
+
+    reinterpret_cast<uint4*>(result)[offset] = make_uint4(
+        tpow::bswap32(st[0]), tpow::bswap32(st[1]), tpow::bswap32(st[2]), tpow::bswap32(st[3]));
 }
 
 __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsigned run, unsigned phase,

@@ -456,7 +456,7 @@ bool budget() {
         if (delay<0) return cancel();
         if (!delay) return true;
         if (closing.load()) return false;
-        if (vnni_mode && approaching.load() && delay > 20000) delay = 20000;
+        if (vnni_mode && approaching.load() && delay > 60000) delay = 60000;
         const timespec ts={0,delay};
         if (nanosleep(&ts,nullptr)!=0) return cancel();
     }
@@ -477,7 +477,7 @@ bool synchronize(Args& arg) {
 #if T8_NATIVE
             _mm_pause();
 #endif
-            if (++spins==65536) {
+            if (++spins==4096) {
                 spins=0;
                 if (!budget()) return false;
             }
