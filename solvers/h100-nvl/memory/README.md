@@ -2368,3 +2368,13 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — STRIKE_741_ZERO_SPILL (offline sm_90a verified; awaiting H100 NVL validation)
+- **Base:** `c7188b1b` (`PR #741`, `1,299.391 TOPS`, `1,407.162 MHz`, `368.46 W`).
+- **Changes (all 100% bit-exact, `K = 32`, `0` sleep in `tpow_init`):**
+  1. **Zero-Spill Warp-Uniform `ax` Broadcast (`hidden_pipe_l12<4,4,true>`, `hidden_pipe_l34<4,4,true>`, `hidden_pipe_l34<4,2,true>`):** `__shfl_sync(0xffffffffu, ax, 0)` on the warp-uniform X descriptor base eliminates 100% of register spills across all three hot pipelined kernels without rolling or unsplitting (`L12<4,4,true>`: `168->159R`, `152->0 B` stack, `51 STL / 71 LDL -> 0 / 0`, `357->176 R2UR`; `L34<4,4,true>`: `24->0 B` stack, `7 STL / 8 LDL -> 0 / 0`, `301->196 R2UR`; `L34<4,2,true>`: `168->154R`, `32->0 B` stack, `6 STL / 8 LDL -> 0 / 0`, `201->96 R2UR`; static `IGMMA` unchanged at `160/120/80`).
+  2. **Stage-A `X0` (`3 MiB`) + `X1` (`6 MiB`) L2 Residency (`TPOW_Y1_EN_PURE = 1`) + `L4 Mid` Plain TMA:** Extends `PR #741`'s Stage-B `L2::evict_normal` + plain multicast TMA policy to Stage-A's `L0 -> ring_sup` (`OnlineChunks > 0`), `L1 -> ring_main` (`Role == 1`), `L1/L2` TMA ring reads, and `L4 Mid` (`M == 4`), while keeping `L2 -> act0` (`25.5 GiB`) and non-online `L0 -> act0` strictly `L2::evict_first`.
+  3. **1-Launch Persistent `par32_jg668` (`W30 = 0`, `46R/0` spills) on `W1..W4`** (ported verbatim from `PR #715`, `d8afc2b6`), keeping `W0` on stock 6-round `Dual-ParC4 + Sub1024`.
+  4. **Split Deferred Pipe CUDA Graphs (`TPOW_DEFER_PIPE_GRAPHS = 1`)** for `B1..B10` (ported verbatim from `PR #734`, `415fed47`).
+  5. **Paired `u32` `repack_hidden_sw128_4_kernel` (`32 -> 28R`)** + **`%globaltimer` 4x-retry `discover_ugpu_cluster_map()`**.
+- **Offline Verification (`CUDA 13.0.1` + CUTLASS `v3.9.2`, no local GPU):** `tools/run-host-test.sh` `2/2` PASS; `tools/build-solver.sh sm_90a` PASS (`rc=0`); `nvcc -arch=sm_90a -Xptxas=-v` + `cuobjdump --dump-sass` confirmed `0` stack / `0` spills across all pipelined kernels. Live H100 NVL TOPS, power, clocks, CPU cores, and 7,182-unit audits are unmeasured until Yukon runner validation.
