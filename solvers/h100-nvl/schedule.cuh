@@ -206,6 +206,30 @@ SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
 }
 
 #ifdef __CUDACC__
+// Only the successful observation imports the producer's writes.
+// Section 8.8 of the PTX ISA allows a strong read
+// followed by an acquire fence. Keep GPU scope at both ends.
+// The caller still handles any proxy transition for TMA.
+template<unsigned Target, unsigned SpinNs, bool Exact = false>
+__device__ __forceinline__ void wait_counter(const uint32_t* p) {
+    unsigned val;
+    do {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(p) : "memory");
+#else
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(p) : "memory");
+#endif
+        if (Exact ? val == Target : val >= Target) break;
+        if constexpr (SpinNs != 0u)
+            asm volatile("nanosleep.u32 %0;" :: "n"(SpinNs) : "memory");
+    } while (true);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
+    asm volatile("fence.acquire.gpu;" ::: "memory");
+#endif
+}
+
 // Only consumer waits may sleep. Producer empty[] waits use the short form.
 __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
     asm volatile("{ .reg .pred p;\n"
