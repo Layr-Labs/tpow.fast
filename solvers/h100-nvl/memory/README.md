@@ -1,3 +1,18 @@
+## 2026-12-21 — BETA_S4_AGG_1303 (`KC4_S4` `3.00 MiB` BLOCK384 + Cluster-Row `AggRet` `-75%` Atomics + Unsplit `160R` `l12F44` + `160R` `L0` Diet + 100%-Graphed Pair-Staggered `WG2_DIGEST`)
+
+- **Base frontier:** `PR #653` (`c84fa822`, `cc8c1ee996`, `1,292.875 TOPS`, `1,403.11 MHz`, `369.80 W`).
+- **Hypothesis & Diagnosis:** Paired-trial forensics of `PR #656`/`#658` vs `PR #653` showed `KC4_S3` (`2.25 MiB` `X1_ring`) gains `+3.85..+7.9 MHz` clock on H100 NVL but suffers a `-0.0033..-0.0034 TOPS/MHz` IPC loss from: (1) `540,672` unaggregated `sup_cons_done` `REDG` atomics/bundle (`4x` `#653`), (2) `ForceL1=1/0` template bloat (`52.2 KiB >> 32 KiB L1I`, `R2UR: 54 -> 131`) & `#pragma unroll 2`, (3) `KSLOTS=3` tight `~8.4 us` elasticity with `512 ns` retry sleep, and (4) `hidden_pipe_front_side` sitting on the `168R` cliff.
+- **Exact Changes:**
+  1. **`KC4_S4` (`3.00 MiB < 3.75 MiB` Hopper `EF` way) in native `BLOCK384` layout (`xp = tx.panel ^ ((it & 1u) ? 24u : 0u)`):** Zero `% 3` modulo, doubles `L0 -> L1` elasticity (`~22 us` slack), and drops `L1` addressing overhead (`UIMAD.WIDE = 1`).
+  2. **Rotated Cluster-Row `AggRet` (`-75%` `sup_cons_done` atomics: `540,672 -> 135,152`/bundle, target `8` instead of `32`):** Fires at `(t & 3u) == 0u` (`t = 4, 8, 12`, and `iter > 0, t = 0`) right after `issue_step` completes `wait_empty(empty[3])` across all 4 logical columns of each `PipeRoute44` row, with zero extra DSMEM barriers, while restoring early `t == 14u` `ready[1]` wait on `L1`.
+  3. **Unsplit `hidden_pipe_l12<4,4,true>` (`160R`, `28.25 KiB < 32 KiB L1I`, full `#pragma unroll 4`, `IGMMA = 32`, `R2UR = 54`, `FAG = 0` on `L1`, `SAT = 1`):** Eliminates `ForceL1=1/0` duplication while keeping `PR #653`'s `PipeRoute44`, `L1 t==0` pub, `L2/L4 t==14` ack, `L4` `15x` batch-8 + `refill4`-only untouched.
+  4. **`L0` Register Diet (`hidden_pipe_front_side` `168R -> 160R`, `-8R` vs `#656`, `-1R` vs `#653`):** Flat `ml=0..5` loop, 64B SMEM `L0Meta`, 32-bit `off32`, `TPOW_EMB_CONS_NS = 64u`, `TPOW_EMB_WG2_SLEEP = 1`, `TPOW_FRONT_PFENCE = 2`.
+  5. **100%-Graphed Pair-Staggered `WG2_DIGEST` (`kBuffers = 3`, `U = 48, MLP = 16`, `(s & 3) == 1 + 2*first`) + Dedicated `bundle0_front_graph` (`prev_dig = nullptr`):** Eliminates `PR #656`'s `B0` slot-2 sentinel race, ungraphed `run_bundle_direct` launches, and `start_pair()` admission overhead.
+- **Verification (offline Atom CPU + CUDA `13.0.88` / `PTX 8.7` — no local H100 timing run; ranked validation pending):**
+  - Dual-toolchain SASS audit (`CUDA 13.0.88` & `PTX 8.7`): `55/55` functions `STACK=0, SPILL=0, ALL_STL=0, ALL_LDL=0, c7519=0, bad_ptx13_ops=0`.
+  - 132-CTA discrete-event sim (`2,112` strips + jitter/skew + fault-injection) + `253`-trial host ring/graph sim + `101,376/101,376` digest bijection PASS.
+  - `tools/build-solver.sh solvers/h100-nvl sm_90a` PASS; `tools/run-host-test.sh` (`tpow-v1.json 8` & `tpow-tiny.json 8`) `HOST TEST OK`.
+
 # H100 NVL: solver notes
 
 ## Test the two pair changes together, 2026-12-21 UTC
