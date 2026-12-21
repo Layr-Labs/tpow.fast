@@ -887,14 +887,17 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #if TPOW_HEAD_REDG
     (void)elected;
     uint32_t a[8][4];
+    // Interleave RS-WGMMA with quant_kc (PR #663, 923.92 T/GHz): pre-quantize kc=0..5
+    // before wait_stage(hbar), then overlap kc=6..7 quantization behind RS-WGMMA(0..5).
+    constexpr int kPreQuant = 6;
     #pragma unroll
-    for (int kc = 0; kc < 8; ++kc) quant_kc(kc, a[kc]);
+    for (int kc = 0; kc < kPreQuant; ++kc) quant_kc(kc, a[kc]);
 
     if (W5Tma || wg != 2) wait_stage(hbar, parity);
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
     #pragma unroll
-    for (int kc = 0; kc < 8; ++kc)
+    for (int kc = 0; kc < kPreQuant; ++kc)
         #pragma unroll
         for (int r = 0; r < 4; ++r) cute::warpgroup_fence_operand(a[kc][r]);
     cute::warpgroup_arrive();
@@ -905,6 +908,15 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #endif
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
+        if (kc == kPreQuant) {
+            #pragma unroll
+            for (int kq = kPreQuant; kq < 8; ++kq) {
+                quant_kc(kq, a[kq]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) cute::warpgroup_fence_operand(a[kq][r]);
+            }
+            cute::warpgroup_arrive();
+        }
 #if TPOW_USE_SAT
         cute::SM90::GMMA::MMA_64x32x32_S32S8S8_RS_TN_SATURATE::fma(
 #else
@@ -4889,11 +4901,13 @@ int run_bundle_direct(int buf, unsigned valid_b, bool skip_embed = false, bool r
     const unsigned total_rows = total_steps * 1584u;
 #endif
 
+    const unsigned n_full_b = (last_steps == kTilesPerBlock) ? n_grids : (n_grids - 1u);
+    const bool has_tail_b = (last_steps != kTilesPerBlock);
     bool front = false;
 #if TPOW_UGPU_PIPE_ACTIVE
-    front = S.use_ugpu_pipe && !skip_embed && valid_b == kBatchUnits;
+    front = S.use_ugpu_pipe && !skip_embed && !has_tail_b && n_full_b >= 1u;
 #endif
-    if ((consume_prev || defer_digest) && !front) return -1;
+    if ((consume_prev || defer_digest) && (valid_b != kBatchUnits || !front)) return -1;
     if (!skip_embed && !front) {
 #if TPOW_EMBED_V4
         if (S.embed_op[buf].run(S.stream, 0, int(total_rows)) != 0) return -1;
