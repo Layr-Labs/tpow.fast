@@ -130,6 +130,26 @@ SCHED_HD constexpr auto act_offset_tile_sel(unsigned panel, unsigned tile_row) {
     }
 }
 
+// The H2 visit starts from the low K bands on even visits and the high
+// bands on odd visits (opposite to H4's ^= 30u reversal). Placing even
+// visits at +pitch and odd visits at 0 maps physical panels 8..31 to
+// steps t=0..11 on both parities, retiring the 12-band overlap at t=10.
+constexpr unsigned kY1Overlap = 12u, kY1Prefix = 12u;
+SCHED_HD constexpr unsigned y1_regular_base(unsigned row, unsigned visit) {
+    static_assert(TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2 && TPOW_KREUSE);
+    constexpr unsigned pitch = 32u - 2u * kY1Overlap;
+    return ((row >> 1u) * (32u + pitch) + ((visit & 1u) ^ 1u) * pitch) * kActStride;
+}
+
+// The H4 visit starts from the high K bands on even visits and the low
+// bands on odd visits. Their first 12 K256 reads retire the overlap.
+constexpr unsigned kY3Overlap = 12u, kY3Prefix = 12u;
+SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
+    static_assert(TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2 && TPOW_KREUSE);
+    constexpr unsigned pitch = 32u - 2u * kY3Overlap;
+    return ((row >> 1u) * (32u + pitch) + (visit & 1u) * pitch) * kActStride;
+}
+
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
     bool load_bias, reuse_w, reuse_x, x_evict_first;
