@@ -866,4 +866,340 @@ inline void launch_parc4_d4_steps(const uint8_t* dist_u8, Workspace* ws, uint16_
     d4_par32_close_kernel<GSIZE><<<kNGrp, GSIZE / 4, 0, st>>>(dist_u8, perm, ws);
 }
 
+// =========================================================================
+// Persistent channel ordering based on dadon's vectorized PR #715.
+// Score each edge once as its second endpoint becomes known. The final
+// member of a four-row group also closes the cycle back to the first.
+// The cross-group measurements in power_physics.md section 9.3 cover
+// four edges each, so the weights below use their per-edge values.
+// The 32 chains choose a bijection, with a first-free fallback on ties.
+// The occupancy check below retains per-layer and Dual-ParC4 fallbacks.
+
+static_assert(offsetof(Workspace, cands) % 16 == 0, "Workspace::cands must be 16B aligned");
+constexpr size_t kPar32SyncOff =
+    (offsetof(Workspace, topk) & 127u)
+        ? ((128u - (offsetof(Workspace, topk) & 127u)) / sizeof(uint32_t))
+        : 0u;
+static_assert((offsetof(Workspace, topk) + kPar32SyncOff * sizeof(uint32_t)) % 128 == 0,
+              "Par32 barrier sync base must be 128B aligned");
+
+__device__ __forceinline__ uint16_t par32_ld_gpu_u16(const uint16_t* p) {
+    uint16_t v;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ void par32_st_gpu_u16(uint16_t* p, uint16_t v) {
+    asm volatile("st.relaxed.gpu.global.u16 [%0], %1;" :: "l"(p), "h"(v) : "memory");
+}
+__device__ __forceinline__ uint32_t par32_ld_gpu_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ void par32_st_gpu_u4(uint4* p, uint4 v) {
+    asm volatile("st.relaxed.gpu.global.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+__device__ __forceinline__ void par32_layer_barrier(uint32_t* bar_cnt, uint32_t* bar_sense,
+                                                    int tid, uint32_t& local_sense) {
+    __syncthreads();
+    local_sense ^= 1u;
+    if (tid == 0) {
+        uint32_t arrived;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(arrived) : "l"(bar_cnt) : "memory");
+        if (arrived == 31u) {
+            asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(bar_cnt) : "memory");
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(bar_sense), "r"(local_sense) : "memory");
+        } else {
+            uint32_t s;
+            for (;;) {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(s) : "l"(bar_sense) : "memory");
+                if (s == local_sense) break;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                asm volatile("nanosleep.u32 64;");
+#endif
+            }
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ int par32_perm_idx(int c, int s, int p) {
+    return 4 * ((c >> 1) * 64 + s * 2 + (c & 1)) + p;
+}
+
+__device__ __forceinline__ void par32_ins_top4(uint32_t pk,
+                                               uint32_t& r0, uint32_t& r1,
+                                               uint32_t& r2, uint32_t& r3) {
+    if (pk < r3) {
+        if (pk < r1) {
+            if (pk < r0) { r3 = r2; r2 = r1; r1 = r0; r0 = pk; }
+            else         { r3 = r2; r2 = r1; r1 = pk; }
+        } else {
+            if (pk < r2) { r3 = r2; r2 = pk; }
+            else         { r3 = pk; }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2)
+par32_jg668_vec4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
+                                   Workspace* __restrict__ ws,
+                                   uint16_t* __restrict__ perm,
+                                   int grp_offset) {
+    __shared__ __align__(16) uint8_t  s_used[4096];   // 4,096 B (16B aligned for LDS.128)
+    __shared__ __align__(16) uint32_t s_wtop[8][8];   //   256 B (warp-local top-8)
+    __shared__ __align__(16) uint32_t s_top8[8];      //    32 B (CTA merged top-8)
+    __shared__ __align__(16) uint32_t s_arb_c[8][33]; // 1,056 B (bank-conflict-free arbiter read)
+    __shared__ uint16_t s_qv[4], s_cp[4], s_cf[4];    //    24 B
+
+    const int c    = int(blockIdx.x);
+    const int grp  = int(blockIdx.y) + grp_offset;
+    const int tid  = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gch  = grp * 32 + c;
+
+    const uint8_t* dgrp  = dist_u8 + size_t(grp) * 4096u * 4096u;
+    uint32_t* sync_base  = ws->topk + kPar32SyncOff;
+    uint32_t* bar_cnt    = sync_base + grp * 64 + 0;   // dedicated 128B line per layer
+    uint32_t* bar_sense  = sync_base + grp * 64 + 32;  // separate 128B line from bar_cnt
+    uint16_t* g_winv     = reinterpret_cast<uint16_t*>(sync_base + 256 + grp * 32);
+    uint32_t local_sense = 0u;
+
+    // Seed s_used[4096] with initial 32 chain heads (0..31) at (s=0, p=0)
+    reinterpret_cast<uint4*>(s_used)[tid] = make_uint4(0u, 0u, 0u, 0u);
+    __syncthreads();
+    if (tid < 32) s_used[tid] = 1u;
+    if (tid == 0) {
+        s_qv[0] = uint16_t(c);
+        s_cf[0] = uint16_t(c);
+        perm[size_t(grp) * 4096u + par32_perm_idx(c, 0, 0)] = uint16_t(c);
+    }
+    __syncthreads();
+
+    const uint32_t base_v = uint32_t(tid) * 16u;
+
+    #pragma unroll 1
+    for (int s = 0; s < 32; ++s) {
+        const int stg = (s == 0) ? 0 : ((s == 31) ? 2 : 1);
+        const int p0  = (s == 0) ? 1 : 0;
+        #pragma unroll 1
+        for (int p = p0; p < 4; ++p) {
+            const uint32_t w_in = (p == 1) ? 32u : ((p == 2) ? 30u : ((p == 3) ? 32u : 0u));
+
+            const uint4 u16 = reinterpret_cast<const uint4*>(s_used)[tid];
+            const uint32_t u_all = u16.x & u16.y & u16.z & u16.w;
+            uint32_t r0 = 0xffffffffu, r1 = 0xffffffffu, r2 = 0xffffffffu, r3 = 0xffffffffu;
+
+            if (u_all != 0x01010101u) {
+                // All 32 chains have a head for this group by p == 3.
+                // The prior winner is visible after the end-of-step barrier.
+                const uint4 close = p == 3
+                    ? __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(s_qv[0]) * 4096u) + tid)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                if (stg == 1) {
+                    // Hot path (120 / 127 steps = 94.5%): only predecessor and current group
+                    const uint4* dpr4 = reinterpret_cast<const uint4*>(dgrp + size_t(s_cp[(p + 3) & 3]) * 4096u);
+                    const uint4* dpi4 = reinterpret_cast<const uint4*>(dgrp + size_t(s_cp[p]) * 4096u);
+                    const uint4 v_pr = __ldg(dpr4 + tid);
+                    const uint4 v_pi = __ldg(dpi4 + tid);
+                    const uint4 v_in = (p > 0)
+                        ? __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(s_qv[p - 1]) * 4096u) + tid)
+                        : make_uint4(0u, 0u, 0u, 0u);
+
+                    auto scan4_s1 = [&](uint32_t uw, uint32_t prw, uint32_t piw, uint32_t inw, uint32_t tail, uint32_t bv) {
+                        if (uw == 0x01010101u) return;
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t sh = b * 8;
+                            if (((uw >> sh) & 0xffu) == 0u) {
+                                const uint32_t cost = 9u * ((prw >> sh) & 0xffu)
+                                                    +  2u * ((piw >> sh) & 0xffu)
+                                                    + w_in * ((inw >> sh) & 0xffu)
+                                                    + 23u * ((tail >> sh) & 0xffu);
+                                par32_ins_top4((cost << 12) | (bv + uint32_t(b)), r0, r1, r2, r3);
+                            }
+                        }
+                    };
+                    scan4_s1(u16.x, v_pr.x, v_pi.x, v_in.x, close.x, base_v + 0u);
+                    scan4_s1(u16.y, v_pr.y, v_pi.y, v_in.y, close.y, base_v + 4u);
+                    scan4_s1(u16.z, v_pr.z, v_pi.z, v_in.z, close.z, base_v + 8u);
+                    scan4_s1(u16.w, v_pr.w, v_pi.w, v_in.w, close.w, base_v + 12u);
+                } else if (stg == 0) {
+                    // Initial group has no predecessor.
+                    const uint4* din4 = reinterpret_cast<const uint4*>(dgrp + size_t(s_qv[p - 1]) * 4096u);
+                    const uint4 v_in = __ldg(din4 + tid);
+                    auto scan4_s0 = [&](uint32_t uw, uint32_t inw, uint32_t tail, uint32_t bv) {
+                        if (uw == 0x01010101u) return;
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t sh = b * 8;
+                            if (((uw >> sh) & 0xffu) == 0u) {
+                                const uint32_t cost = w_in * ((inw >> sh) & 0xffu)
+                                                    + 23u * ((tail >> sh) & 0xffu);
+                                par32_ins_top4((cost << 12) | (bv + uint32_t(b)), r0, r1, r2, r3);
+                            }
+                        }
+                    };
+                    scan4_s0(u16.x, v_in.x, close.x, base_v + 0u);
+                    scan4_s0(u16.y, v_in.y, close.y, base_v + 4u);
+                    scan4_s0(u16.z, v_in.z, close.z, base_v + 8u);
+                    scan4_s0(u16.w, v_in.w, close.w, base_v + 12u);
+                } else {
+                    // The final group also connects to the first one.
+                    const uint4* dpr4 = reinterpret_cast<const uint4*>(dgrp + size_t(s_cp[(p + 3) & 3]) * 4096u);
+                    const uint4* dpi4 = reinterpret_cast<const uint4*>(dgrp + size_t(s_cp[p]) * 4096u);
+                    const uint4* dnr4 = reinterpret_cast<const uint4*>(dgrp + size_t(s_cf[(p + 1) & 3]) * 4096u);
+                    const uint4* dni4 = reinterpret_cast<const uint4*>(dgrp + size_t(s_cf[p]) * 4096u);
+                    const uint4 v_pr = __ldg(dpr4 + tid);
+                    const uint4 v_pi = __ldg(dpi4 + tid);
+                    const uint4 v_in = (p > 0)
+                        ? __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(s_qv[p - 1]) * 4096u) + tid)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 v_nr = __ldg(dnr4 + tid);
+                    const uint4 v_ni = __ldg(dni4 + tid);
+
+                    auto scan4_s2 = [&](uint32_t uw, uint32_t prw, uint32_t piw, uint32_t inw,
+                                        uint32_t nrw, uint32_t niw, uint32_t tail, uint32_t bv) {
+                        if (uw == 0x01010101u) return;
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t sh = b * 8;
+                            if (((uw >> sh) & 0xffu) == 0u) {
+                                const uint32_t cost = 9u * (((prw >> sh) & 0xffu) + ((nrw >> sh) & 0xffu))
+                                                    +  2u * (((piw >> sh) & 0xffu) + ((niw >> sh) & 0xffu))
+                                                    + w_in * ((inw >> sh) & 0xffu)
+                                                    + 23u * ((tail >> sh) & 0xffu);
+                                par32_ins_top4((cost << 12) | (bv + uint32_t(b)), r0, r1, r2, r3);
+                            }
+                        }
+                    };
+                    scan4_s2(u16.x, v_pr.x, v_pi.x, v_in.x, v_nr.x, v_ni.x, close.x, base_v + 0u);
+                    scan4_s2(u16.y, v_pr.y, v_pi.y, v_in.y, v_nr.y, v_ni.y, close.y, base_v + 4u);
+                    scan4_s2(u16.z, v_pr.z, v_pi.z, v_in.z, v_nr.z, v_ni.z, close.z, base_v + 8u);
+                    scan4_s2(u16.w, v_pr.w, v_pi.w, v_in.w, v_nr.w, v_ni.w, close.w, base_v + 12u);
+                }
+            }
+
+            // Stage 1: Each warp merges eight entries from the per-thread shortlists.
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t wm = __reduce_min_sync(0xffffffffu, r0);
+                if (lane == 0) s_wtop[warp][k] = wm;
+                if (wm != 0xffffffffu && r0 == wm) { r0 = r1; r1 = r2; r2 = r3; r3 = 0xffffffffu; }
+            }
+            __syncthreads();
+
+            // Stage 2: Warp 0 merges eight sorted warp lists into the CTA shortlist.
+            if (warp == 0) {
+                int wptr = 0;
+                uint32_t cur = (lane < 8) ? s_wtop[lane][0] : 0xffffffffu;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t bm = __reduce_min_sync(0xffffffffu, cur);
+                    if (lane == 0) s_top8[k] = bm;
+                    if (bm != 0xffffffffu && lane < 8 && cur == bm) {
+                        ++wptr;
+                        cur = (wptr < 8) ? s_wtop[lane][wptr] : 0xffffffffu;
+                    }
+                }
+                if (lane == 0) {
+                    uint4* out4 = reinterpret_cast<uint4*>(ws->cands + gch * 8);
+                    par32_st_gpu_u4(out4 + 0, make_uint4(s_top8[0], s_top8[1], s_top8[2], s_top8[3]));
+                    par32_st_gpu_u4(out4 + 1, make_uint4(s_top8[4], s_top8[5], s_top8[6], s_top8[7]));
+                }
+            }
+
+            par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
+
+            if (c == 0) {
+                // Load 32 x 8 = 256 candidates (1 coalesced L2-bypass load/thread)
+                s_arb_c[tid & 7][tid >> 3] = par32_ld_gpu_u32(ws->cands + grp * 256 + tid);
+                __syncthreads();
+                if (tid < 32) {
+                    int ptr = 0;
+                    bool done = false;
+                    int win_v = -1;
+                    for (int it = 0; it < 32; ++it) {
+                        if (!done) {
+                            while (ptr < 8) {
+                                const uint32_t e = s_arb_c[ptr][lane];
+                                if (e == 0xffffffffu || !s_used[e & 4095u]) break;
+                                ++ptr;
+                            }
+                        }
+                        uint32_t key = 0xffffffffu;
+                        if (!done && ptr < 8) {
+                            const uint32_t e = s_arb_c[ptr][lane];
+                            if (e != 0xffffffffu) key = ((e >> 12) << 5) | uint32_t(lane);
+                        }
+                        const uint32_t w = __reduce_min_sync(0xffffffffu, key);
+                        if (w == 0xffffffffu) break;
+                        const int wc = int(w & 31u);
+                        if (lane == wc) {
+                            win_v = int(s_arb_c[ptr][lane] & 4095u);
+                            s_used[win_v] = 1u;
+                            done = true;
+                        }
+                        __syncwarp();
+                    }
+                    // 100% warp-uniform fallback (guarantees bijection even on adversarial ties)
+                    for (int it = 0; it < 32; ++it) {
+                        const unsigned mask = __ballot_sync(0xffffffffu, !done);
+                        if (!mask) break;
+                        const int wc = __ffs(int(mask)) - 1;
+                        if (lane == wc) {
+                            for (int v = 0; v < 4096; ++v) {
+                                if (!s_used[v]) { win_v = v; s_used[v] = 1u; done = true; break; }
+                            }
+                        }
+                        __syncwarp();
+                    }
+                    par32_st_gpu_u16(g_winv + lane, uint16_t(win_v));
+                    perm[size_t(grp) * 4096u + par32_perm_idx(lane, s, p)] = uint16_t(win_v);
+                }
+            }
+
+            par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
+
+            if (tid < 32) {
+                const uint16_t wv = par32_ld_gpu_u16(g_winv + tid);
+                s_used[wv] = 1u;
+                if (tid == c) {
+                    s_qv[p] = wv;
+                    if (s == 0) s_cf[p] = wv;
+                    if (p == 3) {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) s_cp[k] = s_qv[k];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+inline bool query_par32_fast668_ok(int sm_count, int n_layers = 4) {
+    int active = 0;
+    const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &active, par32_jg668_vec4_persistent_kernel, 256, 0);
+    return (err == cudaSuccess) && (active * sm_count >= 32 * n_layers);
+}
+
+template<int N_LAYERS = 4>
+inline void launch_par32_fast668(const uint8_t* dist_u8, Workspace* ws, uint16_t* perm,
+                                 bool all4_ok, cudaStream_t st) {
+    cudaMemsetAsync(ws->topk + kPar32SyncOff, 0, size_t(N_LAYERS) * 64u * sizeof(uint32_t), st);
+    if (all4_ok) {
+        par32_jg668_vec4_persistent_kernel<<<dim3(32, N_LAYERS), 256, 0, st>>>(dist_u8, ws, perm, 0);
+    } else {
+        for (int g = 0; g < N_LAYERS; ++g) {
+            par32_jg668_vec4_persistent_kernel<<<dim3(32, 1), 256, 0, st>>>(dist_u8, ws, perm, g);
+        }
+    }
+}
+
 } // namespace tpow_parc4
