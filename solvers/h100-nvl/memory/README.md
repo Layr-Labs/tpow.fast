@@ -2368,3 +2368,11 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — STRIKE_W38_DYNCB_TMA8 (offline sm_90a verified; awaiting H100 NVL validation)
+- **Base:** `PR #741` (`c7188b1b`, `1,299.391 TOPS`). Preserves `K = 32`, `B0` overlap (`cpu_cores_max ~ 1.956`), Stage-A `evict_first`, Stage-B `TPOW_Y3_EN_PURE=1` + `TPOW_SUP_L2_EN=1`, and `TPOW_RED_EF = 1` (no `warm_part` on `168R L34<1,2>`).
+- **Primary Breakthrough — Zero-Loop-`CCTL` Portable 8-CTA TMA-DSMEM `dyncb_tma8_kernel` (`TPOW_PAR32_MODE = 3`, `BW = 64`, `ALPHA_NUM = 320`):**
+  - Replaces `PR #681`'s `8,192 x CCTL.IVALL + MEMBAR.ALL.GPU` cluster barriers with strictly-ordered double-buffered TMA DSMEM `UBLKCP.S.S` + `mbarrier` inside portable `__cluster_dims__(8, 1, 1)` (`2` init/exit `CCTL` only, `0` inside the 4,096-step loop; `0` `LDG.E.U8`; `15` `UBLKCP`; `94R / 0` spills; `36,864 B` SMEM).
+  - 8-seed (`32`-layer) exact unclipped benchmark: **`sav233 = 217.64` (`+8.02%` over `PR #715`, `+18.0%` over `PR #741`)**, `Rot1 = 238.8`, `100%` bijection verified on adversarial (`ALL-ZERO`, `ALL-255`, `BINARY-0-1`) & real seeds.
+- **Stacked Verified Kernel Diet:** Wave #37/38 Uniform-Register Diet + `R37_release` (`-162 WARPSYNC`, `-564 R2UR`, `0` spills: `L12<4,4,true>=156R`, `L34<4,4,true>=165R`, `L34<4,2,true>=154R`, `L34<1,2,true>=168R`), `R37_biases` (`head_digest=48R`), `TPOW_DEFER_PIPE_GRAPHS=1`, paired `u32` `repack` (`28R`), `%globaltimer` 4x-retry.
+- **Offline Verification (`CUDA 13.0.1` + CUTLASS `v3.9.2`, no local GPU):** `tools/run-host-test.sh` `2/2` PASS; `tools/build-solver.sh sm_90a` PASS (`rc=0`); `0` spills across all kernels. Live H100 NVL TOPS, elapsed `dyncb_tma8` latency, power, clocks, CPU cores, and 7,182-unit audits are unmeasured locally.
