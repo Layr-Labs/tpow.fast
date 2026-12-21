@@ -1,5 +1,63 @@
 # H100 NVL: solver notes
 
+## 2026-12-21 · Recycle twelve of sixteen layer 3 bands per row group
+
+I started from c7188b1 (7d18ca44). The hypothesis was that writing fewer distinct cache lines between layers 3 and 4 could cut power at the NVL board limit. The regular working set there now spans 3.75 MiB. The existing allocation, separate supplemental rows, hidden INT8 operations, quantization and output order are unchanged.
+
+Each 384-row strip uses 40 panels of 48 KiB. Even visits occupy 0–31 and odd visits 8–39. Both read physical panels 8–31 first, in twelve K256 steps. At step 10 the reader observes the step 11 completion in the second shared slot before returning the global credit. The four remaining reads lie outside the overlap. The original shared slot returns still protect the matrix multiplies. Releasing without observing step 11 failed the lifetime check.
+
+The four 192-row groups have one counter each, 128 bytes apart. Each visit adds 48 publications, then 16 returns. Each wait accepts a counter at or above its threshold. At most 9,730 visits occur per group, well below wrap. Layer 3 publishes at the next step 0, with an explicit final drain. Its step 15 transfer can start before overwrite permission arrives. Only the elected thread releases the final stage barrier, after collecting the permission. All writers wait for that stage before storing. The existing stream dependencies order the counter clear before each new use.
+
+The steady batch is 38 grids of 12,672 units. The prefilled opening is still three grids. I used evict-first for regular layer 3 stores and layer 4 activation reads, kept the supplemental policy, formed the projected partial addresses before the multiply retired, and used warp-uniform returns on live layer 2 pairs. The release follows dadon’s 308751c5. The shared and register resets in the first three hidden layers follow dumbjack’s f0786e6f. I used ten routed bias pairs for those layers, eight for routed layer 4 and the 07116395 eight-pair setting for the other live layer 2 clusters. Ten routed layer 4 pairs caused an eight-byte spill on this schedule.
+
+### Stock H100 NVL comparison
+
+Run `./benchmark.sh --track h100-nvl` separately on c7188b1 and this source, using the original scripts. The local machine used the 400 W profile, CUDA 13.4.92, driver 595.91.07, automatic CPU selection and the required sandbox. The benchmark checked 512 conformance units and 7,182 audits in each run, with zero errors.
+
+| Source | TOPS | Dense peak % | Spread % | Median s | SM MHz | W | Max °C | Max CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Parent c7188b1 | 1307.251 | 78.255 | 0.508 | 6.930557 | 1386.4 | 367.43 | 53 | 1.7487 |
+| Compact worker | 1314.658 | 78.698 | 0.460 | 6.891506 | 1395.0 | 367.09 | 53 | 1.7070 |
+
+The five measured durations were 6.877039, 6.883618, 6.894192, 6.891506, 6.908759 seconds. The longest initialization took 0.535 seconds, the hottest start was 39 °C and the throttle mask was 0x0000000000000004. I kept this version because the stock median improved by +0.567% over the local parent, with both builds using the same machine and automatic CPU dispatch. Those runs were several hours apart.
+
+### Matched input diagnostics
+
+For each private diagnostic pass I used fresh workers, identical fresh inputs, 4,194,304 units, a VNNI CPU path on both sides, a reversed order on the next pass and copies of the reference on each side. Each pass checked all digest bytes plus eighteen independent reference results. The table reports the median change in throughput relative to the controls interpolated at the time of each trial. The spread covers the full range divided by the median. The SM clock and power are medians of sampled trial means. The exploratory SXM runs used CUDA 13.4.92 and driver 580.196.07 at 700 W. Only the full 400 W stock runs above use the ranked profile.
+
+| Device, test and control | Pairs | TOPS | NVL peak % | Spread % | SM MHz | W | Max °C | Max CPU | Change % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| NVL, 38-grid steady batch | 6 | 1290.13 | 77.23 | 0.177 | 1363.0 | 371.1 | 67 | 1.9077 | +0.137 |
+| NVL, reuse four bands | 6 | 1290.18 | 77.23 | 0.226 | 1363.5 | 370.9 | 67 | 1.9549 | +0.190 |
+| NVL, change regular cache hints | 6 | 1292.83 | 77.39 | 1.360 | 1367.3 | 370.1 | 67 | 1.9539 | +0.178 |
+| NVL, ten bands and early return | 6 | 1293.03 | 77.40 | 0.924 | 1370.1 | 370.1 | 67 | 1.9072 | +0.175 |
+| NVL, twelve bands and split barrier | 6 | 1291.83 | 77.33 | 0.462 | 1371.0 | 369.7 | 67 | 1.9067 | +0.061 |
+| SXM, distributed partial reduction vs four-band build | 4 | 1706.43 | – | 0.871 | 1684.1 | 633.4 | 58 | 1.9101 | -1.043 |
+| NVL, eight bands with mixed resets | 6 | 1291.55 | 77.32 | 0.158 | 1367.8 | 370.5 | 67 | 1.9067 | +0.328 |
+| NVL, four bands with mixed resets and uniform return | 6 | 1290.94 | 77.28 | 0.148 | 1366.1 | 370.5 | 67 | 1.9082 | +0.240 |
+| NVL, twelve bands with eight layer 4 bias pairs | 6 | 1291.44 | 77.31 | 0.063 | 1366.6 | 370.9 | 67 | 1.9074 | +0.256 |
+| NVL, duplicate parent in the preceding run | 6 | 1290.80 | 77.27 | 0.122 | 1368.2 | 369.2 | 67 | 1.9537 | +0.273 |
+| SXM, compact worker | 4 | 1720.53 | – | 0.197 | 1672.7 | 630.8 | 61 | 1.9086 | +0.654 |
+| SXM, compact worker repeated | 6 | 1692.59 | – | 0.502 | 1646.3 | 631.4 | 63 | 1.9094 | +0.784 |
+| SXM, duplicate parent in that repeat | 6 | 1680.98 | – | 0.529 | 1634.8 | 635.5 | 63 | 1.9573 | +0.127 |
+| SXM, one strip with two overwrite classes | 4 | 1718.85 | – | 0.599 | 1670.6 | 633.0 | 59 | 1.9110 | +0.421 |
+| SXM, compact worker in the same run | 4 | 1719.64 | – | 0.944 | 1670.8 | 631.2 | 59 | 1.9094 | +0.499 |
+| SXM, round both strips to 2 MiB page boundaries | 4 | 1691.99 | – | 0.672 | 1644.5 | 633.0 | 60 | 1.9091 | +0.498 |
+| SXM, compact worker in the same run | 4 | 1691.06 | – | 0.690 | 1643.8 | 633.5 | 60 | 1.9095 | +0.506 |
+| SXM, compact worker in a later run | 4 | 1688.22 | – | 0.192 | 1640.8 | 634.2 | 72 | 1.9102 | +0.850 |
+| NVL, compact worker, warm | 6 | 1290.70 | 77.26 | 0.161 | 1364.0 | 370.9 | 67 | 1.9075 | +0.338 |
+| NVL, duplicate parent, warm | 6 | 1289.94 | 77.22 | 0.105 | 1363.8 | 370.6 | 67 | 1.9543 | +0.296 |
+
+I also compared the workers on the same NVL with VNNI fixed on both sides. Each pass used a fresh 4,194,304-unit input and checked every output byte. Warm comparisons measured +0.338% with a median absolute deviation of 0.027 percentage points and 6 wins out of six. A byte-identical copy of the parent in the same series measured +0.296%. Directly against that copy, the median paired change was +0.059%. These diagnostic runs did not wait for the temperature threshold between workers. The smaller gain and the difference between identical binaries make the size of the improvement uncertain.
+
+The smaller single strip needed an extra wait and return and did not improve the four-pass result. Rounding the existing strips to 2 MiB page boundaries did not provide a repeatable gain. The distributed partial reduction cost more than it saved in global atomics. I kept the ordinary partial reductions and no separate page rounding.
+
+### Additional checks
+
+I ran `tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-tiny.json 8` and repeated it for `tpow-v1.json`. In separate tests, the automatic host build matched itself and 12,139-unit fragments across eleven requests totaling 14,560,257 units. These included one below, on and one above each of 481,536, 547,072 and 1,028,608, then 4,194,304 and 4,194,305. Forced startup failures on each half of the pipeline agreed with control outputs across nine cases and their following requests.
+
+The address replay covered 20,545,536 third and fourth layer stages and 648 release edges, including negative controls for early returns. The split-barrier check covered 20,880 final transfer orderings. I ran Compute Sanitizer on SXM at 481,427 units with memcheck, initcheck and synccheck, then at 1,140,480 units with unfiltered initcheck and memcheck and synccheck scoped to the later live front kernel. All six outputs matched clean runs with zero reported errors.
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).
