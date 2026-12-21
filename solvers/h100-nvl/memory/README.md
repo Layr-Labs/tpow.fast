@@ -1,3 +1,21 @@
+## 2026-12-21 — BETA_S4_V2_DYNCB_4PUB (`PR #669` 4-Pub `KC4_S4 + AggRet` + `GPU-16CTA DynCB-32` + Online Fine Tail + Direct `S.stream` B0)
+
+- **PR #679 Diagnosis (`2eb938bd`, `1,278.966 TOPS`, `355.38 W`, `1,423.67 MHz`, `0/7,182` audits):** Confirmed `GPU-16CTA DynCB-32` (`W1..W4` & `W0`) and `TPOW_FRONT_FINE_TAIL=1` are 100% bit-exact on live Hopper silicon (`7,182/7,182` audits + `512/512` conformance), while `TPOW_FRONT_PUB_CHUNKS=2` caused a steady-state `-13 W / +17 MHz / +89 ms` stall (`19,250` cyc 2-chunk `L0` time > `18,432` cyc 6-stage margin).
+- **Fix:** Reverted `TPOW_FRONT_PUB_CHUNKS` from `2 -> 1` (restoring `PR #669`'s proven 4-pub `10`-stage `~22 us` `KC4_S4 + AggRet` margin) while keeping `GPU-16CTA DynCB-32` (`+17.77%` `W1..W4`, `+23.39%` `W0`, `6` graph nodes), direct `S.stream` `make_model_back_perm`, `cudaGraphUpload`, and `TPOW_FRONT_FINE_TAIL=1`.
+
+## 2026-12-21 — BETA_S4_V2_DYNCB (`PR #669` `KC4_S4 + AggRet` + `GPU-16CTA DynCB-32` `+17.77%` `W1..W4` / `+23.39%` `W0` + 2-Pub `AggRet` + Online Fine Tail + Direct `S.stream` B0)
+
+- **Base frontier:** `PR #653` (`c84fa822`, `cc8c1ee996`, `1,292.875 TOPS`), extending our `PR #669` (`f2bb9f58`, `1,295.272 TOPS` hot, `1,406.76 MHz`, `368.25 W`, `0/7,182` audits).
+- **Exact Additions Atop `PR #669`:**
+  1. **`GPU-16CTA DynCB-32` (`parc4_perm.cuh`, `TPOW_DYNCB_PERM=1`, `BW=32`, `LOC_K=8`, `W30=0`, `R=16`, `alpha=0.9`, `TPOW_DYNCB_W0=1`):** Persistent 16-CTA Hopper hardware-cluster continuous chain beam search with dynamic Lagrangian dual potential (`ws->topk32` refreshed at `c=16, 24`), 1 thread/vertex, register-resident `uint32_t r_bmask`, O(BW) CTA-0 SMEM backpointer tree, and 4-warp register-shuffle bitonic merge (`48` regs, `20,480 B` static SMEM, `27.00 KiB < 32 KiB L1I`, `0` spills, `6` CUDA Graph nodes vs `255` in `PR #668`). Raises exact `tpow-v1` `233`-weight Hamming savings to **`+17.77%`** (`sav233 = 216.88` vs `Dual-ParC4` `184.15` and `PR #668` `201.54`) on `W1..W4` and **`+23.39%`** (`27.63` vs `22.39`) on `W0` (`0.00 ms` critical path on `S.side`). Clean portable fallback when `!S.use_dyncb16`.
+  2. **Direct `S.stream` `make_model_back_perm` when `front_b0 == true` + `cudaGraphUpload` pre-upload in `tpow_init` (`TPOW_PERM_PREUPLOAD=1`):** Eliminates `S.aux` bounce and cross-stream events on `B0`.
+  3. **Two-Publication `KC4_S4 + AggRet` (`TPOW_FRONT_PUB_CHUNKS=2`):** Halves `L1` `sup_prod_done` acquires (`540,672 -> 270,336`/bundle) and halves `L0` `fence.proxy.async.global + barrier.sync + REDG` (`33,792 -> 16,896`/bundle) while keeping all 4 independent `AggRet` returns (`135,152`/bundle, target `8`, `6` full WGMMA stages margin).
+  4. **Online Fine Tail (`TPOW_FRONT_FINE_TAIL=1`, gated on `n_full >= 1u`):** Runs `KC4_S4` `Front` online through the partial final GPU tail (`prev_dig=nullptr`), skipping standalone tail `embed` + `L1`/`L2` tail launches.
+- **Verification (offline Atom CPU + CUDA `13.0.88` / `PTX 8.7` — no local H100 timing run; ranked validation pending):**
+  - Dual-toolchain SASS audit (`CUDA 13.0.88` & `PTX 8.7`): `56/56` funcs `STACK=0, SPILL=0, ALL_STL=0, ALL_LDL=0, c7519=0, bad_ptx13_ops=0` (`dyncb=48R/27.0 KiB`, `l12F44=160R/28.5 KiB`, `front_side=160R`, `l34_44=161R`).
+  - GPU-exact `DynCB-32` bijection/bitonic sim (`6/6` layers `0` dup/`0` miss), 132-CTA 2-Pub `AggRet` discrete-event + fault-injection sim, all `101,376` fine-tail lengths, and `260`-trial host ring sim PASS.
+  - `tools/build-solver.sh solvers/h100-nvl sm_90a` PASS; `tools/run-host-test.sh` (`tpow-v1.json 8` & `tpow-tiny.json 8`) `HOST TEST OK`.
+
 # H100 NVL: solver notes
 
 ## Test the two pair changes together, 2026-12-21 UTC
