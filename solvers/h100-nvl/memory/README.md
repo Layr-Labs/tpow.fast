@@ -2368,3 +2368,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — Wave #42 CUDA-13.4-Native Triple-Crown (`3.75 MiB` Overlapped `Y3` + `L3 Side Regular==1` + `46R JG668`, `K=32`, no `Y1` overlap)
+- **Base:** Pure `c7188b1b` (`PR #741`, `1,299.391 TOPS`; zero CUDA-13.0 Uniform-Diet bloat on ranked CUDA 13.4.92).
+- **Context:** `PR #848` (`1,292.159 TOPS`, `1,410.20 MHz`, `369.68 W`, `cpu_cores_max = 1.9554`, `0/7,182` audits) verified `K=32` restores `1.9554` cores and bit-exactness of the `Y1+Y3` stack, while Stage-A `Y1` overlap introduced `+44 ms` / `+1.5 W` tight-spin stall on `L1 -> L2`. Removing `Y1` overlap cleanly isolates the three independently proven `1,300+` CUDA-13.4 wins.
+- **Changes:** Pure `c7188b1b` + persistent `46R` `par32_jg668` (`K=32`, `B0` intact) + compile-time `L3 Side Regular==1` specialization (`kPeelL3`, `kAdvL3`, `y3_epoch_wait`) + Stage-B `3.75 MiB` Overlapped `Y3` Ring (`-2.25 MiB` L2, `TPOW_Y3_EN_PURE=0`, `4` cumulative `y3_epoch_wait` counters, warp-uniform `release_stage`, `TPOW_GPR_KOFF=2`, `TPOW_L34_BIAS_PAIRS=10`, `TPOW_EPI_REFILL4=2`).
+- **Offline Gates (no local GPU; CUDA 13.0.88 `sm_90a`):** `host_test` PASS (`8/8 tpow-v1`, `8/8 tpow-tiny`), `build-solver.sh sm_90a` PASS (`rc=0`), C++ concurrency verifier (`840/840` Y3 PASS).
