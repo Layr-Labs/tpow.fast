@@ -182,13 +182,21 @@
 #ifndef TPOW_PARC4
 #define TPOW_PARC4 2          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
 #endif
+#ifndef TPOW_PAR32_MODE
+#define TPOW_PAR32_MODE 1     // 0: stock Dual-ParC4; 1: 1-launch persistent uint4-vectorized (LDG.E.128) exact PR #668 (~0.36ms, 128 CTAs <= 132 SMs)
+#endif
+#define TPOW_PAR32_FAST668_ACTIVE (TPOW_PARC4 >= 2 && TPOW_PAR32_MODE == 1)
 #ifndef TPOW_PARC4_EMB_PAIRS
-#if TPOW_W0_PERM
+#if TPOW_PAR32_FAST668_ACTIVE
+#define TPOW_PARC4_EMB_PAIRS 0  // 0: run persistent 128-CTA Par32 uncontended on S.stream before embed(0)
+#elif TPOW_W0_PERM
 #define TPOW_PARC4_EMB_PAIRS 66 // 66 (full device): with S.side W0 overlap, W1..W4 Dual-ParC4 starts at bmma_done so full-device embed(0) finishes earliest
 #else
 #define TPOW_PARC4_EMB_PAIRS 42 // 0: serial perm_graph -> embed(0); >0: overlap perm_graph on S.aux w/ embed(0) on N TPC pairs
 #endif
 #endif
+static_assert(!TPOW_PAR32_FAST668_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
+              "Persistent 128-CTA Par32 kernel requires TPOW_PARC4_EMB_PAIRS == 0");
 #if TPOW_PARC4
 #include "parc4_perm.cuh"
 #endif
@@ -638,6 +646,19 @@ __device__ __forceinline__ unsigned map_peer(unsigned bar, unsigned lane) {
 // Logical coordinates are rank parities selected by masks 1e6a.
 // A byte selector picks two bytes from four disjoint peer bitsets.
 struct PipeRoute44 {
+    // Choose one publisher per block. Physical ranks 2p and 2p+1
+    // share a column. Give one the weight and one the activation.
+    static constexpr bool kDedicated = true;
+    static constexpr unsigned kWeightRanks = 0x6969u;
+    __device__ __forceinline__ static bool publishes_w(unsigned id) {
+        return (kWeightRanks & (1u << (id & 15u))) != 0u;
+    }
+    __device__ __forceinline__ static unsigned x_half(unsigned c) {
+        return c >> 1;
+    }
+    __device__ __forceinline__ static unsigned w_half(unsigned r) {
+        return r >> 1;
+    }
     __device__ __forceinline__ static unsigned row(unsigned id) {
         return (0xe44e4ee4u >> ((id & 15u) * 2u)) & 3u;
     }
@@ -652,7 +673,13 @@ struct PipeRoute44 {
     }
 };
 
-template<int M, int N> constexpr bool remote_only = (M == 1 && N == 2) || (M == 4 && N == 2);
+// The local issuer is warp zero. Its 96-thread gate already waits
+// for the first warp of all three groups before that slot can be
+// requested again. In the routed 4 by 4 kernels, omit that duplicate
+// arrival. Keep both return generations per physical slot.
+template<int M, int N, bool Routed = false>
+constexpr bool remote_only = (M == 1 && N == 2) || (M == 4 && N == 2) ||
+                             (Routed && M == 4 && N == 4);
 
 template<int M, int N, bool Routed = false>
 __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
@@ -671,14 +698,16 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     bool send;
     if constexpr (Routed && M == 4 && N == 4) {
         static_assert(kAsymM4);
-        const unsigned mask = unsigned(PipeRoute44::x_mask(rank)) |
-                              (unsigned(PipeRoute44::w_mask(rank)) & 0x00003cc3u);
+        constexpr unsigned wr = PipeRoute44::kDedicated ? PipeRoute44::kWeightRanks : 0x3cc3u;
+        constexpr unsigned xr = PipeRoute44::kDedicated ? (wr ^ 0xffffu) : 0xffffu;
+        const unsigned mask = (unsigned(PipeRoute44::x_mask(rank)) & xr) |
+                              (unsigned(PipeRoute44::w_mask(rank)) & wr);
         send = (mask & (1u << lane)) != 0u;
     } else {
         const bool col_need = (lane / M == rank / M) && (!kAsymM4 || ((lane & 2) == 0));
         send = lane % M == rank % M || col_need;
     }
-    if (lane < M * N && send && (!remote_only<M, N> || lane != rank)) {
+    if (lane < M * N && send && (!remote_only<M, N, Routed> || lane != rank)) {
         unsigned peer = TPOW_HOIST_MAPA ? empty + slot * 8 : map_peer(empty + slot * 8, lane);
         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(peer) : "memory");
     }
@@ -1716,7 +1745,9 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     constexpr bool kAsymInit = (TPOW_ASYM_REL != 0) && (M == 4);
     constexpr bool kRouted = Front && M == 4 && N == 4;
     const unsigned row_bit = kRouted ? PipeRoute44::row(blockIdx.x) : (blockIdx.x % M);
-    const int consumers = ((kAsymInit && ((row_bit & 2u) != 0u)) ? N : (M + N - 1)) - int(remote_only<M, N>);
+    constexpr bool kDedicated = kRouted && PipeRoute44::kDedicated;
+    const int readers = kDedicated ? 4 : ((kAsymInit && ((row_bit & 2u) != 0u)) ? N : (M + N - 1));
+    const int consumers = readers - int(remote_only<M, N, kRouted>);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -1735,7 +1766,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
 
     constexpr unsigned kRowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
     constexpr unsigned kPerPanel = (N == 2) ? 1 : 2;
-    constexpr unsigned kXSliceBytes = kXBytes / kPerPanel;
+    constexpr unsigned kXSliceBytes = kDedicated ? kXBytes : kXBytes / kPerPanel;
+    const bool weight_sender = kDedicated && PipeRoute44::publishes_w(blockIdx.x);
 
     uint16_t x_mask_route = kRouted ? PipeRoute44::x_mask(blockIdx.x) : 0u;
     uint16_t w_mask_route = kRouted ? PipeRoute44::w_mask(blockIdx.x) : 0u;
@@ -1747,10 +1779,10 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     auto issue_step = [&](unsigned it, unsigned t) {
         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
-        const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
-        const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
+        const unsigned x_dst_off_c = kDedicated ? PipeRoute44::x_half(c_c) * kPanelBytes : (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
+        const unsigned x_src_off_c = kDedicated ? PipeRoute44::x_half(c_c) * kActStride : (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
         const uint16_t x_mcast_c = (kRouted ? x_mask_route : uint16_t(kRowMask << r_c));
-        const unsigned w_dst_off_c = (r_c & 1u) * kPanelBytes + kXBytes;
+        const unsigned w_dst_off_c = (kDedicated ? PipeRoute44::w_half(r_c) : (r_c & 1u)) * kPanelBytes + kXBytes;
         const uint16_t w_mcast_c = (kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u)));
         const bool is_L1 = (M == 4 && N == 2) ? false : ((Role >= 0 ? Role != 0 : (cta_meta & 1u) != 0u));
         const bool is_sup = (M == 1) ? ((cta_meta & 2u) != 0u) : false;
@@ -1815,7 +1847,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                          :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
                             "l"((is_L1 ? c_pipe.b1 : c_pipe.b2) + col), "r"(bar), "n"(kBiasBytes) : "memory");
         }
-        if (tx.x) {
+        if (tx.x && !weight_sender) {
             uint64_t pol_ef;
             asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
             // The feed interchanges the two physical K halves on odd turns.
@@ -1838,11 +1870,11 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                                  :: "r"(dst + p * kPanelBytes + kXBytes),
                                     "l"(mw + ((tx.panel + p) * 4096 + col) * 128), "r"(bar), "l"(pol_el) : "memory");
                 }
-            } else if (r_c < 2u) {
+            } else if (kDedicated ? weight_sender : r_c < 2u) {
                 asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                              "[%0], [%1], 32768, [%2], %3, %4;"
                              :: "r"(dst + w_dst_off_c),
-                                "l"(mw + ((tx.panel + r_c) * 4096 + col) * 128), "r"(bar),
+                                "l"(mw + ((tx.panel + (kDedicated ? PipeRoute44::w_half(r_c) : r_c)) * 4096 + col) * 128), "r"(bar),
                                 "h"(w_mcast_c), "l"(pol_el) : "memory");
             }
         }
@@ -2164,7 +2196,9 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
     constexpr bool kAsymInit = (TPOW_ASYM_REL != 0) && (M == 4);
     constexpr bool kRouted = M == 4 && N == 4;
     const unsigned row_bit = kRouted ? PipeRoute44::row(blockIdx.x) : (blockIdx.x % M);
-    const int consumers = ((kAsymInit && ((row_bit & 2u) != 0u)) ? N : (M + N - 1)) - int(remote_only<M, N>);
+    constexpr bool kDedicated = kRouted && PipeRoute44::kDedicated;
+    const int readers = kDedicated ? 4 : ((kAsymInit && ((row_bit & 2u) != 0u)) ? N : (M + N - 1));
+    const int consumers = readers - int(remote_only<M, N, kRouted>);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -2190,7 +2224,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
 
     constexpr unsigned kRowMask = ((1u << (M * N)) - 1) / ((1u << M) - 1);
     constexpr unsigned kPerPanel = (N == 2) ? 1 : 2;
-    constexpr unsigned kXSliceBytes = kXBytes / kPerPanel;
+    constexpr unsigned kXSliceBytes = kDedicated ? kXBytes : kXBytes / kPerPanel;
+    const bool weight_sender = kDedicated && PipeRoute44::publishes_w(blockIdx.x);
 
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
     uint16_t x_mask_route = kRouted ? PipeRoute44::x_mask(blockIdx.x) : 0u;
@@ -2250,7 +2285,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                  :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
                                     "l"(c_pipe.b3 + col), "r"(bar), "n"(kBiasBytes) : "memory");
                 }
-                if (tx.x) {
+                if (tx.x && !weight_sender) {
                     const int8_t* input = c_pipe.act0 + size_t((is_sup ? total_steps : it)) * 768u * 4096u + act_offset_tile(tx.panel, x_row_t);
                     if constexpr (M == 1) {
                         const unsigned c_h = blockIdx.x & 1u;
@@ -2272,8 +2307,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
                         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
-                        const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
-                        const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
+                        const unsigned x_dst_off_c = kDedicated ? PipeRoute44::x_half(c_c) * kPanelBytes : (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
+                        const unsigned x_src_off_c = kDedicated ? PipeRoute44::x_half(c_c) * kActStride : (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
                         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                                      "[%0], [%1], %5, [%2], %3, %4;"
                                      :: "r"(dst + x_dst_off_c), "l"(input + x_src_off_c), "r"(bar),
@@ -2294,11 +2329,11 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     } else {
                         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
-                        if (r_c < 2u) {
+                        if (kDedicated ? weight_sender : r_c < 2u) {
                             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                                          "[%0], [%1], 32768, [%2], %3, %4;"
-                                         :: "r"(dst + (r_c & 1u) * kPanelBytes + kXBytes),
-                                            "l"(c_pipe.w3 + ((tx.panel + r_c) * 4096 + col) * 128), "r"(bar),
+                                         :: "r"(dst + (kDedicated ? PipeRoute44::w_half(r_c) : (r_c & 1u)) * kPanelBytes + kXBytes),
+                                            "l"(c_pipe.w3 + ((tx.panel + (kDedicated ? PipeRoute44::w_half(r_c) : r_c)) * 4096 + col) * 128), "r"(bar),
                                             "h"((kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u)))),
                                             "l"(pol_el) : "memory");
                         }
@@ -2514,7 +2549,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                  :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
                                     "l"(c_pipe.b4 + col), "r"(bar), "n"(kBiasBytes) : "memory");
                 }
-                if (tx.x) {
+                if (tx.x && !weight_sender) {
                     const int8_t* input = x_base_t + act_offset_tile(tx.panel, x_row_t);
                     if constexpr (M == 1) {
                         const unsigned c_h = blockIdx.x & 1u;
@@ -2526,8 +2561,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     } else {
                         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
-                        const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
-                        const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
+                        const unsigned x_dst_off_c = kDedicated ? PipeRoute44::x_half(c_c) * kPanelBytes : (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
+                        const unsigned x_src_off_c = kDedicated ? PipeRoute44::x_half(c_c) * kActStride : (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
                         if constexpr (TPOW_Y3_EN_PURE && M == 4 && N == 4) {
                             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster "
                                          "[%0], [%1], %4, [%2], %3;"
@@ -2557,11 +2592,11 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     } else {
                         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
-                        if (r_c < 2u) {
+                        if (kDedicated ? weight_sender : r_c < 2u) {
                             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                                          "[%0], [%1], 32768, [%2], %3, %4;"
-                                         :: "r"(dst + (r_c & 1u) * kPanelBytes + kXBytes),
-                                            "l"(c_pipe.w4 + ((tx.panel + r_c) * 4096 + col) * 128), "r"(bar),
+                                         :: "r"(dst + (kDedicated ? PipeRoute44::w_half(r_c) : (r_c & 1u)) * kPanelBytes + kXBytes),
+                                            "l"(c_pipe.w4 + ((tx.panel + (kDedicated ? PipeRoute44::w_half(r_c) : r_c)) * 4096 + col) * 128), "r"(bar),
                                             "h"((kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u)))),
                                             "l"(pol_el) : "memory");
                         }
@@ -4578,6 +4613,10 @@ struct State {
 #if TPOW_PARC4
     tpow_parc4::Workspace* pc4_ws = nullptr;
     bool has_perm_graph = false;
+#if TPOW_PAR32_FAST668_ACTIVE
+    bool par32_all4_ok = false;
+    bool par32_one_ok = false;
+#endif
     cudaGraphExec_t perm_graph = nullptr;
 #endif
 #if TPOW_LATE_JOIN
@@ -4747,7 +4786,13 @@ int make_model_front_bmma(const SeedWords& sw, cudaStream_t st) {
 
 #if TPOW_PARC4
 int make_model_back_perm_direct(cudaStream_t st) {
-#if TPOW_PARC4 == 1
+#if TPOW_PAR32_FAST668_ACTIVE
+    if (S.par32_one_ok) {
+        tpow_parc4::launch_par32_fast668<4>(S.dist, S.pc4_ws, S.perm, S.par32_all4_ok, st);
+    } else {
+        tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
+    }
+#elif TPOW_PARC4 == 1
     tpow_parc4::launch_parc4_d4_steps<2048, 12, 11, 5, false>(S.dist, S.pc4_ws, S.perm, st);
 #elif TPOW_PARC4 == 2
     tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
@@ -4774,13 +4819,19 @@ int make_model_back_perm_direct(cudaStream_t st) {
 int make_model_back_perm(cudaStream_t st, bool cluster2) {
     (void)cluster2;
 #if TPOW_PARC4
+#if TPOW_W0_PERM_ACTIVE && TPOW_PAR32_FAST668_ACTIVE
+    // Ensure S.side W0 perm is 100% idle before launching persistent 128-CTA kernel (0 ms: hidden behind BMMA)
+    CK(cudaStreamWaitEvent(st, S.w0_perm_done, 0));
+#endif
     if (S.has_perm_graph) {
         CK(cudaGraphLaunch(S.perm_graph, st));
     } else {
         if (make_model_back_perm_direct(st)) return -1;
     }
 #if TPOW_W0_PERM_ACTIVE
+#if !TPOW_PAR32_FAST668_ACTIVE
     CK(cudaStreamWaitEvent(st, S.w0_perm_done, 0));
+#endif
     repack_hidden_sw128_4_kernel<<<dim3(4096, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, S.perm_w0,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
@@ -6046,6 +6097,14 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         }
     }
 #endif
+#if TPOW_PAR32_FAST668_ACTIVE
+    {
+        int sm_count = 132;
+        (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0);
+        S.par32_all4_ok = tpow_parc4::query_par32_fast668_ok(sm_count, 4);
+        S.par32_one_ok  = tpow_parc4::query_par32_fast668_ok(sm_count, 1);
+    }
+#endif
     constexpr unsigned kWarmUnits = (TPOW_FAST_WARMUP && TPOW_EMBED_V4) ? 792u : kGridUnits;
     uint8_t warm[32] = {0};
     SeedWords sw = tpow::seed_words(warm);
@@ -6229,7 +6288,13 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         // 2. Fork at bmma_done: QF + D4 (4 TPCs) + repack + pack_w5s on S.aux overlapped w/ embed(0) on S.stream!
 #if TPOW_PARC4 && (TPOW_PARC4_EMB_PAIRS == 0)
         if (make_model_back_perm(S.stream, false)) return -1;
-        if (assist && !cpu_pack && prepare_host(sw)) return -1;
+        if (assist && !cpu_pack) {
+#if TPOW_PAR32_FAST668_ACTIVE
+            CK(cudaEventRecord(S.model_ready, S.stream));
+            CK(cudaStreamWaitEvent(S.aux, S.model_ready, 0));
+#endif
+            if (prepare_host(sw)) return -1;
+        }
 #if TPOW_CUDA_H2D_INPUT
         CK(cudaStreamWaitEvent(S.stream, S.x0_ready[0], 0));
 #endif
@@ -6300,7 +6365,13 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         }
 #endif
         if (make_model(sw, S.stream)) return -1;
-        if (assist && !cpu_pack && prepare_host(sw)) return -1;
+        if (assist && !cpu_pack) {
+#if TPOW_PAR32_FAST668_ACTIVE && TPOW_MM_OVERLAP
+            CK(cudaEventRecord(S.model_ready, S.stream));
+            CK(cudaStreamWaitEvent(S.aux, S.model_ready, 0));
+#endif
+            if (prepare_host(sw)) return -1;
+        }
     }
 
     while (gpu_done_scheduled < gpu_units) {
