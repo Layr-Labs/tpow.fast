@@ -241,8 +241,8 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
         for (unsigned word = 0; word < 4u; ++word) {
             const unsigned i = lane + word * readers;
             uint4& v = readback[word];
-            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src+i), "l"(policy) : "memory");
+            asm volatile("ld.global.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src+i) : "memory");
         }
         #pragma unroll 4
         for (unsigned word = 0; word < 4u; ++word) {
