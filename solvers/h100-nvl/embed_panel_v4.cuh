@@ -226,7 +226,7 @@ __device__ __noinline__ void single_digest(const DigestInput* input, unsigned of
     reinterpret_cast<uint4*>(result)[offset] = *reinterpret_cast<const uint4*>(dig);
 }
 
-__device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsigned run, unsigned phase,
+__device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsigned run, unsigned phase, uint4 b,
                                              uint32_t (*sy)[132], unsigned lane) {
     constexpr unsigned readers = 128;
     const unsigned begin = run * kRunUnits;
@@ -253,10 +253,9 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
             const uint32_t u = start + word, f = lane;
             const uint32_t slice = f >> 3, g = f & 7u;
             const uint32_t n = slice >> 2, e = slice & 3u;
-            const uint32_t c0 = n * 8u + (e & 1u);
             const uint32_t q = detail::pack_top(
-                v.x * kQMul + prev.bias[c0 + 0], v.y * kQMul + prev.bias[c0 + 2],
-                v.z * kQMul + prev.bias[c0 + 4], v.w * kQMul + prev.bias[c0 + 6]);
+                v.x * kQMul + b.x, v.y * kQMul + b.y,
+                v.z * kQMul + b.z, v.w * kQMul + b.w);
             const uint32_t q_peer = __shfl_xor_sync(0xffffffffu, q, 8);
             if ((e & 1u) == 0u) {
                 const uint32_t w0 = __byte_perm(q, q_peer, 0x5140);
@@ -348,6 +347,16 @@ embed_panel_v4_body(
 #if TPOW_EMB_FASTPRG
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
+        // The channel mapping depends only on the calling lane. The
+        // seed's packed head bias stays immutable across all strips.
+        uint4 db = {};
+        if constexpr (OnlineChunks) {
+            if (prev.input) {
+                const unsigned lane = unsigned(tid - 256);
+                const unsigned c0 = (lane >> 5) * 8u + ((lane >> 3) & 1u);
+                db = make_uint4(prev.bias[c0], prev.bias[c0+2], prev.bias[c0+4], prev.bias[c0+6]);
+            }
+        }
         for (int step = 0; step < n_steps; ++step) {
             const int mt = OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
@@ -390,7 +399,7 @@ embed_panel_v4_body(
                 if (prev.input) {
                     const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
                     auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
-                    reduce_digest(prev, run, unsigned(step % kRunPeriod), sy, unsigned(tid - 256));
+                    reduce_digest(prev, run, unsigned(step % kRunPeriod), db, sy, unsigned(tid - 256));
                 }
             }
         }

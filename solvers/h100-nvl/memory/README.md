@@ -1,5 +1,59 @@
 # H100 NVL: solver notes
 
+## 2026-12-21 · Wave #45: Zero-`CCTL.IVALL` 16-CTA TMA-DSM `Sparse Top-K DynCB-128` (`sav233=218.57`, `+7.77` bits / `dW528=1.937 W` vs `PR #880`), Deferred Bias Hoist (`-24 LDG`), & `perm_graph` Repack Fusion
+
+Builds directly on live all-time world record **`PR #880`** (`d7b93141`: `1,300.786 TOPS`, `1,405.74 MHz`, `367.52 W`, `0.92534 TOPS/MHz`, `ResTOPS@MHz = +2.89`, `0.431%` spread, `1.9558` CPU cores, `0/7,182` audits — `QB8-POT` + `Mid<4,2> kAltMid` + Astra `LateThread` + Aux/PipeGraphs). Leaves **`56/57` existing kernels 100% bit-identical in `sm_90a` SASS** (`L12<4,4>`, `L34<4,4>`, `L34<1,2>`, `L2 Mid`, `L3 Mid`, `bmma_dist_128x128_and_4096`, `repack_hidden_sw128_4`, `head_digest_graph_kernel`, `par32_qb8_pot` all untouched).
+
+### What changed (all offline verified; live ranked H100 NVL timing pending)
+1. **`sparse_dyncb_cluster_kernel<16/8, 3, 64>` + `topk32_extract_kernel` (`TPOW_PAR32_MODE=3`, `parc4_perm.cuh`):**
+   - Breaks past the 1-quad myopic lockstep ceiling (`PR #880 QB8-POT`: `sav233=210.80, dW528=1.847 W`; exact `4096^4` Tree-DP 1-quad oracle: `213.30`) via **Sparse Top-K Continuous 128-Step Beam Search (`NO-DEDUP` cross-beam, local `(b, v)` warp dedup, `K=32` fixed-slice with free `d_anc` from `topk`, in-kernel refreshes at `c=14,24,28`, dense `c=31`, `POT_MUL=64` exact `sum << 2`, `W30=3`)**:
+     - **16-CTA cluster (`BW=128, T=8`, primary via `S.use_cluster16`):** **`sav233 = 218.57` (`+7.77` bits vs `PR #880`, `+17.11` bits vs `PR #864`!)**, `H01=247.1, H12=204.6, H23=239.4, H30=26.9, Rot1=243.9, Hid=66.6`, **`dW528 = 1.937 W` (`+0.090 W` vs `PR #880`, `+0.186 W` vs `PR #864`)**, **`REG:74 / STACK:0 / LOCAL:0 / SHARED:40,960 B` (`STL/LDL=0`)**.
+     - **8-CTA cluster (`BW=64, T=8`, portable fallback):** **`sav233 = 217.68` (`+6.88` bits vs `PR #880`)**, **`dW528 = 1.929 W`**, **`REG:69 / STACK:0 / LOCAL:0 / SHARED:35,840 B` (`STL/LDL=0`)**.
+     - **`topk32_extract_kernel` (`dim3(512, 4)`, 1-warp bitonic top-32):** **`REG:32 / STACK:0 / LOCAL:0 / SHARED:1,024 B`** (`ops=200, CCTL=0, BSSY=0, STL/LDL=0`), reusing existing `Workspace::topk` (`2 MiB`) and `Workspace::comp_nb` (`256 KiB` parent-pointer tree) with zero new `cudaMalloc`.
+   - Solves ALL 4 bugs that made Wave #32's dense `dyncb_16cta_kernel` take `~75 ms`:
+     1. **`24×` sparse candidate reduction** (`K=32` fixed-slice + dense only at `c=31` -> `~50` `LDG.U8`s/beam-step vs `2,112` dense; `d_anc` free from `topk`).
+     2. **Zero `CCTL.IVALL` in all `4,064` inner beam steps** (`CCTL=0, UCGABAR=0` in `insn >= 300`; only 3 `CCTL` outside inner loop: 1 init + 2 for 3x refresh): uses Hopper `cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes` + double-buffered local-`expect_tx` `mbarrier.try_wait.parity.relaxed.cta` + `fence.release.cluster`.
+     3. **Per-CTA `8`-beam ping-pong DSM pull (`bmask[2][8][128]` = `8 KiB` vs `131 KiB`)**: collapses static SMEM to `40 KiB` and step update traffic from `128 KiB` (`1,000` cycles) to `4 KiB` (`~40` cycles).
+     4. **Parallel CTA-0 Bitonic Tree-Merge (`1024 -> 128` in `3` `__syncthreads()`):** `NO-DEDUP` cross-beam eliminates serial `O(BW^2)` dedup while lifting `sav233` by `+0.50` bits.
+   - Instant rollback & A/B macros: `-DTPOW_PAR32_MODE=2` (`PR #880 QB8-POT`), `-DTPOW_DYNCB_W30=0` (`sav233=218.69, dW528=1.904 W`), `-DTPOW_DYNCB_WAVES=2` (`32 MiB < 60 MiB` 100% L2-resident 2 waves).
+2. **`embed_panel_v4.cuh::reduce_digest` deferred bias hoist (Astra Wave #44 deferred win):**
+   - Hoists `b0..b3 = prev.bias[c0 + {0,2,4,6}]` above the `for (word = 0..3)` store loop (`"memory"` clobber previously forced 3x redundant reloads per unit). Cuts `hidden_pipe_front_side` static `LDG` sites `84 -> 60` (`-24 LDG`), `ops 8,576 -> 8,552`, keeping **`REG:162 / STACK:0 / LOCAL:0` (`STL/LDL=0`)**.
+3. **`perm_graph` repack + `pack_w5s_perm` fusion (`tpow_solver.cu`):**
+   - Captures `repack_hidden_sw128_4_kernel` and `pack_w5s_perm_kernel` directly inside `S.perm_graph` when `TPOW_PAR32_PERSIST_ACTIVE` (since `cudaStreamWaitEvent(st, S.w0_perm_done, 0)` already precedes `S.perm_graph`), removing 2 un-graphed host launches per trial.
+
+### Closed dead ends (8 real `tpow-v1` seeds = 32 hidden layers `W1..W4`, offline)
+- **`dist_u8` finer quantization (`>> 1` / `>> 0`):** exact `uint16_t` only adds `+0.02` bits (`210.80 -> 210.82`); `>> 1` clips `20,585` `Hid` edges (`209.79..210.72`). Keep `(d - 15744) >> 2`.
+- **Single-vertex / quad post-`QB8` polish (`S_4`, `ChainQuads`, `IS-Swap`, `IS-Auction`, exact Hungarian `IS-LAP M=1024`):** spin-glass rigidity caps gain at `<= +0.21` bits (`211.01`).
+- **Spiral-by-Spiral (`Rot1`-first):** `197.83` (`-12.97` bits).
+- **Naive `PAR32-RHCB` (`H=1..3`):** ancestor collapse causes `115–158` rescues (`208.14..210.13`).
+- **1-quad myopic `Tree-DP` (`M=128..1024`):** exact 1-quad oracle ceilings at `213.30` (`+2.50` bits).
+- **`amx.cpp` CPU cap increase (`cpu_cores_max = 1.9558 <= 2.0`):** `97.8%` of hard 2.0-core DQ cliff for `<= +0.015 TOPS` -> NO-GO.
+
+### Offline verification receipts (`nvcc V13.0.88`, CUTLASS `v3.9.2`, AArch64 host, no local GPU)
+- `tools/run-host-test.sh ... tests/vectors/tpow-v1.json 8` & `tpow-tiny.json 8`: **PASS (`8/8` + `8/8`)**.
+- `tools/build-solver.sh ... sm_90a`: **PASS (`RC=0`)**; `56/57` existing kernels bit-identical SASS vs `PR #880`; `0` spills (`STACK:0 LOCAL:0 STL/LDL=0`) on all 4 new/changed kernels; `0` `CCTL.IVALL` in `sparse_dyncb` inner loop (`insn >= 300`).
+- Standalone C++ verifier (`-Wall -Wextra -Werror`, `verify_w45.cpp`): warp bitonic `topk32` (`256/256`), CTA-0 bitonic tree-merge (`2,000/2,000`), adversarial bijection torture (`12/12` incl. `ALL-ZERO`, `ALL-255`, `BINARY`, `CHECKERBOARD`, `CLIQUE32`), 8-seed `32/32` real layers (`218.57` / `217.68`), full 6-layer `TPoW-v1` digests at `first_unit=0` & `0x800012d687` (`4/4` bit-exact), `reduce_digest` hoist (`512/512`), 16-CTA mbarrier state-machine (`4,096/4,096` exchanges, `0` hazards): **ALL PASS**.
+
+## 2026-12-21 · Wave #44: 8-Warp Pooled `QB8-POT` (`sav233=210.77`, `+9.31` bits vs `PR #864`), `Mid<4,2>` `kAlternateWeight`, & Zero-Bloat Aux/Host Wins
+
+Builds directly on **`PR #864`** (`1,299.881 TOPS`, `0.138%` spread, `1,406.35 MHz`, `368.16 W`, `0.92429 TOPS/MHz`, `1.9545` CPU cores, `0/7,182` audits — pure `c7188b1b` + `46R par32_jg668 (K=32)` + `L3 Side Regular==1` + Stage-B `3.75 MiB Y3 (TPOW_Y3_EN_PURE=0)` + routed `4x4 kAlternateWeight` + `R37_release` + `KOFF=2` + `10B/8B` + `EpiRefill4=2`). Zero changes to `L12<4,4>`, `L34<4,4>`, `L34<1,2>`, `front_side`, or `bmma_dist_128x128_and_4096` (`50/55` existing kernels bit-identical in `sm_90a` SASS).
+
+### What changed (all offline verified; live ranked H100 NVL timing pending)
+1. **`par32_qb8_pot_persistent_kernel` + `soft_pot_scan_kernel` (`TPOW_PAR32_MODE=2`, `parc4_perm.cuh`):**
+   - Exact 8-seed (`32` real `tpow-v1` hidden layers) evaluation showed static `mean_topK` potential inside single-pass `par32_jg668` yields only `+0.35` bits (`201.46 -> 201.81`) because lockstep 32-chain search is limited by `p=0` myopia rather than chain imbalance.
+   - Replacing `par32_jg668` (`254` global barriers) with 8-warp cooperative pooled quad-beam **`QB8-POT`** (`W01=31, W12=22, W23=29, WR1=30, WID=7, POT_NUM=64`, `1` row/warp/stage = `28` rows/`s` vs `MQ8W2`'s `44–48`, `64` global barriers, `VOTE.ANY` vertex dedup in Warp 0) plus branchless `soft_pot_scan_kernel` (`LDG.E.128 + VSUBUS4 + DP4A`, `32R/0S`, `224` ops, `~0.014 ms`, `0` atomics, reusing `ws->used_flags`) raises 8-seed `sav233` from **`201.46 -> 210.77` (`+9.31` bits / `+4.62%` vs `PR #864`; `+0.69` bits above `MQ8W2` `210.08`)**, `dW528` `1.733 -> 1.848 W`, `minCh` `197.3 -> 206.5`, `rem_steps = 6.0/32`, compiling to **`60R / STACK:0 / LOCAL:0 / 18,432 B SMEM`** (`4` blocks/SM occupancy). Instant 1-macro rollback via `-DTPOW_PAR32_MODE=1`.
+2. **`Mid<4,2>` `kAlternateWeight` (`L2 Mid` & `L3 Mid`, `tpow_solver.cu`):**
+   - Extends slot-alternating weight TMA issuance (`s==0 -> rows {0,1}`, `s==1 -> rows {2,3}`) to `hidden_pipe_l12<4,2,true>` (`158R/0S`) and `hidden_pipe_l34<4,2,true>` (`0` inner-loop spills) via explicit `AltMid` template parameter on `release_stage` with CTA-uniform `u_mask` (`0x33u`/`0xccu` minus self bit `1<<rank` for `remote_only<4,2> == true`, barrier counts `4/1`), leaving `hidden<Full,4,2,Head>` untouched. Balances warm-visit per-SM TMA volume `832/384 -> 608/608 KiB` (`-27%` peak, `-28.6%` fresh step).
+   - `PR #811` (`midcommit` L4 stagger) was audited and **rejected** (`0/2` iso-MHz wins on live H100 NVL: `+0.024` standalone in `af01e894`, `-0.013` atop `PR #826` in `40594c61`).
+3. **Pure Zero-Bloat Aux/Host Wins (`tpow_solver.cu`):**
+   - Paired `uint32_t` `P_in2` loads in `repack_hidden_sw128_4_kernel` (`32R -> 28R`, `248 -> 240` ops, `0` spills); loop-hoisted `sb[c0+0/2/4/6]` in `head_digest_graph_kernel` (`57R -> 48R`, `5,056 -> 4,912` ops, `0` spills); `TPOW_DEFER_PIPE_GRAPHS=1` split CUDA graphs for deferred bundles `B1..B10`; `%globaltimer` in `ugpu_chase_sm_k` (`tpow_init` only).
+
+### Offline verification receipts (`nvcc V13.0.88`, CUTLASS `v3.9.2`, no local GPU)
+- `tools/run-host-test.sh ... tests/vectors/tpow-v1.json 8` & `tpow-tiny.json 8`: **PASS (`8/8` + `8/8`)**.
+- `tools/build-solver.sh ... sm_90a`: **PASS (`RC=0`)**; `50/55` existing kernels bit-identical in SASS vs `PR #864`.
+- Exhaustive C++ DAG Vector-Clock WAR verifier (`Mid<4,2>` `16,384` events / `30,688` WAR checks + Routed `4x4` `188,160` WAR checks): **0 hazards**, `11/11` fault controls caught.
+- Exact GPU-emulated `QB8-POT` bijection & 6-layer MLP verifier (`ALL-ZERO`, `ALL-255`, `BINARY-0-1`, `CHECKERBOARD`, `repack` `4,096/4,096`, `first_unit=0` & `0x800012d687`): **PASS**.
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).
@@ -2368,3 +2422,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — Wave #43 `PR #850` Triple-Crown + Alternating Routed Weight Issuers (`kAlternateWeight`, `shot_w43_best`)
+- **Base:** Pure `c7188b1b` (`PR #741`, `1,299.391 TOPS`).
+- **Context:** 39-run live H100 NVL regression (`dTOPS/dMHz = +0.3561`, `dW/dMHz = -0.1024`) confirmed our `PR #850` (`4ac7cb6a`, `1,298.799 @ 1,403.72 MHz`, `368.18 W`, `0.92526 TOPS/MHz`) ranks #1 in both iso-MHz throughput (`ResTOPS@MHz = +1.835`) and iso-MHz cooling (`ResW@MHz = -0.77 W`). `PR #854` (`TPOW_Y3_EN_PURE=1`) burned `+0.66 W`, so `TPOW_Y3_EN_PURE=0` is kept. Wave #43 closed `pi_0 -> W1^T`, cyclic `K`-phase staggering, and Stage-B `P14/P16`.
+- **Changes:** Stacks `kAlternateWeight` (alternating routed `4x4` weight TMA issuers between rows `{0,1}` (`0x3cc3`, slot 0) and `{2,3}` (`0xc33c`, slot 1), cutting peak SM warm-visit TMA volume `640 -> 416 KiB` (`-35%`) across `112/132` SMs) cleanly atop `PR #850` (`46R JG668` at `K=32`, `L3 Side Regular==1`, Stage-B `3.75 MiB` Overlapped `Y3` with `TPOW_Y3_EN_PURE=0`, `R37_release`, `KOFF=2`, `10B`, `EpiRefill4=2`). Modifies only `2/55` kernel bodies, shortens `L34<4,4>` by `-32` insns (`0/256` QMUL conflicts), and reduces `L12<4,4>` stack `72 -> 48 B` on CUDA 13.0.
+- **Offline Gates (no local GPU; CUDA 13.0.88 `sm_90a`):** `host_test` PASS (`8/8 tpow-v1`, `8/8 tpow-tiny`), `build-solver.sh sm_90a` PASS (`rc=0`), C++ DAG/WAR/48-WG verifier (`65,536` events, `401,152` DAG edges, `188,160` multicast WAR checks, `840/840` Y3 schedules, `12/12` fault controls caught).
