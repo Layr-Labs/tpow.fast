@@ -2368,3 +2368,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — Wave #40 Astra Non-Deferred In-Head `DSMEM v3` (`R40_v3_full.patch` atop pure `c7188b1b`)
+- **Base:** Pure `c7188b1b` (`PR #741`, `1,299.391 TOPS`; CUDA 13.0-only compiler guard leaves ranked CUDA 13.4.92 paths identical to `c7188b1b`).
+- **Context:** `PR #814` (`1,284.238 TOPS`) showed deferred `t=0` DSMEM drain still exposed `+82.3 ms`; `PR #817` (`1,296.719 TOPS`, `0.92338 TOPS/MHz`) showed `L3_SIDE21 + 2-wave MQ8W2` was stall-free and roughly neutral (`~0.0 TOPS`).
+- **Changes:** Eliminates the deferred `t=0` drain completely inside `L4 Main<4,4>` `head_epilogue_wg_opt`: keeps each owner warp's 16 local partials in registers (`0` local `STS.128`), snapshots 3 remote row-peer `STAS.128` fragments (`12x LDS.128`) before the 96-value refill while old accumulators are dead, runs `fence.proxy.async.shared::cta` + owner `barrier 8, 96` + `empty[3]` release, and immediately prefetches `issue_l4(iter + 1, 1)` inside the head epilogue *before* emitting `16x REDG.E.ADD.EF` (`-75%` `Main<4,4>` `REDG` = `-92.83 GiB/trial`). `kSmem = 231,552 <= 232,448 B`.
+- **Offline Gates (no local GPU; CUDA 13.0.88 `sm_90a`):** `host_test` PASS (`2/2`), `build-solver.sh sm_90a` PASS (`167R`, `0` spills across all 54 CUDA entries), 4,096 replayed head sums bit-exact.

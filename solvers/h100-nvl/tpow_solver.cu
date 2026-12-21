@@ -297,6 +297,10 @@ using tpow::PrgMidstate;
 using tpow::SeedWords;
 
 using namespace tpow_schedule;
+// Use the existing conservative 12.x schedule on nvcc 13.0 too.
+// On 13.0.88 the wide schedule spills in Front Main and L34 Main/Mid.
+constexpr bool kWidePeelCompiler = __CUDACC_VER_MAJOR__ > 13 ||
+                                   (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ > 0);
 constexpr int kMainM = TPOW_MAIN_4X4 ? 4 : 2;
 constexpr int kMainN = TPOW_MAIN_4X4 ? 4 : 8;
 constexpr int kMidM  = TPOW_MAIN_4X4 ? 4 : 2;
@@ -637,6 +641,12 @@ __device__ __forceinline__ unsigned map_peer(unsigned bar, unsigned lane) {
 // projection return. Retain the independent live input count from 15ad33b1.
 // Logical coordinates are rank parities selected by masks 1e6a.
 // A byte selector picks two bytes from four disjoint peer bitsets.
+__constant__ uint8_t c_route_row_peer[4][4] = {
+    {0, 10, 6, 12},
+    {1, 11, 7, 13},
+    {14, 4, 8, 2},
+    {15, 5, 9, 3}
+};
 struct PipeRoute44 {
     __device__ __forceinline__ static unsigned row(unsigned id) {
         return (0xe44e4ee4u >> ((id & 15u) * 2u)) & 3u;
@@ -692,7 +702,10 @@ constexpr int kStages = 2;  // Return indices use t mod 4 for two physical stage
 // Alternate two empty barriers per physical stage so the phases never mix.
 constexpr int kBiasOffset = kStages * (kStageBytes + 16) + 32;
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
-constexpr int kSmem = kHeadBarOffset + 32;
+constexpr int kPeerReadyBarOff = kHeadBarOffset + 32;
+constexpr int kDsmemRxBarOff   = kHeadBarOffset + 40;
+constexpr int kSmem = kHeadBarOffset + 64;
+static_assert(kSmem <= 232448);
 
 
 __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -883,13 +896,13 @@ __device__ __forceinline__ void refill4(uint32_t* v, uint32_t address) {
                  : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(address));
 }
 
-template<int M, int N, bool UseGprKoff = false, bool UblkOpt = (TPOW_HEAD_UBLK_OPT != 0), bool W5Tma = (TPOW_W5_TMA != 0), bool Routed = false, int BiasPairs = 4>
+template<int M, int N, bool UseGprKoff = false, bool UblkOpt = (TPOW_HEAD_UBLK_OPT != 0), bool W5Tma = (TPOW_W5_TMA != 0), bool Routed = false, int BiasPairs = 4, class SendNext = int>
 __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_row, const uint32_t* bias,
                                                      uint32_t* __restrict__ part, unsigned stage,
                                                      unsigned hbar, int parity, int wg,
                                                      const uint2* prefetched, uint32_t* next,
                                                      unsigned release, unsigned elected,
-                                                     uint64_t part_pol_in = 0ull, uint32_t rkoff = 0u) {
+                                                     uint64_t part_pol_in = 0ull, uint32_t rkoff = 0u, SendNext send_next = {}) {
     const int tid = threadIdx.x;
     const int lane = tid & 31, t = lane & 3, warp = tid / 32;
     const unsigned bsm = stage + kPanelBytes + 2 * 8192;
@@ -982,6 +995,77 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
 
+    if constexpr (Routed) {
+        // Only Main L4 uses this path. The t=15 gate makes X0 writable.
+        // Each warp keeps its own 16 partials until it has sent or summed them.
+        // Source col c sends warp w to column w in slot ((c XOR w)-1).
+        static_assert(M == 4 && N == 4 && kSplit == 96 && TPOW_RED_EF == 1);
+        const unsigned w = unsigned(warp) & 3u;
+        const unsigned col = PipeRoute44::col(blockIdx.x);
+        const unsigned scratch = stage + unsigned(wg)*8192u + unsigned(lane)*16u;
+        const unsigned rx = hbar + 40u + unsigned(wg)*8u;
+        if (w != col) {
+            wait_empty(hbar + 32u, parity);
+            const unsigned peer = c_route_row_peer[PipeRoute44::row(blockIdx.x)][w];
+            const unsigned dst = map_peer(scratch + ((w ^ col) - 1u)*2048u, peer);
+            const unsigned ack = map_peer(rx, peer);
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                asm volatile("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+                    :: "r"(dst + j*512u), "r"(h[4*j]), "r"(h[4*j+1]), "r"(h[4*j+2]), "r"(h[4*j+3]), "r"(ack) : "memory");
+            }
+        } else {
+            wait_empty(rx, parity);
+            // Snapshot every input while c[] is dead and the refill is incomplete.
+            // No local store, no REDG inside the scratch lifetime.
+            #pragma unroll
+            for (int src=0; src<3; ++src) {
+                #pragma unroll
+                for (int j=0; j<4; ++j) {
+                    unsigned a,b,d,e;
+                    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(a), "=r"(b), "=r"(d), "=r"(e) : "r"(scratch+src*2048u+j*512u) : "memory");
+                    h[4*j]+=a; h[4*j+1]+=b; h[4*j+2]+=d; h[4*j+3]+=e;
+                }
+            }
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            // Gate 8 belongs to the three owner warps, one per WG.
+            if (wg != 0) {
+                asm volatile("barrier.arrive 8, 96;" ::: "memory");
+            } else {
+                asm volatile("barrier.sync 8, 96;" ::: "memory");
+                const unsigned mask = unsigned(PipeRoute44::x_mask(blockIdx.x)) |
+                    (unsigned(PipeRoute44::w_mask(blockIdx.x)) & 0x3cc3u);
+                if (lane < 16 && (mask & (1u << lane))) {
+                    asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
+                        :: "r"(release + 24u) : "memory");
+                }
+            }
+        }
+        // Keep the original elected issuer and its t=13 acquire.
+        // Other warps can proceed independently. No drain in t=0.
+        if (tid < 32 && elected) send_next();
+        if (w == col) {
+            uint32_t* dst = part + (size_t(tile_row)*12u + unsigned(warp))*512u + unsigned(lane);
+            uint64_t pol;
+            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+            #pragma unroll
+            for (int i=0; i<16; ++i)
+                asm volatile("red.relaxed.gpu.global.add.L2::cache_hint.u32 [%0], %1, %2;"
+                    :: "l"(dst + i*32), "r"(h[i]), "l"(pol) : "memory");
+        }
+        #pragma unroll
+        for (int idx=0; idx<16; ++idx) {
+            if ((idx & 1) == 0) refill4(next + 4 * idx, hbar + 16);
+            else {
+                set_koff_pair<true, UseGprKoff>(next[4 * idx], next[4 * idx + 1], rkoff);
+                set_koff_pair<true, UseGprKoff>(next[4 * idx + 2], next[4 * idx + 3], rkoff);
+            }
+            if ((idx & 3) == 0) refill4(next + 64 + 2 * idx, hbar + 16);
+            else if ((idx & 3) >= 2) set_koff_pair<true, UseGprKoff>(next[64 + 2 * idx], next[65 + 2 * idx], rkoff);
+        }
+        return;
+    }
     // Stage 1 (bsm) is completely consumed; release immediately before global REDG.E.ADD!
     release_stage<M, N, Routed>(release + 16u, 1);
 
@@ -1871,9 +1955,9 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         // A live Main CTA uses a fixed bias panel throughout all visits.
         // The peeled loop spills the accumulator array with CUDA 12.
         // The lead's two-CTA clusters have a separate bias register limit.
-        constexpr bool kPeel = kRouted && __CUDACC_VER_MAJOR__ >= 13;
-        constexpr bool kPeelMidSide = !kRouted && Front && (__CUDACC_VER_MAJOR__ >= 13);
-        constexpr bool kAdvL12 = (kRouted || (Front && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
+        constexpr bool kPeel = kRouted && kWidePeelCompiler;
+        constexpr bool kPeelMidSide = !kRouted && Front && (kWidePeelCompiler);
+        constexpr bool kAdvL12 = (kRouted || (Front && kWidePeelCompiler)) && (TPOW_W_SWIZZLE == 32);
         constexpr int kFirstBiasPairs = (!Front && M == 1) ? 2 : (kPeel ? 8 : (kPeelMidSide ? 6 : 4));
         uint2 first_bias[kFirstBiasPairs];
 
@@ -2177,6 +2261,10 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
             if constexpr (kRouted) {
                 *reinterpret_cast<uint4*>(storage + kHeadBarOffset + 16) =
                     make_uint4(kOffset, kOffset, kOffset, kOffset);
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 3;" :: "r"(base + kPeerReadyBarOff));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kDsmemRxBarOff + 0));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kDsmemRxBarOff + 8));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kDsmemRxBarOff + 16));
             }
         }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -2323,9 +2411,9 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 const unsigned bank_cur = (M == 1 && (!SwapAB || ((cta_meta & 2u) != 0u))) ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
                 static_assert(4 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 8);
-                constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4) && (__CUDACC_VER_MAJOR__ >= 13);
-                constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
-                constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
+                constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4) && (kWidePeelCompiler);
+                constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && kWidePeelCompiler)) && (TPOW_W_SWIZZLE == 32);
+                constexpr int kFirstBiasPairsL3 = (M == 4 && kWidePeelCompiler) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
                 uint2 first_bias[kFirstBiasPairsL3];
 
 #define TPOW_L3_STAGE_INLINE(t_) do { \
@@ -2587,8 +2675,8 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 const bool is_sup_c = (M == 1) ? (SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                 const unsigned bank_cur = is_sup_c ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
-                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
-                constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
+                constexpr int kFirstBiasPairsL4 = (M == 4 && kWidePeelCompiler) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
+                constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && kWidePeelCompiler)) && (TPOW_W_SWIZZLE == 32);
                 uint2 first_bias[kFirstBiasPairsL4];
 
                 // L4 stage macro and split final visit adapted from dadon 39498f23.
@@ -2597,7 +2685,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     const unsigned t = (T_VAR); \
                     int s = t % kStages; \
                     if (t < 15u) { \
-                        if (tid < 32 && elected) issue_l4(iter, t + 1u); \
+                        if (tid < 32 && elected && (!kRouted || t != 0u || iter == 0u)) issue_l4(iter, t + 1u); \
                         wait_stage(ready + 8 * s, (t / kStages) & 1); \
                     } else { \
                         if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1); \
@@ -2725,6 +2813,25 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         cute::warpgroup_wait<0>(); \
                         for (auto& v : c) cute::warpgroup_fence_operand(v); \
                         if (t != 15) release_stage<M, N, kRouted>(release + 8u * (t & 2u), s); \
+                        else if constexpr (kRouted) { \
+                            if ((tid & 127u) < 32u) { \
+                                if (tid >= 128u) { \
+                                    asm volatile("barrier.arrive 9, 96;" ::: "memory"); \
+                                } else { \
+                                    asm volatile("barrier.sync 9, 96;" ::: "memory"); \
+                                    if (tid < 3u) { \
+                                        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 6144;" \
+                                                     :: "r"(base + kDsmemRxBarOff + tid * 8u) : "memory"); \
+                                    } \
+                                    __syncwarp(); \
+                                    const unsigned cc_r = PipeRoute44::col(blockIdx.x); \
+                                    if (tid < 4u && tid != cc_r) { \
+                                        const unsigned pr = map_peer(base + kPeerReadyBarOff, unsigned(c_route_row_peer[PipeRoute44::row(blockIdx.x)][tid])); \
+                                        asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(pr) : "memory"); \
+                                    } \
+                                } \
+                            } \
+                        } \
                         if constexpr (TPOW_W5_PREFETCH != 0 && TPOW_PIPE_W5_TMA == 0) { \
                             if (t == 12 && (is_sup_c || iter == 0u) && tid < 64u) { \
                                 const unsigned fc_pf = (cta_meta >> 4) & 15u; \
@@ -2759,7 +2866,9 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 head_epilogue_wg_opt<M, N, kUseGprKoffH1, (TPOW_HEAD_UBLK_OPT != 0), (TPOW_PIPE_W5_TMA != 0), kRouted, kFirstBiasPairsL4>(
                     c, part_row, tile_bias, part, base + kStageBytes,
                     base + kHeadBarOffset, iter & 1, wg, first_bias, next,
-                    release, elected, epi_pol4, rkoff);
+                    release, elected, epi_pol4, rkoff, [&]() {
+                        if (iter + 1u < my_steps_l4) issue_l4(iter + 1u, 1u);
+                    });
 #if !(TPOW_HEAD_OPT && TPOW_HEAD_WGMMA && TPOW_HEAD_REDG)
                 if constexpr (kHeadUblkDefer) {
                     if (iter + 1u < my_steps_l4 && tid < 32u) release_stage<M, N, kRouted>(release + 16u, 1);
