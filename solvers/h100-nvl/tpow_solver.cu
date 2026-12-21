@@ -1993,7 +1993,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 else                     cute::warpgroup_wait<2>(); \
                 release_stage<M, N, kRouted>(release + 8u * (t & 2u), 0); \
             } \
-            if (t == 15) { \
+            if (t == ((Front && N == 2) ? 13u : 15u)) { \
                 for (int j = 0; j < kFirstBiasPairs; ++j) { \
                     unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
                     asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
@@ -2399,7 +2399,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         else                     cute::warpgroup_wait<2>(); \
                         release_stage<M, N, kRouted>(release + 8u * (t & 2u), 0); \
                     } \
-                    if (t == 15) { \
+                    if (t == (M == 1 ? 13u : 15u)) { \
                         for (int j = 0; j < kFirstBiasPairsL3; ++j) { \
                             unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
                             asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
