@@ -28,6 +28,12 @@
 #ifndef TPOW_EMB_U8S8
 #define TPOW_EMB_U8S8 1 // 1: unsigned X0 (x^0x80) + U8xS8 IGMMA on K=64 L0 (-2.1 W embed power; -128*rowsum(W0)*Q_MUL folded in w0_apply_perm_kernel)
 #endif
+#ifndef TPOW_FRONT_PFENCE
+#define TPOW_FRONT_PFENCE 2
+#endif
+#ifndef TPOW_EMB_WG2_SLEEP
+#define TPOW_EMB_WG2_SLEEP 1
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -79,9 +85,19 @@ __device__ __forceinline__ void wait_parity(uint32_t bar, uint32_t parity) {
     tpow_schedule::wait_stage(bar, parity);
 }
 __device__ __forceinline__ void wait_parity_short(uint32_t bar, uint32_t parity) {
+#if TPOW_EMB_WG2_SLEEP
+    asm volatile("{ .reg .pred p;\n"
+                 "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                 "@p bra done_wps;\n"
+                 "again: nanosleep.u32 64;\n"
+                 "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+                 "@!p bra again;\n"
+                 "done_wps: }" :: "r"(bar), "r"(parity) : "memory");
+#else
     asm volatile("{ .reg .pred p;\n"
                  "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
+#endif
 }
 #if TPOW_EMB_FASTPRG
 __device__ __forceinline__ uint32_t emb_sha_s0(uint32_t x) { return tpow::rotr(x, 7) ^ tpow::rotr(x, 18) ^ (x >> 3); }
@@ -489,9 +505,12 @@ embed_panel_v4_body(
             asm volatile("barrier.sync 4, 256;" ::: "memory");
             if (tid == 0) {
                 if constexpr (Pages) {
-                    if (step % 3 != 0)
+                    if (step % 3 != 0) {
+                        if constexpr (TPOW_FRONT_PFENCE == 2)
+                            asm volatile("fence.proxy.async.global;" ::: "memory");
                         asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                      :: "l"(produced + 4 * (step / 3) + first * 2 + step % 3 - 1) : "memory");
+                    }
                 }
                 asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + slot * 8) : "memory");
                 asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + slot * 8) : "memory");

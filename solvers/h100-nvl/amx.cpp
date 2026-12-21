@@ -1972,6 +1972,13 @@ void launch_cpu(Model* weights, const uint8_t* seed) {
     for (active=0;active<plan.workers;++active)
         if (pthread_create(&pool[active],nullptr,worker,&args[active])) { cancel(); break; }
 }
+unsigned planned_capacity(uint64_t units) {
+    unsigned cap = policy::capacity(units);
+#if TPOW_LATE_JOIN
+    if (vnni_mode && cap > 16384u) cap = 16384u;
+#endif
+    return cap;
+}
 unsigned completed() {
     unsigned n=0;
     while (n<capacity) {
@@ -2069,6 +2076,7 @@ void begin(const uint8_t*,uint64_t,uint64_t) {}
 void launch(const Model*) {}
 void launch_cpu(Model*,const uint8_t*) {}
 unsigned completed() { return 0; }
+unsigned planned_capacity(uint64_t) { return 0; }
 void observe(uint64_t,uint64_t,unsigned,unsigned) {}
 unsigned join() { return 0; }
 const uint8_t* suffix(unsigned) { return nullptr; }
