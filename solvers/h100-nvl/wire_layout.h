@@ -6,6 +6,9 @@
 #ifndef TPOW_W_SWIZZLE
 #define TPOW_W_SWIZZLE 32
 #endif
+#ifndef TPOW_ADJ_W_SIDE
+#define TPOW_ADJ_W_SIDE 1
+#endif
 #ifdef __CUDACC__
 #define WIRE_HD __host__ __device__
 #else
@@ -22,9 +25,34 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
-template<unsigned W>
+template<unsigned W, bool AdjSide = false>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    const unsigned panel = packed_k >> 7;
+    const unsigned fc = row >> 8;
+    if constexpr (AdjSide) {
+        if (fc >= 14u) {
+            const unsigned panel_out = (panel & ~1u) | (fc & 1u);
+            const unsigned fc_out    = 14u | (panel & 1u);
+            return (panel_out * 4096u + fc_out * 256u) * 128u + panel_byte<W>(row & 255u, packed_k & 127u);
+        }
+    }
+    return (panel * 4096u + fc * 256u) * 128u + panel_byte<W>(row & 255u, packed_k & 127u);
+}
+// Byte offset of 32 KiB panel (panel in 0..31, fc in 0..15) in W_l.
+// For adj_side == true and fc >= 14, swaps (panel & 1) <-> (fc & 1) so even/odd
+// panel pairs of fc==14 and fc==15 are each contiguous 64 KiB blocks, leaving all
+// fc < 14 (all 120 Main/Mid CTAs) 100% bit-identical to stock layout.
+WIRE_HD constexpr unsigned w_panel_offset(unsigned panel, unsigned fc, bool adj_side) {
+    if (adj_side && fc >= 14u) {
+        const unsigned panel_out = (panel & ~1u) | (fc & 1u);
+        const unsigned fc_out    = 14u | (panel & 1u);
+        return (panel_out * 4096u + fc_out * 256u) * 128u;
+    }
+    return (panel * 4096u + fc * 256u) * 128u;
+}
+// Contiguous 64 KiB base offset for even panel_even (tx.panel) and fc in {14, 15} when adj_side == true.
+WIRE_HD constexpr unsigned w_side64_offset(unsigned panel_even, unsigned fc) {
+    return ((panel_even | (fc & 1u)) * 4096u + 14u * 256u) * 128u;
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
