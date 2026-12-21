@@ -24,7 +24,7 @@
 #define TPOW_STAGGER_T 15
 #endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 0
+#define TPOW_USE_SAT 1
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
@@ -200,7 +200,9 @@ SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
     bool x = !(reuse && tile.reuse_x && (!Head || t == 0));
     bool w = !(reuse && tile.reuse_w);
     bool bias = t == 2 && tile.load_bias;
-    return {(2 * kt + tile.phase) & 31,
+    unsigned panel = (2 * kt + tile.phase) & 31u;
+    if constexpr (Head) panel ^= 30u;
+    return {panel,
             (x ? 2 * kXBytes : 0) + (w ? 2 * kWBytes : 0) + (bias ? kBiasBytes : 0),
             x, w, bias};
 }

@@ -209,7 +209,7 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int Pages = 0>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int Pages = 0, uint32_t ConsumedTarget = 16u>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -328,11 +328,12 @@ embed_panel_v4_body(
             if constexpr (Pages) {
                 if (step >= 3 * Pages && step % 3 != 2) {
                     if (tid == 0) {
+                        const uint32_t* p_cons = consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3;
                         uint32_t done;
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(done) : "l"(consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3) : "memory");
-                        } while (done != 16u);
+                                         : "=r"(done) : "l"(p_cons) : "memory");
+                        } while (done < ConsumedTarget);
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
