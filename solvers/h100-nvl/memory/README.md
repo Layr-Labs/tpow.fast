@@ -2281,3 +2281,11 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+## 2026-12-21 · Parallel input-strip acquire before page reuse
+
+In the live embedding path, a paired producer writes a 384-row region in three 128-row steps. The next visit reuses that region after the L1 readers finish its two 192-row halves. The prior code waited for half 0 before step 0 and half 1 before step 1, with one 256-thread barrier at each point. The current code has thread 0 acquire half 0's completion count and thread 128 acquire half 1's count at the start of step 0. The existing 256-thread barrier then holds both writing warpgroups until both counts reach 16. Steps 1 and 2 need no second reuse barrier.
+
+The two acquire addresses retain their separate `consumed` entries and the existing immediate read plus delayed retry. Their release points remain in the L1 consumer after the final transfer from each input strip, so a completed count still protects the full read lifetime. L1 output publication, the four-slot local input ring, and the L4 16-stage loop are unchanged. This removes one 256-thread barrier per reused 384-row region for each paired producer. It also makes the first 128-row write wait for both halves, which may offset the saved barrier if one half completes later.
+
+This is a source-level scheduling change. It has no local H100 NVL performance measurement. A CPU ordering model and patch-application check are required before evaluation; a CUDA build and device correctness run remain separate checks.

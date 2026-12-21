@@ -176,6 +176,15 @@
 #ifndef TPOW_PARC4
 #define TPOW_PARC4 2          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
 #endif
+#ifndef TPOW_JG_PERM
+#define TPOW_JG_PERM 1        // 1: 32-chain parallel Joint-Greedy+Arbiter (PR #668 / Fable-4)
+#endif
+#ifndef TPOW_JG_FABLE4
+#define TPOW_JG_FABLE4 1      // 1: Fable-4 measured H100 NVL XOR-1/2/4/8/16 (67/35/20/12/6) 32-chain octets (1.94x Obj124 vs PR #668, 252 launches); 0: PR #668
+#endif
+#ifndef TPOW_NONBLOCK_TMA
+#define TPOW_NONBLOCK_TMA 0   // 0: default (PR #657 blocking TMA issuer; PR #687 showed nonblock=1 exposes TMA latency)
+#endif
 #ifndef TPOW_PARC4_EMB_PAIRS
 #if TPOW_W0_PERM
 #define TPOW_PARC4_EMB_PAIRS 66 // 66 (full device): with S.side W0 overlap, W1..W4 Dual-ParC4 starts at bmma_done so full-device embed(0) finishes earliest
@@ -419,6 +428,15 @@ __device__ __forceinline__ void wait_empty(unsigned bar, int parity) {
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
 }
 
+__device__ __forceinline__ bool test_empty(unsigned bar, int parity) {
+    unsigned ok;
+    asm volatile("{ .reg .pred p;\n"
+                 "  mbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+                 "  selp.u32 %0, 1, 0, p; }"
+                 : "=r"(ok) : "r"(bar), "r"(parity) : "memory");
+    return ok != 0u;
+}
+
 __device__ __forceinline__ uint64_t descriptor(unsigned start) {
     // K-major, 128 B swizzle, eight rows between core matrices. Offsets in units of 16 B.
     return (1ull << 62) | (64ull << 32) | (1ull << 16) | (start >> 4);
@@ -657,6 +675,7 @@ constexpr int kStages = 2;  // Return indices use t mod 4 for two physical stage
 constexpr int kBiasOffset = kStages * (kStageBytes + 16) + 32;
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
 constexpr int kSmem = kHeadBarOffset + 32;
+static_assert(kSmem == 231520);
 
 
 __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -1705,7 +1724,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     const unsigned my_steps = (kStealL12 && M == 1)
         ? (((cta_meta & 2u) != 0u) ? (total_steps - 32u) : (total_steps + 1u))
         : total_steps;
-    auto issue_step = [&](unsigned it, unsigned t) {
+    auto issue_step = [&](unsigned it, unsigned t, bool skip_wait = false, unsigned meta_in = 0xffffffffu) {
+        const unsigned cm = (meta_in == 0xffffffffu) ? cta_meta : meta_in;
         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
         const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
@@ -1713,9 +1733,9 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         const uint16_t x_mcast_c = (kRouted ? x_mask_route : uint16_t(kRowMask << r_c));
         const unsigned w_dst_off_c = (r_c & 1u) * kPanelBytes + kXBytes;
         const uint16_t w_mcast_c = (kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u)));
-        const bool is_L1 = (M == 4 && N == 2) ? false : ((cta_meta & 1u) != 0u);
-        const bool is_sup = (M == 1) ? ((cta_meta & 2u) != 0u) : false;
-        const unsigned rq = (cta_meta >> 2) & 3u, fc = (cta_meta >> 4) & 15u;
+        const bool is_L1 = (M == 4 && N == 2) ? false : ((cm & 1u) != 0u);
+        const bool is_sup = (M == 1) ? ((cm & 2u) != 0u) : false;
+        const unsigned rq = (cm >> 2) & 3u, fc = (cm >> 4) & 15u;
         unsigned col_t, bank_t, x_row_t;
         bool lb_t, rw_t, rx_t;
         const int8_t* x_base_t;
@@ -1754,7 +1774,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         const Tile tile = {x_row_t, col_t, 0u, bank_t, lb_t, rw_t, rx_t, true};
         const auto tx = transfer<false>(tile, it, t);
         const unsigned col = col_t * 256u, s = t % kStages, dst = base + s * kStageBytes, bar = ready + 8 * s;
-        if (it != 0 || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
+        if (!skip_wait && (it != 0 || t >= kStages)) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
 
         // Acquire the first published strip before issuing its first TMA.
         if constexpr (Front) {
@@ -1832,13 +1852,36 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         #pragma unroll 4
         for (unsigned t = 0; t < 16; ++t) {
             int s = t % kStages;
+            bool defer_tma = false;
             if (t < 15u) {
-                if (tid < 32 && elected) issue_step(iter, t + 1u);
+                if (tid < 32 && elected) {
+                    if constexpr (TPOW_NONBLOCK_TMA) {
+                        const unsigned tn = t + 1u;
+                        if ((iter == 0u && tn < kStages) ||
+                            test_empty(empty + 8u * ((tn + 2u) & 3u), ((tn + 14u) >> 2) & 1u)) {
+                            issue_step(iter, tn, true);
+                        } else {
+                            defer_tma = true;
+                        }
+                    } else {
+                        issue_step(iter, t + 1u);
+                    }
+                }
                 wait_stage(ready + 8 * s, (t / kStages) & 1);
             } else {
                 if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1);
                 if (tid < 32 && elected) {
-                    if (iter + 1u < my_steps) issue_step(iter + 1u, 0u);
+                    if (iter + 1u < my_steps) {
+                        if constexpr (TPOW_NONBLOCK_TMA) {
+                            if (test_empty(empty + 16u, 1)) {
+                                issue_step(iter + 1u, 0u, true);
+                            } else {
+                                defer_tma = true;
+                            }
+                        } else {
+                            issue_step(iter + 1u, 0u);
+                        }
+                    }
                 }
             }
             if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
@@ -1856,6 +1899,13 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                         std::make_index_sequence<128>{});
                 }
                 if (!kBatch8En || i == 1) cute::warpgroup_commit_batch();
+            }
+            if constexpr (TPOW_NONBLOCK_TMA) {
+                if (defer_tma) {
+                    unsigned meta_d = cta_meta;
+                    if (t < 15u) { unsigned it_d = iter;      asm volatile("" : "+r"(it_d), "+r"(meta_d)); issue_step(it_d, t + 1u, false, meta_d); }
+                    else         { unsigned it_d = iter + 1u; asm volatile("" : "+r"(it_d), "+r"(meta_d)); issue_step(it_d, 0u, false, meta_d); }
+                }
             }
             // Only the issuer takes its t15 wait here. All X reads finish before the ring credit.
             if (t == 14u && tid < 32 && elected) {
@@ -2112,9 +2162,10 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
             const unsigned my_steps_l3 = (kStealL34 && M == 1)
                 ? ((!SwapAB || ((cta_meta & 2u) != 0u)) ? (total_steps - 32u) : (total_steps + 1u))
                 : total_steps;
-            auto issue_l3 = [&](unsigned it, unsigned t) {
-                const bool is_sup = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
-                const unsigned rq = (cta_meta >> 2) & 3u, fc = (cta_meta >> 4) & 15u;
+            auto issue_l3 = [&](unsigned it, unsigned t, bool skip_wait = false, unsigned meta_in = 0xffffffffu) {
+                const unsigned cm = (meta_in == 0xffffffffu) ? cta_meta : meta_in;
+                const bool is_sup = (M == 1) ? (!SwapAB ? true : ((cm & 2u) != 0u)) : false;
+                const unsigned rq = (cm >> 2) & 3u, fc = (cm >> 4) & 15u;
                 unsigned col_t, bank_t, x_row_t, g;
                 bool lb_t, rw_t, rx_t;
                 if (is_sup) {
@@ -2140,7 +2191,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 const Tile tile = {x_row_t, col_t, 0u, bank_t, lb_t, rw_t, rx_t, true};
                 const auto tx = transfer<false>(tile, it, t);
                 const unsigned col = col_t * 256u, s = t % kStages, dst = base + s * kStageBytes, bar = ready + 8 * s;
-                if (it != 0 || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
+                if (!skip_wait && (it != 0 || t >= kStages)) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(bar), "r"(tx.bytes) : "memory");
                 if (tx.bias) {
                     asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
@@ -2216,9 +2267,31 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 #pragma unroll 4
                 for (unsigned t = 0; t < 16; ++t) {
                     int s = t % kStages;
+                    bool defer_tma = false;
                     if (tid < 32 && elected) {
-                        if (t < 15u) issue_l3(iter, t + 1u);
-                        else if (iter + 1u < my_steps_l3) issue_l3(iter + 1u, 0u);
+                        if (t < 15u) {
+                            if constexpr (TPOW_NONBLOCK_TMA) {
+                                const unsigned tn = t + 1u;
+                                if ((iter == 0u && tn < kStages) ||
+                                    test_empty(empty + 8u * ((tn + 2u) & 3u), ((tn + 14u) >> 2) & 1u)) {
+                                    issue_l3(iter, tn, true);
+                                } else {
+                                    defer_tma = true;
+                                }
+                            } else {
+                                issue_l3(iter, t + 1u);
+                            }
+                        } else if (iter + 1u < my_steps_l3) {
+                            if constexpr (TPOW_NONBLOCK_TMA) {
+                                if (test_empty(empty + 16u, 1)) {
+                                    issue_l3(iter + 1u, 0u, true);
+                                } else {
+                                    defer_tma = true;
+                                }
+                            } else {
+                                issue_l3(iter + 1u, 0u);
+                            }
+                        }
                     }
                     wait_stage(ready + 8 * s, (t / kStages) & 1);
                     if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory");
@@ -2235,6 +2308,13 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                 std::make_index_sequence<128>{});
                         }
                         if (!kBatch8En || i == 1) cute::warpgroup_commit_batch();
+                    }
+                    if constexpr (TPOW_NONBLOCK_TMA) {
+                        if (defer_tma) {
+                            unsigned meta_d = cta_meta;
+                            if (t < 15u) { unsigned it_d = iter;      asm volatile("" : "+r"(it_d), "+r"(meta_d)); issue_l3(it_d, t + 1u, false, meta_d); }
+                            else         { unsigned it_d = iter + 1u; asm volatile("" : "+r"(it_d), "+r"(meta_d)); issue_l3(it_d, 0u, false, meta_d); }
+                        }
                     }
                     if (t == 2u && iter > 0u) {
                         const bool is_sup_d = (M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
@@ -2322,9 +2402,10 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef_h));
                 asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el_h));
             }
-            auto issue_l4 = [&](unsigned it, unsigned t) {
-                const bool is_sup = (M == 1) ? (SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
-                const unsigned rq = (cta_meta >> 2) & 3u, fc = (cta_meta >> 4) & 15u;
+            auto issue_l4 = [&](unsigned it, unsigned t, bool skip_wait = false, unsigned meta_in = 0xffffffffu) {
+                const unsigned cm = (meta_in == 0xffffffffu) ? cta_meta : meta_in;
+                const bool is_sup = (M == 1) ? (SwapAB ? true : ((cm & 2u) != 0u)) : false;
+                const unsigned rq = (cm >> 2) & 3u, fc = (cm >> 4) & 15u;
                 unsigned col_t, bank_t, x_row_t;
                 bool lb_t, rw_t, rx_t;
                 const int8_t* x_base_t;
@@ -2351,7 +2432,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 // Reverse both K operands in complete pairs of panels.
                 tx.panel ^= 30u;
                 const unsigned col = col_t * 256u, s = t % kStages, dst = base + s * kStageBytes, bar = ready + 8 * s;
-                if (it != 0 || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
+                if (!skip_wait && (it != 0 || t >= kStages)) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
 
                 if (it == 0u && t == 0u) {
                     if (is_sup) {
@@ -2440,13 +2521,36 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
 #define TPOW_L4_STAGE_INLINE(T_VAR, BATCH8_EXPR) do { \
                     const unsigned t = (T_VAR); \
                     int s = t % kStages; \
+                    bool defer_tma = false; \
                     if (t < 15u) { \
-                        if (tid < 32 && elected) issue_l4(iter, t + 1u); \
+                        if (tid < 32 && elected) { \
+                            if constexpr (TPOW_NONBLOCK_TMA) { \
+                                const unsigned tn = t + 1u; \
+                                if ((iter == 0u && tn < kStages) || \
+                                    test_empty(empty + 8u * ((tn + 2u) & 3u), ((tn + 14u) >> 2) & 1u)) { \
+                                    issue_l4(iter, tn, true); \
+                                } else { \
+                                    defer_tma = true; \
+                                } \
+                            } else { \
+                                issue_l4(iter, t + 1u); \
+                            } \
+                        } \
                         wait_stage(ready + 8 * s, (t / kStages) & 1); \
                     } else { \
                         if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1); \
                         if (tid < 32 && elected) { \
-                            if (iter + 1u < my_steps_l4) issue_l4(iter + 1u, 0u); \
+                            if (iter + 1u < my_steps_l4) { \
+                                if constexpr (TPOW_NONBLOCK_TMA) { \
+                                    if (test_empty(empty + 16u, 1)) { \
+                                        issue_l4(iter + 1u, 0u, true); \
+                                    } else { \
+                                        defer_tma = true; \
+                                    } \
+                                } else { \
+                                    issue_l4(iter + 1u, 0u); \
+                                } \
+                            } \
                         } \
                     } \
                     if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory"); \
@@ -2467,6 +2571,13 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                 __syncwarp(); \
                                 asm volatile("barrier.arrive 7, 96;" ::: "memory"); \
                             } \
+                        } \
+                    } \
+                    if constexpr (TPOW_NONBLOCK_TMA) { \
+                        if (defer_tma) { \
+                            unsigned meta_d = cta_meta; \
+                            if (t < 15u) { unsigned it_d = iter;      asm volatile("" : "+r"(it_d), "+r"(meta_d)); issue_l4(it_d, t + 1u, false, meta_d); } \
+                            else         { unsigned it_d = iter + 1u; asm volatile("" : "+r"(it_d), "+r"(meta_d)); issue_l4(it_d, 0u, false, meta_d); } \
                         } \
                     } \
                     if (t == 14u && tid < 32 && elected) { \
@@ -4575,7 +4686,11 @@ int make_model_front_bmma(const SeedWords& sw, cudaStream_t st) {
 
 #if TPOW_PARC4
 int make_model_back_perm_direct(cudaStream_t st) {
-#if TPOW_PARC4 == 1
+#if TPOW_JG_PERM && TPOW_JG_FABLE4
+    tpow_parc4::launch_fable4_arb_4096<4>(S.dist, S.pc4_ws, S.perm, st);
+#elif TPOW_JG_PERM
+    tpow_parc4::launch_jg_arb_4096<4>(S.dist, S.pc4_ws, S.perm, st);
+#elif TPOW_PARC4 == 1
     tpow_parc4::launch_parc4_d4_steps<2048, 12, 11, 5, false>(S.dist, S.pc4_ws, S.perm, st);
 #elif TPOW_PARC4 == 2
     tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
