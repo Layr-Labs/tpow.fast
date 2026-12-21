@@ -102,6 +102,7 @@ void begin(const uint8_t* seed, uint64_t end, uint64_t units);
 void launch(const Model* model);
 void launch_cpu(Model* model, const uint8_t* seed);
 unsigned completed();
+unsigned planned_capacity(uint64_t units);
 void observe(uint64_t n, uint64_t gpu_progress, unsigned batch, unsigned grid);
 unsigned join();
 const uint8_t* suffix(unsigned count);
