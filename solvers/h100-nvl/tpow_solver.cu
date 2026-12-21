@@ -924,12 +924,16 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     cute::warpgroup_commit_batch();
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
 
+    // While the projection runs, fill 48 words, leaving only one scalar
+    // pair per reduction. Keep the original four vector reads in this phase.
+    constexpr int lateWords = 80;
     if constexpr (Routed && kSplit == 96) {
         #pragma unroll
-        for (int i = kSplit; i < 128; i += 8) {
+        for (int i = lateWords; i < 128; i += 12) {
             refill4(next + i, hbar + 16);
-            set_koff_pair<true, UseGprKoff>(next[i + 4], next[i + 5], rkoff);
-            set_koff_pair<true, UseGprKoff>(next[i + 6], next[i + 7], rkoff);
+            #pragma unroll
+            for (int j = 4; j < 12; j += 2)
+                set_koff_pair<true, UseGprKoff>(next[i + j], next[i + j + 1], rkoff);
         }
     } else {
         #pragma unroll
@@ -966,13 +970,10 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
                      :: "l"(dst + idx * 32), "r"(h[idx]) : "memory");
 #endif
         if constexpr (Routed && kSplit == 96) {
-            if ((idx & 1) == 0) refill4(next + 4 * idx, hbar + 16);
-            else {
-                set_koff_pair<true, UseGprKoff>(next[4 * idx], next[4 * idx + 1], rkoff);
-                set_koff_pair<true, UseGprKoff>(next[4 * idx + 2], next[4 * idx + 3], rkoff);
-            }
-            if ((idx & 3) == 0) refill4(next + 64 + 2 * idx, hbar + 16);
-            else if ((idx & 3) >= 2) set_koff_pair<true, UseGprKoff>(next[64 + 2 * idx], next[65 + 2 * idx], rkoff);
+            // Finish vector reads before the last four reductions.
+            if (idx < 12) refill4(next + 4 * idx, hbar + 16);
+            const int pair = lateWords - 32 + 2 * idx;
+            set_koff_pair<true, UseGprKoff>(next[pair], next[pair + 1], rkoff);
         } else if constexpr (kSplit >= 16 && (kSplit % 16) == 0) {
             set_koff_one<true, UseGprKoff>(next[idx], rkoff);
             const int base_e = 16 + idx * kExtra;
