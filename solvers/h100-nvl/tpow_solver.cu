@@ -176,6 +176,9 @@
 #ifndef TPOW_PARC4
 #define TPOW_PARC4 2          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
 #endif
+#ifndef TPOW_JG_PERM
+#define TPOW_JG_PERM 1        // 1: 32-chain parallel Joint-Greedy+Arbiter directly on 32/23/30+30*ROT1+7*ID (+9.3% toggle savings)
+#endif
 #ifndef TPOW_PARC4_EMB_PAIRS
 #if TPOW_W0_PERM
 #define TPOW_PARC4_EMB_PAIRS 66 // 66 (full device): with S.side W0 overlap, W1..W4 Dual-ParC4 starts at bmma_done so full-device embed(0) finishes earliest
@@ -193,7 +196,7 @@
 #define TPOW_MAIN_4X4 1       // 1: Main<4,4> + Mid<4,2> + Side<1,2> (-50% W L2 reads, unified 12 KiB X TMA; +2.72 TOPS / -1.30 W / +0.00224 eff on Yukon!)
 #endif
 #ifndef TPOW_GPR_KOFF
-#define TPOW_GPR_KOFF 1       // 0: UR17 mov+lop3; 1: H0 (!HEAD) loop-hoisted 1-GPR rkoff MOV refill (-73->9 UR17 port collisions, -42..-69 cyc/tile, -0.05..-0.18W Pss / -0.07..-0.87W Pej, +1.07 med TOPS NVL); 2: H0+H1
+#define TPOW_GPR_KOFF 1       // 0: UR17 mov+lop3; 1: H0 (!HEAD) loop-hoisted 1-GPR rkoff MOV refill; 2: H0+H1
 #endif
 #ifndef TPOW_ASYM_REL
 #define TPOW_ASYM_REL 1       // 1: M==4 non-W-issuer rows (r_c=2,3) wait on N row consumers only (-21.8% cluster DSMEM mbarrier arrives & wait_empty stalls; 0 extra regs)
@@ -1737,17 +1740,17 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             if constexpr (M == 1) {
                 // M==1 non-sup is strictly SideReg_uB (L2 consumer reading ring_main).
                 x_base_t = c_pipe.ring_main;
-                x_row_t  = 4u * (it & 1u) + rq;
+                x_row_t  = 2u * rq + (it & 1u);
             } else {
                 const bool steal = kStealL12 && (it + 1u == total_steps);
                 const unsigned g = steal ? ((total_steps >> 8) - 1u) : (it >> 8);
                 const unsigned sl = it & 255u;
                 if constexpr (Front) {
                     x_base_t = is_L1 ? c_pipe.ring_sup : c_pipe.ring_main;
-                    x_row_t = 4u * (is_L1 ? it % kFrontPages : (it & 1u)) + rq;
+                    x_row_t = is_L1 ? (4u * (it % kFrontPages) + rq) : (2u * rq + (it & 1u));
                 } else {
                     x_base_t = is_L1 ? (c_pipe.act0 + size_t(g) * kGridActBytes) : c_pipe.ring_main;
-                    x_row_t  = is_L1 ? (steal ? (1052u + rq) : (4u * sl + rq)) : (4u * (it & 1u) + rq);
+                    x_row_t  = is_L1 ? (steal ? (1052u + rq) : (4u * sl + rq)) : (2u * rq + (it & 1u));
                 }
             }
         }
@@ -1953,7 +1956,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             const unsigned out = iter < 264u ? iter + n_grids_ring * 264u : iter - 264u;
             col_e = fc_e;
             y_base_e = is_L1_e ? c_pipe.ring_main : c_pipe.act0 + size_t(out) * 768u * 4096u;
-            y_row_e = is_L1_e ? (4u * (iter & 1u) + rq_e) : rq_e;
+            y_row_e = is_L1_e ? (2u * rq_e + (iter & 1u)) : rq_e;
         } else if (is_sup_e) {
             const unsigned sup_idx = iter >> 3, g = sup_idx >> 5;
             const unsigned slot_y = (g == 0u) ? n_grids_ring : (g - 1u);
@@ -1971,7 +1974,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 y_row_e  = steal ? (1052u + rq_e) : (4u * sl + rq_e);
             } else {
                 y_base_e = is_L1_e ? c_pipe.ring_main : (c_pipe.act0 + size_t(slot_y) * kGridActBytes);
-                y_row_e  = is_L1_e ? (4u * (iter & 1u) + rq_e) : (steal ? (1052u + rq_e) : (4u * sl + rq_e));
+                y_row_e  = is_L1_e ? (2u * rq_e + (iter & 1u)) : (steal ? (1052u + rq_e) : (4u * sl + rq_e));
             }
         }
         uint64_t epi_pol = 0ull;
@@ -2286,7 +2289,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
                 const unsigned col_e = is_sup_e ? (2u * (iter & 7u) + fc_e) : fc_e;
                 int8_t* y_base_e = c_pipe.ring_main + (is_sup_e ? kPipeRingMainBytes : 0ull);
-                const unsigned y_row_e = is_sup_e ? ((iter >> 3) & 1u) : (4u * (iter & 1u) + rq_e);
+                const unsigned y_row_e = is_sup_e ? ((iter >> 3) & 1u) : (2u * rq_e + (iter & 1u));
                 uint64_t epi_pol3 = 0ull;
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol3));
                 epilogue<true, false, kUseGprKoffH0>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
@@ -2344,7 +2347,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     rw_t = (it != 0u);
                     rx_t = false;
                     x_base_t = c_pipe.ring_main;
-                    x_row_t = 4u * (it & 1u) + rq;
+                    x_row_t = 2u * rq + (it & 1u);
                 }
                 const Tile tile = {x_row_t, col_t, 0u, bank_t, lb_t, rw_t, rx_t, true};
                 auto tx = transfer<true>(tile, it, t);
@@ -4578,7 +4581,11 @@ int make_model_back_perm_direct(cudaStream_t st) {
 #if TPOW_PARC4 == 1
     tpow_parc4::launch_parc4_d4_steps<2048, 12, 11, 5, false>(S.dist, S.pc4_ws, S.perm, st);
 #elif TPOW_PARC4 == 2
+#if TPOW_JG_PERM
+    tpow_parc4::launch_jg_arb_4096<4>(S.dist, S.pc4_ws, S.perm, st);
+#else
     tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
+#endif
 #else
     tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, false>(S.dist, S.pc4_ws, S.perm, st);
 #endif
