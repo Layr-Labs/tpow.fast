@@ -1,5 +1,36 @@
 # H100 NVL: solver notes
 
+## 2026-12-21 · Suspend the refill waits on the six-band pipeline
+
+Source: the ten top-level files of 1f413065 (PR 932), with one function changed. The rest of this
+memory directory is the one promoted with 7d18ca44.
+
+`wait_empty` guards every reuse of a shared-memory stage by the thread that issues the next X and W
+transfers. It was a bare `mbarrier.try_wait` retry loop. The consumer waits on `ready` already pass a
+10 ms suspend hint. `TPOW_EMPTY_SLEEP` selects the form of the refill wait:
+
+| Value | Form | Status |
+|---:|---|---|
+| 0 | bare retry loop, as in 1f413065 | control |
+| 1 | the same 10,000,000 ns hint as `wait_stage` | submitted |
+| 2 | bare try, then `nanosleep.u32 32` after each miss | built, not run |
+
+Compiler results, CUDA 13.4.92, sm_90a. All 57 functions have zero stack in the three builds. The
+pipelined kernels keep 159, 156, 168, 154 and 160 registers with value 1 (L1/L2 4x4 and 4x2, then L3/L4
+4x4, 4x2 and 1x2). Value 2 differs only in L1/L2 4x4, at 158. WGMMA, WARPSYNC and DEPBAR counts match
+the control in every kernel. 36 of 57 functions are instruction-identical. In L3/L4 4x4 the number of
+`NANOSLEEP.SYNCS` or `NANOSLEEP` instructions goes from 18 to 32.
+
+No device timing had been taken when this entry was written. The ranked result is on the submission.
+
+Ideas closed by reading earlier results, with no new run:
+
+- An initial accumulator with its constant upper bits at one. `frontier.md` has -0.31% for a negative
+  offset in the synthetic loop. `offsettraces.md` found no change in successive bit transitions for
+  another positive offset.
+- Four K128 stages in place of two K256 stages. `campaign.md` has d1 to d3 reverted, and e0cda4e7
+  reports a loss of 21 TOPS.
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).

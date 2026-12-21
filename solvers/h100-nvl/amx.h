@@ -46,7 +46,7 @@
 #define TPOW_VNNI_SUFFIX 1
 #endif
 #ifndef TPOW_FORCE_VNNI
-#define TPOW_FORCE_VNNI 0
+#define TPOW_FORCE_VNNI 1
 #endif
 #ifndef TPOW_LATE_JOIN
 #define TPOW_LATE_JOIN 1
