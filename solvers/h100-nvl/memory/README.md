@@ -2368,3 +2368,9 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — Wave #40 Isolated `L3_side <2,1>` (`TPOW_L3_SIDE21=1`, `DSMEM=0`) + 2-Wave L2 `62R` `MQ8W2` (`K=32/B0` intact)
+- **Base:** `c7188b1b` (`PR #741`, `1,299.391 TOPS`).
+- **Context:** `PR #814` isolated `TPOW_L4_DSMEM_RED=1` (`v3-C`) at `1,284.238 TOPS` (`7.0548 s`, `1,431.65 MHz`, `cpu_cores_max = 1.9551`, `0/7,182` audits), confirming `K=32/B0` restores full CPU assist (`1.9551`) while stage-1 DSMEM reuse still exposes `~82 ms` (`~1,394` cyc/visit) of `t=1` TMA stall -> `TPOW_L4_DSMEM_RED` closed (`0`).
+- **Changes:** Cleanly isolates `TPOW_L3_SIDE21=1` (`L3` regular `SideReg` `<1,2> -> <2,1>`, `2x W3` multicast cutting `W3` L2 reads `-50%` and peak stage TMA `88 -> 80 KiB`, `166R / STACK:0`) + 2-wave L2-resident `62R` `W30=0 par32_mq8w2_fast_persistent_kernel` (`dim3(32,2)`, `32 MiB << 60 MiB` L2, `sav233 = 210.05`) + Uniform Diet (`-564 R2UR`) + `48R` `head_digest` + `DEFER_PIPE_GRAPHS=1` + `28R` paired `repack` + `%globaltimer` (`K=32`, `NO_B0=0`, `RED_EF=1`, `Y1_EN=0`, `DSMEM=0`).
+- **Offline Gates (no local GPU; CUDA 13.0.88 `sm_90a`):** `host_test` PASS (`2/2`), `build-solver.sh sm_90a` PASS (`0` spills across all kernels: `L34<4,4> 166R/0`, `L34<1,2> 166R/0`, `MQ8W2 62R/0`).
