@@ -43,6 +43,7 @@ __global__ void init_input(EmbedInput* out, tpow::PrgMidstate mid, uint64_t firs
 constexpr uint32_t kQMul             = 0x9E3779B1u;
 constexpr uint32_t kDefaultAccOffset = 0x00555555u;
 
+static __device__ __constant__ uint32_t feed_k[64] = TPOW_SHA256_K;
 namespace detail {
 
 inline int make_tmap_sw64(CUtensorMap* out_tmap, const void* ptr,
@@ -86,27 +87,19 @@ __device__ __forceinline__ void wait_parity_short(uint32_t bar, uint32_t parity)
 #if TPOW_EMB_FASTPRG
 __device__ __forceinline__ uint32_t emb_sha_s0(uint32_t x) { return tpow::rotr(x, 7) ^ tpow::rotr(x, 18) ^ (x >> 3); }
 __device__ __forceinline__ uint32_t emb_sha_s1(uint32_t x) { return tpow::rotr(x, 17) ^ tpow::rotr(x, 19) ^ (x >> 10); }
+// Keep the first 11 PRG rounds precomputed, and use three identical
+// passes over a 16-word schedule instead of specializing rounds 16..31.
 struct FastPrgRegs {
-    uint32_t act[8], w10, w16, w17, c18, c19, c20, c21, c22, c23, c24, c25, c31, c32;
+    uint32_t act[8], w[11];
     uint64_t first;
     uint32_t blocks;
 };
 __device__ __forceinline__ FastPrgRegs make_fast_prg(const EmbedInput& in) {
     FastPrgRegs f;
-    const auto& m = in.mid;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) f.act[i] = m.act[i];
-    f.w10 = m.w[10]; f.w16 = m.w16; f.w17 = m.w17;
-    f.c18 = m.w[2] + emb_sha_s0(m.w[3]) + emb_sha_s1(m.w16);
-    f.c19 = m.w[3] + emb_sha_s0(m.w[4]) + emb_sha_s1(m.w17);
-    f.c20 = m.w[4] + emb_sha_s0(m.w[5]) + 0x80000000u;
-    f.c21 = m.w[5] + emb_sha_s0(m.w[6]);
-    f.c22 = m.w[6] + emb_sha_s0(m.w[7]) + 416u;
-    f.c23 = m.w[7] + emb_sha_s0(m.w[8]) + m.w16;
-    f.c24 = m.w[8] + emb_sha_s0(m.w[9]) + m.w17;
-    f.c25 = m.w[9] + emb_sha_s0(m.w[10]);
-    f.c31 = 416u + emb_sha_s0(m.w16);
-    f.c32 = m.w16 + emb_sha_s0(m.w17);
+    for (int i = 0; i < 8; ++i) f.act[i] = in.mid.act[i];
+    #pragma unroll
+    for (int i = 0; i < 11; ++i) f.w[i] = in.mid.w[i];
     f.first = in.first;
     f.blocks = in.blocks;
     return f;
@@ -116,7 +109,9 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
     uint32_t w[16];
     w[11] = __byte_perm(static_cast<uint32_t>(ctr), 0u, 0x0123u);
     w[12] = __byte_perm(static_cast<uint32_t>(ctr >> 32), 0u, 0x0123u);
-    w[0] = f.w16; w[1] = f.w17;
+    #pragma unroll
+    for (int j = 0; j < 11; ++j) w[j] = f.w[j];
+    w[13]=0x80000000u; w[14]=0; w[15]=416u;
     uint32_t a = f.act[0], b = f.act[1], c = f.act[2], d = f.act[3];
     uint32_t e = f.act[4], ff = f.act[5], g = f.act[6], h = f.act[7];
     auto rnd = [&](uint32_t kw) {
@@ -128,29 +123,14 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
         h = g; g = ff; ff = e; e = d + t1; d = c; c = b; b = a; a = t1 + S0 + mj;
     };
     rnd(K[11] + w[11]); rnd(K[12] + w[12]); rnd(K[13] + 0x80000000u); rnd(K[14]);
-    rnd(K[15] + 416u); rnd(K[16] + f.w16); rnd(K[17] + f.w17);
-    w[2] = f.c18 + w[11]; rnd(K[18] + w[2]);
-    w[3] = f.c19 + w[12]; rnd(K[19] + w[3]);
-    w[4] = f.c20 + emb_sha_s1(w[2]); rnd(K[20] + w[4]);
-    w[5] = f.c21 + emb_sha_s1(w[3]); rnd(K[21] + w[5]);
-    w[6] = f.c22 + emb_sha_s1(w[4]); rnd(K[22] + w[6]);
-    w[7] = f.c23 + emb_sha_s1(w[5]); rnd(K[23] + w[7]);
-    w[8] = f.c24 + emb_sha_s1(w[6]); rnd(K[24] + w[8]);
-    w[9] = f.c25 + w[2] + emb_sha_s1(w[7]); rnd(K[25] + w[9]);
-    w[10] = f.w10 + emb_sha_s0(w[11]) + w[3] + emb_sha_s1(w[8]); rnd(K[26] + w[10]);
-    w[11] = w[11] + emb_sha_s0(w[12]) + w[4] + emb_sha_s1(w[9]); rnd(K[27] + w[11]);
-    constexpr uint32_t kS0_80 = (0x80000000u >> 7) ^ (0x80000000u >> 18) ^ (0x80000000u >> 3);
-    w[12] = w[12] + kS0_80 + w[5] + emb_sha_s1(w[10]); rnd(K[28] + w[12]);
-    w[13] = 0x80000000u + w[6] + emb_sha_s1(w[11]); rnd(K[29] + w[13]);
-    constexpr uint32_t kS0_416 = ((416u >> 7) | (416u << 25)) ^ ((416u >> 18) | (416u << 14)) ^ (416u >> 3);
-    w[14] = kS0_416 + w[7] + emb_sha_s1(w[12]); rnd(K[30] + w[14]);
-    w[15] = f.c31 + w[8] + emb_sha_s1(w[13]); rnd(K[31] + w[15]);
-    w[0] = f.c32 + w[9] + emb_sha_s1(w[14]); rnd(K[32] + w[0]);
-    #pragma unroll
-    for (int i = 33; i < 64; ++i) {
-        uint32_t wi = w[i & 15] + emb_sha_s0(w[(i - 15) & 15]) + w[(i - 7) & 15] + emb_sha_s1(w[(i - 2) & 15]);
-        w[i & 15] = wi;
-        rnd(K[i] + wi);
+    rnd(K[15] + 416u);
+    #pragma unroll 1
+    for (int t = 16; t < 64; t += 16) {
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            w[j] += emb_sha_s0(w[(j+1)&15]) + w[(j+9)&15] + emb_sha_s1(w[(j+14)&15]);
+            rnd(feed_k[t+j] + w[j]);
+        }
     }
     out[0] = __byte_perm(0x6a09e667u + a, 0u, 0x0123u);
     out[1] = __byte_perm(0xbb67ae85u + b, 0u, 0x0123u);
@@ -219,11 +199,72 @@ struct DeferredDigest {
 constexpr int kRunUnits = 32;
 constexpr int kRunPeriod = kRunUnits / 4;
 
-__device__ __noinline__ void single_digest(const DigestInput* input, unsigned offset,
-                                           const uint32_t* row, uint8_t* result) {
-    alignas(16) uint8_t dig[16];
-    tpow::unit_digest_512_mid(input->mid, input->first + offset, row, dig);
-    reinterpret_cast<uint4*>(result)[offset] = *reinterpret_cast<const uint4*>(dig);
+// Uniform across the digest warp. Keep only a 16-round schedule window
+// in the instruction cache for the repeated expanded rounds.
+
+
+__device__ __forceinline__ void feed_compress(uint32_t st[8], uint32_t w[16]) {
+    uint32_t a=st[0], b=st[1], c=st[2], d=st[3], e=st[4], f=st[5], g=st[6], h=st[7];
+    auto rnd = [&](uint32_t kw) {
+        uint32_t S1 = tpow::rotr(e,6) ^ tpow::rotr(e,11) ^ tpow::rotr(e,25);
+        uint32_t t1 = h + S1 + ((e & f) ^ (~e & g)) + kw;
+        uint32_t S0 = tpow::rotr(a,2) ^ tpow::rotr(a,13) ^ tpow::rotr(a,22);
+        uint32_t t2 = S0 + ((a & b) ^ (a & c) ^ (b & c));
+        h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+    };
+    #pragma unroll 1
+    for (int t=0; t<64; t+=16) {
+        #pragma unroll
+        for (int j=0; j<16; ++j) {
+            if (t != 0) {
+                uint32_t u=w[(j+1)&15], v=w[(j+14)&15];
+                uint32_t s0=tpow::rotr(u,7) ^ tpow::rotr(u,18) ^ (u>>3);
+                uint32_t s1=tpow::rotr(v,17) ^ tpow::rotr(v,19) ^ (v>>10);
+                w[j] += s0 + w[(j+9)&15] + s1;
+            }
+            rnd(feed_k[t+j] + w[j]);
+        }
+    }
+    st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=h;
+}
+
+// A deferred unit always has 560 message bytes. Share one
+// compression body among its nine blocks instead of carrying three copies
+// on the same instruction path as the persistent feed.
+__device__ __forceinline__ void feed_digest(const tpow::DigestMidstate& mid, uint64_t unit,
+                                             const uint32_t* row, uint32_t st[8]) {
+    tpow::sha256_iv(st);
+    #pragma unroll 1
+    for (int blk = 0; blk < 9; ++blk) {
+        uint32_t w[16];
+        if (blk == 0) {
+            #pragma unroll
+            for (int i = 0; i < 10; ++i) w[i] = mid.w[i];
+            w[10] = tpow::bswap32(uint32_t(unit));
+            w[11] = tpow::bswap32(uint32_t(unit >> 32));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) w[12 + i] = tpow::bswap32(row[i]);
+        } else {
+            const uint32_t* p = row + (16 * blk - 12);
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) w[i] = tpow::bswap32(p[i]);
+            if (blk == 8) {
+                w[12] = 0x80000000u; w[13] = w[14] = 0; w[15] = 560u * 8u;
+            } else {
+                #pragma unroll
+                for (int i = 12; i < 16; ++i) w[i] = tpow::bswap32(p[i]);
+            }
+        }
+        feed_compress(st, w);
+    }
+}
+
+__device__ __forceinline__ void single_digest(const DigestInput* input, unsigned offset,
+                                              const uint32_t* row, uint8_t* result) {
+    uint32_t st[8];
+    feed_digest(input->mid, input->first + offset, row, st);
+    reinterpret_cast<uint4*>(result)[offset] = make_uint4(tpow::bswap32(st[0]), tpow::bswap32(st[1]),
+                                                        tpow::bswap32(st[2]), tpow::bswap32(st[3]));
 }
 
 __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsigned run, unsigned phase,
