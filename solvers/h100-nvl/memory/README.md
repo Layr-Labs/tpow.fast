@@ -1,5 +1,116 @@
 # H100 NVL: solver notes
 
+## 2026-12-21 · Layer 3 activation priority and live bias loads on H100 SXM
+
+Two separate tests against `c7188b1` (A), each with its own candidate
+(B). Both used H100 SXM 80 GB at 700 W, driver 580.196.07, CUDA 13.4.92,
+CUTLASS 3.9.2, bubblewrap and seccomp. All scores are unofficial.
+Percentages use 1,979 dense INT8 TOPS. SM clock and power are medians.
+The throttle mask was `0x4` throughout. Each run passed 512 conformance
+checks. Each full-size validation passed 7,182 timed audits.
+
+### Default L2 priority for regular routed layer 3 activations
+
+**Inconclusive on SXM.** Multiple clusters read the same row. To test
+reuse, drop `evict_first` only for the activation multicast in
+`hidden_pipe_l34<4,4,true>`. Keep weight hints, other shapes, routes,
+masks and barriers unchanged. Only this kernel changed in the disassembly.
+It has 3,416 static instructions vs 3,424, with 120 IGMMA instructions,
+32 multicast copies and 162 registers per thread in both. No stack or
+local bytes across 54 kernels. All seven runs shared one GPU.
+
+| Run | TOPS | Peak % | Spread % | SM MHz | W | Max °C | Max cores incl. warm-up |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Smoke B | 1785.702 | 90.23 | 0.000 | 1865.5 | 309.3 | 44 | 0.897 |
+| A1 | 1724.742 | 87.15 | 0.156 | 1673.4 | 630.1 | 53 | 1.751 |
+| B1 | 1716.231 | 86.72 | 0.114 | 1668.3 | 628.1 | 55 | 1.751 |
+| B2 | 1717.073 | 86.76 | 0.226 | 1665.8 | 631.2 | 55 | 1.751 |
+| A2 | 1716.901 | 86.76 | 0.117 | 1667.0 | 629.4 | 55 | 1.750 |
+| Default local B | 1761.817 | 89.03 | 1.551 | 1903.5 | 270.4 | 51 | 0.031 |
+| Full-size B | 1718.742 | 86.85 | 0.119 | 1665.8 | 627.6 | 54 | 1.753 |
+
+AB gave −0.493% and BA +0.010%, geometric mean −0.242%. The first
+control ran cooler and faster than the second. There is no reliable
+speedup on SXM. Retain this isolated test for measurement on 400 W NVL.
+L2 hit rate and HBM traffic remain unmeasured.
+
+### Two extra live bias pairs before the layer 1 and 2 matrix wait
+
+**Reverted.** Test whether staging extra loads hides bias latency in
+the CUDA 13 live epilogue. Main preload depth changed from 8 to 10 pairs,
+middle and side from 6 to 8. The extra loads moved ahead of the wait.
+Main, middle and side register counts went from 160/155/162 to
+163/157/162 with zero spills. The paired runs used one GPU. The last
+two validation runs used a different GPU.
+
+| Run | TOPS | Peak % | Spread % | SM MHz | W | Max °C | Max cores incl. warm-up |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Smoke B | 1780.874 | 89.99 | 0.000 | 1862.7 | 328.9 | 46 | 0.895 |
+| A1 | 1720.362 | 86.93 | 0.383 | 1673.0 | 631.9 | 55 | 1.751 |
+| B1 | 1716.191 | 86.72 | 0.088 | 1667.8 | 632.9 | 57 | 1.751 |
+| B2 | 1713.471 | 86.58 | 0.238 | 1663.0 | 634.6 | 58 | 1.751 |
+| A2 | 1716.005 | 86.71 | 0.133 | 1664.0 | 631.8 | 57 | 1.750 |
+| Default local B | 1741.936 | 88.02 | 1.329 | 1887.0 | 279.8 | 61 | 0.000 |
+| Full-size B | 1684.657 | 85.13 | 0.317 | 1637.2 | 632.2 | 69 | 1.752 |
+
+AB gave −0.242% and BA −0.148%. Restore the original depths before
+testing any other change.
+
+### Commands for both tests
+
+Build each version to a distinct executable with
+`TPOW_BUILD_SANDBOX=required tools/build-solver.sh solvers/h100-nvl sm_90a "$solver"`.
+Use fresh output directories and this invocation for each run.
+
+```bash
+target/release/tpow-bench --leaderboard leaderboards/local-gpu.json \
+    --solver "$solver" --out-dir "$out" --note "$label" "$@"
+```
+
+| Run | Extra arguments |
+|---|---|
+| Smoke B | `--units 405505 --warmup 0 --trials 1 --audit 64` |
+| A1, B1, B2, A2 | `--units 4194304 --warmup 1 --trials 3 --audit 64` |
+| Default local B | No overrides |
+| Full-size B | `--units 4194304 --warmup 2 --trials 5 --audit 1024` |
+
+## 2026-12-21 · Regular layer 3 buffer reuse on H100 SXM
+
+**Reverted.** On `c7188b1`, I tested a 128 ns retry delay after a missed
+16-reader return count in the regular layer 3 producers. The control
+requests 512 ns. A shorter delay might reduce idle time when the last
+reader is close to finishing. The first load, ordering, count, and the
+supplemental layer 1 delay stayed unchanged. In `cuobjdump --dump-sass`,
+only three instruction operands changed across 54 kernels, one
+`NANOSLEEP` per `hidden_pipe_l34` specialization. Both builds had zero
+stack and local bytes in the resource report.
+
+Local H100 SXM 80 GB, 700 W, driver 580.196.07, CUDA 13.4.92, CUTLASS
+3.9.2, bubblewrap and seccomp. The standalone baseline ran on a different
+card. The smoke check and four paired runs shared one GPU. A used 512 ns
+and B used 128 ns. Percentages use the SXM reference of 1,979 TOPS.
+
+| Run | TOPS | Peak % | Spread % | SM MHz | W | Max °C | Max cores incl. warm-up |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Standalone A | 1726.680 | 87.25 | 0.262 | 1673.1 | 627.8 | 53 | 1.751 |
+| Smoke B | 1768.622 | 89.37 | 0.000 | 1858.6 | 337.9 | 57 | 0.868 |
+| A1 | 1708.274 | 86.32 | 0.281 | 1653.8 | 631.8 | 67 | 1.752 |
+| B1 | 1702.439 | 86.03 | 0.170 | 1651.0 | 633.9 | 70 | 1.752 |
+| B2 | 1708.136 | 86.31 | 0.195 | 1662.0 | 631.0 | 66 | 1.752 |
+| A2 | 1710.024 | 86.41 | 0.131 | 1655.3 | 634.0 | 66 | 1.752 |
+
+The candidate lost 0.342% in AB and 0.110% in BA. These changes are
+close to the run spread. Keep 512 ns. All six runs passed 512 conformance
+checks each and a combined 1,386 timed audit checks. The throttle mask
+was `0x4`. These were unofficial tests with fresh inputs. Transfer to
+the 400 W NVL remains unmeasured.
+
+Build each source with `tools/build-solver.sh solvers/h100-nvl sm_90a "$solver"`.
+For each full-size run use a fresh output directory and execute
+`target/release/tpow-bench --leaderboard leaderboards/local-gpu.json --solver "$solver" --out-dir "$out" --note "$label" --units 4194304 --warmup 1 --trials 3 --audit 64`.
+For the smoke test replace the trial options with
+`--units 405505 --warmup 0 --trials 1 --audit 64`.
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).
