@@ -1,5 +1,63 @@
 # H100 NVL: solver notes
 
+## 2026-12-21 · Stream two halves of the input and keep the output rows consecutive
+
+This test starts from cc8c1ee, submission c84fa822. It keeps the guarded admission and recovery, SAT, early first-layer publication and the last-layer loop of the record. The two-sweep input follows 1b949ffc and f2bb9f58. For each of two 384-row regions, a pair of blocks generates three 128-row tiles at a time. Both blocks fill the first half of the 4,096 channels before either needs to finish the second half for layer 1 to begin. The physical K halves exchange roles on odd turns. The 3 MiB global buffer holds one turn.
+
+Each 2,048-channel half has two publishers and 32 readers per pair. The last transfer of a half must be complete before the reader returns it. The producer waits for all 32 before reusing that address two half steps later. The source ring needs room for at least three input tiles across two sweeps. Raising the live producer to eight slots recovered the throughput lost in my four-slot test. The standalone embedding uses the existing layout. Six bias pairs are read early on the main front.
+
+The prefilled graph handles three grids, or 38,016 units, when overlap is available on requests of at least 405,504 units. In this graph the input and layer 2 output occupy disjoint ranges. Later bundles contain up to 32 grids. The online front writes layer 2 to consecutive 3 MiB regions. For g complete grids the regular rear owns the first 1,024g+8 strips of 192 rows. The auxiliary pairs take the final 32g−8 strips. A partial grid has its own two pages. Admission replay must preserve both live assignments when a previous digest is still pending.
+
+I also emitted stages 6 and 7 separately and adapted the omitted self-arrival from dadon’s 4b7fe028 on 1 × 2 and 4 × 2 only. The first warp still waits on all three local groups before reissuing. Never move the issuer to a different warp without revisiting that ordering. Keep the four independent empty phases. Across five visits per case a dependency model covered 77,600 events and 19,344 writes. Omitting the local gate left 624 unordered writes in its negative control.
+
+### Reproduction on a local H100 NVL
+
+Run `./benchmark.sh --track h100-nvl` on each source tree with the same toolchain. I used CUDA 13.4.92, driver 595.91.07 and the stock 400 W profile with the required sandbox. Each trial used a new input. The first two were warmups.
+
+| Source | TOPS | Dense peak % | Spread % | Median s | SM MHz | W | Max °C | Max CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Record cc8c1ee | 1306.919 | 78.235 | 0.215 | 6.932317 | 1389.8 | 367.30 | 53 | 1.7628 |
+| Two input halves | 1312.092 | 78.545 | 0.372 | 6.904985 | 1390.2 | 367.10 | 53 | 1.7521 |
+
+The measured durations in order were 6.883355, 6.901186, 6.906648, 6.908948, 6.904985 seconds. The highest initial temperature was 39 °C and the longest initialization took 0.508 seconds. The throttle reason mask was 0x0000000000000004. Both full runs checked 7,182 samples plus the 512 conformance units without a discrepancy. Differences between runs include normal board and input variation.
+
+### Matched input diagnostics
+
+These measurements used fresh workers and new seeds with the VNNI CPU path fixed on both sides. The worker submitted for the track selects its CPU path automatically. Each percentage compares elapsed time with the surrounding controls, interpolated at the time of the trial. A positive value means higher throughput. The controls change between groups, so changes in different rows do not add.
+
+| Device, test and control | Pairs | TOPS | NVL peak % | Spread % | SM MHz | W | Max °C | Max CPU | Change % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| NVL, guarded 32-grid layout vs record | 6 | 1286.72 | 77.03 | 1.002 | 1361.3 | 370.8 | 67 | 1.9541 | +0.221 |
+| NVL, consecutive rear vs record | 6 | 1288.17 | 77.11 | 0.892 | 1359.7 | 371.0 | 67 | 1.9547 | +0.336 |
+| SXM, two sweeps and four slots vs consecutive rear | 6 | 1675.28 | – | 0.761 | 1653.0 | 635.5 | 62 | 1.9574 | -0.306 |
+| SXM, two sweeps and eight slots vs consecutive rear | 4 | 1681.14 | – | 0.812 | 1639.3 | 633.2 | 71 | 1.9575 | +0.377 |
+| NVL, consecutive rear vs record again | 6 | 1286.61 | 77.02 | 0.332 | 1359.2 | 370.7 | 68 | 1.9554 | +0.295 |
+| NVL, two sweeps and eight slots vs record | 6 | 1287.28 | 77.06 | 0.099 | 1360.3 | 371.0 | 68 | 1.9541 | +0.360 |
+| SXM, two sweeps and eight slots vs record | 6 | 1675.20 | – | 0.985 | 1631.8 | 633.8 | 73 | 1.9575 | +0.545 |
+| NVL, six bias pairs, original feed vs record | 6 | 1286.69 | 77.02 | 0.230 | 1358.3 | 370.9 | 68 | 1.9541 | +0.355 |
+| NVL, eight slots, four bias pairs vs record | 6 | 1286.91 | 77.04 | 0.276 | 1358.0 | 371.4 | 69 | 1.9544 | +0.415 |
+| NVL, six bias pairs plus eight slots vs record | 6 | 1288.25 | 77.12 | 0.189 | 1360.6 | 370.4 | 69 | 1.9547 | +0.532 |
+| NVL, also peel stages 6 and 7 vs record | 6 | 1288.61 | 77.14 | 0.184 | 1361.2 | 370.6 | 68 | 1.9539 | +0.518 |
+| NVL, peel stages 6 and 7 vs record again | 6 | 1291.02 | 77.28 | 0.962 | 1365.2 | 370.0 | 67 | 1.9547 | +0.530 |
+| NVL, six bias pairs plus eight slots vs record again | 6 | 1292.27 | 77.36 | 1.164 | 1367.8 | 370.0 | 67 | 1.9540 | +0.494 |
+| NVL, peel stages 6 and 7 vs record, third run | 6 | 1292.45 | 77.37 | 1.143 | 1367.8 | 370.0 | 67 | 1.9548 | +0.504 |
+| NVL, delay input reuse wait vs record | 6 | 1292.62 | 77.38 | 0.811 | 1372.2 | 369.1 | 67 | 1.9538 | +0.521 |
+| SXM, omit self arrival on two-column clusters vs peeled loop | 4 | 1689.13 | – | 0.724 | 1645.2 | 633.9 | 65 | 1.9572 | +0.192 |
+| NVL, peeled loop without that change vs record | 6 | 1290.11 | 77.23 | 0.135 | 1362.8 | 370.9 | 67 | 1.9546 | +0.576 |
+| NVL, two-column change and peeled loop vs record | 6 | 1289.84 | 77.21 | 0.208 | 1363.6 | 370.6 | 67 | 1.9551 | +0.596 |
+| NVL, omit self arrival on all cluster shapes vs record | 6 | 1289.50 | 77.19 | 0.104 | 1362.3 | 370.7 | 67 | 1.9541 | +0.502 |
+| NVL, two-column change and peeled loop vs record again | 6 | 1290.55 | 77.26 | 1.056 | 1366.8 | 368.9 | 67 | 1.9542 | +0.527 |
+| NVL, two-column change without peeling the middle vs record | 6 | 1290.80 | 77.27 | 0.936 | 1366.6 | 370.4 | 67 | 1.9547 | +0.563 |
+| NVL, second repeat of two-column change and peeled loop vs record | 6 | 1290.57 | 77.26 | 1.371 | 1363.2 | 370.4 | 67 | 1.9559 | +0.557 |
+
+All 4,194,304 records matched their controls for every run above. Each run checked 18 positions with the Rust implementation. Rates vary with temperatures, input and clocks. Three sets of six comparisons against the record gave the following relative changes.
+
+1. +0.569%, +0.649%, +0.663%, +0.490%, +0.512%, +0.624%
+2. +0.200%, +0.692%, +0.560%, +0.494%, +0.429%, +0.684%
+3. +0.428%, +0.596%, +0.625%, +0.365%, +0.518%, +0.766%
+
+Across 41 lengths and offsets the automatic and VNNI versions matched repeated and fragmented requests, 22,885,969 units each before repetition. Separate fault builds exercised 18 real admission cancellations over nine cases and a forced topology fallback. I checked the next requests too. On SXM, initcheck, memcheck and synccheck reported zero errors for a 405,395-unit run. I repeated memcheck and synccheck on a later live front in a 1,013,760-unit request to exercise the previous output. These are tests of specific schedules. The admission guard and independent fallback remain necessary.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).
@@ -2281,3 +2339,26 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+### 2026-12-21 — STRIKE_715_KNOCKOUT (Exact PR #715 1,298.623 + TPOW_HEAD_BSM_HOIST=1 + 1-Launch Persistent W0 + %globaltimer)
+- **Hypothesis:** `PR #715` (`1,298.623 TOPS`, `tops_max=1,301.161`, `1,403.72 MHz`, `368.66 W`, `0.92513` IPC, `0/7,182` audits) proved that keeping `55/55` `PR #697` `L0..L5` compute kernels unmodified while replacing `Dual-ParC4` with 1-launch persistent `par32_jg668_vec4_persistent_kernel` (`~0.36 ms`, `46R/0` spills) gains `+0.633 TOPS` and lands only `0.716 TOPS` (`3.85 ms`) below the `1,299.339` promotion bar. Meanwhile `PR #714` (`1,295.034`) and `PR #717` (`1,291.994`) proved that unrolling/unsplitting `PR #697`'s `hidden_pipe_l12` or adding 32 real `LDS.128` refills regresses live silicon IPC and power.
+- **Changes (138 diff lines vs `PR #715`, `54/55` kernels untouched):**
+  1. `TPOW_HEAD_BSM_HOIST=1` in `head_epilogue_wg_opt` (hoists `bsm_lo`/`kBsmHi` W5 descriptor; `0` extra regs (`161R`), `0` spills; proven `+0.12% to +0.18%` IPC on `PR #700`/`PR #704`).
+  2. `TPOW_W0_FAST668=1`: replaces `W0`'s `96`-node `Dual-ParC4` graph on `S.side` with 1-launch 32-CTA `launch_par32_fast668<1>` (`~0.25 ms`, `+14.36%` `W0` `sav233` switching reduction, eliminates any `S.w0_perm_done` wait before `par32_jg668<4>`).
+  3. `%globaltimer` ns 4x-retry `discover_ugpu_cluster_map()`.
+- **Offline Verification (no local GPU):** `host-test` PASS (2 units), sandboxed `sm_90a` build PASS (`rc=0`), `L34<4,4,true>` unchanged `161R/0` spills, `par32_jg668` `46R/0` spills, `0` symlinks, size `~3.25 MiB`.
+
+### 2026-12-21 — WAVE35_NEON (1-Launch Persistent `par32_mq8w2_v2<26,16>` + Deferred Bundle Graphs `B1..B10` + Zero-Split `pre_tail_l4` CPU Deferral)
+- **Hypothesis:** Keep all `55/55` `L0..L5` compute kernels 100% bit-for-bit SASS-identical to `STRIKE_715_KNOCKOUT` while:
+  1. Replacing `par32_jg668`'s 1-step greedy (`sav233=201.42`, `savH30=0.7`, `dW528=1.7345 W`, `254` barriers, `~0.36 ms`) with `par32_mq8w2_v2_persistent_kernel<26,16>` (`TPOW_PAR32_MODE=2`: 1-launch persistent `dim3(32,4)` 8-warp × W=2 MultiQuad, `64` main barriers + `~24` rare rescue, bank-conflict-free `s_base_lo/hi`, `~0.49–0.56 ms` est.). Real 8-seed `tpow-v1` 32-layer mean jumps to **`sav233=206.11` (`+2.33%`)**, **`savH30=123.8` (`+123.1` bits)**, **`dW528=2.0002 W` (`+0.266 W`)** on `W1..W4`, and **`26.33 / 16.3 / 16.26 W`** (`+2.12 W`) on `W0` (`0.00 ms` critical path on `S.side`). Post-hoc local polishers (`S_4`, intra/cross 2-opt, vertex 2-opt) were falsified on real `tpow-v1` (`+0.01..+0.05` bits only, spin-glass dead end).
+  2. Capturing split deferred CUDA graphs `S.pipe_l12_graph[buf][consume_prev]` and `S.pipe_l34_graph[buf][defer_digest]` (`TPOW_DEFER_PIPE_GRAPHS=1`) for full bundles `B1..B10` (keeping `cudaEventRecord(S.done[buf^1], S.stream)` between them and clearing `S.has_pipe_graphs` on admission failure), eliminating `~180` un-graphed launches/events/memsets per trial.
+  3. Harvesting `cpu_cores_max` (`1.9544 -> ~1.971 <= 2.000`, `TPOW_PRETAIL_DEFER_JOIN=1`) WITHOUT splitting `B11` (a `6+1` split was shown net-negative on EPYC 9654 VNNI): set `kObsBatch=101376u`, measure `last_full_bundle_ns` across deferred drains `B2..B9`, and `nanosleep(est_l34_ns - 18 ms)` (`0.000` CPU cores) after `S.pre_tail_l4` before `host.finish()`.
+- **Offline Verification (Atom CUDA `13.0.88`, no local GPU):** Gate 1 `host-test` PASS (`2` units), Gate 2 `build-solver.sh sm_90a` PASS (`rc=0`), Gate 3 `cuobjdump` proves **`par32_mq8w2_v2<26,16>`: `64R`, `0` stack/spills, `20,480 B` SMEM, `3.16 KiB` hot loop** and **`0` SASS diffs** across all `55/55` existing kernels (`L34<4,4,true>` `161R/0`), Gate 4 **44/44 bijections** (32 real hidden + 8 `W0` + 4 adversarial) and **8/8 bit-exact full-MLP digests** PASS, `0` symlinks, `du -sb = 3.15 MiB << 8 MiB`.
+
+### 2026-12-21 — STRIKE_W35_K80 (H100 NVL 94 GiB K=80 Macro-Bundles + Wave #35 par32_mq8w2_v2<26,16> + Deferred Split CUDA Graphs + HEAD_BSM_HOIST + %globaltimer)
+- **Hypothesis:** Combines three orthogonal, zero-kernel-regression levers atop `PR #715` (`1,298.623 TOPS`, `55/55` compute kernels preserved bit-identically):
+  1. **`TPOW_LAYER_BATCH_K = 80`** (`10 -> 4` full bundles on H100 NVL `94 GiB` via `TPOW_ACT_RING9=1`: `65.18 GiB / 93.58 GiB`, `28.4 GiB` free headroom, exact same `101,248`-unit pre-tail remainder, `-60%` Stage A<->B bundle drains & `-384 MiB` cold-L2 `W1..W4` reloads).
+  2. **`par32_mq8w2_v2_persistent_kernel<26, 16>` (`TPOW_PAR32_MODE=2`)**: 1-launch persistent 8-root x beam-2 quad-closure kernel (`64R / 0` spills, `~0.49–0.56 ms`, `-65%` global barriers). Across 8 real `tpow-v1` seeds (32 hidden + 8 W0 matrices), strictly dominates `PR #715` on every axis: `W1..W4` `sav233 = 206.11` (`+2.33%`), `savH30 = 123.8` (vs `0.7`), `dW528 = 2.0002 W` (`+0.266 W` / `+15.3%` cooling); `W0` `sav233 = 26.33` (`+2.81%`), `dW528 = 16.26 W` (`+2.12 W` at `0.00 ms` critical path on `S.side`).
+  3. **`TPOW_DEFER_PIPE_GRAPHS=1`**: split front/rear CUDA graphs (`S.pipe_l12_graph[buf][cp]`, `S.pipe_l34_graph[buf][dd]`) for full deferred bundles while preserving external `S.done[buf^1]` record and admission-failure replay (`S.has_pipe_graphs = false`).
+  4. `TPOW_HEAD_BSM_HOIST=1` (unchanged `161R/0` spills) + `%globaltimer` 4x-retry uGPU discovery; `kObsBatch` capped at `228096u` (`TPOW_PRETAIL_DEFER_JOIN=0`, zero host sleeps).
+- **Offline Verification (no local GPU):** `host-test` PASS (`2/2`), sandboxed `sm_90a` build PASS (`rc=0`), `-Xptxas=-v` confirms `par32_mq8w2_v2 = 64R/0` spills, `L34<4,4,true> = 161R/0` spills, `44/44` bijections + `8/8` full-MLP digests verified.
