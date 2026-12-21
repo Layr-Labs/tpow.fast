@@ -1744,6 +1744,29 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     const unsigned my_steps = (kStealL12 && M == 1)
         ? (((cta_meta & 2u) != 0u) ? (total_steps - 32u) : (total_steps + 1u))
         : total_steps;
+    // The routed copy keeps its row and slice throughout this block.
+    const int8_t* route_x = nullptr;
+    unsigned route_x_dst = 0;
+    if constexpr (kRouted) {
+        static_assert(TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
+        const unsigned c = PipeRoute44::col(blockIdx.x);
+        const unsigned slice = (c % kPerPanel) * kXSliceBytes;
+        const int8_t* ring = (cta_meta & 1u) ? c_pipe.ring_sup : c_pipe.ring_main;
+        route_x = ring + act_offset_tile(c / kPerPanel, row_bit) + slice;
+        route_x_dst = base + (c / kPerPanel) * kPanelBytes + slice;
+        asm("" : "+l"(route_x), "+r"(route_x_dst));
+    }
+    // Only the two sending rows need a weight panel address.
+    const int8_t* route_w = nullptr;
+    unsigned route_w_dst = 0;
+    if constexpr (kRouted) {
+        const unsigned half = row_bit & 1u;
+        const unsigned fc = (cta_meta >> 4) & 15u;
+        const int8_t* weights = (cta_meta & 1u) ? c_pipe.w1 : c_pipe.w2;
+        route_w = weights + half * (4096u * 128u) + fc * kWBytes;
+        route_w_dst = base + half * kPanelBytes + kXBytes;
+        asm("" : "+l"(route_w), "+r"(route_w_dst));
+    }
     auto issue_step = [&](unsigned it, unsigned t) {
         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
@@ -1820,10 +1843,19 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
             // The feed interchanges the two physical K halves on odd turns.
             const unsigned xp = tx.panel ^ (Front && is_L1 && (it&1u) ? 16u : 0u);
-            const int8_t* input = x_base_t + act_offset_tile(xp, x_row_t);
+            const int8_t* input;
+            unsigned x_dst;
+            if constexpr (kRouted) {
+                const unsigned page = is_L1 ? 0u : (it & 1u);
+                input = route_x + page * act_offset_tile(0u, 4u) + xp * kActStride;
+                x_dst = route_x_dst + s * kStageBytes;
+            } else {
+                input = x_base_t + act_offset_tile(xp, x_row_t) + x_src_off_c;
+                x_dst = dst + x_dst_off_c;
+            }
             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                          "[%0], [%1], %5, [%2], %3, %4;"
-                         :: "r"(dst + x_dst_off_c), "l"(input + x_src_off_c), "r"(bar),
+                         :: "r"(x_dst), "l"(input), "r"(bar),
                             "h"(x_mcast_c), "l"(pol_ef), "n"(kXSliceBytes) : "memory");
         }
         if (tx.w) {
@@ -1839,10 +1871,12 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                                     "l"(mw + ((tx.panel + p) * 4096 + col) * 128), "r"(bar), "l"(pol_el) : "memory");
                 }
             } else if (r_c < 2u) {
+                const int8_t* w_src = kRouted ? route_w + tx.panel * (4096u * 128u)
+                                             : mw + ((tx.panel + r_c) * 4096 + col) * 128;
+                const unsigned w_dst = kRouted ? route_w_dst + s * kStageBytes : dst + w_dst_off_c;
                 asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                              "[%0], [%1], 32768, [%2], %3, %4;"
-                             :: "r"(dst + w_dst_off_c),
-                                "l"(mw + ((tx.panel + r_c) * 4096 + col) * 128), "r"(bar),
+                             :: "r"(w_dst), "l"(w_src), "r"(bar),
                                 "h"(w_mcast_c), "l"(pol_el) : "memory");
             }
         }
