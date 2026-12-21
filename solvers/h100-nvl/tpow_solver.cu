@@ -176,6 +176,9 @@
 #ifndef TPOW_PARC4
 #define TPOW_PARC4 2          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
 #endif
+#ifndef TPOW_JG_PERM
+#define TPOW_JG_PERM 1        // 1: 32-chain parallel Joint-Greedy+Arbiter directly on 32/23/30+30*ROT1+7*ID (+9.3% toggle savings)
+#endif
 #ifndef TPOW_PARC4_EMB_PAIRS
 #if TPOW_W0_PERM
 #define TPOW_PARC4_EMB_PAIRS 66 // 66 (full device): with S.side W0 overlap, W1..W4 Dual-ParC4 starts at bmma_done so full-device embed(0) finishes earliest
@@ -4578,7 +4581,11 @@ int make_model_back_perm_direct(cudaStream_t st) {
 #if TPOW_PARC4 == 1
     tpow_parc4::launch_parc4_d4_steps<2048, 12, 11, 5, false>(S.dist, S.pc4_ws, S.perm, st);
 #elif TPOW_PARC4 == 2
+#if TPOW_JG_PERM
+    tpow_parc4::launch_jg_arb_4096<4>(S.dist, S.pc4_ws, S.perm, st);
+#else
     tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
+#endif
 #else
     tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, false>(S.dist, S.pc4_ws, S.perm, st);
 #endif
