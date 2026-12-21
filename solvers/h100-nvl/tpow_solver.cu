@@ -182,13 +182,21 @@
 #ifndef TPOW_PARC4
 #define TPOW_PARC4 2          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
 #endif
+#ifndef TPOW_PAR32_MODE
+#define TPOW_PAR32_MODE 1     // 0: stock Dual-ParC4; 1: 1-launch persistent uint4-vectorized (LDG.E.128) exact PR #668 (~0.36ms, 128 CTAs <= 132 SMs)
+#endif
+#define TPOW_PAR32_FAST668_ACTIVE (TPOW_PARC4 >= 2 && TPOW_PAR32_MODE == 1)
 #ifndef TPOW_PARC4_EMB_PAIRS
-#if TPOW_W0_PERM
+#if TPOW_PAR32_FAST668_ACTIVE
+#define TPOW_PARC4_EMB_PAIRS 0  // 0: run persistent 128-CTA Par32 uncontended on S.stream before embed(0)
+#elif TPOW_W0_PERM
 #define TPOW_PARC4_EMB_PAIRS 66 // 66 (full device): with S.side W0 overlap, W1..W4 Dual-ParC4 starts at bmma_done so full-device embed(0) finishes earliest
 #else
 #define TPOW_PARC4_EMB_PAIRS 42 // 0: serial perm_graph -> embed(0); >0: overlap perm_graph on S.aux w/ embed(0) on N TPC pairs
 #endif
 #endif
+static_assert(!TPOW_PAR32_FAST668_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
+              "Persistent 128-CTA Par32 kernel requires TPOW_PARC4_EMB_PAIRS == 0");
 #if TPOW_PARC4
 #include "parc4_perm.cuh"
 #endif
@@ -2593,11 +2601,15 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
 
                 // L4 stage macro and split final visit adapted from dadon 39498f23.
                 // Keep all 16 projection reductions local to this visit.
+                // Allow the issuing group to commit its multiply before waiting on
+                // the opposite slot. The same leader still waits for the full return
+                // generation before writing any byte of that slot.
 #define TPOW_L4_STAGE_INLINE(T_VAR, BATCH8_EXPR) do { \
                     const unsigned t = (T_VAR); \
                     int s = t % kStages; \
+                    const bool after_commit = kRouted && ((t & 1u) != 0u && t < 15u); \
                     if (t < 15u) { \
-                        if (tid < 32 && elected) issue_l4(iter, t + 1u); \
+                        if (!after_commit && tid < 32 && elected) issue_l4(iter, t + 1u); \
                         wait_stage(ready + 8 * s, (t / kStages) & 1); \
                     } else { \
                         if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1); \
@@ -2644,6 +2656,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                             } \
                         } \
                     } \
+                    if (after_commit && tid < 32 && elected) issue_l4(iter, t + 1u); \
                     if (t == 14u && tid < 32 && elected) { \
                         wait_stage(ready + 8u, 1u); \
                         if (!is_sup_c) { \
@@ -4578,6 +4591,10 @@ struct State {
 #if TPOW_PARC4
     tpow_parc4::Workspace* pc4_ws = nullptr;
     bool has_perm_graph = false;
+#if TPOW_PAR32_FAST668_ACTIVE
+    bool par32_all4_ok = false;
+    bool par32_one_ok = false;
+#endif
     cudaGraphExec_t perm_graph = nullptr;
 #endif
 #if TPOW_LATE_JOIN
@@ -4747,7 +4764,13 @@ int make_model_front_bmma(const SeedWords& sw, cudaStream_t st) {
 
 #if TPOW_PARC4
 int make_model_back_perm_direct(cudaStream_t st) {
-#if TPOW_PARC4 == 1
+#if TPOW_PAR32_FAST668_ACTIVE
+    if (S.par32_one_ok) {
+        tpow_parc4::launch_par32_fast668<4>(S.dist, S.pc4_ws, S.perm, S.par32_all4_ok, st);
+    } else {
+        tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
+    }
+#elif TPOW_PARC4 == 1
     tpow_parc4::launch_parc4_d4_steps<2048, 12, 11, 5, false>(S.dist, S.pc4_ws, S.perm, st);
 #elif TPOW_PARC4 == 2
     tpow_parc4::launch_parc4_d4_steps<4096, 12, 11, 5, true>(S.dist, S.pc4_ws, S.perm, st);
@@ -4774,13 +4797,19 @@ int make_model_back_perm_direct(cudaStream_t st) {
 int make_model_back_perm(cudaStream_t st, bool cluster2) {
     (void)cluster2;
 #if TPOW_PARC4
+#if TPOW_W0_PERM_ACTIVE && TPOW_PAR32_FAST668_ACTIVE
+    // Ensure S.side W0 perm is 100% idle before launching persistent 128-CTA kernel (0 ms: hidden behind BMMA)
+    CK(cudaStreamWaitEvent(st, S.w0_perm_done, 0));
+#endif
     if (S.has_perm_graph) {
         CK(cudaGraphLaunch(S.perm_graph, st));
     } else {
         if (make_model_back_perm_direct(st)) return -1;
     }
 #if TPOW_W0_PERM_ACTIVE
+#if !TPOW_PAR32_FAST668_ACTIVE
     CK(cudaStreamWaitEvent(st, S.w0_perm_done, 0));
+#endif
     repack_hidden_sw128_4_kernel<<<dim3(4096, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, S.perm_w0,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
@@ -6046,6 +6075,14 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         }
     }
 #endif
+#if TPOW_PAR32_FAST668_ACTIVE
+    {
+        int sm_count = 132;
+        (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0);
+        S.par32_all4_ok = tpow_parc4::query_par32_fast668_ok(sm_count, 4);
+        S.par32_one_ok  = tpow_parc4::query_par32_fast668_ok(sm_count, 1);
+    }
+#endif
     constexpr unsigned kWarmUnits = (TPOW_FAST_WARMUP && TPOW_EMBED_V4) ? 792u : kGridUnits;
     uint8_t warm[32] = {0};
     SeedWords sw = tpow::seed_words(warm);
@@ -6229,7 +6266,13 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         // 2. Fork at bmma_done: QF + D4 (4 TPCs) + repack + pack_w5s on S.aux overlapped w/ embed(0) on S.stream!
 #if TPOW_PARC4 && (TPOW_PARC4_EMB_PAIRS == 0)
         if (make_model_back_perm(S.stream, false)) return -1;
-        if (assist && !cpu_pack && prepare_host(sw)) return -1;
+        if (assist && !cpu_pack) {
+#if TPOW_PAR32_FAST668_ACTIVE
+            CK(cudaEventRecord(S.model_ready, S.stream));
+            CK(cudaStreamWaitEvent(S.aux, S.model_ready, 0));
+#endif
+            if (prepare_host(sw)) return -1;
+        }
 #if TPOW_CUDA_H2D_INPUT
         CK(cudaStreamWaitEvent(S.stream, S.x0_ready[0], 0));
 #endif
@@ -6300,7 +6343,13 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         }
 #endif
         if (make_model(sw, S.stream)) return -1;
-        if (assist && !cpu_pack && prepare_host(sw)) return -1;
+        if (assist && !cpu_pack) {
+#if TPOW_PAR32_FAST668_ACTIVE && TPOW_MM_OVERLAP
+            CK(cudaEventRecord(S.model_ready, S.stream));
+            CK(cudaStreamWaitEvent(S.aux, S.model_ready, 0));
+#endif
+            if (prepare_host(sw)) return -1;
+        }
     }
 
     while (gpu_done_scheduled < gpu_units) {
