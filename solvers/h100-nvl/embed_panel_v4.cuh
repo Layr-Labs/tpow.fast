@@ -236,6 +236,9 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
     uint64_t policy;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     if (lane < readers) {
+        const unsigned ci = (lane >> 5) * 8u + ((lane >> 3) & 1u);
+        const uint32_t b0 = prev.bias[ci], b1 = prev.bias[ci+2],
+                       b2 = prev.bias[ci+4], b3 = prev.bias[ci+6];
         uint4 readback[4];
         #pragma unroll 4
         for (unsigned word = 0; word < 4u; ++word) {
@@ -253,10 +256,9 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
             const uint32_t u = start + word, f = lane;
             const uint32_t slice = f >> 3, g = f & 7u;
             const uint32_t n = slice >> 2, e = slice & 3u;
-            const uint32_t c0 = n * 8u + (e & 1u);
             const uint32_t q = detail::pack_top(
-                v.x * kQMul + prev.bias[c0 + 0], v.y * kQMul + prev.bias[c0 + 2],
-                v.z * kQMul + prev.bias[c0 + 4], v.w * kQMul + prev.bias[c0 + 6]);
+                v.x * kQMul + b0, v.y * kQMul + b1,
+                v.z * kQMul + b2, v.w * kQMul + b3);
             const uint32_t q_peer = __shfl_xor_sync(0xffffffffu, q, 8);
             if ((e & 1u) == 0u) {
                 const uint32_t w0 = __byte_perm(q, q_peer, 0x5140);
