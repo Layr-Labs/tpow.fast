@@ -1,5 +1,10 @@
 # H100 NVL: solver notes
 
+## Acquire two input strips at the writers and group hidden bias reads, 2026-12-21 UTC
+
+[Implementation and host tests](parallelbias.md).
+I used the two writing groups to check separate input strips in parallel. That removes one 256-thread barrier per reused page in each input block. This schedule lets the input producer continue preparing tiles independently of the time spent waiting on readers.
+
 ## Test the two pair changes together, 2026-12-21 UTC
 
 [Change separate kernels in both pairs](jointpairs.md).
