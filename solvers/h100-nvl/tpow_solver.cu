@@ -1759,7 +1759,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         // Acquire the first published strip before issuing its first TMA.
         if constexpr (Front) {
             if (is_L1 && it == 0u && t == 0u)
-                pipe_wait_ge<2u, 0u, true>(c_pipe.sup_prod_done + rq);
+                pipe_wait_ge<2u, 0u, (TPOW_FRONT_PFENCE < 2)>(c_pipe.sup_prod_done + rq);
         }
         if (!is_L1 && it == 0u && t == 0u) {
             if (is_sup) {
@@ -1906,7 +1906,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 if (is_L1_w) {
                     if constexpr (Front) {
                         if (iter + 1u < my_steps)
-                            pipe_wait_ge<2u, 0u, true>(c_pipe.sup_prod_done + 4u * (iter + 1u) + rq_w);
+                            pipe_wait_ge<2u, 0u, (TPOW_FRONT_PFENCE < 2)>(c_pipe.sup_prod_done + 4u * (iter + 1u) + rq_w);
                     }
                     if constexpr (M == 1) {
                         const unsigned sup_idx = iter >> 3;
@@ -4889,11 +4889,13 @@ int run_bundle_direct(int buf, unsigned valid_b, bool skip_embed = false, bool r
     const unsigned total_rows = total_steps * 1584u;
 #endif
 
+    const unsigned n_full_b = (last_steps == kTilesPerBlock) ? n_grids : (n_grids - 1u);
+    const bool has_tail_b = (last_steps != kTilesPerBlock);
     bool front = false;
 #if TPOW_UGPU_PIPE_ACTIVE
-    front = S.use_ugpu_pipe && !skip_embed && valid_b == kBatchUnits;
+    front = S.use_ugpu_pipe && !skip_embed && !has_tail_b && n_full_b >= 1u;
 #endif
-    if ((consume_prev || defer_digest) && !front) return -1;
+    if ((consume_prev || defer_digest) && (valid_b != kBatchUnits || !front)) return -1;
     if (!skip_embed && !front) {
 #if TPOW_EMBED_V4
         if (S.embed_op[buf].run(S.stream, 0, int(total_rows)) != 0) return -1;

@@ -28,6 +28,9 @@
 #ifndef TPOW_EMB_U8S8
 #define TPOW_EMB_U8S8 1 // 1: unsigned X0 (x^0x80) + U8xS8 IGMMA on K=64 L0 (-2.1 W embed power; -128*rowsum(W0)*Q_MUL folded in w0_apply_perm_kernel)
 #endif
+#ifndef TPOW_FRONT_PFENCE
+#define TPOW_FRONT_PFENCE 2 // 2: producer-side fence.proxy.async.global on 4 slack L0 SMs (zero consumer fences on 64 L1 SMs)
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -402,15 +405,16 @@ embed_panel_v4_body(
             wait_parity(full_bar + slot * 8, phase);
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 
-            // Each pair writes 384 rows in three steps. Step 1 straddles the
-            // 192-row boundary. Wait for old rows before steps 0 and 1, then
-            // publish newly completed rows after steps 1 and 2.
+            // The previous two 192-row strips have distinct consumers.
+            // Two lead lanes wait in parallel. The 256-thread barrier
+            // covers both strips before any new 128-row step writes.
             if constexpr (Pages) {
-                if (step >= 3 * Pages && step % 3 != 2) {
-                    if (tid == 0) {
-                        // Retry delay as in dadon fa7fc20d. Keep the first read immediate.
-                        const uint32_t* credit = consumed + 4 * (step / 3 - Pages) + first * 2 + step % 3;
+                if (step >= 3 * Pages && step % 3 == 0) {
+                    if (tid == 0 || tid == 128) {
+                        const unsigned half = unsigned(tid != 0);
+                        const uint32_t* credit = consumed + 4 * (step / 3 - Pages) + first * 2 + half;
                         uint32_t done;
+                        // Keep the first read immediate; delay only retries.
                         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                      : "=r"(done) : "l"(credit) : "memory");
                         while (done != 16u) {
@@ -486,6 +490,8 @@ embed_panel_v4_body(
                 b_tile += 256;
                 dst0 += 4u * tpow_schedule::kActStride;
             }
+            if constexpr (Pages > 0 && TPOW_FRONT_PFENCE >= 1)
+                asm volatile("fence.proxy.async.global;" ::: "memory");
             asm volatile("barrier.sync 4, 256;" ::: "memory");
             if (tid == 0) {
                 if constexpr (Pages) {
