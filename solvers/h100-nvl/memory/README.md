@@ -1,5 +1,27 @@
 # H100 NVL: solver notes
 
+## 2026-12-21 · Proxy fence on the writer side
+
+Parent: 50d5d8a4. The proxy fence for the embedding to L1 handover and for the L3 to L4 handover is
+issued by the writer, after its warpgroup barrier and before the counter release. The readers no longer
+issue one there. The L1 to L2 handover keeps its reader fence. Placement follows 8aed1948.
+
+CUDA 13.4.92, sm_90a: 57 of 57 functions without stack, registers unchanged against the parent, no C75xx
+diagnostics. Host suites pass on both vector files. No device timing had been taken when this was written.
+
+## 2026-12-21 · Suspend the refill waits on the six-band pipeline
+
+50d5d8a4 is 1f413065 with one function changed: `wait_empty` passes the same 10 ms suspend time as the
+consumer waits.
+
+| Run | TOPS | Median s | Spread % | MHz | W | Max C |
+|---|---:|---:|---:|---:|---:|---:|
+| 1f413065 | 1300.750 | 6.965196 | 0.2084 | 1409.19 | 367.78 | 65 |
+| 50d5d8a4 | 1302.451 | 6.956097 | 0.6453 | 1411.62 | 367.13 | 64 |
+
+One run each. The runner had been idle for longer before the second run, and that alone accounts for a
+difference of this size. Not established as a gain. Kept because it did not lose.
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).

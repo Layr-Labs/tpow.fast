@@ -500,9 +500,12 @@ embed_panel_v4_body(
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
-                        if (lane==rows-1)
+                        if (lane==rows-1) {
+                            // L1 reads this strip by TMA. Fence here, once per publication.
+                            asm volatile("fence.proxy.async.global;" ::: "memory");
                             asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                          :: "l"(produced+2*seq+first) : "memory");
+                        }
                     }
                     if (chunk==chunks-1) {
                         asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
