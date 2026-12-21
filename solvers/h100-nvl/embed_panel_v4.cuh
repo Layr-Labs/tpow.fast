@@ -422,12 +422,7 @@ embed_panel_v4_body(
                 if (seq>=chunks && lane==0) {
                     if (tid==0) {
                         const uint32_t* credit=consumed+2*(seq-chunks)+first;
-                        unsigned count;
-                        do {
-                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(count) : "l"(credit) : "memory");
-                            if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
-                        } while (count != 32);
+                        tpow_schedule::wait_counter<32u, 256u, true>(credit);
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
