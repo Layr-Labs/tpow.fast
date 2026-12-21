@@ -28,6 +28,15 @@
 #ifndef TPOW_EMB_U8S8
 #define TPOW_EMB_U8S8 1 // 1: unsigned X0 (x^0x80) + U8xS8 IGMMA on K=64 L0 (-2.1 W embed power; -128*rowsum(W0)*Q_MUL folded in w0_apply_perm_kernel)
 #endif
+#ifndef TPOW_EMB_WG2_SLEEP
+#define TPOW_EMB_WG2_SLEEP 1 // 1: hardware-suspended wait_parity on OnlineChunks WG2 empty_bar (eliminates 2.2s hot spin on 512 idle threads)
+#endif
+#ifndef TPOW_EMB_DIG_EF
+#define TPOW_EMB_DIG_EF 1 // 1: STG.E.NA.EF.128 on 64 MiB write-only single_digest S.hdig output
+#endif
+#ifndef TPOW_EMB_CONS_NS
+#define TPOW_EMB_CONS_NS 512u // nanosleep.u32 on L0 consumed credit wait (512u proved over 256u on live Yukon)
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -223,7 +232,16 @@ __device__ __noinline__ void single_digest(const DigestInput* input, unsigned of
                                            const uint32_t* row, uint8_t* result) {
     alignas(16) uint8_t dig[16];
     tpow::unit_digest_512_mid(input->mid, input->first + offset, row, dig);
+#if TPOW_EMB_DIG_EF
+    uint64_t ef_pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
+    const uint4 d4 = *reinterpret_cast<const uint4*>(dig);
+    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(reinterpret_cast<uint4*>(result) + offset),
+                    "r"(d4.x), "r"(d4.y), "r"(d4.z), "r"(d4.w), "l"(ef_pol) : "memory");
+#else
     reinterpret_cast<uint4*>(result)[offset] = *reinterpret_cast<const uint4*>(dig);
+#endif
 }
 
 __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsigned run, unsigned phase,
@@ -353,7 +371,14 @@ embed_panel_v4_body(
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
+#if TPOW_EMB_WG2_SLEEP
+            if (step >= kXSlots) {
+                if constexpr (OnlineChunks > 0) wait_parity(empty_bar + slot * 8, phase ^ 1u);
+                else                            wait_parity_short(empty_bar + slot * 8, phase ^ 1u);
+            }
+#else
             if (step >= kXSlots) wait_parity_short(empty_bar + slot * 8, phase ^ 1u);
+#endif
             const unsigned local = unsigned(x0_row_base + mt * BM) * 2u + q;
             uint32_t w[8]{};
             if (local < fpr.blocks) fast_prg_block(fpr, fpr.first + local, w);
@@ -426,7 +451,7 @@ embed_panel_v4_body(
                         do {
                             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                          : "=r"(count) : "l"(credit) : "memory");
-                            if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                            if (count != 32) asm volatile("nanosleep.u32 %0;" :: "n"(TPOW_EMB_CONS_NS) : "memory");
                         } while (count != 32);
                     }
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
