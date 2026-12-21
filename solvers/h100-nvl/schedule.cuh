@@ -130,6 +130,17 @@ SCHED_HD constexpr auto act_offset_tile_sel(unsigned panel, unsigned tile_row) {
     }
 }
 
+// The H4 visit starts from the high K bands on even visits and the low
+// bands on odd visits. Their first 8 K256 reads retire the overlap.
+// Release on receipt of the odd stage at the end of that prefix.
+constexpr unsigned kY3Overlap = 8u, kY3Prefix = kY3Overlap;
+static_assert(kY3Overlap >= 2 && !(kY3Overlap & 1u) && kY3Overlap <= 14);
+SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
+    static_assert(TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2 && TPOW_KREUSE);
+    constexpr unsigned pitch = 32u - 2u * kY3Overlap;
+    return ((row >> 1u) * (32u + pitch) + (visit & 1u) * pitch) * kActStride;
+}
+
 struct Tile {
     unsigned row, col, phase, bank; // tile coordinates, K panel rotation, bias bank
     bool load_bias, reuse_w, reuse_x, x_evict_first;
@@ -206,7 +217,7 @@ SCHED_HD constexpr Transfer transfer(Tile tile, unsigned it, unsigned t) {
 }
 
 #ifdef __CUDACC__
-// Only consumer waits may sleep. Producer empty[] waits use the short form.
+// Both the ready and the refill paths use this phase wait.
 __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
     asm volatile("{ .reg .pred p;\n"
 #if TPOW_READY_SLEEP
