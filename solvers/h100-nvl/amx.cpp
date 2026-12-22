@@ -1,4 +1,5 @@
 #include "amx_policy.h"
+#include "host_layout.h"
 #include "tpow_device.cuh"
 
 #if defined(__linux__) && defined(__x86_64__) && !defined(T8_EMULATE) && \
@@ -422,6 +423,8 @@ Model* mutable_model;
 tpow::SeedWords cpu_seed;
 bool do_cpu_pack;
 bool vnni_mode;
+// Set only between joined pools, while comparing the warm model.
+unsigned calibration_claim = 0;
 tpow::PrgMidstate inputs;
 #if T8_NATIVE
 amx_sha::PrgShaMid inputs_sha;
@@ -1448,7 +1451,7 @@ void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_bas
 
 template<int depth>
 bool vnni_layer_6x64(int count_rows, const uint8_t* a, const int8_t* w,
-                     const uint32_t* bias, uint8_t* y, bool reverse) {
+                     const uint32_t* bias, uint8_t* y, bool reverse, int lo = 0, int hi = width / 64, bool prefetch = true) {
     const int n_pi = (count_rows + 5) / 6;
     constexpr int n_panels = width / 64;
     if constexpr (depth == 64) {
@@ -1461,16 +1464,16 @@ bool vnni_layer_6x64(int count_rows, const uint8_t* a, const int8_t* w,
         }
         return true;
     }
-    for (int jp = 0; jp < n_panels; ++jp) {
+    for (int jp = lo; jp < hi; ++jp) {
         if (closing.load() || stop.load()) return false;
         if ((jp & 15) == 0 && !budget()) return false;
-        const int p = reverse ? (n_panels - 1 - jp) : jp;
+        const int p = reverse ? (hi - 1 - (jp - lo)) : jp;
         const int j = p * 64;
         const uint8_t* wp_panel = reinterpret_cast<const uint8_t*>(w) + size_t(j) * width;
         uint8_t* y0 = y + size_t(p) * 384u;
 #if TPOW_VNNI_PACK16
-        if (jp + 1 < n_panels) {
-            const int pn = reverse ? (n_panels - 2 - jp) : (jp + 1);
+        if (prefetch && jp + 1 < hi) {
+            const int pn = reverse ? (hi - 2 - (jp - lo)) : (jp + 1);
             const uint8_t* wp_next = reinterpret_cast<const uint8_t*>(w) + size_t(pn * 64) * width;
             if (n_pi >= 16) {
                 const int pf_start = n_pi - 16;
@@ -1493,7 +1496,7 @@ bool vnni_layer_6x64(int count_rows, const uint8_t* a, const int8_t* w,
             panel_hidden_6x64<0>(uint64_t(n_pi), a, wp_panel, bias + j, y0, nullptr);
         }
 #else
-        const int pn = (jp + 1 < n_panels) ? (reverse ? (n_panels - 2 - jp) : (jp + 1)) : p;
+        const int pn = (jp + 1 < hi) ? (reverse ? (hi - 2 - (jp - lo)) : (jp + 1)) : p;
         const uint8_t* wp_next = reinterpret_cast<const uint8_t*>(w) + size_t(pn * 64) * width;
         const int pf_taps = (n_pi >= 16) ? 16 : n_pi;
         const int pf_start = n_pi - pf_taps;
@@ -1550,20 +1553,26 @@ bool vnni_head_6x32(int count_rows, const uint8_t* a, const int8_t* w,
     return true;
 }
 
-constexpr unsigned kVnniChunk = 12u; // 192 rows -> 768 KiB A + 256 KiB W = 1 MiB Zen 4 L2
-constexpr unsigned kVnniBatch = 2u;  // 24 units/claim (384 rows) -> W_l (16 MiB) stays hot in 32 MiB CCD L3!
-static_assert(size_t(kVnniBatch + 1u) * size_t(kVnniChunk * 16u) * width <= sizeof(Scratch::buf));
-static_assert(kVnniChunk <= max_job);
+using host_layout::Tile;
+static_assert(host_layout::fits(host_layout::bulk, 24, max_job, sizeof(Scratch::buf)));
+static_assert(host_layout::fits(host_layout::middle, 12, max_job, sizeof(Scratch::buf)));
+static_assert(host_layout::fits(host_layout::final, 3, max_job, sizeof(Scratch::buf)));
+Tile host_tiles[3]{host_layout::bulk[0], host_layout::middle[0], host_layout::final[0]};
 
 bool calculate_vnni(Args& arg, uint64_t first, unsigned units, uint8_t* output) {
     auto& s = arg.batch;
-    constexpr size_t kSlotBytes = size_t(kVnniChunk * 16u) * width;
-    uint8_t* base_arena = reinterpret_cast<uint8_t*>(s.buf[0]);
+    const unsigned level = host_layout::level_for(units);
+    const Tile tile = host_tiles[level];
+    const unsigned kVnniChunk = tile.chunk;
+    const unsigned kVnniBatch = (host_layout::claim(level) + kVnniChunk - 1u) / kVnniChunk;
+    const unsigned stripe = tile.stripe;
+    const size_t kSlotBytes = size_t(kVnniChunk * 16u) * width;
+    uint8_t* base_arena = reinterpret_cast<uint8_t*>(&s.buf);
     for (unsigned u0 = 0; u0 < units; u0 += kVnniChunk * kVnniBatch) {
         if (closing.load() || stop.load()) return false;
         const unsigned rem = (units - u0 < kVnniChunk * kVnniBatch) ? (units - u0) : (kVnniChunk * kVnniBatch);
         const unsigned chunks = (rem + kVnniChunk - 1u) / kVnniChunk;
-        unsigned csz[4];
+        unsigned csz[8];
         policy::Slots slots(chunks);
         for (unsigned b = 0; b < chunks; ++b) {
             const unsigned off = b * kVnniChunk;
@@ -1588,15 +1597,33 @@ bool calculate_vnni(Args& arg, uint64_t first, unsigned units, uint8_t* output) 
             if (b + 1u < chunks && sha_ni) vnni_zeroupper();
 #endif
         }
-        for (int l = 1; l <= 4; ++l) {
-            for (unsigned b = 0; b < chunks; ++b) {
-                if (!vnni_layer_6x64<width>(int(csz[b] * 16u),
-                                            base_arena + size_t(slots.live[b]) * kSlotBytes,
-                                            model->w + start(l), model->b + size_t(l) * width,
-                                            base_arena + size_t(slots.spare) * kSlotBytes,
-                                            (b & 1u) != 0u))
-                    return false;
-                slots.publish(b);
+        if (stripe) {
+            // Complete each layer before swapping pages. Four layers
+            // end back on the initial page, where slots.live points.
+            for (int l=1; l<=4; ++l) {
+                unsigned src = ((l-1)&1) ? chunks : 0u;
+                unsigned dst = chunks - src;
+                for (unsigned j=0; j<width/64; j+=stripe) {
+                    for (unsigned b=0; b<chunks; ++b) {
+                        if (!vnni_layer_6x64<width>(int(csz[b]*16u),
+                                base_arena + size_t(src+b)*kSlotBytes,
+                                model->w + start(l), model->b + size_t(l)*width,
+                                base_arena + size_t(dst+b)*kSlotBytes, (b&1u)!=0u,
+                                int(j), int(tile.hi(j)), tile.ahead(b))) return false;
+                    }
+                }
+            }
+        } else {
+            for (int l = 1; l <= 4; ++l) {
+                for (unsigned b = 0; b < chunks; ++b) {
+                    if (!vnni_layer_6x64<width>(int(csz[b] * 16u),
+                                                base_arena + size_t(slots.live[b]) * kSlotBytes,
+                                                model->w + start(l), model->b + size_t(l) * width,
+                                                base_arena + size_t(slots.spare) * kSlotBytes,
+                                                (b & 1u) != 0u, 0, width / 64, tile.ahead(b)))
+                        return false;
+                    slots.publish(b);
+                }
             }
         }
         for (unsigned b = 0; b < chunks; ++b) {
@@ -1693,6 +1720,7 @@ Job claim(const Args& arg) {
         unsigned n = vnni_mode ? (approaching.load() ? 3u : 24u)
                                : (plan.big*(approaching.load() ? 1 : plan.batch));
 #endif
+        if (vnni_mode && unlimited && calibration_claim) n = calibration_claim;
         if (n>capacity-before) n=capacity-before;
         if (!n) break;
         if (next.claim(before,before+n)) return {before+n,n};
@@ -2023,7 +2051,39 @@ bool check_cpu(Model* weights,const uint8_t* seed,const uint8_t* reference) {
     const unsigned count = 32u;
     reset(seed, count, count, true);
     launch_cpu(weights, seed);
-    return wait_pool() == count && __builtin_memcmp(suffix(count), reference, count * 16u) == 0;
+    if (wait_pool() != count || __builtin_memcmp(suffix(count), reference, count * 16u)) return false;
+#if T8_NATIVE && TPOW_VNNI_SUFFIX
+    // At least 792 dummy digests are available. Use the initial packing
+    // check above, then tune on that same packed model with two workers.
+    // A slow host can stop the search at any point. All complete samples
+    // must match the GPU before enabling the CPU suffix on a real seed.
+    constexpr uint64_t limit_ns = 19000000000ull;
+    const uint64_t start_ns = now(CLOCK_MONOTONIC);
+    bool valid = true;
+    auto tune = [&](unsigned level, const auto& candidates, unsigned sample) {
+        calibration_claim = host_layout::claim(level);
+        auto measure = [&](Tile candidate, unsigned first, unsigned n) -> uint64_t {
+            const uint64_t t = now(CLOCK_MONOTONIC);
+            if (!valid || !start_ns || t < start_ns || t-start_ns >= limit_ns) return 0;
+            host_tiles[level] = candidate;
+            const auto done = cpu_run(weights, seed, first+n, n, limit_ns - (t-start_ns));
+            const auto end = now(CLOCK_MONOTONIC);
+            if (done != n || end <= t) return 0;
+            if (__builtin_memcmp(suffix(n), reference + 16u*first, 16u*n)) {
+                valid = false;
+                return 0;
+            }
+            return end-t;
+        };
+        host_tiles[level] = host_layout::choose(candidates, sample, measure);
+        calibration_claim = 0;
+    };
+    tune(0, host_layout::bulk, 96);
+    tune(1, host_layout::middle, 96);
+    tune(2, host_layout::final, 48);
+    if (!valid) return false;
+#endif
+    return true;
 }
 #ifdef TPOW_AMX_BENCH
 int available() { return allowed; }

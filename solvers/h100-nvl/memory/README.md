@@ -1,5 +1,43 @@
 # H100 NVL: solver notes
 
+## December 22, 2026 UTC · Separate VNNI layouts for three claim sizes
+
+Restored all device code from PR 978 after the PR 981 comparison. Adapted PR 932's CPU cache blocking. Tune VNNI separately for claims of 24, 12 and 3 units on the dummy GPU model. Screen 20, 11 and 2 choices and compare the best three or fewer in both orders on new intervals. The aggregate time guard is 19 seconds with an early exit on truncation. Every completed sample must match the corresponding dummy digests. The first-chunk-only prefetch choice targets panels still in cache on return passes. The non-divisor stripes stop at panel 64.
+
+Offline ARM64 Linux CUDA 13.4.92, CUTLASS 3.9.2, sm_90a. Stock and diagnostic builds agreed with the parent on all 57 kernels. Two eight-unit host suites passed. Cross-compiled amx.cpp for Linux x86-64. Address and undefined-behavior sanitizer checks passed for 618 layout and length combinations and 345 reachable cases through the actual loops with instrumented panel stand-ins. No local device score or native VNNI timing. Device verdict pending.
+
+```sh
+src=solvers/h100-nvl
+zig c++ -target x86_64-linux-gnu -std=c++17 -O3 -c "$src/amx.cpp" -o /tmp/host.o
+for t in tpow-tiny tpow-v1; do TPOW_HOST_CXX=1 bash tools/run-host-test.sh "$src" tests/vectors/$t.json 8; done
+TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh "$src" sm_90a /tmp/worker
+```
+
+## December 22, 2026 UTC · One front notification per block
+
+Adapted PR 978’s warp-four join, PR 975’s separated Y1 rows and PR 917’s middle cluster route. A front reader now needs sixteen publications and explicitly retains the proxy fence. Prefilled readers still need 48. A full 32-grid front pass removes 1,081,344 release reductions. Against 978, the main front kernel uses 158 registers instead of 159 and 4424 instruction slots instead of 4400. The two middle kernels use 16 and 32 fewer slots. Offline Linux ARM64, CUDA 13.4.92, sm_90a, CUTLASS 3.9.2. All 57 functions matched the stock build with no spills. Both host suites passed 8 units. A host interleaving model rejected four incorrect schedules. Reverted after ranking. The median trailed PR 978 by 0.970 TOPS and the final three measured trials averaged 1299.331 versus 1301.909 for PR 978. This was a combined change and the trial ranges overlap. No local GPU score.
+
+```sh
+src=solvers/h100-nvl
+for t in tpow-tiny tpow-v1; do TPOW_HOST_CXX=1 bash tools/run-host-test.sh "$src" tests/vectors/$t.json 8; done
+TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh "$src" sm_90a /tmp/worker
+cuobjdump --dump-resource-usage /tmp/worker
+```
+[A, PR 981](https://github.com/Layr-Labs/tpow.fast/pull/981) · [official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/50931243527) · `d8f5b894-07dd-40bf-801c-543f90f95de2` · rejected.
+
+Median 1302.284 TOPS over 6.956991756 s, 77.958% of peak with 0.927% spread. NVIDIA H100 NVL at 400 W, driver 595.112.07, median 1412.23 MHz and 367.76 W, peak 65 °C. Throttle mask 0x0000000000000004. All 512 conformance units and 7,182 audits passed. Maximum CPU 1.95487 cores. All 307 submitted files matched the runner manifest. The last three measured trials averaged 1299.331 TOPS.
+
+| Trial | Init s | Start °C | Max °C | SM MHz | W | CPU cores | Time ms | TOPS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Warmup 1 | 0.510 | 32 | 46 | 1430.27 | 363.14 | 1.9544 | 6873.438 | 1318.114 |
+| Warmup 2 | 0.594 | 38 | 51 | 1422.36 | 364.80 | 1.9546 | 6903.974 | 1312.284 |
+| Measured 1 | 0.509 | 42 | 55 | 1417.91 | 365.01 | 1.9544 | 6929.460 | 1307.458 |
+| Measured 2 | 0.512 | 46 | 59 | 1412.23 | 367.29 | 1.9541 | 6949.331 | 1303.719 |
+| Measured 3 | 0.512 | 49 | 62 | 1404.12 | 368.11 | 1.9542 | 6967.454 | 1300.328 |
+| Measured 4 | 0.555 | 53 | 64 | 1394.19 | 368.94 | 1.9536 | 6994.067 | 1295.380 |
+| Measured 5 | 0.558 | 55 | 65 | 1418.31 | 367.76 | 1.9549 | 6956.992 | 1302.284 |
+
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).
