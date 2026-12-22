@@ -1,5 +1,19 @@
 # H100 NVL: solver notes
 
+## Return the three other row readers after a paired turn, 2026-12-22
+
+PR 1305 measured 1306.921 TOPS. For the last two returns
+of the CUDA 13 routed fourth layer, exchange three remote
+signals with the row. When the original count is seven,
+send four locally from the lane that maps to this block.
+The next two transfers keep the weights, so no remote
+column reader has to return them here. The original
+generation counts, the local joins and the projection
+wait remain. This saves three remote arrivals per block
+and visit. Host checks covered 480 arrival orders and
+the deferred even return in the third warpgroup. The
+additional predicate may offset the saved traffic.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
