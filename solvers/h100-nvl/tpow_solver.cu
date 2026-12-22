@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1435,8 +1435,19 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     };
 
     uint32_t h[16];
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) h[i] = (i & 1) ? kHeadStartOdd : kHeadStart;
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ >= 13) {
+        #pragma unroll
+        for (int j = 0; j < 12; j += 4) {
+            asm volatile("ld.volatile.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(h[j]), "=r"(h[j + 1]), "=r"(h[j + 2]), "=r"(h[j + 3])
+                         : "r"(hbar + 16u) : "memory");
+        }
+        #pragma unroll
+        for (int i = 12; i < 16; ++i) h[i] = (i & 1) ? kHeadStartOdd : kHeadStart;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) h[i] = (i & 1) ? kHeadStartOdd : kHeadStart;
+    }
     constexpr int kSplit = 128 - TPOW_HEAD_MOV_SPLIT;
     static_assert((kSplit & 1) == 0);
 
@@ -1472,7 +1483,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -2930,8 +2941,12 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 asm volatile("mbarrier.init.shared::cta.b64 [%0], 4;" :: "r"(empty + 32u));
             }
         }
+        // This vector has one role per block. L3 uses the ordinary
+        // reset words. Only routed L4 uses paired projection starts.
+        const bool pair_starts = kRouted && __CUDACC_VER_MAJOR__ >= 13 && !is_L3;
         *reinterpret_cast<uint4*>(storage + kHeadBarOffset + 16) =
-            make_uint4(kOffset, kOffset, kOffset, kOffset);
+            pair_starts ? make_uint4(kHeadStart, kHeadStartOdd, kHeadStart, kHeadStartOdd)
+                        : make_uint4(kOffset, kOffset, kOffset, kOffset);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -3610,6 +3625,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
