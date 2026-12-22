@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Return prefixes from the natural warp-eight wait, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. For CUDA 13, have thread 256
+post the single regular Y1 or Y3 credit on completing the wait
+at step nine or eleven. The issuer loses its separate wait
+after step eight or ten. The slot, parity and count agree.
+The third group can pass an even step without draining its
+products, but this release can delay the odd group. All 63
+functions avoid stack use and the instruction count declines
+by 48. Host checks covered 322560 lane decisions and 4392960
+panel comparisons. CUDA 12 preserves the original streams.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
