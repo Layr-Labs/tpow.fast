@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## Select the return warp from the weight sender and slot
+
+For CUDA 13 opening squares use a 384-thread join. A rank with a self
+credit lets warp 2 collect and keeps warp 0 on the issue path. A rank
+with three remote credits keeps warp 0 at the local join. The five
+return addresses and four empty barriers are unchanged. Prepare the
+fixed parts of the input and weight coordinates at block entry.
+The test is whether the shorter issue path covers the cost of the
+larger join. Edge roles and the closing kernel keep their schedules.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
