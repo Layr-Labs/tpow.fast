@@ -1,5 +1,23 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Zero-cost U8xS8 hidden pipeline (`b_K ^= 0x80000000`) + L3/L4 reg-diet `TPOW_BACK_NVL5D=1`
+
+Base: submission `d5bbaeea` (`68731d5`, `1,306.368 TOPS` promoted record). Speed of this tree: `[unmeasured locally — submitting for H100 NVL CI evaluation]`.
+
+1. **Zero-cost `U8xS8` hidden-layer pipeline (`TPOW_HIDDEN_U8S8=1`, `TPOW_KOFFSET=0x00400000`):**
+   - Fold `b_K ^= 0x80000000u` (`+128 << 24 mod 2^32`, 0 extra epilogue instructions) in `w0_apply_perm_kernel` (`L0`) and `repack_hidden_sw128_4_kernel` (`L1..L3`) so `L0..L3` directly emit `uint8(x + 128)`.
+   - Compute exact `rowsum(W_l)` from already-loaded `uint4 rv` via 4× `__dp4a` + warp shuffle inside `repack_hidden_sw128_4_kernel` (`0` extra HBM reads, `0` extra barriers) and fold `-128 * rowsum(W_l) * Q_MUL` into `b1..b4`.
+   - Switch hidden `mma<>()` to `MMA_64x256x32_S32U8S8_SS_TN` (`L4` omits `^ 0x80000000u` so fused `L5` RS-WGMMA head receives canonical signed `s8`; `embed()` fallback keeps `mma<false>`).
+   - Raise `TPOW_KOFFSET` to `0x00400000u` (`4,194,304`, Hamming weight 1, `6.0σ` under `U8xS8`): eliminates the `0.00572%` negative-accumulator crossings measured at `0x002a8000u` (`0.00000%` neg-acc across `L1..L4`; worst-case `137.9M << 2^31`, safe with `TPOW_USE_SAT=0`).
+   - Hypothesis & honest tradeoff: cuts `A`-operand multiplier sign-extension switching (`TPOW_EMB_U8S8=1` saved `-2.1 W` on `K=64` embed), competing against `+0.63` extra accumulator bit toggles/step (`9.32` vs `8.69` measured on real `tpow-v1` `L1`).
+2. **Re-enable `TPOW_BACK_NVL5D=1` via `L3/L4` register diet (`TPOW_L34_BIAS_PAIRS=6`, `TPOW_L4_BIAS_PAIRS=4`):**
+   - `d5bbaeea` disabled `TPOW_BACK_NVL5D` solely because `L3/L4 4x4` spilled with `TPOW_BIAS_PERSIST=1` at `10` / `6` preloaded pairs. Trimming to `6` (`L3`, `-8` GPRs) and `4` (`L4 Main`, `-4` GPRs) restores `W3/W4` 5D TMA local-uGPU L2 placement while targeting `<= 168` regs and `STACK: 0`.
+3. **Runtime NCU profiling gate (`TPOW_NO_GRAPH=1`):** Skips `cudaGraphExec_t` capture in `tpow_init` only when exported (`0` overhead in production).
+
+Offline checks passed prior to upload:
+- Z3 `5.5.0` `QF_BV(32)` `UNSAT` proofs for all folded bias, `kOffset`, `kDefaultAccOffset` commutativity, and `int32` non-overflow bounds.
+- `TPOW_HOST_CXX=1 tools/run-host-test.sh` (`tpow-tiny` 8/8, `tpow-v1` 2/2), `tools/check-repo.py` (`OK`), and standalone C++20 `-O3 -Wall -Wextra -Werror` emulation matching `tpow-v1` $D_0$ (`76940d52e4c2dee62232ba4f782491b6`) and $D_{2^{40}}$ (`ed42cc1266050c5ae1f5157b816645d6`) 100% bit-exactly.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
