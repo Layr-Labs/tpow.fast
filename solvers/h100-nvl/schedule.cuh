@@ -139,9 +139,13 @@ SCHED_HD constexpr unsigned head_pair_word(unsigned f) {
 }
 
 // The H4 visit starts from the high K bands on even visits and the low
-// bands on odd visits. Their first 6 K256 reads retire the overlap.
+// bands on odd visits. The first kY3Prefix reads retire the overlap.
 #ifndef TPOW_Y3_OVERLAP
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
 #define TPOW_Y3_OVERLAP 12u
+#else
+#define TPOW_Y3_OVERLAP 10u
+#endif
 #endif
 constexpr unsigned kY3Overlap = TPOW_Y3_OVERLAP, kY3Prefix = TPOW_Y3_OVERLAP;
 static_assert(kY3Overlap >= 2u && kY3Overlap <= 12u && (kY3Overlap & 1u) == 0u);
