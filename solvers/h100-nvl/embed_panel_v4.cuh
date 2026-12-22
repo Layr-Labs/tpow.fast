@@ -236,34 +236,27 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
     uint64_t policy;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     if (lane < readers) {
+        const uint32_t f = tpow_schedule::pair_source(lane);
         uint4 readback[4];
         #pragma unroll 4
         for (unsigned word = 0; word < 4u; ++word) {
-            const unsigned i = lane + word * readers;
+            const unsigned i = f + word * readers;
             uint4& v = readback[word];
             asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                          : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src+i), "l"(policy) : "memory");
         }
         #pragma unroll 4
         for (unsigned word = 0; word < 4u; ++word) {
-            const unsigned i = lane + word * readers;
+            const unsigned i = f + word * readers;
             uint4 v = readback[word];
             asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
                          :: "l"(src+i), "r"(0u), "l"(policy) : "memory");
-            const uint32_t u = start + word, f = lane;
-            const uint32_t slice = f >> 3, g = f & 7u;
-            const uint32_t n = slice >> 2, e = slice & 3u;
-            const uint32_t c0 = n * 8u + (e & 1u);
+            const uint32_t u = start + word;
+            const uint32_t c0 = tpow_schedule::head_pair_col(f);
             const uint32_t q = detail::pack_top(
-                v.x * kQMul + prev.bias[c0 + 0], v.y * kQMul + prev.bias[c0 + 2],
-                v.z * kQMul + prev.bias[c0 + 4], v.w * kQMul + prev.bias[c0 + 6]);
-            const uint32_t q_peer = __shfl_xor_sync(0xffffffffu, q, 8);
-            if ((e & 1u) == 0u) {
-                const uint32_t w0 = __byte_perm(q, q_peer, 0x5140);
-                const uint32_t w1 = __byte_perm(q, q_peer, 0x7362);
-                const uint32_t row_u = g + ((e >> 1) << 3);
-                reinterpret_cast<uint2*>(&sy[u][0])[row_u * 4u + n] = make_uint2(w0, w1);
-            }
+                v.x * kQMul + prev.bias[c0 + 0], v.y * kQMul + prev.bias[c0 + 1],
+                v.z * kQMul + prev.bias[c0 + 2], v.w * kQMul + prev.bias[c0 + 3]);
+            sy[u][tpow_schedule::head_pair_word(f)] = q;
         }
     }
     if (start + chunk != kRunUnits) return;
