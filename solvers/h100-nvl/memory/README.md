@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Start the next fourth-layer tile on its upper columns, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Split step zero on the CUDA 13
+square closing path. Start with columns 128 to 255 while the
+previous projection occupies the low registers. Issue eight
+paired reductions before starting columns zero to 127. Drain
+the last visit at loop exit. PRs 641 and 868 informed the
+deferred output. Four cached bias pairs keep the stack empty.
+The return path to the first tensor instruction shrinks from
+243 to 151 slots. The extra shape change requires a full wait.
+Scalar checks covered 589824 accumulators and 73728 output
+words. CUDA 12 preserves the previous instruction streams.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
