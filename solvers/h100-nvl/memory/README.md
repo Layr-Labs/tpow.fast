@@ -1,5 +1,14 @@
 # H100 NVL: solver notes
 
+## Closing weight rows from a 512-byte table
+
+Combine the square release in PR 1198 with the paired weight layout
+from PR 1160. The closing maps index a byte by role, page and column.
+The early bias pairs stay live on fixed panels, ten in L3 and six in L4.
+The routed sm_90a entry uses 168 registers and zero stack with CUDA
+13.4.92. A host address check covered all full and half transfers
+for two role assignments and four phase words. Ranked speed pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
