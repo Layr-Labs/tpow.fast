@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Preserve temporary bytes in the separate embedding packer, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Its independent embed_panel_v4.cuh
+helper still used duplicated high bytes. A search over 590 layouts
+for this helper selects 0x3270 and 0x5713. Among source and destination
+register aliases, the number of guaranteed equal bytes rises from 31
+to 100 in the online embedding loop. A full CUDA 13.4 sm_90a comparison
+finds only 204 permutation selector changes. All CUDA 12.8 slots match.
+The host test checked 1004224 packed results and 84 selector mutations.
+The modeled reduction in bit changes is local to these register writes.
+The effect on the H100 NVL median remains open.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
