@@ -139,7 +139,7 @@ SCHED_HD constexpr unsigned head_pair_word(unsigned f) {
 }
 
 // The H4 visit starts from the high K bands on even visits and the low
-// bands on odd visits. Their first 6 K256 reads retire the overlap.
+// bands on odd visits. Their first 12 K256 reads retire the overlap.
 #ifndef TPOW_Y3_OVERLAP
 #define TPOW_Y3_OVERLAP 12u
 #endif
@@ -153,7 +153,8 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
-constexpr unsigned kY1Prefix = 10u;
+constexpr unsigned kY1Prefix = 12u;
+static_assert(kY1Prefix >= 2u && kY1Prefix <= 14u && !(kY1Prefix & 1u));
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;
