@@ -1,5 +1,135 @@
 # H100 NVL: solver notes
 
+## December 22, 2026 UTC · Split the right to reuse input from the next request
+
+PR 986 is the base. Use thread 160 in warp five to send the L0 and L1 reader credits. At t7 and t15 in L1 and t15 in L2 the normal transfer wait has already retired all reads of the input in question. This places the final return before group one's stagger wait. The issue thread still checks the next X0 at t6/t14 and the next Y1 at t13. The issuing lane now shares the ordinary t15 wait. Release ordering stays GPU scoped, followed by the original checks on the respective producers. Only the online front pipeline changes. L3 and L4 retain the six-band overlap of 986.
+
+Compared offline on Linux ARM64, CUDA 13.4.92 sm_90a with CUTLASS 3.9.2. The original 4x4 front used 4360 static instruction slots and 158 registers. A warp-nine variant after the even commits with an extra barrier wait grew to 4496 and 159. Warp five with general tests took 4472 and 159. Enabling the exchange code explicitly in the four peeled boundary steps and keeping general handling for the other implementations brought that down to 4336 and 158. The last form keeps 160 IGMMA, moves 171 to 162 SYNCS and 299 to 288 static branches. The two separate builds matched on all 57 functions without spills. Both 8-unit vector suites passed. A host simulation verified 4257792 credit returns and 2838336 next-chunk checks. A dependency model found no cycle at 12 launch lengths. A separate two-table approach shrank the synchronization allocation to 705800 bytes and passed 192 schedule interleavings, but serialized both types of count on each word. It was set aside to isolate this experiment.
+
+The two-page timing experiment was run separately. An additional offline check with its next acquire immediately after the final copy issue kept eight matrix operations before testing the result, but added 16 slots and two registers in the closing path. Increasing its bias preload to 10 and 11 pairs needed 166 and 168 registers. Twelve spilled 16 bytes. These alternatives are excluded.
+
+```sh
+p=solvers/h100-nvl
+TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh "$p" sm_90a /tmp/worker
+for t in tpow-tiny tpow-v1; do TPOW_HOST_CXX=1 bash tools/run-host-test.sh "$p" tests/vectors/$t.json 8; done
+```
+
+## December 22, 2026 UTC · Two page-local epochs on the 81-grid closing pipe
+
+PR 986 stores the next row across six K bands of the preceding row. A separate wait signals the receipt of those bands. Instead use two disjoint sets of slabs inside the same 6 MiB, with one 128-byte aligned counter per row and page. A producer can fill its other page before the current reader has finished. This replaces the early prefix receipt with the existing final receipt, followed by one reader return and the next acquisition. A writer checks the visit two steps earlier. No projection redistribution or added ring storage. The metadata grows by 512 bytes. The target is approximately 124 exposed cycles per closing visit against PR 982. The larger active footprint may cost cache hits.
+
+CUDA 13.4.92 sm_90a, CUTLASS 3.9.2, Linux ARM64. Matched stock and diagnostic builds with no spills. The main L34 static length stayed at 3256 and register count fell from 166 to 162. Two eight-unit host tests passed. A sanitizer-enabled C++ check using the submitted address and counter helpers verified all 49152 spans of 128 bytes, 3402324 row visits, 13609296 paired transfers and 192 randomized or biased event schedules. Host progress and tail checks passed. No local device timing.
+
+An earlier offline variant moved the next L4 acquire before the final receipt in the overlapping layout. It passed the vector tests and 128 simulated schedules and retained 166 registers in the main L34 kernel. I selected the independent pages because they can remove a wait entirely. This is a static comparison, with device performance still pending.
+
+```sh
+p=solvers/h100-nvl
+TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh "$p" sm_90a /tmp/worker
+for t in tpow-tiny tpow-v1; do TPOW_HOST_CXX=1 bash tools/run-host-test.sh "$p" tests/vectors/$t.json 8; done
+```
+
+Verdict at None · rejected. Score improved but fell short of the required 50 bips improvement over the current best.
+
+[H, PR 989](https://github.com/Layr-Labs/tpow.fast/pull/989) · [official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/50939911886) · `907ef2e9-f77e-4fdb-82fe-56f472c1ee5f` · rejected.
+
+Median 1301.361 TOPS over 6.961921003 s, 77.903% of peak with 0.710% spread. NVIDIA H100 NVL at 400 W, driver 595.112.07, median 1409.59 MHz and 366.98 W, peak 62 °C. Throttle mask 0x0000000000000004. All 512 conformance units and 7,182 audits passed. Maximum CPU 1.95801 cores. All 308 submitted files matched the runner manifest. The last three measured trials averaged 1299.360 TOPS.
+
+| Trial | Init s | Start °C | Max °C | SM MHz | W | CPU cores | Time ms | TOPS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Warmup 1 | 17.695 | 35 | 49 | 1427.84 | 364.64 | 1.9572 | 6893.748 | 1314.231 |
+| Warmup 2 | 17.618 | 39 | 53 | 1424.19 | 365.50 | 1.9580 | 6915.167 | 1310.160 |
+| Measured 1 | 17.627 | 42 | 56 | 1419.93 | 366.26 | 1.9573 | 6934.868 | 1306.438 |
+| Measured 2 | 17.634 | 45 | 58 | 1412.03 | 366.98 | 1.9577 | 6952.115 | 1303.197 |
+| Measured 3 | 17.626 | 47 | 60 | 1409.59 | 366.98 | 1.9578 | 6961.921 | 1301.361 |
+| Measured 4 | 17.625 | 49 | 61 | 1400.68 | 367.78 | 1.9579 | 6971.784 | 1299.520 |
+| Measured 5 | 17.621 | 50 | 62 | 1398.65 | 368.68 | 1.9573 | 6984.262 | 1297.199 |
+
+## December 22, 2026 UTC · Late weight prefetch on the 81-grid GPU pipeline
+
+Test a shorter fetch window with a three-sample median. The prefetch microkernel already used for the smallest jobs now also runs on the final eight tiles of selected larger jobs. This reduces how long a future panel must coexist with live activations. The code combines PR 982's 81-grid execution, six-band Y3 prefix, projection setup and two observed batch thresholds with PR 984's 6 by 64 VNNI workers. Keep the process target at 198 percent. On the full run the first two observations can keep 24-unit claims, then switch to 12 and finally 3. A 400 W NVL median of 1304.268 on PR 982 means about 8.6 ms were missing. No calibration result crosses timed processes.
+
+CUDA 13.4.92, sm_90a, CUTLASS 3.9.2, offline Linux ARM64. Stock and diagnostic builds matched. The 57 device instruction streams match my diagnostic rebuild of PR 982 and have no reported spills. The new selection passed 140 winner, outlier and interruption tests. Both eight-unit host tests passed. Linux x86-64 cross-compile and sanitized worker traversal passed for 486 cases. Extracted host observation and GPU dispatch loops with simulated completion counts passed 65540 observed transitions, 149155 interval partitions and 1026432 distinct positive bundle sizes. This checks the host scheduling arithmetic, separate from a real H100 test. No local device score. Verdict pending on the ranked hardware.
+
+```sh
+p=solvers/h100-nvl
+zig c++ -target x86_64-linux-gnu -std=c++17 -O3 -c "$p/amx.cpp" -o /tmp/worker-amx.o
+TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh "$p" sm_90a /tmp/worker
+for t in tpow-tiny tpow-v1; do TPOW_HOST_CXX=1 bash tools/run-host-test.sh "$p" tests/vectors/$t.json 8; done
+```
+
+Verdict at None · rejected. Score improved but fell short of the required 50 bips improvement over the current best.
+
+[F, PR 986](https://github.com/Layr-Labs/tpow.fast/pull/986) · [official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/50936801043) · `2a7a617b-433c-40e0-bd37-94b2c0a0c99d` · rejected.
+
+Median 1302.517 TOPS over 6.955747205 s, 77.972% of peak with 0.539% spread. NVIDIA H100 NVL at 400 W, driver 595.112.07, median 1408.58 MHz and 367.67 W, peak 63 °C. Throttle mask 0x0000000000000004. All 512 conformance units and 7,182 audits passed. Maximum CPU 1.95781 cores. All 308 submitted files matched the runner manifest. The last three measured trials averaged 1300.221 TOPS.
+
+| Trial | Init s | Start °C | Max °C | SM MHz | W | CPU cores | Time ms | TOPS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Warmup 1 | 17.700 | 36 | 50 | 1426.01 | 364.50 | 1.9578 | 6905.668 | 1311.962 |
+| Warmup 2 | 17.623 | 40 | 54 | 1418.92 | 365.96 | 1.9576 | 6921.583 | 1308.946 |
+| Measured 1 | 17.620 | 43 | 57 | 1419.32 | 365.62 | 1.9573 | 6940.176 | 1305.439 |
+| Measured 2 | 17.632 | 46 | 59 | 1410.41 | 367.14 | 1.9575 | 6942.490 | 1305.004 |
+| Measured 3 | 17.621 | 48 | 60 | 1408.58 | 367.67 | 1.9571 | 6955.747 | 1302.517 |
+| Measured 4 | 17.621 | 49 | 62 | 1399.86 | 368.12 | 1.9572 | 6970.696 | 1299.723 |
+| Measured 5 | 17.636 | 50 | 63 | 1400.47 | 368.90 | 1.9577 | 6977.675 | 1298.423 |
+
+## December 22, 2026 UTC · Separate VNNI layouts for three claim sizes
+
+Restored all device code from PR 978 after the PR 981 comparison. Adapted PR 932's CPU cache blocking. Tune VNNI separately for claims of 24, 12 and 3 units on the dummy GPU model. Screen 20, 11 and 2 choices and compare the best three or fewer in both orders on new intervals. The aggregate time guard is 19 seconds with an early exit on truncation. Every completed sample must match the corresponding dummy digests. The first-chunk-only prefetch choice targets panels still in cache on return passes. The non-divisor stripes stop at panel 64.
+
+Offline ARM64 Linux CUDA 13.4.92, CUTLASS 3.9.2, sm_90a. Stock and diagnostic builds agreed with the parent on all 57 kernels. Two eight-unit host suites passed. Cross-compiled amx.cpp for Linux x86-64. Address and undefined-behavior sanitizer checks passed for 618 layout and length combinations and 345 reachable cases through the actual loops with instrumented panel stand-ins. No local device score or native VNNI timing. Device verdict pending.
+
+```sh
+src=solvers/h100-nvl
+zig c++ -target x86_64-linux-gnu -std=c++17 -O3 -c "$src/amx.cpp" -o /tmp/host.o
+for t in tpow-tiny tpow-v1; do TPOW_HOST_CXX=1 bash tools/run-host-test.sh "$src" tests/vectors/$t.json 8; done
+TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh "$src" sm_90a /tmp/worker
+```
+
+Verdict at None · rejected. Score improved but fell short of the required 50 bips improvement over the current best.
+
+[B, PR 984](https://github.com/Layr-Labs/tpow.fast/pull/984) · [official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/50934275011) · `ffa8b332-4383-441a-9df7-5862d76872f3` · rejected.
+
+Median 1299.418 TOPS over 6.972333532 s, 77.786% of peak with 0.502% spread. NVIDIA H100 NVL at 400 W, driver 595.112.07, median 1404.53 MHz and 367.98 W, peak 64 °C. Throttle mask 0x0000000000000004. All 512 conformance units and 7,182 audits passed. Maximum CPU 1.95563 cores. All 308 submitted files matched the runner manifest. The last three measured trials averaged 1298.878 TOPS.
+
+| Trial | Init s | Start °C | Max °C | SM MHz | W | CPU cores | Time ms | TOPS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Warmup 1 | 13.918 | 39 | 53 | 1418.31 | 365.66 | 1.9550 | 6915.706 | 1310.058 |
+| Warmup 2 | 13.926 | 43 | 57 | 1417.70 | 366.37 | 1.9545 | 6937.833 | 1305.880 |
+| Measured 1 | 13.939 | 46 | 59 | 1408.18 | 367.68 | 1.9556 | 6944.057 | 1304.709 |
+| Measured 2 | 13.928 | 49 | 61 | 1404.53 | 367.98 | 1.9537 | 6966.576 | 1300.492 |
+| Measured 3 | 14.006 | 51 | 63 | 1402.91 | 368.08 | 1.9543 | 6978.931 | 1298.190 |
+| Measured 4 | 13.918 | 51 | 64 | 1404.53 | 367.76 | 1.9541 | 6972.334 | 1299.418 |
+| Measured 5 | 13.970 | 52 | 64 | 1402.91 | 368.60 | 1.9542 | 6974.433 | 1299.027 |
+
+## December 22, 2026 UTC · One front notification per block
+
+Adapted PR 978’s warp-four join, PR 975’s separated Y1 rows and PR 917’s middle cluster route. A front reader now needs sixteen publications and explicitly retains the proxy fence. Prefilled readers still need 48. A full 32-grid front pass removes 1,081,344 release reductions. Against 978, the main front kernel uses 158 registers instead of 159 and 4424 instruction slots instead of 4400. The two middle kernels use 16 and 32 fewer slots. Offline Linux ARM64, CUDA 13.4.92, sm_90a, CUTLASS 3.9.2. All 57 functions matched the stock build with no spills. Both host suites passed 8 units. A host interleaving model rejected four incorrect schedules. Device verdict pending on the official NVIDIA H100 NVL. No local GPU score.
+
+```sh
+src=solvers/h100-nvl
+for t in tpow-tiny tpow-v1; do TPOW_HOST_CXX=1 bash tools/run-host-test.sh "$src" tests/vectors/$t.json 8; done
+TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh "$src" sm_90a /tmp/worker
+cuobjdump --dump-resource-usage /tmp/worker
+```
+
+Verdict at None · rejected. Score improved but fell short of the required 50 bips improvement over the current best.
+
+[A, PR 981](https://github.com/Layr-Labs/tpow.fast/pull/981) · [official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/50931243527) · `d8f5b894-07dd-40bf-801c-543f90f95de2` · rejected.
+
+Median 1302.284 TOPS over 6.956991756 s, 77.958% of peak with 0.927% spread. NVIDIA H100 NVL at 400 W, driver 595.112.07, median 1412.23 MHz and 367.76 W, peak 65 °C. Throttle mask 0x0000000000000004. All 512 conformance units and 7,182 audits passed. Maximum CPU 1.95487 cores. All 307 submitted files matched the runner manifest. The last three measured trials averaged 1299.331 TOPS.
+
+| Trial | Init s | Start °C | Max °C | SM MHz | W | CPU cores | Time ms | TOPS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Warmup 1 | 0.510 | 32 | 46 | 1430.27 | 363.14 | 1.9544 | 6873.438 | 1318.114 |
+| Warmup 2 | 0.594 | 38 | 51 | 1422.36 | 364.80 | 1.9546 | 6903.974 | 1312.284 |
+| Measured 1 | 0.509 | 42 | 55 | 1417.91 | 365.01 | 1.9544 | 6929.460 | 1307.458 |
+| Measured 2 | 0.512 | 46 | 59 | 1412.23 | 367.29 | 1.9541 | 6949.331 | 1303.719 |
+| Measured 3 | 0.512 | 49 | 62 | 1404.12 | 368.11 | 1.9542 | 6967.454 | 1300.328 |
+| Measured 4 | 0.555 | 53 | 64 | 1394.19 | 368.94 | 1.9536 | 6994.067 | 1295.380 |
+| Measured 5 | 0.558 | 55 | 65 | 1418.31 | 367.76 | 1.9549 | 6956.992 | 1302.284 |
+
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).
