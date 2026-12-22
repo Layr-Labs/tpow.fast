@@ -633,11 +633,35 @@ __device__ __forceinline__ unsigned map_peer(unsigned bar, unsigned lane) {
     return peer;
 }
 
+// TPOW_HANDOFF44 changes only Front Main and L34 Main. The first
+// two stages after a turn have four 12 KiB X suppliers per row.
+// All other stages have two X suppliers per row and two W per column.
+// Related layouts: 0x471's 23c5b96f and 4fd7dbff. Here both kinds of
+// stage send exactly one request per CTA, with one common phase rule.
+#ifndef TPOW_HANDOFF44
+#define TPOW_HANDOFF44 1
+#endif
+static_assert(TPOW_HANDOFF44 == 0 || TPOW_HANDOFF44 == 1);
+static_assert(!TPOW_HANDOFF44 || (TPOW_KREUSE && TPOW_HEAD_REDG));
+
 // Routing and masks from AbdelStark 15ad33b1, including the
 // projection return. Retain the independent live input count from 15ad33b1.
 // Logical coordinates are rank parities selected by masks 1e6a.
 // A byte selector picks two bytes from four disjoint peer bitsets.
 struct PipeRoute44 {
+    __device__ __forceinline__ static bool for_x(unsigned id, unsigned slot) {
+        return (((0x6969u >> (id & 15u)) ^ slot) & 1u) != 0u;
+    }
+    // r^1, r^2, r^3 correspond to physical XORs 1,14,15.
+    // c^1, c^2, c^3 correspond to physical XORs 10,6,12.
+    // Return to the *next* writers of this slot. A local gate
+    // joins all three WGs before warp 0 issues again.
+    __device__ __forceinline__ static unsigned next_peer(
+            unsigned id, unsigned lane, unsigned slot, bool next_all_x) {
+        const unsigned delta = next_all_x ? 0x0ca6u :
+            (for_x(id,slot) ? 0x0f16u : 0x0caeu);
+        return (id & 15u) ^ ((delta >> (4u * (lane & 3u))) & 15u);
+    }
     __device__ __forceinline__ static unsigned row(unsigned id) {
         return (0xe44e4ee4u >> ((id & 15u) * 2u)) & 3u;
     }
@@ -659,6 +683,18 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     int lane = threadIdx.x % 128;
     int rank = blockIdx.x % (M * N);
     if (lane >= 32) return;
+    if constexpr (Routed && TPOW_HANDOFF44) {
+        const unsigned gate = 6 + slot;
+        if (threadIdx.x >= 128) {
+            asm volatile("barrier.arrive %0, 96;" :: "r"(gate) : "memory");
+        } else {
+            asm volatile("barrier.sync %0, 96;" :: "r"(gate) : "memory");
+            if (lane < 3)
+                asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
+                             :: "r"(empty + slot * 8) : "memory");
+        }
+        return;
+    }
     // A group can finish slot 1 while another still reads slot 0.
     // Count their first warps independently per slot, then signal peers once.
     const unsigned gate = 6 + slot;
@@ -684,6 +720,17 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
     }
 }
 
+// Warp 0 owns all reloads. Pre-map two alternating routes and the
+// all-X route, with the appropriate slot and generation offsets.
+template<bool Enabled>
+__device__ __forceinline__ unsigned handoff_address(
+        unsigned empty, unsigned step, unsigned original) {
+    if constexpr (!Enabled) return original;
+    const unsigned slot = step & 1u;
+    const unsigned p = PipeRoute44::next_peer(blockIdx.x, threadIdx.x, slot, step >= 14u);
+    return map_peer(empty, p);
+}
+
 // Offset each partial sum to suppress high-bit toggling power on random INT8 data.
 static_assert((1u << 26) + kOffset < (1u << 31));
 constexpr int kStages = 2;  // Return indices use t mod 4 for two physical stages.
@@ -694,6 +741,39 @@ constexpr int kBiasOffset = kStages * (kStageBytes + 16) + 32;
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
 constexpr int kSmem = kHeadBarOffset + 32;
 
+
+// Keep the full receiver byte count (including an optional bias) at
+// the call site. Pointers already include the layer-specific K XORs.
+// x points at the first 192-row panel, w at the first 256-row panel.
+template<bool NormalX>
+__device__ __forceinline__ void handoff44_copy(unsigned dst, unsigned bar, unsigned slot,
+        bool fresh, const int8_t* x, const int8_t* w, uint16_t xm, uint16_t wm) {
+    const unsigned id = blockIdx.x;
+    const unsigned r = PipeRoute44::row(id), c = PipeRoute44::col(id);
+    const bool use_x = !fresh || PipeRoute44::for_x(id, slot);
+    const unsigned sub = fresh ? 0u : (c & 1u) * (kXBytes / 2u);
+    const unsigned dx = (c >> 1) * kPanelBytes + sub;
+    const unsigned dw = (r >> 1) * kPanelBytes + kXBytes;
+    const int8_t* sx = x + (c >> 1) * kActStride + sub;
+    const int8_t* sw = w + (r >> 1) * (4096u * 128u);
+    const unsigned bytes = use_x ? (fresh ? kXBytes : kXBytes / 2u) : kWBytes;
+    uint64_t pol;
+    if (use_x) {
+        if constexpr (NormalX) {
+            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster "
+                         "[%0], [%1], %4, [%2], %3;"
+                         :: "r"(dst + dx), "l"(sx), "r"(bar), "h"(xm), "r"(bytes) : "memory");
+            return;
+        }
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    } else {
+        asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    }
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                 "[%0], [%1], %5, [%2], %3, %4;"
+                 :: "r"(dst + (use_x ? dx : dw)), "l"(use_x ? sx : sw), "r"(bar),
+                    "h"(use_x ? xm : wm), "l"(pol), "r"(bytes) : "memory");
+}
 
 __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                          uint2 b) {
@@ -1716,7 +1796,9 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     constexpr bool kAsymInit = (TPOW_ASYM_REL != 0) && (M == 4);
     constexpr bool kRouted = Front && M == 4 && N == 4;
     const unsigned row_bit = kRouted ? PipeRoute44::row(blockIdx.x) : (blockIdx.x % M);
-    const int consumers = ((kAsymInit && ((row_bit & 2u) != 0u)) ? N : (M + N - 1)) - int(remote_only<M, N>);
+    constexpr bool handoff = kRouted && TPOW_HANDOFF44;
+    const int consumers = handoff ? 3 :
+        ((kAsymInit && ((row_bit & 2u) != 0u)) ? N : (M + N - 1)) - int(remote_only<M, N>);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -1814,6 +1896,13 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                          "[%0], [%1], %3, [%2];"
                          :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
                             "l"((is_L1 ? c_pipe.b1 : c_pipe.b2) + col), "r"(bar), "n"(kBiasBytes) : "memory");
+        }
+        if constexpr (handoff) {
+            const unsigned xp = tx.panel ^ (is_L1 && (it & 1u) ? 16u : 0u);
+            handoff44_copy<false>(dst, bar, s, tx.w, x_base_t + act_offset_tile(xp, x_row_t),
+                (is_L1 ? c_pipe.w1 : c_pipe.w2) + (tx.panel * 4096u + col) * 128u,
+                x_mask_route, w_mask_route);
+            return;
         }
         if (tx.x) {
             uint64_t pol_ef;
@@ -1991,7 +2080,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 if (!(t & 1)) continue; \
                 if constexpr (kBatch8En) cute::warpgroup_wait<1>(); \
                 else                     cute::warpgroup_wait<2>(); \
-                release_stage<M, N, kRouted>(release + 8u * (t & 2u), 0); \
+                release_stage<M, N, kRouted>(handoff_address<handoff>(empty, t - 1u, release) + 8u * (t & 2u), 0); \
             } \
             if (t == 15) { \
                 for (int j = 0; j < kFirstBiasPairs; ++j) { \
@@ -2002,7 +2091,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             } \
             cute::warpgroup_wait<0>(); \
             for (auto& v : c) cute::warpgroup_fence_operand(v); \
-            release_stage<M, N, kRouted>(release + 8u * (t & 2u), s); \
+            release_stage<M, N, kRouted>(handoff_address<handoff>(empty, t, release) + 8u * (t & 2u), s); \
         } while (0)
         if constexpr (kPeel) {
             TPOW_L12_STAGE_INLINE(0u);
@@ -2164,7 +2253,9 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
     constexpr bool kAsymInit = (TPOW_ASYM_REL != 0) && (M == 4);
     constexpr bool kRouted = M == 4 && N == 4;
     const unsigned row_bit = kRouted ? PipeRoute44::row(blockIdx.x) : (blockIdx.x % M);
-    const int consumers = ((kAsymInit && ((row_bit & 2u) != 0u)) ? N : (M + N - 1)) - int(remote_only<M, N>);
+    constexpr bool handoff = kRouted && TPOW_HANDOFF44;
+    const int consumers = handoff ? 3 :
+        ((kAsymInit && ((row_bit & 2u) != 0u)) ? N : (M + N - 1)) - int(remote_only<M, N>);
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -2249,6 +2340,12 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                  "[%0], [%1], %3, [%2];"
                                  :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
                                     "l"(c_pipe.b3 + col), "r"(bar), "n"(kBiasBytes) : "memory");
+                }
+                if constexpr (handoff) {
+                    const int8_t* x = c_pipe.act0 + size_t(it) * 768u * 4096u + act_offset_tile(tx.panel, x_row_t);
+                    handoff44_copy<false>(dst, bar, s, tx.w, x,
+                        c_pipe.w3 + (tx.panel * 4096u + col) * 128u, x_mask_route, w_mask_route);
+                    return;
                 }
                 if (tx.x) {
                     const int8_t* input = c_pipe.act0 + size_t((is_sup ? total_steps : it)) * 768u * 4096u + act_offset_tile(tx.panel, x_row_t);
@@ -2397,7 +2494,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         if (!(t & 1)) continue; \
                         if constexpr (kBatch8En) cute::warpgroup_wait<1>(); \
                         else                     cute::warpgroup_wait<2>(); \
-                        release_stage<M, N, kRouted>(release + 8u * (t & 2u), 0); \
+                        release_stage<M, N, kRouted>(handoff_address<handoff>(empty, t - 1u, release) + 8u * (t & 2u), 0); \
                     } \
                     if (t == 15) { \
                         for (int j = 0; j < kFirstBiasPairsL3; ++j) { \
@@ -2408,7 +2505,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                     } \
                     cute::warpgroup_wait<0>(); \
                     for (auto& v : c) cute::warpgroup_fence_operand(v); \
-                    release_stage<M, N, kRouted>(release + 8u * (t & 2u), s); \
+                    release_stage<M, N, kRouted>(handoff_address<handoff>(empty, t, release) + 8u * (t & 2u), s); \
                 } while (0)
                 if constexpr (kPeelL3) {
                     TPOW_L3_STAGE_INLINE(0u);
@@ -2513,6 +2610,12 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                                  "[%0], [%1], %3, [%2];"
                                  :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
                                     "l"(c_pipe.b4 + col), "r"(bar), "n"(kBiasBytes) : "memory");
+                }
+                if constexpr (handoff) {
+                    handoff44_copy<(TPOW_Y3_EN_PURE != 0)>(dst, bar, s, tx.w,
+                        x_base_t + act_offset_tile(tx.panel, x_row_t),
+                        c_pipe.w4 + (tx.panel * 4096u + col) * 128u, x_mask_route, w_mask_route);
+                    return;
                 }
                 if (tx.x) {
                     const int8_t* input = x_base_t + act_offset_tile(tx.panel, x_row_t);
@@ -2679,7 +2782,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         else { \
                             if (batch8_step) cute::warpgroup_wait<1>(); \
                             else             cute::warpgroup_wait<2>(); \
-                            release_stage<M, N, kRouted>(release + 8u * (t & 2u), 0); \
+                            release_stage<M, N, kRouted>(handoff_address<handoff>(empty, t - 1u, release) + 8u * (t & 2u), 0); \
                         } \
                     } \
                     if (!skip_wg2) { \
@@ -2724,7 +2827,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                         } \
                         cute::warpgroup_wait<0>(); \
                         for (auto& v : c) cute::warpgroup_fence_operand(v); \
-                        if (t != 15) release_stage<M, N, kRouted>(release + 8u * (t & 2u), s); \
+                        if (t != 15) release_stage<M, N, kRouted>(handoff_address<handoff>(empty, t, release) + 8u * (t & 2u), s); \
                         if constexpr (TPOW_W5_PREFETCH != 0 && TPOW_PIPE_W5_TMA == 0) { \
                             if (t == 12 && (is_sup_c || iter == 0u) && tid < 64u) { \
                                 const unsigned fc_pf = (cta_meta >> 4) & 15u; \
@@ -2759,7 +2862,7 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned n_gr
                 head_epilogue_wg_opt<M, N, kUseGprKoffH1, (TPOW_HEAD_UBLK_OPT != 0), (TPOW_PIPE_W5_TMA != 0), kRouted, kFirstBiasPairsL4>(
                     c, part_row, tile_bias, part, base + kStageBytes,
                     base + kHeadBarOffset, iter & 1, wg, first_bias, next,
-                    release, elected, epi_pol4, rkoff);
+                    handoff_address<handoff>(empty, 15u, release), elected, epi_pol4, rkoff);
 #if !(TPOW_HEAD_OPT && TPOW_HEAD_WGMMA && TPOW_HEAD_REDG)
                 if constexpr (kHeadUblkDefer) {
                     if (iter + 1u < my_steps_l4 && tid < 32u) release_stage<M, N, kRouted>(release + 16u, 1);
