@@ -223,7 +223,11 @@ __device__ __noinline__ void single_digest(const DigestInput* input, unsigned of
                                            const uint32_t* row, uint8_t* result) {
     alignas(16) uint8_t dig[16];
     tpow::unit_digest_512_mid(input->mid, input->first + offset, row, dig);
-    reinterpret_cast<uint4*>(result)[offset] = *reinterpret_cast<const uint4*>(dig);
+    const uint4 d4 = *reinterpret_cast<const uint4*>(dig);
+    uint64_t dpol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(dpol));
+    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(reinterpret_cast<uint4*>(result) + offset), "r"(d4.x), "r"(d4.y), "r"(d4.z), "r"(d4.w), "l"(dpol) : "memory");
 }
 
 __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsigned run, unsigned phase,
@@ -353,7 +357,7 @@ embed_panel_v4_body(
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
-            if (step >= kXSlots) wait_parity_short(empty_bar + slot * 8, phase ^ 1u);
+            if (step >= kXSlots) wait_parity(empty_bar + slot * 8, phase ^ 1u);
             const unsigned local = unsigned(x0_row_base + mt * BM) * 2u + q;
             uint32_t w[8]{};
             if (local < fpr.blocks) fast_prg_block(fpr, fpr.first + local, w);
