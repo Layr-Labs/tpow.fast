@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1185,6 +1185,18 @@ __device__ __constant__ unsigned kBackWeightPhase;
 #endif
 __device__ __constant__ unsigned kFrontWeightPhase;
 
+// The five-dimensional weight map groups each contiguous 4 KiB
+// region into fewer rows. Physical byte offsets stay unchanged.
+constexpr bool kWideWeight = __CUDACC_VER_MAJOR__ >= 13;
+constexpr unsigned kWeightLine = kWideWeight ? 2048u : 128u;
+constexpr unsigned kWeightElem = kWideWeight ? 8u : 1u;
+constexpr unsigned kWeightWidth = kWeightLine / kWeightElem;
+constexpr unsigned kWeightRows = 4096u / kWeightLine;
+constexpr CUtensorMapDataType kWeightType = kWideWeight ? CU_TENSOR_MAP_DATA_TYPE_UINT64
+                                                       : CU_TENSOR_MAP_DATA_TYPE_UINT8;
+static_assert(kWeightLine % 16u == 0u && kWeightWidth <= 256u && kWeightRows <= 256u);
+static_assert(kWeightWidth * kWeightRows * kWeightElem == 4096u);
+
 #if TPOW_X_TMA128
 constexpr unsigned kXLine = 128u;
 static_assert(kXBytes == 2u * 96u * kXLine && kActStride == 384u * kXLine);
@@ -1289,7 +1301,11 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
 #if TPOW_BACK_NVL5D
         const unsigned wp = panel + unsigned(Early);
         const unsigned pbit = ((kBackWeightPhase >> (wp >> 1u)) ^ (0x6996u >> fc) ^ unsigned(!SwapAB)) & 1u;
+#if __CUDACC_VER_MAJOR__ >= 13
+        const unsigned y = (2u * (fc & 1u) + pbit) * kWeightRows;
+#else
         const unsigned y = ((fc & 1u) << 6u) | (pbit << 5u);
+#endif
         const unsigned z = (fc & 2u);
         const unsigned w = (fc & 4u) >> 1u;
         const unsigned v = (wp << 2u) | ((fc & 8u) >> 2u) | half_bit;
@@ -1472,7 +1488,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -2276,22 +2292,22 @@ __host__ __device__ constexpr unsigned supplemental_col(unsigned visit, unsigned
 // 64+64 CTAs each do one visit per 48 units across every grid boundary.
 // Prefilled bundles keep the 66+66 layout. The live L1 returns each half once all of its
 // last X transfers have completed. Every source reader returns a credit.
-// 5D TMA descriptor for H100 NVL 60 MiB L2 home-partition mask 0x0ab000
-// (free bits inside 2 MiB page: 0..11, 14, 16, 18 -> exact 32 KiB box {128,32,2,2,2}, or 16 KiB half {128,32,2,2,1}).
+// Keep the same 4 KiB weight regions and the same L2 assignment.
+// Each 32 KiB box contains eight regions. A 16 KiB half uses four.
 bool encode_nvl_weights_5d(CUtensorMap* out, int8_t* src, unsigned box4 = 2u) {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
     if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status)
             != cudaSuccess || !fn || status != cudaDriverEntryPointSuccess) return false;
     auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
-    cuuint64_t dims[] = {128, 128, 4, 4, 128};
-    cuuint64_t strides[] = {128, 16384, 65536, 262144};
-    cuuint32_t box[] = {128, 32, 2, 2, box4}, elem[] = {1, 1, 1, 1, 1};
+    cuuint64_t dims[] = {kWeightWidth, 4u * kWeightRows, 4, 4, 128};
+    cuuint64_t strides[] = {kWeightLine, 16384, 65536, 262144};
+    cuuint32_t box[] = {kWeightWidth, kWeightRows, 2, 2, box4}, elem[] = {1, 1, 1, 1, 1};
     constexpr CUtensorMapL2promotion l2p =
         (TPOW_NVL5D_L2P == 128) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B :
         (TPOW_NVL5D_L2P == 64)  ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B :
                                   CU_TENSOR_MAP_L2_PROMOTION_NONE;
-    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 5, src, dims, strides, box, elem,
+    return encode(out, kWeightType, 5, src, dims, strides, box, elem,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
                   l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
@@ -2492,7 +2508,11 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 const CUtensorMap* wm = &weights->both;
                 auto load_weight = [&](unsigned panel, unsigned target) {
                     const unsigned pbit = ((kFrontWeightPhase >> (panel >> 1u)) ^ (0x6996u >> col_t) ^ unsigned(!is_L1)) & 1u;
+#if __CUDACC_VER_MAJOR__ >= 13
+                    const unsigned y = (2u * (col_t & 1u) + pbit) * kWeightRows;
+#else
                     const unsigned y = ((col_t & 1u) << 6u) | (pbit << 5u);
+#endif
                     const unsigned z = (col_t & 2u);
                     const unsigned w = (col_t & 4u) >> 1u;
                     const unsigned v = (panel << 2u) | ((col_t & 8u) >> 2u);
@@ -3056,7 +3076,11 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     const CUtensorMap* wm = &bweights->both;
                     auto load_w3 = [&](unsigned panel, unsigned target, uint16_t mask) {
                         const unsigned pbit = ((kBackWeightPhase >> (panel >> 1u)) ^ (0x6996u >> col_t) ^ unsigned(SwapAB)) & 1u;
-                        const unsigned y = ((col_t & 1u) << 6u) | (pbit << 5u);
+#if __CUDACC_VER_MAJOR__ >= 13
+                    const unsigned y = (2u * (col_t & 1u) + pbit) * kWeightRows;
+#else
+                    const unsigned y = ((col_t & 1u) << 6u) | (pbit << 5u);
+#endif
                         const unsigned z = (col_t & 2u);
                         const unsigned w = (col_t & 4u) >> 1u;
                         const unsigned v = (panel << 2u) | ((col_t & 8u) >> 2u);
@@ -3389,7 +3413,11 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     const CUtensorMap* wm = &bweights->both;
                     auto load_w4 = [&](unsigned panel, unsigned target, uint16_t mask) {
                         const unsigned pbit = ((kBackWeightPhase >> (panel >> 1u)) ^ (0x6996u >> col_t) ^ unsigned(!SwapAB)) & 1u;
-                        const unsigned y = ((col_t & 1u) << 6u) | (pbit << 5u);
+#if __CUDACC_VER_MAJOR__ >= 13
+                    const unsigned y = (2u * (col_t & 1u) + pbit) * kWeightRows;
+#else
+                    const unsigned y = ((col_t & 1u) << 6u) | (pbit << 5u);
+#endif
                         const unsigned z = (col_t & 2u);
                         const unsigned w = (col_t & 4u) >> 1u;
                         const unsigned v = (panel << 2u) | ((col_t & 8u) >> 2u);
@@ -3610,6 +3638,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
