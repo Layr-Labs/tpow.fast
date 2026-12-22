@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -722,10 +722,15 @@ __device__ __forceinline__ void set_koff_pair(uint32_t& a, uint32_t& b, uint32_t
     }
 }
 
-template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, int BiasPairs = 4, bool YPolEN = false, int EpiRefill4 = 0, bool LateThread = false>
+struct NoMiddleCopy {
+    __device__ __forceinline__ void operator()() const {}
+};
+template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, int BiasPairs = 4, bool YPolEN = false, int EpiRefill4 = 0, bool LateThread = false,
+         class MiddleCopy = NoMiddleCopy>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr,
-                                         uint64_t y_pol_in = 0ull, uint32_t rkoff = 0u, uint32_t koff_smem = 0u) {
+                                         uint64_t y_pol_in = 0ull, uint32_t rkoff = 0u, uint32_t koff_smem = 0u,
+                                         MiddleCopy middle_copy = {}) {
     // Alternate GPR and shared refills as in dumbjack's PR #791.
     static_assert(EpiRefill4 == 0 || (EpiRefill4 == 2 && Preload));
     int tid = threadIdx.x;
@@ -797,6 +802,9 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                          :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
 #endif
         }
+        // The selected opening worker posts the second retained input
+        // while the last part of the output is still in registers.
+        if (g == 1) middle_copy();
     }
 }
 
@@ -1472,7 +1480,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -2388,7 +2396,10 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     const unsigned my_steps = (kStealL12 && M == 1)
         ? (((cta_meta & 2u) != 0u) ? (total_steps - 32u) : (total_steps + 1u))
         : total_steps;
-    auto issue_step = [&](unsigned it, unsigned t) {
+    auto issue_step = [&](unsigned it, unsigned t, bool retained = false) {
+        // Only the second request of a noninitial visit passes true.
+        // Mark it explicitly so the compiler can drop the weight path.
+        const bool initial = !retained && it == 0u;
         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
         const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
@@ -2407,15 +2418,15 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             col_t = supplemental_col(it, fc);
             bank_t = it & 1u;
             lb_t = true;
-            rw_t = (it != 0u && cp == 0u);
+            rw_t = (!initial && cp == 0u);
             rx_t = (cp != 0u);
             x_base_t = is_L1 ? (c_pipe.act0 + size_t(g + kLeadGrids) * kGridActBytes) : c_pipe.ring_sup;
             x_row_t  = is_L1 ? (1024u + (sup_idx & 31u)) : (sup_idx & 1u);
         } else {
             col_t = fc;
             bank_t = 0u;
-            lb_t = (it == 0u);
-            rw_t = (it != 0u);
+            lb_t = (initial);
+            rw_t = (!initial);
             rx_t = false;
             if constexpr (M == 1) {
                 // M==1 non-sup is strictly SideReg_uB (L2 consumer reading ring_main).
@@ -2437,14 +2448,14 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         const Tile tile = {x_row_t, col_t, 0u, bank_t, lb_t, rw_t, rx_t, true};
         const auto tx = transfer<false>(tile, it, t);
         const unsigned col = col_t * 256u, s = t % kStages, dst = base + s * kStageBytes, bar = ready + 8 * s;
-        if (it != 0 || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
+        if (!initial || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
 
         // Acquire the first published strip before issuing its first TMA.
         if constexpr (Front) {
-            if (is_L1 && it == 0u && t == 0u)
+            if (is_L1 && initial && t == 0u)
                 pipe_wait_ge<2u, 0u, true>(c_pipe.sup_prod_done + (rq >> 1));
         }
-        if (!is_L1 && it == 0u && t == 0u) {
+        if (!is_L1 && initial && t == 0u) {
             if (is_sup) {
                 pipe_wait_ge<6u>(c_pipe.sup_prod_done);
             } else {
@@ -2536,7 +2547,11 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             }
         }
     };
-    if (tid < 32 && elected && my_steps > 0u) issue_step(0u, 0u);
+    constexpr bool kMiddleCopy = kRouted && __CUDACC_VER_MAJOR__ >= 13 && Role == 0;
+    if (tid < 32 && elected && my_steps > 0u) {
+        issue_step(0u, 0u);
+        if constexpr (kMiddleCopy) issue_step(0u, 1u);
+    }
 
     constexpr bool kUseGprKoff = (TPOW_GPR_KOFF == 1 || TPOW_GPR_KOFF == 2);
     uint32_t rkoff = kOffset;
@@ -2584,7 +2599,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             const unsigned t = (t_); \
             int s = t % kStages; \
             if (t < 15u) { \
-                if (tid < 32 && elected) issue_step(iter, t + 1u); \
+                if ((!kMiddleCopy || t != 0u) && tid < 32 && elected) issue_step(iter, t + 1u); \
                 wait_stage(ready + 8 * s, (t / kStages) & 1); \
             } else { \
                 if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1); \
@@ -2788,8 +2803,16 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         }
         uint64_t epi_pol = 0ull;
         if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol));
-        epilogue<true, false, kUseGprKoff, kFirstBiasPairs, false, 2>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
+        if constexpr (kMiddleCopy) {
+            auto second = [&]() {
+                if (tid < 32 && elected && iter + 1u < my_steps) issue_step(iter + 1u, 1u, true);
+            };
+            epilogue<true, false, kUseGprKoff, kFirstBiasPairs, false, 2>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
+                                           first_bias, next, epi_pol, rkoff, base + kHeadBarOffset + 16, second);
+        } else {
+            epilogue<true, false, kUseGprKoff, kFirstBiasPairs, false, 2>(c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
                                            first_bias, next, epi_pol, rkoff, base + kHeadBarOffset + 16);
+        }
     }
 
     if constexpr (!(M == 4 && N == 2)) {
@@ -3610,6 +3633,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
