@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Equal remote returns in the two retained slots, 2026-12-22
+
+PR 1246 counts three row peers at the end of each visit. Keep those
+peers and omit the collector's own arrival on the ordinary phases.
+Equal weights of two or one give the six or three counts used in
+PR 959. Preserve the separate L4 upper mask. The lower return skips
+the local destination at lane five on rows two and three. Normal
+arrivals per cluster visit fall from 1216 to 1104, compared with
+1280 in PR 1237. Precomputing the voter keeps the two square bodies
+at 4688 and 3744 sm_90a slots on CUDA 13.4.92, zero spills. Checked
+12288 per-lane decisions and 24832 graph events. GPU result pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
