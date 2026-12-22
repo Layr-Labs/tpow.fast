@@ -68,6 +68,11 @@
 #ifndef TPOW_HEAD_OPT
 #define TPOW_HEAD_OPT 1       // 1: 2-batch RS-WGMMA + first_bias preload + zero-spill next[128]=kOffset carry in L4+head
 #endif
+// When WG2 lets WG0 submit L4 t=15 (barrier 10): 0 base, after WG2's head batch is queued; 1 after quantisation, before the
+// W5 wait; 2 at epilogue entry; 3 no gate.
+#ifndef TPOW_L4_HEAD_GATE
+#define TPOW_L4_HEAD_GATE 2
+#endif
 #ifndef TPOW_HEAD_REDG
 #define TPOW_HEAD_REDG 1      // 1: 1x8 RS-WGMMA + immediate release_stage(1) + 8x paired REDG.E.ADD.EF.64; 0: UBLKRED fallback
 #endif
@@ -83,7 +88,7 @@ static_assert(TPOW_NVL5D_L2P == 0 || TPOW_NVL5D_L2P == 64 || TPOW_NVL5D_L2P == 1
 #define TPOW_W0_COL_W1 1      // 1: P0 = KStep-OpenPath(D_col(W1)) (-302.4 bits/col W1 K+32, 0 N-loss, 0 ms setup on S.side); 0: W0-row fallback
 #endif
 #ifndef TPOW_JOINT_K
-#define TPOW_JOINT_K 1        // 1: P1..P3 joint (row W_l + col W_{l+1}) K+32 exchange on W2..W4 (disjoint S.layers[2..4].w); 0: off
+#define TPOW_JOINT_K 0        // 1: P1..P3 joint (row W_l + col W_{l+1}) K+32 exchange on W2..W4 (disjoint S.layers[2..4].w); 0: off
 #endif
 #ifndef TPOW_X_TMA128
 #define TPOW_X_TMA128 1       // 1: 128x96 2D TMA for Main 4x4 X1..X4 multicasts; 0: 1D UBLKCP
@@ -1434,6 +1439,9 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
         out_a[3] = pack_top(v[1][4], v[1][5], v[1][6], v[1][7]);
     };
 
+    if constexpr (Routed && TPOW_L4_HEAD_GATE == 2) {
+        if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
+    }
     uint32_t h[16];
     #pragma unroll
     for (int i = 0; i < 16; ++i) h[i] = (i & 1) ? kHeadStartOdd : kHeadStart;
@@ -1446,6 +1454,9 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) quant_kc(kc, a[kc]);
 
+    if constexpr (Routed && TPOW_L4_HEAD_GATE == 1) {
+        if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
+    }
     if (W5Tma || wg != 2) wait_stage(hbar, parity);
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
@@ -1472,7 +1483,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && TPOW_L4_HEAD_GATE == 0) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -3516,7 +3527,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (wg == 0) asm volatile("barrier.sync 9, 256;" ::: "memory"); \
                     } \
                     if constexpr ((Phase) == 15u) { \
-                        if (wg == 0) asm volatile("barrier.sync 10, 256;" ::: "memory"); \
+                        if (TPOW_L4_HEAD_GATE != 3 && wg == 0) asm volatile("barrier.sync 10, 256;" ::: "memory"); \
                     } \
                     if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory"); \
                     for (auto& v : c) cute::warpgroup_fence_operand(v); \
