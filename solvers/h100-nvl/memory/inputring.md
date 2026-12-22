@@ -1,0 +1,191 @@
+# Place the online input near its readers and keep the three intermediate rings dense
+
+## Hypothesis
+
+One layout change may capture some of
+the locality benefit without requiring
+new address calculations throughout
+the computation. The first activation
+is needed immediately by four groups
+of readers. Its producer is already
+split across two pairs of blocks and
+two chunks. I used the input layout of
+dadon's PR 1162 with the reader schedule
+and dense intermediates from PR 1160.
+
+## Comparison
+
+I verified the top-level source hashes
+and recalculated all five timed trials
+in each archive. The H100 NVL was set
+to 400 W with driver 595.112.07 and
+CUDA 13.4. The archives contain ten
+top-level files each, except for the
+two eleven-file workers in PR 1162
+and PR 1169.
+
+| Worker | TOPS | MHz | W | Spread % |
+|---|---:|---:|---:|---:|
+| [38fa579a](https://github.com/Layr-Labs/tpow.fast/actions/runs/51054170141) | 1304.051 | 1411.22 | 367.67 | 0.2658 |
+| [a60f15ad](https://github.com/Layr-Labs/tpow.fast/actions/runs/51059843534) | 1304.354 | 1410.00 | 367.64 | 0.3750 |
+| [13351c19](https://github.com/Layr-Labs/tpow.fast/actions/runs/51061787660) | 1304.511 | 1410.61 | 367.33 | 0.0986 |
+| [e8c81ad9](https://github.com/Layr-Labs/tpow.fast/actions/runs/51064539893) | 1305.361 | 1410.20 | 366.69 | 0.1453 |
+| [4f8bf52c](https://github.com/Layr-Labs/tpow.fast/actions/runs/51065991042) | 1304.018 | 1411.62 | 366.98 | 0.1693 |
+| [e47f4a4c](https://github.com/Layr-Labs/tpow.fast/actions/runs/51066707169) | 1304.197 | 1408.78 | 367.34 | 0.2924 |
+| [b67f93f2](https://github.com/Layr-Labs/tpow.fast/actions/runs/51068131867) | 1303.652 | 1408.38 | 367.74 | 0.2678 |
+| [38f07d2e](https://github.com/Layr-Labs/tpow.fast/actions/runs/51069590073) | 1303.355 | 1411.42 | 366.81 | 0.2465 |
+| [18a8ca08](https://github.com/Layr-Labs/tpow.fast/actions/runs/51070962486) | 1303.113 | 1410.61 | 367.57 | 0.0777 |
+
+PR 1160 was ahead by 1.164 TOPS when
+compared with my paired PR 1163.
+Its dense activation rings also beat
+the two-transfer variant of PR 1167
+by 2.006 TOPS. Extra notifications
+moved to warp one cost 9.102 ms in
+PR 1165. I used the exact PR 1160
+sources as the starting point here.
+The broader changes in PR 1169 lost
+11.974 ms against that control, so I
+isolated the input transfer.
+
+## Layout
+
+The new allocation has a 32 MiB window
+aligned to 2 MiB. The existing Y1 data
+stay in the first 6 MiB. I place the
+online input in 16 slabs of 1 MiB each,
+one per pair of K panels. Each slab
+contains all four rows. A 16-bit phase
+value sampled on this same allocation
+determines a predicted home in L2.
+Both ends of the transfer use the same
+phase even when the prediction misses.
+
+The stride between 4 KiB planes is
+160 KiB. A producer writes both panels
+in a pair, starting 16 KiB apart.
+For each one a warp group writes two
+planes. The consumer uses one 4D box
+of three planes per rank. Ranks zero
+and one fetch the lower panel. Ranks
+two and three fetch the upper panel.
+Each rank still contributes exactly
+12288 bytes to shared memory in the
+original order.
+
+At odd visits the two input chunks
+switch K halves. For physical pair p
+the logical pair is p xor 8. The
+existing chunk counters still use
+the physical order. The extra map is
+a grid constant for the opening, used
+only by the online 4 by 4 L1 reader.
+The Y1 reader keeps its dense address
+and the other opening paths still use
+the original layout. Closing reuses
+the allocation only after the opening
+streams join. Its 9 MiB address range
+and both Y3 layouts stay unchanged.
+
+## Address validation
+
+I extracted the descriptor dimensions
+and the address expressions. I walked
+all 65536 masks and checked 4194304
+slab and row cases for disjoint blocks,
+the predicted home and the offsets of
+the first and last plane. Across seven
+masks I checked all 5376 blocks and
+1376256 vectors, including the wire
+order and the second 16-byte store of
+each issuing lane. I checked 6144
+producer and consumer cases with both
+chunk orders. All thirteen injected
+faults were detected.
+
+I checked 163840 weight vectors and
+17307648 activation half panels for
+270432 rows. For the input I compared
+each 4 KiB plane to the original dense
+logical order and checked that every
+physical address agreed with its
+producer. For the other three layers
+I compared dense byte offsets. Eleven
+mutations all failed as expected.
+
+## Synchronization
+
+I checked the failure of my PR 1171.
+Its new barrier six conflicted with
+a computed barrier in release_stage.
+The current change uses the original
+synchronization of PR 1160.
+
+The new map has the same transaction
+byte count and mask as the original.
+The issuer still acquires the last
+stage after the optional lookahead.
+The elected lane in warp one returns
+the input credit at steps 6 and 14.
+There are 32 returns per input word
+from the two rows in each group.
+
+I matched twelve generated test sources
+to the checks for PR 1145 and PR 1160
+after path normalization. These include
+the warp predicates and the opening
+graph that drained 873238080 events.
+I also checked the changes in the
+embed operator against PR 1162. These
+tests do not model real cache hits.
+
+## Compiler comparison
+
+Two files changed and I added a short
+version of home_ring.cuh containing
+the input functions only. Compared with
+PR 1160, 49 of 64 kernels matched byte
+for byte on each toolkit. I checked
+the instruction strings of the other
+fifteen. Thirteen differed only in
+constant bank offsets after adding
+the new phase symbol. I compared the
+five opening entry points with the
+one extra map parameter accounted for.
+
+On CUDA 13.4.92, the main opening grew
+from 4656 to 4672 slots and from 161
+to 162 registers. The side went from
+8080 to 8088 slots and 162 to 166
+registers. All 1190 static integer
+matrix sites retained saturation and
+no kernel used stack.
+
+On CUDA 12.8.93, the main opening grew
+from 3632 to 3656 slots with the same
+168 registers. The side went from 8560
+to 8568 slots and 163 to 166 registers.
+The three frames totaled 128 bytes,
+unchanged from PR 1160.
+
+## Reproduction
+
+The two host suites each checked eight inputs. Staging
+matched the local CUDA 12.8.93 build on all 64 bodies.
+The development machine has GCC 13.3, CUTLASS 3.9.2
+and no GPU or driver. There are no local TOPS, peak
+percentage, clock, spread, power, temperature or CPU
+measurements for this entry. Only the official service
+can establish its measured performance.
+
+```bash
+r=$(mktemp -d)
+src=solvers/h100-nvl
+TPOW_BUILD_SANDBOX=required tools/run-host-test.sh "$src" tests/vectors/tpow-v1.json 8
+TPOW_BUILD_SANDBOX=required tools/run-host-test.sh "$src" tests/vectors/tpow-tiny.json 8
+TPOW_BUILD_SANDBOX=required tools/build-solver.sh "$src" sm_90a "$r/build/candidate"
+cuobjdump -res-usage "$r/build/candidate"
+cuobjdump -sass "$r/build/candidate" > "$r/build/candidate.sass"
+python3 tools/check-repo.py
+du -sb "$src"
+```
