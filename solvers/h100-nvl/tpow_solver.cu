@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1186,32 +1186,56 @@ __device__ __constant__ unsigned kBackWeightPhase;
 __device__ __constant__ unsigned kFrontWeightPhase;
 
 #if TPOW_X_TMA128
-constexpr unsigned kXLine = 128u;
-static_assert(kXBytes == 2u * 96u * kXLine && kActStride == 384u * kXLine);
+// The routed activation copies are contiguous half-panels. Keep their
+// existing byte addresses and use six rows of raw 64-bit elements.
+constexpr unsigned kXPacket = kXBytes / 2u;
+constexpr unsigned kXWords = 256u;
+constexpr unsigned kXLine = sizeof(uint64_t) * kXWords;
+constexpr unsigned kXLines = kXPacket / kXLine;
+static_assert(kXLines == 6u && kXLines * kXLine == kXPacket);
+static_assert(kActStride == 4u * kXPacket && kGridActBytes % kXPacket == 0u);
 bool encode_x_tma128(CUtensorMap* out, int8_t* src, size_t bytes) {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
     if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000,
                                          cudaEnableDefault, &status) != cudaSuccess ||
-        !fn || status != cudaDriverEntryPointSuccess || (bytes % kXLine) != 0u ||
-        bytes / kXLine > 0x7fffffffu) return false;
-    const cuuint64_t size[] = {kXLine, bytes / kXLine}, stride[] = {kXLine};
-    const cuuint32_t tile[] = {kXLine, 96u}, step[] = {1u, 1u};
+        !fn || status != cudaDriverEntryPointSuccess || (bytes % kXPacket) != 0u ||
+        bytes / kXPacket > 0x7fffffffu) return false;
+    const cuuint64_t size[] = {kXWords, kXLines, bytes / kXPacket};
+    const cuuint64_t stride[] = {kXLine, kXPacket};
+    const cuuint32_t tile[] = {kXWords, kXLines, 1u}, step[] = {1u, 1u, 1u};
     constexpr CUtensorMapL2promotion l2p =
         (TPOW_X_TMA_L2P == 128) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B :
         (TPOW_X_TMA_L2P == 64)  ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B :
                                   CU_TENSOR_MAP_L2_PROMOTION_NONE;
     const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
-    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, src, size, stride, tile, step,
+    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT64, 3, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
                   l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-__device__ __forceinline__ void load_x_half_tma(const CUtensorMap* map, unsigned line, unsigned dst,
+// In the unswizzled global view, a pair of rows occupies 32 panels
+// of four packets. A source contributes one of two halves in one
+// of two consecutive K panels. The third TMA index selects a packet.
+__host__ __device__ constexpr unsigned x_packet(unsigned panel, unsigned row, unsigned slot) {
+    return (((row >> 1u) * 32u + panel + (slot >> 1u)) * 4u)
+             + 2u * (row & 1u) + (slot & 1u);
+}
+__host__ __device__ constexpr unsigned y1_packet(unsigned rq, unsigned visit) {
+    constexpr unsigned delta = 32u - 2u * kY1Prefix;
+    return ((rq >> 1u) * (32u + delta) + ((visit & 1u) ^ 1u) * delta) * 4u;
+}
+__host__ __device__ constexpr unsigned y3_packet(unsigned rq, unsigned visit) {
+    constexpr unsigned pitch = 32u - 2u * kY3Overlap;
+    return ((rq >> 1u) * (32u + pitch) + (visit & 1u) * pitch) * 4u;
+}
+static_assert(kPipeRingMainBytes == 512u * kXPacket && kPipeRingSupBytes == 256u * kXPacket);
+static_assert(768u * 4096u == 256u * kXPacket && TPOW_BLOCK_TILES == 2);
+__device__ __forceinline__ void load_x_half_tma(const CUtensorMap* map, unsigned packet, unsigned dst,
                                                 unsigned bar, uint16_t mask, uint64_t policy) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
-                 "[%0], [%1, {%2, %3}], [%4], %5, %6;"
-                 :: "r"(dst), "l"(map), "r"(0u), "r"(line), "r"(bar), "h"(mask), "l"(policy) : "memory");
+    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                 "[%0], [%1, {%2, %2, %3}], [%4], %5, %6;"
+                 :: "r"(dst), "l"(map), "r"(0u), "r"(packet), "r"(bar), "h"(mask), "l"(policy) : "memory");
 }
 #endif
 #endif
@@ -1269,9 +1293,8 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
         uint64_t pol;
         asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
 #if TPOW_X_TMA128
-        const unsigned byte_off = y3_regular_base(row, it) + act_offset_tile(panel, row & 1u)
-                                + (slot >> 1u) * kActStride + delta;
-        load_x_half_tma(x_ring, byte_off / kXLine, dst, bar, xmask, pol);
+        const unsigned packet = y3_packet(row, it) + x_packet(panel, row & 1u, slot);
+        load_x_half_tma(x_ring, packet, dst, bar, xmask, pol);
 #else
         const int8_t* src = c_pipe.ring_main + y3_regular_base(row, it)
                           + act_offset_tile(panel, row & 1u) + (slot >> 1u) * kActStride + delta;
@@ -1381,9 +1404,8 @@ __device__ __forceinline__ void post_retained_h4_t1(unsigned stage, unsigned til
     uint64_t pol;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
 #if TPOW_X_TMA128
-    const unsigned byte_off = y3_regular_base(rq, it) + act_offset_tile(panel, rq & 1u)
-                            + (col >> 1u) * kActStride + delta;
-    load_x_half_tma(x_ring, byte_off / kXLine, dst, bar, mask, pol);
+    const unsigned packet = y3_packet(rq, it) + x_packet(panel, rq & 1u, col);
+    load_x_half_tma(x_ring, packet, dst, bar, mask, pol);
 #else
     const int8_t* src = c_pipe.ring_main + y3_regular_base(rq, it)
                       + act_offset_tile(panel, rq & 1u) + (col >> 1u) * kActStride + delta;
@@ -1472,7 +1494,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -2472,9 +2494,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             const unsigned xp = tx.panel ^ (Front && is_L1 && (it&1u) ? 16u : 0u);
 #if TPOW_X_TMA128
             if constexpr (kRouted) {
-                const unsigned base_off = is_L1 ? unsigned(kPipeRingMainBytes) : y1_page(rq, it);
-                const unsigned byte_off = base_off + act_offset_tile(xp, x_row_t) + x_src_off_c;
-                load_x_half_tma(x_ring, byte_off / kXLine, dst + x_dst_off_c, bar, x_mcast_c, pol_ef);
+                const unsigned packet = (is_L1 ? 512u : y1_packet(rq, it)) + x_packet(xp, x_row_t, c_c);
+                load_x_half_tma(x_ring, packet, dst + x_dst_off_c, bar, x_mcast_c, pol_ef);
             } else
 #endif
             {
@@ -3036,9 +3057,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         const unsigned x_src_off_c = (c_c / kPerPanel) * kActStride + (c_c % kPerPanel) * kXSliceBytes;
 #if TPOW_X_TMA128
                         if constexpr (kRouted) {
-                            const unsigned line = it * (768u * 4096u / kXLine)
-                                                + (act_offset_tile(tx.panel, x_row_t) + x_src_off_c) / kXLine;
-                            load_x_half_tma(x_pages, line, dst + x_dst_off_c, bar, x_mask_route, pol_ef);
+                            const unsigned packet = it * 256u + x_packet(tx.panel, x_row_t, c_c);
+                            load_x_half_tma(x_pages, packet, dst + x_dst_off_c, bar, x_mask_route, pol_ef);
                         } else
 #endif
                         {
@@ -3369,8 +3389,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
 #if TPOW_X_TMA128
                             if constexpr (kRouted) {
-                                const unsigned byte_off = y3_regular_base(rq, it) + act_offset_tile(tx.panel, x_row_t) + x_src_off_c;
-                                load_x_half_tma(x_ring, byte_off / kXLine, dst + x_dst_off_c, bar, x_mask_route, pol_ef);
+                                const unsigned packet = y3_packet(rq, it) + x_packet(tx.panel, x_row_t, c_c);
+                                load_x_half_tma(x_ring, packet, dst + x_dst_off_c, bar, x_mask_route, pol_ef);
                             } else
 #endif
                             {
@@ -3610,6 +3630,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && TPOW_HEAD_REDG && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \

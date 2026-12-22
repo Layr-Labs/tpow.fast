@@ -1,5 +1,14 @@
 # H100 NVL: solver notes
 
+## Three-dimensional activation packets, 2026-12-22
+
+PR 1198 on the PR 1177 worker is the control. PRs 1219 and 1221
+measured 1296.917 and 1298.834 TOPS on H100 NVL. Set the paired bias
+layout aside. Use one 3D plane of six 2048-byte rows for each routed
+12 KiB activation copy. CUDA 13.4.92, sm_90a, emits 4640 and 3768
+slots in the two 4x4 functions and no stack. Host address checks covered
+17571840 starts. GPU timing is pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
