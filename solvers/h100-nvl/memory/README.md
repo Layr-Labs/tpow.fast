@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## Start the retained pair before recycling the second slot
+
+In the CUDA 13 opening squares and square third layer, a visit after
+the first one can begin its eight step-zero matrix instructions before
+warp zero acquires the odd slot. On the producer roles publish the
+previous output first. Then start the step-one activation request
+before waiting for the current batch. Keep the two cold requests,
+stationary weights and all four empty objects. Compare first-batch
+latency against a later start for a transfer that carries only input.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
