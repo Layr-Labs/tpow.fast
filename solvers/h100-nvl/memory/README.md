@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## Publish first half input readiness on the row counter
+
+For CUDA 13 online visits after startup, each embedding producer
+adds 32 to both Y1 words of its row pair when the first half is
+ready. L1 waits once on the combined goal before its last arrival.
+The same elected lane of warp one publishes Y1 at step zero and
+returns the two input halves after their transfer waits. The final visit omits the
+nonexistent input contribution. The aim is to save acquisitions in
+64 L1 blocks at the cost of more releases in four embedding blocks.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

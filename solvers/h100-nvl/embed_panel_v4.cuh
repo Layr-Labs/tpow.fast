@@ -277,6 +277,10 @@ constexpr int embed_panel_v4_smem_bytes() {
     return kXSlots * 128 * 64 + (16 / CN) * 256 * 64 + 256 + (16 / CN) * 1024;
 }
 
+// A first half after the initial turn shares its L1 guard with
+// the previous Y1 reader returns. Each pair serves two row groups.
+constexpr bool kJoinOpening = __CUDACC_VER_MAJOR__ >= 13;
+
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
 template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0>
 __device__ __forceinline__ void
@@ -288,7 +292,8 @@ embed_panel_v4_body(
     int M_rows,
     int M_tiles,
     int x0_row_base,
-    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {})
+    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {},
+    uint32_t* opening = nullptr, unsigned opening_stride = 0u)
 {
     using namespace detail;
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2));
@@ -494,12 +499,21 @@ embed_panel_v4_body(
             }
             if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
-                if (tid==0) {
-                    if constexpr (OnlineChunks) {
-                        if (lane==rows-1)
+                if constexpr (OnlineChunks) {
+                    if (lane==rows-1) {
+                        if (kJoinOpening && opening && chunk==0 && seq>=chunks) {
+                            if (tid < 2) {
+                                uint32_t* row = opening + (2u * unsigned(first) + unsigned(tid)) * opening_stride;
+                                asm volatile("red.release.gpu.global.add.u32 [%0], 32;"
+                                             :: "l"(row) : "memory");
+                            }
+                        } else if (tid==0) {
                             asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                          :: "l"(produced+2*seq+first) : "memory");
+                        }
                     }
+                }
+                if (tid==0) {
                     if (chunk==chunks-1) {
                         asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
                                      :: "r"(empty_bar+slot*8) : "memory");
