@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Specialize all transfers after the first pair, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. For the CUDA 13 square roles
+issue both cold panels before entering the visit loop. Fetch
+the one bias with step one. Then only X changes at the two
+retained steps. Derive fixed opening coordinates once per
+CTA and use the warp election for projection weights. Four
+loop spans shrink from 6499 to 5717 instruction slots. Host
+tests checked the two schedules, 265728512 X addresses,
+123597040 weight requests and all 5040 cluster mappings.
+Every transfer count and address uses the original layout.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
