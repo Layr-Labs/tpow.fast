@@ -22,9 +22,16 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+// Only the order of whole 32 KiB weight panels in global memory
+// changes. Both the producer and every reader pass the first
+// weight row of the strip, always a multiple of 256.
+WIRE_HD constexpr unsigned weight_panel(unsigned panel, unsigned first_row) {
+    // All 32 panels for 256 consecutive columns occupy one MiB.
+    return first_row * 4096u + panel * 32768u;
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return weight_panel(packed_k/128,row & ~255u) + panel_byte<W>(row%256,packed_k%128);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
