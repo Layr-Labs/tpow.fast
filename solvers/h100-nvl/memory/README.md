@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Scale writer retries with missing credits, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep the two original epoch
+thresholds and all acquire loads. On a failed regular writer check
+for Y1 or Y3, request 32 ns per missing credit up to 512 ns on
+CUDA 13. The first check, readers, supplemental rows and data
+transfers have no new delay. Both square functions keep their
+register and instruction counts. Host checks covered 1166976
+counter traces per compiler path and three injected failures.
+The H100 NVL cost of repeated global loads versus the potential
+delay on the last few credits is the measurement question.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
