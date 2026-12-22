@@ -22,9 +22,20 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+// Store every pair of 256-channel strips together (one 2 MiB region).
+// Pack and read through the same strip base. A panel inside each
+// strip keeps the original 32 KiB shape and swizzle.
+constexpr unsigned kStripGroup = 2u;
+constexpr unsigned kWPanelStride = kStripGroup * 32768u;
+WIRE_HD constexpr unsigned strip_origin(unsigned fc) {
+    return (fc * 0x108000u) & 0xe08000u;
+}
+WIRE_HD constexpr unsigned panel_origin(unsigned panel, unsigned col) {
+    return strip_origin(col >> 8u) + panel * kWPanelStride;
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return panel_origin(packed_k >> 7, row) + panel_byte<W>(row & 255u, packed_k & 127u);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
