@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Combine joint channel assignment with bounded writer retries, 2026-12-22
+
+PR 1264 measured 1306.829 TOPS and PR 1258 measured 1306.735.
+Use the former during setup and the latter on the two regular
+writer waits. Their changes have disjoint device code. Under
+CUDA 13.4 all 92264 instruction slots match the expected selection
+from these two builds. A six-layer host comparison checked
+1312768 output bytes and a separate wait test checked 1166976
+counter histories per compiler path. Measure the combination
+because the order of the channels may affect reader timing.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
