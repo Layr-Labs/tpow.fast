@@ -1,0 +1,121 @@
+diff --color -ruN ../src/d5bbaeea/parc4_perm.cuh c/fw-stack1/parc4_perm.cuh
+--- ../src/d5bbaeea/parc4_perm.cuh	2026-12-22 15:29:39
++++ c/fw-stack1/parc4_perm.cuh	2026-12-22 15:53:13
+@@ -2917,6 +2917,61 @@
+     return best;
+ }
+ 
++// 49a5e251 (0x471): each joint block solves its 16 by 16 assignment exactly; 0: mutual pairs only (base)
++#ifndef TPOW_JOINT_ASSIGN
++#define TPOW_JOINT_ASSIGN 1
++#endif
++#if TPOW_JOINT_ASSIGN
++// Solve the 16 by 16 joint assignment on one half warp. Lane c owns
++// column c. Grow a shortest augmenting path from each new target row.
++// The incoming edges keep their row and predecessor in lane registers.
++__device__ __forceinline__ void joint_assign(
++        const unsigned cost[16][17], unsigned* pick, unsigned col) {
++    constexpr unsigned mask = 0xffffu;
++    unsigned owner = 16u;
++    int price = 0;
++    #pragma unroll 1
++    for (unsigned root = 0u; root < 16u; ++root) {
++        bool settled = false;
++        int distance = 1 << 26;
++        unsigned incoming = 16u, prior = 16u;
++        unsigned row = root, from = 16u, end = 16u;
++        int base = 0, shortest = 0;
++        #pragma unroll 1
++        for (;;) {
++            const int edge = int(cost[row][col] >> 3) + price;
++            const int next = base + edge;
++            if (!settled && next < distance) {
++                distance = next;
++                incoming = row;
++                prior = from;
++            }
++            // Prefer a free column on a tie, then the lower index.
++            const unsigned key = settled ? ~0u :
++                (unsigned(distance) << 5) | (unsigned(owner < 16u) << 4) | col;
++            const unsigned best = __reduce_min_sync(mask, key);
++            end = best & 15u;
++            shortest = int(best >> 5);
++            if ((best & 16u) == 0u) break;
++            settled |= (end == col);
++            row = __shfl_sync(mask, owner, end, 16);
++            const int match = int(cost[row][end] >> 3) + __shfl_sync(mask, price, end, 16);
++            base = shortest - match;
++            from = end;
++        }
++        // Free columns stay at price zero. Raising prices only along
++        // the search tree keeps the new matching tight on all its rows.
++        if (settled) price += shortest - distance;
++        #pragma unroll 1
++        do {
++            if (end == col) owner = incoming;
++            end = __shfl_sync(mask, prior, end, 16);
++        } while (end != 16u);
++    }
++    pick[owner] = col;
++}
++#endif
++
+ __global__ void __launch_bounds__(256)
+ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
+                uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
+@@ -2930,6 +2985,9 @@
+     cost[i][j] = joint_cost(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
+                             p, q, quad[j], layer == 2u);
+     __syncthreads();
++#if TPOW_JOINT_ASSIGN
++    if (tid < 16u) joint_assign(cost, pick, tid);
++#else
+     if (j == 0u) {
+         unsigned winner = i;
+         int best = 0;
+@@ -2941,9 +2999,10 @@
+         }
+         pick[i] = winner;
+     }
++#endif
+     __syncthreads();
+     if (j < 4u) {
+-        const unsigned k = (pick[pick[i]] == i) ? pick[i] : i;
++        const unsigned k = (TPOW_JOINT_ASSIGN || pick[pick[i]] == i) ? pick[i] : i;
+         const unsigned r = cost[i][k] & 7u;
+         p[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
+     }
+diff --color -ruN ../src/d5bbaeea/tpow_solver.cu c/fw-stack1/tpow_solver.cu
+--- ../src/d5bbaeea/tpow_solver.cu	2026-12-22 15:29:39
++++ c/fw-stack1/tpow_solver.cu	2026-12-22 15:53:13
+@@ -73,7 +73,7 @@
+ #endif
+ // Wave #63 Super-Union 1-flag A/B macros:
+ #ifndef TPOW_BACK_NVL5D
+-#define TPOW_BACK_NVL5D 0     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
++#define TPOW_BACK_NVL5D 1     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
+ #endif
+ #ifndef TPOW_NVL5D_L2P
+ #define TPOW_NVL5D_L2P 128    // 128: L2_128B (live proven); 64: L2_64B; 0: NONE (256 killed in PR #1119: -2.64T/+0.84W)
+@@ -355,6 +355,10 @@
+ #ifndef TPOW_BIAS_PERSIST
+ #define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+ #endif
++// 446fc10e (0x471): bias pairs that the routed L4 body keeps across visits (the others reload); 2 frees the registers for mapped W3/W4. 6: base
++#ifndef TPOW_L4_MAIN_KEEP
++#define TPOW_L4_MAIN_KEEP 2
++#endif
+ #ifndef TPOW_L34_BSM_HOIST
+ #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
+ #endif
+@@ -3649,8 +3653,9 @@
+                             } \
+                         } \
+                         if (t == 15) { \
+-                            if (!kPersistBiasL4 || iter == 0u) { \
++                            { \
+                                 for (int j = 0; j < kFirstBiasPairsL4; ++j) { \
++                                    if (kPersistBiasL4 && iter != 0u && (!kRouted || j < TPOW_L4_MAIN_KEEP)) continue; \
+                                     unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
+                                     asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
+                                                  : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
