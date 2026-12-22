@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1244,7 +1244,11 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
     const unsigned fast = base + kHeadBarOffset + 8u;
     const unsigned rest = ready + 8u;
     constexpr unsigned slice = kXBytes / 2u;
-    constexpr unsigned fast_bytes = kWBytes + 1u * slice;
+    // Use dadon's 8 KiB early activation slice from PR 1156 only on
+    // this step. Keep the two 12 KiB packets in the other panel.
+    constexpr bool compact = __CUDACC_VER_MAJOR__ >= 13;
+    constexpr unsigned high_bytes = compact ? 8192u : slice;
+    constexpr unsigned fast_bytes = kWBytes + high_bytes;
     constexpr unsigned rest_bytes = kStageBytes - fast_bytes;
     const unsigned row = (meta >> 2u) & 3u;
     const unsigned col = PipeRoute44::col(blockIdx.x);
@@ -1262,7 +1266,34 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
                      :: "r"(rest), "r"(rest_bytes) : "memory");
     }
     const unsigned bar = Early ? fast : rest;
-    if (Early ? d == 2u : col < 3u) {
+    if constexpr (compact) {
+        if (Early ? d == 2u : col < 3u) {
+            uint64_t pol;
+            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+            const unsigned origin = y3_regular_base(row, it) + act_offset_tile(panel, row & 1u);
+            if (Early || col == 2u) {
+                constexpr unsigned lower_bytes = kXBytes - high_bytes;
+                constexpr unsigned bytes = Early ? high_bytes : lower_bytes;
+                constexpr unsigned delta = Early ? lower_bytes : 0u;
+                const auto* src = c_pipe.ring_main + origin + kActStride + delta;
+                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                             "[%0], [%1], %5, [%2], %3, %4;"
+                             :: "r"(stage + kPanelBytes + delta), "l"(src), "r"(bar),
+                                "h"(xmask), "l"(pol), "n"(bytes) : "memory");
+            } else {
+                const unsigned delta = col * slice;
+#if TPOW_X_TMA128
+                load_x_half_tma(x_ring, (origin + delta) / kXLine, stage + delta, bar, xmask, pol);
+#else
+                const auto* src = c_pipe.ring_main + origin + delta;
+                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                             "[%0], [%1], %5, [%2], %3, %4;"
+                             :: "r"(stage + delta), "l"(src), "r"(bar),
+                                "h"(xmask), "l"(pol), "n"(slice) : "memory");
+#endif
+            }
+        }
+    } else if (Early ? d == 2u : col < 3u) {
         const unsigned slot = Early ? 3u : col;
         const unsigned delta = (slot & 1u) * slice;
         const unsigned dst = stage + (slot >> 1u) * kPanelBytes + delta;
@@ -1472,7 +1503,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -3610,6 +3641,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
