@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Four vectors for the projection starts, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep that opening and the original
+final offsets. The CUDA 13 square L4 block initializes the final
+64 bytes of its spare bias bank with four identical vectors before
+cluster entry. Four broadcasts now seed the sixteen projection
+accumulators. Keep four bias pairs in registers. Closing code size
+falls from 3720 to 3712 sm_90a slots at the same 168 registers with
+zero spills. All 62 other functions match the control. Host checks
+covered 25165824 packed bytes, 3145728 starts, 65536 patterns of
+extreme signed partials and both bias orders. GPU score pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
