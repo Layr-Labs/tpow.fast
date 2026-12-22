@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Place the second output in three aligned page slots
+
+On the CUDA 13 pipelined path, pack the four 192-row tiles of a
+3 MiB strip into three aligned 2 MiB page slots of one allocation.
+Choose the low 4 KiB side of each box using local load latency.
+Use 16 KiB plus 8 KiB for each layer three activation panel.
+The square reader loads its table word once at step zero.
+A second strip can occupy the complementary positions under memory
+pressure. The bundle length of 56 leaves 442 supplemental packets
+after moving six. This targets lower cross-partition energy while
+retaining four row multicasts per square step. More address work
+and two extra commands per narrow row can reduce throughput.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

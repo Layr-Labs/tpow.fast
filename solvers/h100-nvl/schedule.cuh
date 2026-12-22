@@ -42,7 +42,11 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
+#if !defined(__CUDACC_VER_MAJOR__) || __CUDACC_VER_MAJOR__ >= 13
+#define TPOW_LAYER_BATCH_K 56
+#else
 #define TPOW_LAYER_BATCH_K 65
+#endif
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
