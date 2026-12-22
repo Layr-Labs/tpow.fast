@@ -22,9 +22,25 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+#ifndef TPOW_W_GROUP4
+#define TPOW_W_GROUP4 1
+#endif
+// 4-strip weight grouping: [cluster_grp:2][panel:5][strip_in_grp:2] places every 4x4 cluster's
+// 4 MiB weight working set into exactly two contiguous 2 MiB hugepages (128 KiB panel stride).
+WIRE_HD constexpr unsigned strip_origin(unsigned fc) {
+    if constexpr (TPOW_W_GROUP4 != 0)
+        return (fc * 0x108000u) & 0xc18000u;
+    return fc * 256u * 128u;
+}
+WIRE_HD constexpr unsigned panel_origin(unsigned panel, unsigned col) {
+    if constexpr (TPOW_W_GROUP4 != 0)
+        return (((col >> 8) * 0x108000u) & 0xc18000u) + (panel << 17);
+    return (panel * 4096u + col) * 128u;
+}
+constexpr unsigned kWPanelStride = (TPOW_W_GROUP4 != 0) ? (1u << 17) : (4096u * 128u);
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return panel_origin(packed_k >> 7, row) + panel_byte<W>(row & 255u, packed_k & 127u);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
