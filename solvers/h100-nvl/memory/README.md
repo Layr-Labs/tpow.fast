@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Store Y2 in physical read order, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep the existing order of
+products. On CUDA 13, invert the odd visit permutation at the
+second hidden output, and interleave adjacent row pairs.
+The regular third-layer step obtains one contiguous 192 KiB
+region. Supplemental readers use the stored strip parity.
+The square closing function drops from 3720 to 3688 slots.
+Host checks covered 2359296 vector destinations, 16896 lead
+tiles, 6589440 slices and 1058304 supplemental cases. Useful
+bytes are unchanged. Cache distribution could affect timing.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
