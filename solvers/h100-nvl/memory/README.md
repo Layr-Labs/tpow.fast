@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Reuse a quantizer addend as the next start, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. For the CUDA 13 square L1 to
+L3 conversions, keep 64 columns unchanged and link the next
+96 to the last 96. A value used by the second quantizer also
+initializes the first column on the following visit. Four
+integer corrections keep both starts close to the usual
+offset. This saves moves but costs extra shared reads. CPU
+checks covered 61493 ranges of bias inputs, 50331648 words
+in the fragment tests and 7864320 mixed network outputs.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
