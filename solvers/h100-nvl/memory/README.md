@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## Combine the regular writer retry with the final activation split
+
+PRs 1258 and 1286 had similar rates in their last three trials on
+the same control. Test them together with the shared election for
+the projection request. Back off only inside an incomplete writer
+acquire. Use two early activation slices in the final split, then
+reuse the last slice for projection after the upper matrix group
+retires. Keep all byte counts, returns and ordering checks for that
+boundary. Changes to the generated code apply on CUDA 13.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
