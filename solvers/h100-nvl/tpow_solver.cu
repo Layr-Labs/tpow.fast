@@ -86,7 +86,7 @@ static_assert(TPOW_NVL5D_L2P == 0 || TPOW_NVL5D_L2P == 64 || TPOW_NVL5D_L2P == 1
 #define TPOW_JOINT_K 1        // 1: P1..P3 joint (row W_l + col W_{l+1}) K+32 exchange on W2..W4 (disjoint S.layers[2..4].w); 0: off
 #endif
 #ifndef TPOW_X_TMA128
-#define TPOW_X_TMA128 1       // 1: 128x96 2D TMA for Main 4x4 X1..X4 multicasts; 0: 1D UBLKCP
+#define TPOW_X_TMA128 1       // 1: 2D TMA for 12 KiB X1..X4 multicasts in the 4x4 path. 0: 1D UBLKCP
 #endif
 #ifndef TPOW_X_TMA_L2P
 #define TPOW_X_TMA_L2P 128    // 128: L2_128B; 64: L2_64B; 0: NONE
@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1186,8 +1186,18 @@ __device__ __constant__ unsigned kBackWeightPhase;
 __device__ __constant__ unsigned kFrontWeightPhase;
 
 #if TPOW_X_TMA128
-constexpr unsigned kXLine = 128u;
-static_assert(kXBytes == 2u * 96u * kXLine && kActStride == 384u * kXLine);
+// The routed activation packets are contiguous byte ranges. Group
+// those bytes into wider TMA lines without changing any matrix layout.
+constexpr bool kWideX = __CUDACC_VER_MAJOR__ >= 13;
+constexpr unsigned kXLine = kWideX ? 1024u : 128u;
+constexpr unsigned kXElement = kWideX ? 4u : 1u;
+constexpr unsigned kXWidth = kXLine / kXElement;
+constexpr unsigned kXHeight = (kXBytes / 2u) / kXLine;
+constexpr CUtensorMapDataType kXType = kWideX ? CU_TENSOR_MAP_DATA_TYPE_UINT32
+                                             : CU_TENSOR_MAP_DATA_TYPE_UINT8;
+static_assert(kXWidth <= 256u && kXHeight <= 256u && kXLine % 16u == 0u);
+static_assert(kXWidth * kXHeight * kXElement == 12288u && kXBytes == 24576u);
+static_assert(kActStride == 49152u && kActStride % kXLine == 0u);
 bool encode_x_tma128(CUtensorMap* out, int8_t* src, size_t bytes) {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
@@ -1195,14 +1205,14 @@ bool encode_x_tma128(CUtensorMap* out, int8_t* src, size_t bytes) {
                                          cudaEnableDefault, &status) != cudaSuccess ||
         !fn || status != cudaDriverEntryPointSuccess || (bytes % kXLine) != 0u ||
         bytes / kXLine > 0x7fffffffu) return false;
-    const cuuint64_t size[] = {kXLine, bytes / kXLine}, stride[] = {kXLine};
-    const cuuint32_t tile[] = {kXLine, 96u}, step[] = {1u, 1u};
+    const cuuint64_t size[] = {kXWidth, bytes / kXLine}, stride[] = {kXLine};
+    const cuuint32_t tile[] = {kXWidth, kXHeight}, step[] = {1u, 1u};
     constexpr CUtensorMapL2promotion l2p =
         (TPOW_X_TMA_L2P == 128) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B :
         (TPOW_X_TMA_L2P == 64)  ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B :
                                   CU_TENSOR_MAP_L2_PROMOTION_NONE;
     const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
-    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, src, size, stride, tile, step,
+    return encode(out, kXType, 2, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
                   l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
@@ -1472,7 +1482,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -3610,6 +3620,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
