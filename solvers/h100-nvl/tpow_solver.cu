@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -2633,11 +2633,18 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                                  :: "l"(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u)) : "memory"); \
                 } \
             } \
-            if (t == 14u && tid < 32 && elected) { \
-                if constexpr (Front && Role == 1) { \
-                    if (iter) y1_epoch_wait<false>(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u), iter - 1u); \
-                    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" \
-                                 :: "r"(ready + 8u) : "memory"); \
+            if constexpr (Front && Role == 1) { \
+                if (t == 14u) { \
+                    /* Slots 6 and 7 belong to release_stage. Reserve 11 for this 64-thread handoff. */ \
+                    if (tid < 32u) asm volatile("barrier.arrive 11, 64;" ::: "memory"); \
+                    if (tid - 32u < 32u) { \
+                        if (elected && iter) y1_epoch_wait<false>(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u), iter - 1u); \
+                        asm volatile("barrier.sync 11, 64;" ::: "memory"); \
+                        if (elected) { \
+                            asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" \
+                                         :: "r"(ready + 8u) : "memory"); \
+                        } \
+                    } \
                 } \
             } \
             if (t == 14u && (Front ? (Role == 1 && tid - 32u < 32u) : tid < 32u) && elected) { \
