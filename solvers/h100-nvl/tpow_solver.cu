@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1472,7 +1472,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -3487,7 +3487,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
 #endif
                 // L4 stage macro and split final visit adapted from dadon 39498f23.
                 // Keep all 16 projection reductions local to this visit.
-#define TPOW_L4_STAGE_INLINE(T_VAR, BATCH8_EXPR, Phase) do { \
+#define TPOW_L4_STAGE_INLINE(T_VAR, BATCH8_EXPR, Phase) TPOW_L4_STEP(T_VAR, BATCH8_EXPR, Phase, iter + 1u)
+#define TPOW_L4_STEP(T_VAR, BATCH8_EXPR, Phase, next_visit_) do { \
                     const unsigned t = (T_VAR); \
                     int s = t % kStages; \
                     if (t < 15u) { \
@@ -3508,7 +3509,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1); \
                         } \
                         if (tid < 32 && elected) { \
-                            if (iter + 1u < my_steps_l4) issue_l4(iter + 1u, 0u); \
+                            if (iter + 1u < my_steps_l4) issue_l4(next_visit_, 0u); \
                         } \
                     } \
                     if constexpr ((Phase) == 14u) { \
@@ -3610,6 +3611,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
@@ -3692,13 +3697,20 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     TPOW_L4_STAGE_INLINE(12u, (TPOW_WGMMA_BATCH8 == 2), 16u);
                     TPOW_L4_STAGE_INLINE(13u, false, 13u);
                     TPOW_L4_STAGE_INLINE(14u, (TPOW_WGMMA_BATCH8 == 2), 14u);
+                    // On square L4 the next input depends only on the two
+                    // Y3 phases. Bit one keeps the first transfer separate.
+#if __CUDACC_VER_MAJOR__ >= 13
+                    TPOW_L4_STEP(15u, false, 15u, 2u | ((iter + 1u) & 1u));
+#else
                     TPOW_L4_STAGE_INLINE(15u, false, 15u);
+#endif
                 } else {
                     #pragma unroll 4
                     for (unsigned tt = 0; tt < 16; ++tt) {
                         TPOW_L4_STAGE_INLINE(tt, (TPOW_WGMMA_BATCH8 == 2) && ((tt & 3u) != 3u), 16u);
                     }
                 }
+#undef TPOW_L4_STEP
 #undef TPOW_L4_STAGE_INLINE
 #undef TPOW_L4_H4HI_EXTRA_ARGS
 
