@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Warp distribution for fixed bias pages, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep its weight maps, gate,
+initial offsets and packing. In the CUDA 13 square L1 through L3
+conversions, keep eight direct pairs and three distributed pairs.
+An index shuffle retains the caller's two low lane bits and reads
+the quartet selected by the inner loop. This replaces 22 recurring
+shared loads by 48 exchanges per conversion. The square functions
+use 166 and 168 registers with no stack or spills. CUDA 12.8 matches
+the control. Host checks covered 50331648 bytes, both bias orders
+and six negative cases. The effect on the ranked median is open.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
