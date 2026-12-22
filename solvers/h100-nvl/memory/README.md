@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Use all twelve warps at the square release gates, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. For the CUDA 13 routed square
+kernels, have eleven warps arrive at each slot gate and the first
+warp wait. Only the original lanes send to peers. Use direct
+arrivals in group two for the even slot and in the two following
+groups for the split step of layer four. The two kernels lose 264
+static instruction slots combined. A host trace checked 393216
+lane cases and a separate model checked reuse over four visits.
+This trades additional local arrivals for fewer branches between
+the matrix wait and the remote sends.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
