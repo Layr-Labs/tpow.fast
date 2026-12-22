@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Choose channel order using the next layer during construction, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Stagger odd chains by four
+positions for the first three hidden channel permutations.
+Include the successor column distance during assignment, using
+a local history of winners. The default persistent path skips
+sixteen later exchange kernels. On 48 synthetic boundaries both
+the row energy model and the K+32 distance improved. The host
+reference matched 1081344 output bytes. Under CUDA 13.4 and 12.8
+the only device code change is in the assignment kernel.
+The H100 NVL run measures the net cost including preparation.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
