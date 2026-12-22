@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1399,6 +1399,17 @@ __device__ __forceinline__ void refill4(uint32_t* v, uint32_t address) {
                  : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(address));
 }
 
+// Keep each of the last groups of eight L4 bias pairs once per
+// warp. Each lane holds one pair, with the low two bits choosing
+// one pair within eight channels and the high three bits the group.
+constexpr unsigned kHeadWarpPairs = TPOW_BIAS_PERSIST && (__CUDACC_VER_MAJOR__ >= 13)
+                                   ? 4u : 0u;
+__host__ __device__ constexpr unsigned head_bias_slot(unsigned j, unsigned tid) {
+    constexpr unsigned direct = 2u;
+    if (j < direct) return j * 8u + (tid & 3u) * 2u;
+    return (32u - 8u * kHeadWarpPairs) * 8u + (j - direct) * 64u + (tid & 31u) * 2u;
+}
+
 template<int M, int N, bool UseGprKoff = false, bool UblkOpt = (TPOW_HEAD_UBLK_OPT != 0), bool W5Tma = (TPOW_W5_TMA != 0), bool Routed = false, int BiasPairs = 4, bool LivePair = false>
 __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_row, const uint32_t* bias,
                                                      uint32_t* __restrict__ part, unsigned stage,
@@ -1418,8 +1429,29 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
         uint32_t v[2][8];
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = (kc * 4 + jj < BiasPairs) ? prefetched[kc * 4 + jj]
-                                                : *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+            uint2 b;
+            if constexpr (Routed && kHeadWarpPairs != 0u) {
+                static_assert(BiasPairs == 6);
+                constexpr unsigned direct = 2u;
+                constexpr unsigned start = 32u - 8u * kHeadWarpPairs;
+                const unsigned pair = unsigned(kc * 4 + jj);
+                if (pair < direct) {
+                    b = prefetched[pair];
+                } else if (pair < start) {
+                    b = *reinterpret_cast<const uint2*>(bias + pair * 8u + t * 2u);
+                } else {
+                    // Keep the low two lane bits, select the other three by index.
+                    const unsigned base_lane = (pair & 7u) * 4u;
+                    const uint2 local = prefetched[direct + (pair - start) / 8u];
+                    asm("shfl.sync.idx.b32 %0, %1, %2, 0x31f, 0xffffffff;"
+                        : "=r"(b.x) : "r"(local.x), "r"(base_lane));
+                    asm("shfl.sync.idx.b32 %0, %1, %2, 0x31f, 0xffffffff;"
+                        : "=r"(b.y) : "r"(local.y), "r"(base_lane));
+                }
+            } else {
+                b = (kc * 4 + jj < BiasPairs) ? prefetched[kc * 4 + jj]
+                                              : *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+            }
             const uint32_t b0_val = TPOW_RF_BANK_SWAP ? b.y : b.x;
             const uint32_t b1_val = TPOW_RF_BANK_SWAP ? b.x : b.y;
             #pragma unroll
@@ -1472,7 +1504,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -3610,6 +3642,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
@@ -3651,7 +3687,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15) { \
                             if (!kPersistBiasL4 || iter == 0u) { \
                                 for (int j = 0; j < kFirstBiasPairsL4; ++j) { \
-                                    unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
+                                    const unsigned offset = kRouted && kHeadWarpPairs != 0u ? head_bias_slot(j, tid) : j * 8u + (tid & 3u) * 2u; \
+                                    unsigned src = __cvta_generic_to_shared(tile_bias + offset); \
                                     asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
                                                  : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
                                 } \
