@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Reuse even vectors alongside eight independent reads, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. For CUDA 13 on the main square
+L1 to L3 products, keep the even vector refills and issue a
+volatile shared vector read on quartets one and five of each
+group. The remaining quartets still use scalar pairs. Each
+conversion loses 32 moves and adds eight reads. Both affected
+functions avoid local storage. All 63 streams are unchanged on
+CUDA 12. Host checks covered 75497472 initial values and
+4718592 stores. The extra reads can delay the next product.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
