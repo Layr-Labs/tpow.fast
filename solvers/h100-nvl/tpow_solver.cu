@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1472,7 +1472,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -2580,7 +2580,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         uint2 first_bias[kFirstBiasPairs];
 #endif
 
-#define TPOW_L12_STAGE_INLINE(t_) do { \
+#define TPOW_L12_STAGE_INLINE(t_) TPOW_L12_STEP(t_, iter + 1u)
+#define TPOW_L12_STEP(t_, next_visit_) do { \
             const unsigned t = (t_); \
             int s = t % kStages; \
             if (t < 15u) { \
@@ -2589,7 +2590,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             } else { \
                 if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1); \
                 if (tid < 32 && elected) { \
-                    if (iter + 1u < my_steps) issue_step(iter + 1u, 0u); \
+                    if (iter + 1u < my_steps) issue_step(next_visit_, 0u); \
                     /* Warp one returns input. The issuer must still acquire stage 15 itself. */ \
                     if constexpr (Front) wait_stage(ready + 8 * s, (t / kStages) & 1); \
                 } \
@@ -2740,18 +2741,24 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             #pragma unroll 2
             for (unsigned tt = 8; tt < 14u; ++tt) TPOW_L12_STAGE_INLINE(tt);
             TPOW_L12_STAGE_INLINE(14u);
-            TPOW_L12_STAGE_INLINE(15u);
+            // The first request of a following visit reads a two-page
+            // ring. Its phase needs one bit. Keep bit one set to rule out
+            // the initial wait and the first load of both weight panels.
+            TPOW_L12_STEP(15u, 2u | ((iter + 1u) & 1u));
         } else if constexpr (kPeelMidSide) {
             #pragma unroll 2
             for (unsigned tt = 0; tt < 12u; ++tt) TPOW_L12_STAGE_INLINE(tt);
             TPOW_L12_STAGE_INLINE(12u);
             TPOW_L12_STAGE_INLINE(13u);
             TPOW_L12_STAGE_INLINE(14u);
-            TPOW_L12_STAGE_INLINE(15u);
+            // The side's input producers never enter this loop.
+            // Preserve the full index for any supplemental tile.
+            TPOW_L12_STEP(15u, ((M == 1 && (cta_meta & 2u)) ? iter + 1u : (2u | ((iter + 1u) & 1u))));
         } else {
             #pragma unroll 4
             for (unsigned tt = 0; tt < 16; ++tt) TPOW_L12_STAGE_INLINE(tt);
         }
+#undef TPOW_L12_STEP
 #undef TPOW_L12_STAGE_INLINE
 
         const bool is_L1_e = (M == 4 && N == 2) ? false : ((Role >= 0 ? Role != 0 : (cta_meta & 1u) != 0u));
@@ -3610,6 +3617,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
