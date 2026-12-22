@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Post the second input after starting layer four, 2026-12-22
+
+PR 1305 measured 1306.921 TOPS. Keep its projection issuer.
+On subsequent visits the CUDA 13 routed fourth layer now
+commits its opening matrix products before the elected lane
+requests the second input. This removes 72 static instruction
+slots from the path to the first product. It also delays
+the second transfer. The host checks cover the wrap, the
+first and last visits and the dependencies of W5. The net
+effect on the H100 NVL remains to be measured.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
