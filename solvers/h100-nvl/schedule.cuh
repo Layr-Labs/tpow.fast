@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 32
+#define TPOW_LAYER_BATCH_K 81
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -67,7 +67,7 @@ namespace tpow_schedule {
 static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 2);
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 static_assert(TPOW_TILES_PER_BLOCK == 128 || TPOW_TILES_PER_BLOCK == 256 || TPOW_TILES_PER_BLOCK == 512);
-static_assert(1 <= TPOW_LAYER_BATCH_K && TPOW_LAYER_BATCH_K <= 32);
+static_assert(1 <= TPOW_LAYER_BATCH_K && TPOW_LAYER_BATCH_K <= 81);
 static_assert(0 <= TPOW_CONTIG_L13 && TPOW_CONTIG_L13 <= 1);
 static_assert(TPOW_BLOCK384 == 1 || (TPOW_LAYER_BATCH_K == 1 && TPOW_CONTIG_L13 == 0));
 static_assert(TPOW_BLOCK_TILES == 2 || TPOW_BLOCK_TILES == 4 || TPOW_BLOCK_TILES == 8);
@@ -82,7 +82,10 @@ constexpr unsigned kActStride = kActRows * 128;
 constexpr size_t kGridActBytes = size_t(kRows) * 4096ull;
 static_assert(kRows == kTilesPerBlock * 1584u && kRows % kActRows == 0 && kRows % 128 == 0);
 static_assert(static_cast<unsigned long long>(kRows) * 4096ull < (1ull << 32));
-static_assert(2ull * size_t(kLayerK) * kGridActBytes <= 70ull * 1024ull * 1024ull * 1024ull);
+// One ring and its spare page fit below 64 GiB. Keep every 128-byte
+// activation index below 2^29, including the last row of the spare.
+static_assert(size_t(kLayerK + 1u) * kGridActBytes < (1ull << 36));
+static_assert(size_t(kLayerK + 1u) * kRows * 32u < (1ull << 29));
 
 // SW128 stays entirely within a row. All 192-row transfers start on a
 // multiple of 192, so even a two-panel copy needs no boundary fixup.
@@ -91,7 +94,7 @@ SCHED_HD constexpr unsigned act_offset(unsigned panel, unsigned row) {
 }
 
 // 64-bit byte offset for multi-grid contiguous BLOCK384 buffers (> 4 GiB when K * kRows * 4096 >= 2^32).
-// Inner u32 index is in units of 128 B (max < 2^29 even at K=32, T=256), avoiding 64-bit div/mod.
+// Inner u32 index is in units of 128 B (max < 2^29 including the spare), avoiding 64-bit div/mod.
 SCHED_HD constexpr size_t act_offset_64(unsigned panel, unsigned row) {
     if constexpr (TPOW_BLOCK384) {
         return size_t(((row / kActRows) * 32u + panel) * kActRows + (row % kActRows)) * 128ull;
@@ -128,6 +131,17 @@ SCHED_HD constexpr auto act_offset_tile_sel(unsigned panel, unsigned tile_row) {
     } else {
         return act_offset_tile(panel, tile_row);
     }
+}
+
+// The H4 visit starts from the high K bands on even visits and the low
+// bands on odd visits. Their first 8 K256 reads retire the overlap.
+// Release on receipt of the odd stage at the end of that prefix.
+constexpr unsigned kY3Overlap = 8u, kY3Prefix = kY3Overlap;
+static_assert(kY3Overlap >= 2 && !(kY3Overlap & 1u) && kY3Overlap <= 14);
+SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
+    static_assert(TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2 && TPOW_KREUSE);
+    constexpr unsigned pitch = 32u - 2u * kY3Overlap;
+    return ((row >> 1u) * (32u + pitch) + (visit & 1u) * pitch) * kActStride;
 }
 
 struct Tile {
