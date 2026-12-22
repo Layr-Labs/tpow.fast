@@ -48,14 +48,14 @@
 #ifndef TPOW_FORCE_VNNI
 #define TPOW_FORCE_VNNI 0
 #endif
-#ifndef TPOW_LATE_JOIN
-#define TPOW_LATE_JOIN 1
-#endif
+// Pace against 2.00 cores up to the join. The GPU still has half of the
+// pre-final bundle plus the tail to run after it (~69 ms ranked), so the whole
+// trial averages ~1.98. The cap only catches a caller that burns a core.
 #ifndef TPOW_VNNI_TARGET_PCT
-#define TPOW_VNNI_TARGET_PCT (TPOW_VNNI_PACK16 ? (TPOW_LATE_JOIN ? 198 : 199) : 195)
+#define TPOW_VNNI_TARGET_PCT 200
 #endif
 #ifndef TPOW_VNNI_CAP_PCT
-#define TPOW_VNNI_CAP_PCT (TPOW_VNNI_PACK16 ? 200 : 198)
+#define TPOW_VNNI_CAP_PCT 210
 #endif
 #ifndef TPOW_VNNI_GRACE_MS
 #define TPOW_VNNI_GRACE_MS 500

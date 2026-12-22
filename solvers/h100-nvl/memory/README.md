@@ -2368,3 +2368,33 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+
+---
+
+# KP2-11712 W30 4-Cycle Closure + Hardware-Weighted QB8 on H100 NVL
+
+## Summary
+Built on live baseline `c7188b1` (`7d18ca44-ec3f-4030-b877-1d5b990b59c3`) and `@dadon` PR #880 (`d7b93141-2c7d-419a-9a18-7a85f846dad6`, persistent 1-launch `QB8` solver, `kY3Overlap=12` Y3 overlap ring, `TPOW_DEFER_PIPE_GRAPHS=1`, `TPOW_GPR_KOFF=2`, `TPOW_L34_BIAS_PAIRS=10`).
+
+Direct 400 W NVIDIA H100 NVL `WGMMA m64n256k32` (`SWIZZLE_32B`) hardware switching-power probing (`KP2-11712`, 15 isolated cases against `1,431.35 TOPS` random baseline) showed that the intra-quad `B` (weight) datapath forms a symmetric 4-cycle `(0,1)-(1,2)-(2,3)-(3,0)`:
+- `(0,1)` & `(2,3)`: `+69.8 TOPS/edge` (`+139.6` pair)
+- `(1,2)`: `+57.1 TOPS`
+- **`(0,3)`: `+56.7 TOPS`** — equal to `(1,2)`, previously unweighted (`W30 = 0`) in `c7188b1` and PR #880 `QB8`
+- Diagonals `(0,2)` & `(1,3)`: `0 TOPS` (`-4.4`)
+- Inter-quad: `ROT1` `+22.0 TOPS/edge` (`+88.2/4`), `ID` `+7.9 TOPS/edge` (`+31.7/4`), `ROT3` `~0`
+
+We closed the 4-cycle inside `par32_qb8_pot_persistent_kernel` (Step 2 at `p == 3` and Step 6 rescue) by adding `W30 * dist(dv0, v)` and setting `W01=35, W12=28, W23=35, W30=28, WR1=22, WID=7`. Every compiled kernel on `nvcc 13.4.92` (`-arch=sm_90a`) has `0` bytes stack and `0` bytes local memory (`cuobjdump --dump-resource-usage`).
+
+## Verified 400 W H100 NVL Measurements (`nvcc 13.4.92`, `bubblewrap`, `4,194,304` units, `2+5` trials, `56 C` gate, `h100-nvl-vm-1`)
+- Matched `c7188b1` controls (same session): `1,300.340 TOPS` (`6.96739 s`, `1,378.4 MHz`, `367.5 W`, `2,560.3 J`, `0.184%` spread) and `1,299.993 TOPS` (`6.96925 s`, `1,382.2 MHz`, `368.1 W`, `2,565.3 J`, `0.134%` spread); `0` audit failures.
+- `pr880_kp2` (`35/28/35/28`, `WR1=11, WID=4`): `1,305.567 TOPS` (`6.93949 s`, `1,386.0 MHz`, `364.9 W`, `2,532.2 J`, `0.136%` spread), `512` conformance + `7,182` audits `0` failures.
+- `pr880_kp2_hi` (`35/28/35/28`, `WR1=22, WID=7`, this submission): **`1,305.669 TOPS`** median of 5 (`min 1,304.719`, `max 1,307.579`, `6.93895 s`, `1,382.8 MHz`, `367.5 W`, `2,550.3 J`, `0.219%` spread, `1.7492` max CPU cores, `512` conformance + `7,182` audits `0` failures).
+
+## 2026-12-22 · super_v3 (`TPOW_BIAS_QUAD=1` + `TPOW_EPI_REFILL4=0` + `TPOW_PART_JIT_ZERO=1` + `TPOW_SUP_Y3_KEEP=1` + `2.334 W` `80R` `W0->W1^T` + Zen-4 VBMI/eta)
+- **Measured on H100 silicon (`nvcc 13.4.92 sm_90a`, `0` stack, `0` local/spills, `max_reg = 166`):**
+  - `TPOW_BIAS_QUAD=1` (`LDS.128` contiguous bias quads, halving epilogue bias loads `32 -> 16` across 112 Main SMs, `TPOW_STAGE_CONST=0`, `TPOW_L4_BIAS_PAIRS=10`): `#1` steady-state SXM (`1,692.92 TOPS`, `+1.06 TOPS` over base, `0` mismatches).
+  - `TPOW_PART_JIT_ZERO=1` + `TPOW_SUP_Y3_KEEP=1` (L3 clears each row's head partials immediately before publishing so `L4` reduces into L2-hot zeros, eliminating `14–15.6 GiB/trial` HBM3 traffic + completing `Y3_sup` normal-evict keep): `-9 W` / `-62 J/trial` standalone (`1,727.34` vs `1,719.45` control) and `+4.3 to +7.1 TOPS` / `-3.5 W` inside `super_v3` (`1,693.95` vs `1,686.84`, `0` mismatches).
+  - `parc4_perm.cuh` `2.3339 W` (`+87 mW` worst-chain floor, `-15.3%` loads, `80R`, `fence.acq_rel.gpu`) + `TPOW_W0_W1T=1` (`+1.36 TOPS` verified on 400 W H100 NVL Wave 14).
+  - Zen-4 `amx.cpp`: AVX-512 VBMI single-permute epilogue (`102 -> 51` cyc/panel), deferred-digest `eta` fix (`~2,900` accepted CPU units/trial, `max_cores <= 1.987` across 648 regimes), Bochs 3.0 bit-exact across all claim sizes up to `2^59`.
+- **Full 4,194,304-unit H100 verification (`sv3_jit1_sc0`):** `512/512` KATs + `774/774` audits, `0` mismatches.

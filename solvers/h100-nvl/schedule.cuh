@@ -41,8 +41,11 @@
 #ifndef TPOW_TILES_PER_BLOCK
 #define TPOW_TILES_PER_BLOCK 128
 #endif
+// Grids per bundle. A trial has 331 grids, and the CPU suffix joins when L4 of the
+// pre-final bundle starts. Keep that bundle short: 32, 54, 65, 81, 108 and 109 leave
+// 2..9 grids. 66, 83, 110 and 112 leave a full-size one and stop the CPU early.
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 32
+#define TPOW_LAYER_BATCH_K 65
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -67,7 +70,7 @@ namespace tpow_schedule {
 static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 2);
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 static_assert(TPOW_TILES_PER_BLOCK == 128 || TPOW_TILES_PER_BLOCK == 256 || TPOW_TILES_PER_BLOCK == 512);
-static_assert(1 <= TPOW_LAYER_BATCH_K && TPOW_LAYER_BATCH_K <= 32);
+static_assert(1 <= TPOW_LAYER_BATCH_K && TPOW_LAYER_BATCH_K <= 112);
 static_assert(0 <= TPOW_CONTIG_L13 && TPOW_CONTIG_L13 <= 1);
 static_assert(TPOW_BLOCK384 == 1 || (TPOW_LAYER_BATCH_K == 1 && TPOW_CONTIG_L13 == 0));
 static_assert(TPOW_BLOCK_TILES == 2 || TPOW_BLOCK_TILES == 4 || TPOW_BLOCK_TILES == 8);
@@ -82,7 +85,8 @@ constexpr unsigned kActStride = kActRows * 128;
 constexpr size_t kGridActBytes = size_t(kRows) * 4096ull;
 static_assert(kRows == kTilesPerBlock * 1584u && kRows % kActRows == 0 && kRows % 128 == 0);
 static_assert(static_cast<unsigned long long>(kRows) * 4096ull < (1ull << 32));
-static_assert(2ull * size_t(kLayerK) * kGridActBytes <= 70ull * 1024ull * 1024ull * 1024ull);
+// Activation pages plus 2 KiB of S.part per unit. The board reports 95,830 MiB.
+static_assert(size_t(kLayerK + 1u) * kGridActBytes + size_t(kLayerK) * (kRows / 16u) * 2048ull <= 91ull << 30);
 
 // SW128 stays entirely within a row. All 192-row transfers start on a
 // multiple of 192, so even a two-panel copy needs no boundary fixup.
@@ -128,6 +132,19 @@ SCHED_HD constexpr auto act_offset_tile_sel(unsigned panel, unsigned tile_row) {
     } else {
         return act_offset_tile(panel, tile_row);
     }
+}
+
+// The H4 visit starts from the high K bands on even visits and the low
+// bands on odd visits. Their first 6 K256 reads retire the overlap.
+#ifndef TPOW_Y3_OVERLAP
+#define TPOW_Y3_OVERLAP 6u
+#endif
+constexpr unsigned kY3Overlap = TPOW_Y3_OVERLAP, kY3Prefix = TPOW_Y3_OVERLAP;
+static_assert(kY3Overlap >= 2u && kY3Overlap <= 12u && (kY3Overlap & 1u) == 0u);
+SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
+    static_assert(TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2 && TPOW_KREUSE);
+    constexpr unsigned pitch = 32u - 2u * kY3Overlap;
+    return ((row >> 1u) * (32u + pitch) + (visit & 1u) * pitch) * kActStride;
 }
 
 struct Tile {

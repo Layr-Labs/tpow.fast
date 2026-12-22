@@ -248,8 +248,10 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
         for (unsigned word = 0; word < 4u; ++word) {
             const unsigned i = lane + word * readers;
             uint4 v = readback[word];
+#if !TPOW_PART_JIT_ZERO
             asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
                          :: "l"(src+i), "r"(0u), "l"(policy) : "memory");
+#endif
             const uint32_t u = start + word, f = lane;
             const uint32_t slice = f >> 3, g = f & 7u;
             const uint32_t n = slice >> 2, e = slice & 3u;
