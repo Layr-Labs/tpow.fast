@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Three half slots and one return for each X1 pair, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. For online CUDA 13 input,
+alternate the first half between slots 0 and 2. Keep the
+second half in slot 1. Its return from warp 1 also protects
+the preceding half. The next first half can start before
+this return. The trade is 1.5 MiB more active input for
+1098240 fewer returns at 17160 visits. Host tests traced
+1572864 writes and as many reads and checked 304 random
+schedules with 32 readers of each half per pair.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

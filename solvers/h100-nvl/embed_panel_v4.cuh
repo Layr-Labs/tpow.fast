@@ -278,7 +278,7 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool Slide = false>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -292,6 +292,7 @@ embed_panel_v4_body(
 {
     using namespace detail;
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2));
+    static_assert(!Slide || OnlineChunks == 2);
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4 || TPOW_EMB_RING == 8);
     // Eight slots decouple the next three source tiles from the two
@@ -398,7 +399,7 @@ embed_panel_v4_body(
         static_assert(!OnlineChunks || kXSlots >= 3);
         // For each 384-row half strip, fill channels 0..2047 for all three
         // tiles, then 2048..4095. Physical halves follow consumption order.
-        // On odd turns swap weight and bias halves, matching L1's XOR.
+        // On odd turns swap the weight and bias halves, as read by L1.
         // Keep each 128-row source live across both sweeps.
         #pragma unroll 1
         for (int serial=0; serial<n_steps*chunks; ++serial) {
@@ -414,8 +415,11 @@ embed_panel_v4_body(
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             }
             if constexpr (OnlineChunks) {
-                // Each physical half needs 2 rows x 16 reader returns.
-                if (seq>=chunks && lane==0) {
+                // Slide alternates first halves between slabs 0 and 2.
+                // Before reusing slab 1, all 32 readers have finished
+                // both halves of the previous turn. This also frees
+                // the first slab needed for the start of the next turn.
+                if (seq>=chunks && lane==0 && (!Slide || chunk==1)) {
                     if (tid==0) {
                         const uint32_t* credit=consumed+2*(seq-chunks)+first;
                         unsigned count;
@@ -430,8 +434,10 @@ embed_panel_v4_body(
             }
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
+            const int panel = Slide ? col*2 + 4*wp + 16*((turn & 1)+first)
+                                    : col*2 + chunk*(32/chunks);
             int8_t* dst0 = y_panel
-                + tpow_schedule::act_offset_64(unsigned(col*2 + chunk*(32/chunks)), unsigned(r0 & ~63))
+                + tpow_schedule::act_offset_64(unsigned(panel), unsigned(r0 & ~63))
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
