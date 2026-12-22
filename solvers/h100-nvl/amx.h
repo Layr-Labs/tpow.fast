@@ -51,17 +51,11 @@
 #ifndef TPOW_LATE_JOIN
 #define TPOW_LATE_JOIN 1
 #endif
-#ifndef TPOW_VNNI_TARGET_MILLI
-#define TPOW_VNNI_TARGET_MILLI (TPOW_VNNI_PACK16 ? 1988 : 1950)
+#ifndef TPOW_VNNI_TARGET_PCT
+#define TPOW_VNNI_TARGET_PCT (TPOW_VNNI_PACK16 ? (TPOW_LATE_JOIN ? 198 : 199) : 195)
 #endif
-#ifndef TPOW_VNNI_CAP_MILLI
-#define TPOW_VNNI_CAP_MILLI (TPOW_VNNI_PACK16 ? 1997 : 1980)
-#endif
-#ifndef TPOW_VNNI_RES_US
-#define TPOW_VNNI_RES_US 200
-#endif
-#ifndef TPOW_VNNI_MAX_DT_US
-#define TPOW_VNNI_MAX_DT_US 30
+#ifndef TPOW_VNNI_CAP_PCT
+#define TPOW_VNNI_CAP_PCT (TPOW_VNNI_PACK16 ? 200 : 198)
 #endif
 #ifndef TPOW_VNNI_GRACE_MS
 #define TPOW_VNNI_GRACE_MS 500
@@ -69,7 +63,7 @@
 namespace amx {
 constexpr unsigned drain=1;
 constexpr int threads=TPOW_AMX_THREADS, target=177;
-constexpr int vnni_target_milli=TPOW_VNNI_TARGET_MILLI, vnni_cap_milli=TPOW_VNNI_CAP_MILLI;
+constexpr int vnni_target=TPOW_VNNI_TARGET_PCT, vnni_cap=TPOW_VNNI_CAP_PCT;
 struct Plan {
     unsigned big=TPOW_AMX_CHUNK;
     int workers=threads;
@@ -103,10 +97,12 @@ constexpr int start(int l) { return l == 0 ? 0 : 64 * width + (l - 1) * width * 
 bool supported();
 bool uses_cpu_pack();
 bool check(const Model* model, const uint8_t* seed, const uint8_t* reference);
-bool check_cpu(Model* model, const uint8_t* seed, const uint8_t* reference);
+// `first` is an optional task for each bound worker, run before it packs its share of the CPU model.
+using Prelude = void (*)(int worker);
+bool check_cpu(Model* model, const uint8_t* seed, const uint8_t* reference, Prelude first = nullptr);
 void begin(const uint8_t* seed, uint64_t end, uint64_t units);
 void launch(const Model* model);
-void launch_cpu(Model* model, const uint8_t* seed);
+void launch_cpu(Model* model, const uint8_t* seed, Prelude first = nullptr);
 unsigned completed();
 void observe(uint64_t n, uint64_t gpu_progress, unsigned batch, unsigned grid);
 unsigned join();

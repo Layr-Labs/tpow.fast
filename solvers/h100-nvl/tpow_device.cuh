@@ -256,11 +256,10 @@ TPOW_HD DigestMidstate make_digest_midstate(const SeedWords& sw) {
 }
 
 // Vectorized message loads from 4d577876-d770-4578-81dd-95222ae6c7e1.
-template<bool ForceAligned16 = false>
-TPOW_HD void unit_digest_512_mid_impl(const DigestMidstate& mid, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
+TPOW_HD void unit_digest_512_mid(const DigestMidstate& mid, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
     uint32_t st[8];
 #if defined(__CUDA_ARCH__)
-    const bool aligned16 = ForceAligned16 || ((reinterpret_cast<uintptr_t>(y32) & 15u) == 0u);
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(y32) & 15u) == 0u;
 #endif
     {
         uint32_t w[16];
@@ -365,10 +364,6 @@ TPOW_UNROLL
         out[4 * i + 2] = uint8_t(st[i] >> 8);
         out[4 * i + 3] = uint8_t(st[i]);
     }
-}
-
-TPOW_HD void unit_digest_512_mid(const DigestMidstate& mid, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
-    unit_digest_512_mid_impl<false>(mid, unit, y32, out);
 }
 
 // Fast word-aligned SHA-256 unit digest for standard tpow-v1 (y_bytes == 512, 4-byte aligned).

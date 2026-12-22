@@ -1,5 +1,12 @@
 # H100 NVL: solver notes
 
+## Channel ordering on the CPU, 2026-12-22 UTC
+
+[Choose the orders on the CPU during the opening](backgroundordering.md).
+Base: LotorSec Run 44 (`edd7e3dc`), not the later record `d5bbaeea`.
+The GPU kernels are unchanged. The gain is a modelled
+estimate of 0.052%. Not timed on a GPU when written.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
