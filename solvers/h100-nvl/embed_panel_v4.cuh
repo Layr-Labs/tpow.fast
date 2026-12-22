@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <utility>
 #include "schedule.cuh"
+#include "home_ring.cuh"
 #ifndef TPOW_EMB_RING
 #define TPOW_EMB_RING 4 // 4: 4-slot Hopper st.async.shared::cluster async X0 ring (zero per-step barrier.cluster, REG:159 STACK:0); 0: legacy 2-slot barrier.cluster
 #endif
@@ -431,7 +432,11 @@ embed_panel_v4_body(
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
             int8_t* dst0 = y_panel
+#if TPOW_HOME_INPUT
+                + (OnlineChunks ? 0u : tpow_schedule::act_offset_64(unsigned(col*2), unsigned(r0 & ~63)))
+#else
                 + tpow_schedule::act_offset_64(unsigned(col*2 + chunk*(32/chunks)), unsigned(r0 & ~63))
+#endif
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
@@ -460,9 +465,23 @@ embed_panel_v4_body(
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
 
+#if TPOW_HOME_INPUT
+                int8_t* pair_base = dst0;
+                if constexpr (OnlineChunks) {
+                    const unsigned pair = unsigned(chunk * 8 + p * 2 + col);
+                    const unsigned group = unsigned(r0) >> 6;
+                    pair_base += home_ring::origin(home_ring::phase, 0u, 6u + pair, group / 3u)
+                               + home_ring::plane(group % 3u, 0u);
+                }
+#endif
                 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
+#if TPOW_HOME_INPUT
+                    int8_t* base_r0 = pair_base + (OnlineChunks ? home_ring::plane(0u, g)
+                        : (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u));
+#else
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
+#endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
@@ -490,7 +509,11 @@ embed_panel_v4_body(
 #endif
                 }
                 b_tile += 256;
+#if TPOW_HOME_INPUT
+                if constexpr (!OnlineChunks) dst0 += 4u * tpow_schedule::kActStride;
+#else
                 dst0 += 4u * tpow_schedule::kActStride;
+#endif
             }
             if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");

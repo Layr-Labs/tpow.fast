@@ -34,6 +34,7 @@
 #include "tpow_device.cuh"
 #include "wire_layout.h"
 #include "schedule.cuh"
+#include "home_ring.cuh"
 
 #ifndef TPOW_AUX_OVERLAP
 #define TPOW_AUX_OVERLAP 1
@@ -67,6 +68,11 @@
 #endif
 #ifndef TPOW_HEAD_OPT
 #define TPOW_HEAD_OPT 1       // 1: 2-batch RS-WGMMA + first_bias preload + zero-spill next[128]=kOffset carry in L4+head
+#endif
+// When WG2 lets WG0 submit L4 t=15 (barrier 10): 0 base, after WG2's head batch is queued; 1 after quantisation, before the
+// W5 wait; 2 at epilogue entry; 3 no gate.
+#ifndef TPOW_L4_HEAD_GATE
+#define TPOW_L4_HEAD_GATE 2
 #endif
 #ifndef TPOW_HEAD_REDG
 #define TPOW_HEAD_REDG 1      // 1: 1x8 RS-WGMMA + immediate release_stage(1) + 8x paired REDG.E.ADD.EF.64; 0: UBLKRED fallback
@@ -1205,6 +1211,34 @@ bool encode_x_tma128(CUtensorMap* out, int8_t* src, size_t bytes) {
     return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
                   l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+#if TPOW_HOME_INPUT
+}
+
+// One 4D box per original source. Leave the SW64 bytes inside each
+// 4 KiB plane in wire order and concatenate the planes in shared memory.
+bool encode_input_ring(CUtensorMap* out, int8_t* src) {
+    void* fn = nullptr;
+    cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
+    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status)
+            != cudaSuccess || !fn || status != cudaDriverEntryPointSuccess) return false;
+    const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
+    const cuuint64_t size[] = {128, 512, 6, home_ring::count};
+    const cuuint64_t stride[] = {128, home_ring::pitch, home_ring::slab};
+    const cuuint32_t tile[] = {128, 32, 3, 1}, step[] = {1, 1, 1, 1};
+    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 4, src, size, stride, tile, step,
+                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+// Each routed L1 reader sends a half panel of three planes.
+__device__ __forceinline__ void load_input_ring(const CUtensorMap* map, unsigned home, unsigned s,
+        unsigned row, unsigned panel, unsigned half, unsigned dst, unsigned bar, uint16_t mask, uint64_t pol) {
+    const unsigned y = (home_ring::lane(home_ring::phase, home, s, row) + 4u * panel) * 32u;
+    asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                 "[%0], [%1, {%2, %3, %4, %5}], [%6], %7, %8;"
+                 :: "r"(dst), "l"(map), "r"(0u), "r"(y), "r"(half * 3u), "r"(s),
+                    "r"(bar), "h"(mask), "l"(pol) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void load_x_half_tma(const CUtensorMap* map, unsigned line, unsigned dst,
@@ -1434,6 +1468,9 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
         out_a[3] = pack_top(v[1][4], v[1][5], v[1][6], v[1][7]);
     };
 
+    if constexpr (Routed && TPOW_L4_HEAD_GATE == 2) {
+        if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
+    }
     uint32_t h[16];
     #pragma unroll
     for (int i = 0; i < 16; ++i) h[i] = (i & 1) ? kHeadStartOdd : kHeadStart;
@@ -1446,6 +1483,9 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) quant_kc(kc, a[kc]);
 
+    if constexpr (Routed && TPOW_L4_HEAD_GATE == 1) {
+        if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
+    }
     if (W5Tma || wg != 2) wait_stage(hbar, parity);
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
@@ -1472,7 +1512,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && TPOW_L4_HEAD_GATE == 0) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -2471,8 +2511,17 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             // The feed interchanges the two physical K halves on odd turns.
             const unsigned xp = tx.panel ^ (Front && is_L1 && (it&1u) ? 16u : 0u);
 #if TPOW_X_TMA128
+#if TPOW_HOME_INPUT
+            if constexpr (kRouted && Role == 1) {
+                load_input_ring(x_ring, 0u, 6u + (xp >> 1u), rq, c_c >> 1u, c_c & 1u,
+                                dst + x_dst_off_c, bar, x_mcast_c, pol_ef);
+            } else if constexpr (kRouted) {
+                static_assert(Role == 0);
+                const unsigned base_off = y1_page(rq, it);
+#else
             if constexpr (kRouted) {
                 const unsigned base_off = is_L1 ? unsigned(kPipeRingMainBytes) : y1_page(rq, it);
+#endif
                 const unsigned byte_off = base_off + act_offset_tile(xp, x_row_t) + x_src_off_c;
                 load_x_half_tma(x_ring, byte_off / kXLine, dst + x_dst_off_c, bar, x_mcast_c, pol_ef);
             } else
@@ -2814,7 +2863,11 @@ __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring,
                 const __grid_constant__ FrontWeightMaps maps
 #if TPOW_X_TMA128
+#if TPOW_HOME_INPUT
+                , const __grid_constant__ CUtensorMap x_ring, const __grid_constant__ CUtensorMap x_input
+#else
                 , const __grid_constant__ CUtensorMap x_ring
+#endif
 #endif
 ) {
     if (!start_pair<false>()) return;
@@ -2823,7 +2876,11 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring,
         if (lcid < 4u)
             hidden_pipe_l12_body<M, N, Front, 1>(total_steps, n_grids_ring, &maps
 #if TPOW_X_TMA128
+#if TPOW_HOME_INPUT
+                                                 , &x_input
+#else
                                                  , &x_ring
+#endif
 #endif
             );
         else
@@ -2857,7 +2914,17 @@ hidden_pipe_front_side(unsigned steps, unsigned grids,
         static_assert(kSmem >= tpow_embed_v4::embed_panel_v4_smem_bytes<2>() + (8 - TPOW_EMB_RING) * 8192 +
                                   tpow_embed_v4::kRunUnits * 132 * 4);
         static_assert(kBatchUnits == kLayerK * kGridUnits && (kGridUnits % tpow_embed_v4::kRunUnits) == 0u && kBuffers == 2 && TPOW_DIG_IN_GRAPH && TPOW_HEAD_REDG);
+#if TPOW_HOME_INPUT
+        // Slabs 0..5 keep the dense Y1 layout. Input uses slabs 6..21.
+        // Closing reuses the allocation after all three opening streams join.
+        static_assert(TPOW_X_TMA128 && kFrontChunks == 2u && kStages == 2);
+        static_assert(kPipeRingMainBytes <= 6u * home_ring::slab);
+        static_assert(kPipeRingMainBytes + kPipeRingSupBytes <= home_ring::window);
+        static_assert(home_ring::count == 6u + 16u && home_ring::count * home_ring::slab <= home_ring::window);
+        tpow_embed_v4::embed_panel_v4_body<2, 0u, kFrontChunks>(input, &tmap, b0, c_pipe.ring_main,
+#else
         tpow_embed_v4::embed_panel_v4_body<2, 0u, kFrontChunks>(input, &tmap, b0, c_pipe.ring_sup,
+#endif
             int(grids * kRows), int(steps * 6u), 0, c_pipe.sup_prod_done, c_pipe.sup_cons_done,
             int(role - 4u), prev);
     }
@@ -3516,7 +3583,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (wg == 0) asm volatile("barrier.sync 9, 256;" ::: "memory"); \
                     } \
                     if constexpr ((Phase) == 15u) { \
-                        if (wg == 0) asm volatile("barrier.sync 10, 256;" ::: "memory"); \
+                        if (TPOW_L4_HEAD_GATE != 3 && wg == 0) asm volatile("barrier.sync 10, 256;" ::: "memory"); \
                     } \
                     if (t == TPOW_STAGGER_T && wg == 1) asm volatile("barrier.sync 4, 256;" ::: "memory"); \
                     for (auto& v : c) cute::warpgroup_fence_operand(v); \
@@ -5755,6 +5822,9 @@ struct State {
 #if TPOW_UGPU_PIPE_ACTIVE
     bool use_ugpu_pipe = false;
     bool pipe_kernels_ready = false;
+#if TPOW_HOME_INPUT
+    int8_t* pipe_storage = nullptr;
+#endif
     int8_t* pipe_ring = nullptr;
     uint32_t* pipe_sync = nullptr;
     uint32_t* pipe_y3_sync = nullptr;
@@ -5805,7 +5875,11 @@ struct State {
     alignas(128) BackWeightMaps back_weights{};
 #endif
 #if TPOW_X_TMA128
+#if TPOW_HOME_INPUT
+    alignas(128) CUtensorMap x_ring{}, x_pages{}, x_input{};
+#else
     alignas(128) CUtensorMap x_ring{}, x_pages{};
+#endif
 #endif
 #endif
     int8_t* raw_w = nullptr;         // 4 x 16 MiB scratch for canonical W1..W4
@@ -6347,7 +6421,11 @@ int launch_pipe_l12(unsigned steps, unsigned n_grids_ring, int buf, bool consume
     cfg.numAttrs = 1;
     CK(cudaLaunchKernelEx(&cfg, hidden_pipe_l12<kMainM, kMainN, Front>, steps + (!Front && TPOW_PIPE_SUP_STEAL ? 1u : 0u), n_grids_ring, S.front_weights
 #if TPOW_X_TMA128
+#if TPOW_HOME_INPUT
+                          , S.x_ring, S.x_input
+#else
                           , S.x_ring
+#endif
 #endif
     ));
     CK(cudaStreamWaitEvent(S.side_mid, S.launched, 0));
@@ -6363,7 +6441,11 @@ int launch_pipe_l12(unsigned steps, unsigned n_grids_ring, int buf, bool consume
     mcfg.numAttrs = 1;
     CK(cudaLaunchKernelEx(&mcfg, hidden_pipe_l12<kMidM, kMidN, Front>, steps + (!Front && TPOW_PIPE_SUP_STEAL ? 1u : 0u), n_grids_ring, S.front_weights
 #if TPOW_X_TMA128
+#if TPOW_HOME_INPUT
+                          , S.x_ring, S.x_input
+#else
                           , S.x_ring
+#endif
 #endif
     ));
     CK(cudaEventRecord(S.mid_done, S.side_mid));
@@ -6378,7 +6460,11 @@ int launch_pipe_l12(unsigned steps, unsigned n_grids_ring, int buf, bool consume
     } else {
         hidden_pipe_l12<kSideM, kSideN, false><<<kSideBlocks, 384, kSmem, S.side>>>(steps, n_grids_ring, S.front_weights
 #if TPOW_X_TMA128
+#if TPOW_HOME_INPUT
+                                                                                     , S.x_ring, S.x_input
+#else
                                                                                      , S.x_ring
+#endif
 #endif
         );
     }
@@ -7364,6 +7450,26 @@ void discover_ugpu_cluster_map() {
                     return;
                 }
 #endif
+#if TPOW_HOME_INPUT
+                // One full, in-bounds window on the aligned ring backing.
+                if (cudaMemsetAsync(S.pipe_ring, 0x5b, home_ring::window, S.stream) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return;
+                }
+                ugpu_flush_l2_k<<<512, 256, 0, S.stream>>>(d_thrash, kThrashBytes / sizeof(uint4), d_sink);
+                sample_weights_nvl<<<n_probe_sms, 32, 131072, S.stream>>>(
+                    reinterpret_cast<const unsigned*>(S.pipe_ring), d_sample);
+                if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(S.stream) != cudaSuccess ||
+                    cudaMemcpy(samples, d_sample, n_probe_sms * sizeof(WeightProbeNvl), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return;
+                }
+                const unsigned ring_order = weight_order_nvl(samples, n_probe_sms, h_smids, h_map);
+                if (cudaMemcpyToSymbol(home_ring::phase, &ring_order, sizeof(ring_order)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return;
+                }
+#endif
 #if defined(TPOW_DEBUG_UGPU) && TPOW_DEBUG_UGPU
                 std::fprintf(stderr, "[ugpu-w12] front_phase=0x%04x raw_w=%p\n", front_order, (void*)S.raw_w);
 #endif
@@ -7565,9 +7671,17 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     S.use_ugpu_pipe = false;
     S.pipe_kernels_ready = false;
     if (S.use_cluster16) {
+#if TPOW_HOME_INPUT
+        if (cudaMalloc(&S.pipe_storage, home_ring::window + (2u << 20) - 1u) == cudaSuccess &&
+#else
         if (cudaMalloc(&S.pipe_ring, kPipeRingMainBytes + kPipeRingSupBytes) == cudaSuccess &&
+#endif
             cudaMalloc(&S.pipe_sync, (kPipeSyncWords + kPipeStartWords) * sizeof(uint32_t)) == cudaSuccess &&
             cudaMalloc(&S.pipe_y3_sync, kPipeY3SyncWords * sizeof(uint32_t)) == cudaSuccess) {
+#if TPOW_HOME_INPUT
+            constexpr uintptr_t mask = (2u << 20) - 1u;
+            S.pipe_ring = reinterpret_cast<int8_t*>((reinterpret_cast<uintptr_t>(S.pipe_storage) + mask) & ~mask);
+#endif
             PipeCtx h_pipe{};
             h_pipe.act0          = S.act[0];
             h_pipe.w1            = S.layers[1].w;
@@ -7596,6 +7710,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
 #if TPOW_X_TMA128
                 encode_x_tma128(&S.x_ring, S.pipe_ring, kPipeRingMainBytes + kPipeRingSupBytes) &&
+#if TPOW_HOME_INPUT
+                encode_input_ring(&S.x_input, S.pipe_ring) &&
+#endif
                 encode_x_tma128(&S.x_pages, S.act[0], size_t(kLayerK + 1u) * kGridActBytes) &&
 #endif
                 cudaMemcpyToSymbol(c_pipe, &h_pipe, sizeof(h_pipe)) == cudaSuccess &&
