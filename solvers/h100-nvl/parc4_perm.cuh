@@ -2917,6 +2917,61 @@ __host__ __device__ __forceinline__ unsigned joint_cost(
     return best;
 }
 
+// 49a5e251 (0x471): each joint block solves its 16 by 16 assignment exactly; 0: mutual pairs only (base)
+#ifndef TPOW_JOINT_ASSIGN
+#define TPOW_JOINT_ASSIGN 1
+#endif
+#if TPOW_JOINT_ASSIGN
+// Solve the 16 by 16 joint assignment on one half warp. Lane c owns
+// column c. Grow a shortest augmenting path from each new target row.
+// The incoming edges keep their row and predecessor in lane registers.
+__device__ __forceinline__ void joint_assign(
+        const unsigned cost[16][17], unsigned* pick, unsigned col) {
+    constexpr unsigned mask = 0xffffu;
+    unsigned owner = 16u;
+    int price = 0;
+    #pragma unroll 1
+    for (unsigned root = 0u; root < 16u; ++root) {
+        bool settled = false;
+        int distance = 1 << 26;
+        unsigned incoming = 16u, prior = 16u;
+        unsigned row = root, from = 16u, end = 16u;
+        int base = 0, shortest = 0;
+        #pragma unroll 1
+        for (;;) {
+            const int edge = int(cost[row][col] >> 3) + price;
+            const int next = base + edge;
+            if (!settled && next < distance) {
+                distance = next;
+                incoming = row;
+                prior = from;
+            }
+            // Prefer a free column on a tie, then the lower index.
+            const unsigned key = settled ? ~0u :
+                (unsigned(distance) << 5) | (unsigned(owner < 16u) << 4) | col;
+            const unsigned best = __reduce_min_sync(mask, key);
+            end = best & 15u;
+            shortest = int(best >> 5);
+            if ((best & 16u) == 0u) break;
+            settled |= (end == col);
+            row = __shfl_sync(mask, owner, end, 16);
+            const int match = int(cost[row][end] >> 3) + __shfl_sync(mask, price, end, 16);
+            base = shortest - match;
+            from = end;
+        }
+        // Free columns stay at price zero. Raising prices only along
+        // the search tree keeps the new matching tight on all its rows.
+        if (settled) price += shortest - distance;
+        #pragma unroll 1
+        do {
+            if (end == col) owner = incoming;
+            end = __shfl_sync(mask, prior, end, 16);
+        } while (end != 16u);
+    }
+    pick[owner] = col;
+}
+#endif
+
 __global__ void __launch_bounds__(256)
 joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
                uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
@@ -2930,6 +2985,9 @@ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ col
     cost[i][j] = joint_cost(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
                             p, q, quad[j], layer == 2u);
     __syncthreads();
+#if TPOW_JOINT_ASSIGN
+    if (tid < 16u) joint_assign(cost, pick, tid);
+#else
     if (j == 0u) {
         unsigned winner = i;
         int best = 0;
@@ -2941,9 +2999,10 @@ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ col
         }
         pick[i] = winner;
     }
+#endif
     __syncthreads();
     if (j < 4u) {
-        const unsigned k = (pick[pick[i]] == i) ? pick[i] : i;
+        const unsigned k = (TPOW_JOINT_ASSIGN || pick[pick[i]] == i) ? pick[i] : i;
         const unsigned r = cost[i][k] & 7u;
         p[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
     }
