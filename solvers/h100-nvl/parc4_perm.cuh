@@ -2917,6 +2917,127 @@ __host__ __device__ __forceinline__ unsigned joint_cost(
     return best;
 }
 
+// Novel Forge optimization: exploit D[u,v] == D[v,u] symmetry + half-warp-uniform q
+// so all 16 lanes j=0..15 read from the same 4 KiB row and deduplicate rot/id neighbor loads
+// (84 vs 196 global loads/thread, bit-exact cost[i][j]).
+__device__ __forceinline__ unsigned joint_cost_fast(
+        const uint8_t* __restrict__ rows, const uint8_t* __restrict__ cols,
+        const uint16_t* __restrict__ p,
+        unsigned q, const uint16_t* src, bool reverse) {
+    const unsigned left = (q & ~63u) | ((q + 62u) & 63u);
+    const unsigned right = (q & ~63u) | ((q + 2u) & 63u);
+    const unsigned same = q ^ 1u;
+    const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
+    const int delta = (!internal && reverse) ? -49 : 15;
+    const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
+    const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
+    constexpr unsigned kw = 32u;
+
+    const unsigned s0 = src[0], s1 = src[1], s2 = src[2], s3 = src[3];
+    unsigned arc[4];
+    arc[0] = __ldg(rows + size_t(s0) * 4096u + s1);
+    arc[1] = __ldg(rows + size_t(s1) * 4096u + s2);
+    arc[2] = __ldg(rows + size_t(s2) * 4096u + s3);
+    arc[3] = __ldg(rows + size_t(s3) * 4096u + s0);
+
+    unsigned vl[4], vr[4], vs[4], vo[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        vl[i] = __ldg(p + left  * 4u + i);
+        vr[i] = __ldg(p + right * 4u + i);
+        vs[i] = __ldg(p + same  * 4u + i);
+        vo[i] = valid ? __ldg(p + other * 4u + i) : 0u;
+    }
+
+    unsigned dl[4][4], dr[4][4], ks[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* rl = rows + size_t(vl[i]) * 4096u;
+        const uint8_t* rr = rows + size_t(vr[i]) * 4096u;
+        const uint8_t* cs = cols + size_t(vs[i]) * 4096u;
+        const uint8_t* co = cols + size_t(vo[i]) * 4096u;
+        dl[i][0] = __ldg(rl + s0); dl[i][1] = __ldg(rl + s1); dl[i][2] = __ldg(rl + s2); dl[i][3] = __ldg(rl + s3);
+        dr[i][0] = __ldg(rr + s0); dr[i][1] = __ldg(rr + s1); dr[i][2] = __ldg(rr + s2); dr[i][3] = __ldg(rr + s3);
+        ks[i][0] = __ldg(cs + s0) + (valid ? __ldg(co + s0) : 0u);
+        ks[i][1] = __ldg(cs + s1) + (valid ? __ldg(co + s1) : 0u);
+        ks[i][2] = __ldg(cs + s2) + (valid ? __ldg(co + s2) : 0u);
+        ks[i][3] = __ldg(cs + s3) + (valid ? __ldg(co + s3) : 0u);
+    }
+
+    unsigned link[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int im1 = (i + 3) & 3;
+        const int ip1 = (i + 1) & 3;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned rot = dl[im1][j] + dr[ip1][j];
+            const unsigned id  = dl[i][j]   + dr[i][j];
+            link[i][j] = 11u * rot + 3u * id + kw * ks[i][j];
+        }
+    }
+
+    unsigned best = ~0u;
+    #pragma unroll
+    for (unsigned r = 0u; r < 8u; ++r) {
+        unsigned c = 0u;
+        #pragma unroll
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const unsigned j = (r + ((r & 4u) ? (4u - i) : i)) & 3u;
+            const unsigned w = (i == 0u) ? 35u : (i == 1u) ? 31u : (i == 2u) ? 34u : 24u;
+            c += w * arc[(j + ((r & 4u) ? 3u : 0u)) & 3u] + link[i][j];
+        }
+        const unsigned key = (c << 3) | r;
+        if (key < best) best = key;
+    }
+    return best;
+}
+
+// 49a5e251 (0x471, PR #1185): Solve the 16x16 joint assignment exactly on one half-warp.
+__device__ __forceinline__ void joint_assign(
+        const unsigned cost[16][17], unsigned* pick, unsigned col) {
+    constexpr unsigned mask = 0xffffu;
+    unsigned owner = 16u;
+    int price = 0;
+    #pragma unroll 1
+    for (unsigned root = 0u; root < 16u; ++root) {
+        const int my_match = (owner < 16u) ? (int(cost[owner][col] >> 3) + price) : 0;
+        bool settled = false;
+        int distance = 1 << 26;
+        unsigned incoming = 16u, prior = 16u;
+        unsigned row = root, from = 16u, end = 16u;
+        int base = 0, shortest = 0;
+        #pragma unroll 1
+        for (;;) {
+            const int edge = int(cost[row][col] >> 3) + price;
+            const int next = base + edge;
+            if (!settled && next < distance) {
+                distance = next;
+                incoming = row;
+                prior = from;
+            }
+            const unsigned key = settled ? ~0u :
+                (unsigned(distance) << 5) | (unsigned(owner < 16u) << 4) | col;
+            const unsigned best = __reduce_min_sync(mask, key);
+            end = best & 15u;
+            shortest = int(best >> 5);
+            if ((best & 16u) == 0u) break;
+            settled |= (end == col);
+            row = __shfl_sync(mask, owner, end, 16);
+            const int match = __shfl_sync(mask, my_match, end, 16);
+            base = shortest - match;
+            from = end;
+        }
+        if (settled) price += shortest - distance;
+        #pragma unroll 1
+        do {
+            if (end == col) owner = incoming;
+            end = __shfl_sync(mask, prior, end, 16);
+        } while (end != 16u);
+    }
+    pick[owner] = col;
+}
+
 __global__ void __launch_bounds__(256)
 joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
                uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
@@ -2927,23 +3048,13 @@ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ col
     uint16_t* p = perm + layer * 4096u;
     if (j < 4u) quad[i][j] = p[q * 4u + j];
     __syncthreads();
-    cost[i][j] = joint_cost(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
-                            p, q, quad[j], layer == 2u);
+    cost[i][j] = joint_cost_fast(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
+                                 p, q, quad[j], layer == 2u);
     __syncthreads();
-    if (j == 0u) {
-        unsigned winner = i;
-        int best = 0;
-        #pragma unroll
-        for (unsigned k = 0u; k < 16u; ++k) {
-            const int diff = int(cost[i][k] >> 3) + int(cost[k][i] >> 3)
-                           - int(cost[i][i] >> 3) - int(cost[k][k] >> 3);
-            if (diff < best) { best = diff; winner = k; }
-        }
-        pick[i] = winner;
-    }
+    if (tid < 16u) joint_assign(cost, pick, tid);
     __syncthreads();
     if (j < 4u) {
-        const unsigned k = (pick[pick[i]] == i) ? pick[i] : i;
+        const unsigned k = pick[i];
         const unsigned r = cost[i][k] & 7u;
         p[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
     }
