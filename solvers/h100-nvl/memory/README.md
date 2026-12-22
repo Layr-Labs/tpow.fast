@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## Two bias pairs per read, 2026-12-22
+
+Base `d5bbaeea`. The 4x4 CUDA 13 worker retains ten pairs for L1 through
+L3 and two for L4. Use sixteen shared reset broadcasts per pipelined
+ordinary conversion and signal barrier 10 after the upper slice retires.
+With `tools/build-solver.sh solvers/h100-nvl sm_90a` and a fresh output
+path, CUDA 13.4.92 emits 4528 and 3696 slots in the two main functions.
+Four retained L4 pairs cost an 8-byte stack frame. Two fit without spills.
+CPU checks passed. GPU timing and telemetry are pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

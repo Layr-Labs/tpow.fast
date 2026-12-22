@@ -33,6 +33,7 @@
 #include "amx.h"
 #include "tpow_device.cuh"
 #include "wire_layout.h"
+#include "bias_vectors.cuh"
 #include "schedule.cuh"
 
 #ifndef TPOW_AUX_OVERLAP
@@ -344,7 +345,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_PIPE_L3_SPIN_NS 0u  // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
 #endif
 #ifndef TPOW_L34_BIAS_PAIRS
-#define TPOW_L34_BIAS_PAIRS 10     // Routed CUDA 13 L3 bias preloads (L4 Main capped at 8 to prevent spills).
+#define TPOW_L34_BIAS_PAIRS 10     // Even number of early L3 bias pairs on the CUDA 13 square path.
 #endif
 #ifndef TPOW_L34_ADVANCE_SS
 #define TPOW_L34_ADVANCE_SS 1      // 1: advance_ss descriptor stepping in routed L3/L4 Main (mirrors Front L12)
@@ -353,7 +354,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST 1        // Retain fixed bias prefixes where the register budget permits.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -722,11 +723,50 @@ __device__ __forceinline__ void set_koff_pair(uint32_t& a, uint32_t& b, uint32_t
     }
 }
 
+// Only hidden layers have this layout. A quartet of lanes spans one N16
+// group. Each lane uses two consecutive pairs and always loads an even pair.
+__device__ __forceinline__ uint4 load_bias4(const uint32_t* b, unsigned pair, unsigned lane) {
+    const unsigned src = __cvta_generic_to_shared(b + bias_vectors::pair_word(pair, lane));
+    uint4 v;
+    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(src) : "memory");
+    return v;
+}
+
+template<int Pairs>
+__device__ __forceinline__ void prime_bias4(uint2* early, const uint32_t* b, unsigned lane) {
+    static_assert((Pairs & 1) == 0 && Pairs >= 0 && Pairs <= 32);
+    #pragma unroll
+    for (int j = 0; j < Pairs; j += 2) {
+        const uint4 v = load_bias4(b, j, lane);
+        early[j] = make_uint2(v.x, v.y);
+        early[j+1] = make_uint2(v.z, v.w);
+    }
+}
+
+// Calls traverse pairs in order. Even prefixes end on a vector boundary,
+// so the odd half always follows the even load in the same unrolled loop.
+template<int Pairs>
+__device__ __forceinline__ uint2 hidden_bias_pair(const uint32_t* b, unsigned pair, unsigned lane,
+                                                  uint4& chunk, const uint2* early = nullptr) {
+    static_assert((Pairs & 1) == 0 && Pairs >= 0 && Pairs <= 32);
+    if constexpr (Pairs != 0) {
+        if (pair < Pairs) return early[pair];
+    }
+    if ((pair & 1u) == 0u) {
+        chunk = load_bias4(b, pair, lane);
+        return make_uint2(chunk.x, chunk.y);
+    }
+    return make_uint2(chunk.z, chunk.w);
+}
+
 template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, int BiasPairs = 4, bool YPolEN = false, int EpiRefill4 = 0, bool LateThread = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr,
                                          uint64_t y_pol_in = 0ull, uint32_t rkoff = 0u, uint32_t koff_smem = 0u) {
     // Alternate GPR and shared refills as in dumbjack's PR #791.
+    // As in PR #1202, PTX volatile prevents merging the broadcasts.
+    // Here half the reset words use shared memory on all three layers.
     static_assert(EpiRefill4 == 0 || (EpiRefill4 == 2 && Preload));
     int tid = threadIdx.x;
     if constexpr (LateThread) asm volatile("" : "+r"(tid));
@@ -740,10 +780,15 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         uint32_t v[2][16];
+        uint4 chunk{};
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            uint2 b = (Preload && 8 * g + j < BiasPairs) ? prefetched[8 * g + j] :
-                *reinterpret_cast<const uint2*>(bias + g * 64 + j * 8 + lane * 2);
+            uint2 b;
+            if constexpr (!Preload) {
+                b = *reinterpret_cast<const uint2*>(bias + g * 64 + j * 8 + lane * 2);
+            } else {
+                b = hidden_bias_pair<BiasPairs>(bias, 8 * g + j, lane, chunk, prefetched);
+            }
             const uint32_t b0_val = (Preload && TPOW_RF_BANK_SWAP) ? b.y : b.x;
             const uint32_t b1_val = (Preload && TPOW_RF_BANK_SWAP) ? b.x : b.y;
             #pragma unroll
@@ -759,7 +804,7 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
             }
             if constexpr (Preload && EpiRefill4 == 2) {
                 if ((j & 1) == 0) {
-                    asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                    asm volatile("ld.volatile.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
                                  : "=r"(next[g * 32 + j * 4]), "=r"(next[g * 32 + j * 4 + 1]),
                                    "=r"(next[g * 32 + j * 4 + 2]), "=r"(next[g * 32 + j * 4 + 3])
                                  : "r"(koff_smem));
@@ -990,6 +1035,7 @@ constexpr int kStages = 2;  // Return indices use t mod 4 for two physical stage
 constexpr int kBiasOffset = kStages * (kStageBytes + 16) + 32;
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
 constexpr int kSmem = kHeadBarOffset + 32;
+static_assert(kBiasOffset % 16 == 0 && kBiasBytes == 256 * sizeof(uint32_t));
 
 
 __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -1022,9 +1068,10 @@ __device__ __forceinline__ void head_epilogue(uint32_t* c, int row, int col, con
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
         uint32_t v[2][8];
+        uint4 chunk{};
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+            const uint2 b = hidden_bias_pair<0>(bias, 4 * kc + jj, t, chunk);
             const uint32_t b0_val = TPOW_RF_BANK_SWAP ? b.y : b.x;
             const uint32_t b1_val = TPOW_RF_BANK_SWAP ? b.x : b.y;
             #pragma unroll
@@ -1093,9 +1140,10 @@ __device__ __forceinline__ void head_epilogue_wg(uint32_t* c, int row, int col, 
     #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
         uint32_t v[2][8];
+        uint4 chunk{};
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+            const uint2 b = hidden_bias_pair<0>(bias, 4 * kc + jj, t, chunk);
             const uint32_t b0_val = TPOW_RF_BANK_SWAP ? b.y : b.x;
             const uint32_t b1_val = TPOW_RF_BANK_SWAP ? b.x : b.y;
             #pragma unroll
@@ -1416,10 +1464,10 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 
     auto quant_kc = [&](int kc, uint32_t out_a[4]) {
         uint32_t v[2][8];
+        uint4 chunk{};
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            uint2 b = (kc * 4 + jj < BiasPairs) ? prefetched[kc * 4 + jj]
-                                                : *reinterpret_cast<const uint2*>(bias + kc * 32 + jj * 8 + t * 2);
+            const uint2 b = hidden_bias_pair<BiasPairs>(bias, 4 * kc + jj, t, chunk, prefetched);
             const uint32_t b0_val = TPOW_RF_BANK_SWAP ? b.y : b.x;
             const uint32_t b1_val = TPOW_RF_BANK_SWAP ? b.x : b.y;
             #pragma unroll
@@ -1472,7 +1520,8 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    // CUDA 13 signals at the WG2 join before requesting W5 (PRs #1195 and #1198).
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -2154,12 +2203,7 @@ hidden(const int8_t* __restrict__ x,
             }
 #endif
             if ((!HEAD || (TPOW_HEAD_OPT && TPOW_HEAD_WGMMA)) && t == 15) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2);
-                    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];"
-                                 : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory");
-                }
+                prime_bias4<4>(first_bias, tile_bias, tid & 3);
             }
             cute::warpgroup_wait<0>();
             #pragma unroll
@@ -2719,11 +2763,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             } \
             if (t == 15) { \
                 if (!kPersistBiasL12 || iter == 0u) { \
-                    for (int j = 0; j < kFirstBiasPairs; ++j) { \
-                        unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
-                        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
-                                     : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
-                    } \
+                    prime_bias4<kFirstBiasPairs>(first_bias, tile_bias, tid & 3); \
                 } \
             } \
             cute::warpgroup_wait<0>(); \
@@ -2749,7 +2789,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             TPOW_L12_STAGE_INLINE(14u);
             TPOW_L12_STAGE_INLINE(15u);
         } else {
-            #pragma unroll 4
+            // Two stages keep the CUDA 12 routed body within the register budget.
+            #pragma unroll (kRouted ? 2 : 4)
             for (unsigned tt = 0; tt < 16; ++tt) TPOW_L12_STAGE_INLINE(tt);
         }
 #undef TPOW_L12_STAGE_INLINE
@@ -3121,7 +3162,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
             constexpr bool kBatch8En = (TPOW_WGMMA_BATCH8 == 1 || TPOW_WGMMA_BATCH8 == 2);
 
 #if TPOW_BIAS_PERSIST
-            static_assert(4 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
+            static_assert(4 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10 && TPOW_L34_BIAS_PAIRS % 2 == 0);
             constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4 || Regular == 1) && (__CUDACC_VER_MAJOR__ >= 13);
             constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (Regular == 1 || kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
             constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
@@ -3137,7 +3178,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 const unsigned bank_cur = ((Regular >= 0) ? (Regular == 0) : (M == 1 && (!SwapAB || ((cta_meta & 2u) != 0u)))) ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
 #if !TPOW_BIAS_PERSIST
-                static_assert(4 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
+                static_assert(4 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10 && TPOW_L34_BIAS_PAIRS % 2 == 0);
                 constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4 || Regular == 1) && (__CUDACC_VER_MAJOR__ >= 13);
                 constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (Regular == 1 || kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
                 constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
@@ -3215,11 +3256,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     } \
                     if (t == 15) { \
                         if (!kPersistBiasL3 || iter == 0u) { \
-                            for (int j = 0; j < kFirstBiasPairsL3; ++j) { \
-                                unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
-                                asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
-                                             : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
-                            } \
+                            prime_bias4<kFirstBiasPairsL3>(first_bias, tile_bias, tid & 3); \
                         } \
                     } \
                     cute::warpgroup_wait<0>(); \
@@ -3238,7 +3275,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     TPOW_L3_STAGE_INLINE(14u);
                     TPOW_L3_STAGE_INLINE(15u);
                 } else {
-                    #pragma unroll 4
+                    // Match the CUDA 12 routed L1/L2 body.
+                    #pragma unroll (kRouted ? 2 : 4)
                     for (unsigned tt = 0u; tt < 16u; ++tt) TPOW_L3_STAGE_INLINE(tt);
                 }
 #undef TPOW_L3_STAGE_INLINE
@@ -3455,9 +3493,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                             TPOW_HEAD_UBLK_OPT && TPOW_HEAD_UBLK_DEFER;
 
 #if TPOW_BIAS_PERSIST
-            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
+            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 2 : 6) : 4;
             constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
-            constexpr bool kPersistBiasL4 = (M == 4);
+            // The CUDA 13 routed path fits just one persistent vector after the reset change.
+            constexpr bool kPersistBiasL4 = M == 4 && (!kRouted || __CUDACC_VER_MAJOR__ >= 13);
             uint2 first_bias[kFirstBiasPairsL4];
 #endif
 
@@ -3470,7 +3509,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 const unsigned bank_cur = is_sup_c ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
 #if !TPOW_BIAS_PERSIST
-                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
+                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 2 : 6) : 4;
                 constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
                 constexpr bool kPersistBiasL4 = false;
                 uint2 first_bias[kFirstBiasPairsL4];
@@ -3610,6 +3649,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* WG2 has retired its upper X slice. WG0 uses a separate slice. */ \
+                            if constexpr (kRouted && TPOW_HEAD_REDG && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
@@ -3650,11 +3692,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         } \
                         if (t == 15) { \
                             if (!kPersistBiasL4 || iter == 0u) { \
-                                for (int j = 0; j < kFirstBiasPairsL4; ++j) { \
-                                    unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
-                                    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
-                                                 : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
-                                } \
+                                prime_bias4<kFirstBiasPairsL4>(first_bias, tile_bias, tid & 3); \
                             } \
                         } \
                         if constexpr (kRouted && (Phase) == 13u) { \
@@ -5301,7 +5339,10 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
                      : "l"(reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u) + tid), "l"(ef_pol));
         reinterpret_cast<uint4*>(s_row)[tid] = rv;
     }
-    if (tid == 0) dst_b[TPOW_RF_BANK_SWAP ? (t ^ 1) : t] = raw_b[src_row];
+    if (tid == 0) {
+        const unsigned word = TPOW_RF_BANK_SWAP ? (t ^ 1) : t;
+        dst_b[bias_vectors::scatter(word)] = raw_b[src_row];
+    }
     __syncthreads();
 
     const int panel = tid >> 3;        // 0..31
