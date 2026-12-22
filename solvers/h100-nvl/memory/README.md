@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Post the next retained activation before projection adds, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. In the CUDA 13 square closing
+path, issue the next step-one input after releasing the completed
+projection and before its eight global additions. The empty
+wait and last-visit check stay in place. The closing function
+keeps 3720 slots and 168 registers. The sum of encoded spacings
+between the matrix wait and the multicast drops from 354 to 125.
+A host trace checked 2121984 lane decisions and 2200448 receiver
+packets. The earlier wait can expose peer latency.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
