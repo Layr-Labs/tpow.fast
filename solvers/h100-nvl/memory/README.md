@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## A reordered tile boundary in L1-L4, 2026-12-22 UTC
+
+[Give every warpgroup three foreign batches at the end of a tile](tileturn.md).
+Base: `d5bbaeea`. Same products on the same bytes, in another order at the
+boundary. Expected gain from a fitted model only. Not run on a GPU when written.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
