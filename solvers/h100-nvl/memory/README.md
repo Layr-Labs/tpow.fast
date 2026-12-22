@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Byte selection during fixed-point conversion, 2026-12-22
+
+PR 1229 measured 1306.379 TOPS on the H100 NVL at 367.16 W
+and 1408.18 MHz, with a 0.2465 percent spread. Keep its transfer
+and scheduling choices. For CUDA 13, preserve three source bytes
+in the first PRMT pair and take the four high bytes with 0x5713.
+A static analysis of the two square kernels favored 0x3270 in
+a search of 590 valid repeated selectors. All 2640 changed sm_90a
+instructions differ only in the selector on CUDA 13.4.92. All
+91712 CUDA 12.8 instruction slots match the control. Host checks
+include all 128 basis bits. GPU timing and power remain to be tested.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
