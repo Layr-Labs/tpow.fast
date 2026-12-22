@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Reuse the warp election for the projection copy, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep the early release of
+group 0. For the CUDA 13 square closing workers, use the
+elected lane in warp 8 and read the output column from the
+existing tile metadata. Let the compiler prepare the cache
+policy early. The gate and the weight copy have one barrier
+transaction instruction between them instead of sixteen
+mixed instructions. The host checks cover all 5040 maps and
+all possible issuer lanes. The measured effect is uncertain
+because group 2 still has other projection work to do.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
