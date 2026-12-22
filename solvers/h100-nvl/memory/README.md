@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Six rows per activation packet on the dual 2D path, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Use its conversion and W3/W4 maps.
+The CUDA 13 routed activation packets now have six rows of 256
+uint64 elements each, the same pitch as the closing weight map.
+A comparison of all 91992 sm_90a slots against PR 1237 found just
+37 USHF, 6 UIMAD and 5 ULEA immediates changing. CUDA 12.8 matched
+at every slot. The address test covered 17571840 possible packet
+starts, including 4043434 beyond 4 GiB, and all 12288 inner bytes.
+No change to the requested byte count. GPU measurement pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
