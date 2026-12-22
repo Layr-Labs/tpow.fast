@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Four-axis transfer for the first two matrices, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. A middle pair of 4 KiB
+blocks in each 16 KiB region contributes one to the existing
+placement parity. Four pairs replace eight individually placed
+blocks in a 32 KiB request. The 64 MiB staging buffer now
+holds 32 MiB of front data across both halves. The square
+opening kernel falls from 4664 to 4536 slots with unchanged
+registers. Host checks covered 268435456 bytes, every half
+mask and seven invalid variants. Extra page coverage and
+set conflicts could outweigh the reduction in address work.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
