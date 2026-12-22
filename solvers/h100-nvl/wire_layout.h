@@ -22,9 +22,28 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+#ifndef TPOW_W_GROUP4
+#define TPOW_W_GROUP4 0
+#endif
+// Keep pairs of K128 panels adjacent within each strip. The pair
+// plane still advances 1 MiB per two panels. Thus a W operand in a
+// K256 Side stage needs only one 64 KiB bulk operation. Main and Mid
+// retain 32 KiB and select their half independently using the low row.
+static_assert(TPOW_W_GROUP4 == 0);
+constexpr unsigned kWPanelStride = 4096u * 128u; // for EVEN panel indices
+constexpr unsigned kWHalfPair = 256u * 128u;
+WIRE_HD constexpr unsigned strip_origin(unsigned fc) {
+    return fc * 2u * kWHalfPair;
+}
+WIRE_HD constexpr unsigned panel_delta(unsigned panel) {
+    return (panel & ~1u) * kWPanelStride + (panel & 1u) * kWHalfPair;
+}
+WIRE_HD constexpr unsigned panel_origin(unsigned panel, unsigned col) {
+    return panel_delta(panel) + strip_origin(col >> 8);
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return panel_origin(packed_k >> 7, row) + panel_byte<W>(row & 255u, packed_k & 127u);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {

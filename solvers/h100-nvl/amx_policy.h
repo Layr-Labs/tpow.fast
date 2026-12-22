@@ -29,8 +29,8 @@ inline int pause_ns(uint64_t w0, uint64_t p0, uint64_t w, uint64_t p, bool vnni 
     const unsigned tgt_pct = vnni ? unsigned(vnni_target) : unsigned(target);
     const unsigned cap_pct = vnni ? unsigned(vnni_cap) : 179u;
     const uint64_t grace_ns = vnni ? (uint64_t(TPOW_VNNI_GRACE_MS) * 1000000ull) : 50000000ull;
-    const uint64_t res_ns = vnni ? 1500000ull : reserve;
-    const Wide max_dt = vnni ? 400000u : 800000u;
+    const uint64_t res_ns = vnni ? 350000ull : reserve;
+    const Wide max_dt = vnni ? 50000u : 800000u;
     if (elapsed>=grace_ns && used*100>=elapsed*cap_pct) return -1;
     const Wide wake=((used+res_ns)*100+tgt_pct-1)/tgt_pct;
     if (elapsed>=wake) return 0;
