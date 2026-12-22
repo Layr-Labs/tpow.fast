@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Per-word byte selectors in all four square conversions, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS at 366.11 W on H100 NVL. Its colder
+start complicates comparison with PR 1229. Return to PR 1237 after
+PR 1240 measured 1305.846. Specializing each pair of intermediate
+permutations for the compiler's register reuse increases the count
+of preserved byte positions from 371 to 461. The CUDA 13.4.92
+sm_90a build changes 83 PRMT immediates and reorders 26 UMOV slots
+in seven groups. No new instruction slots or spills. Host tests
+checked 4734976 words and symbolic byte paths. GPU result pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
