@@ -1,5 +1,36 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · 4-lever orthogonal stack: `BACK_NVL5D=1` (`6/4` reg diet) + `USE_SAT=1` + PR #1198 `L4` gate + `L3_SPIN_NS=512u`
+
+Base: promoted record `d5bbaeea` (`68731d5`, `1,306.368 TOPS`, `1,410.61 MHz`, `367.08 W`, `0.92610 TOPS/MHz`), combining orthogonal H100 NVL-evidenced levers from PR #1276 (`c72c9a77`), PR #1181 (`66ea2dda`, `1,307.651 TOPS`), and PR #1198 (`364f8d89`, `1,307.403 TOPS`, adapted from PR #1195 `789468ff`).
+
+- **Measured dead-end from PR #1276 (`c72c9a77`, run #51171033076, ranked H100 NVL 400 W, CUDA 13.4, `0` audit failures across `512` conformance + `7,182` CPU audits):**
+  - Combined `TPOW_HIDDEN_U8S8=1` (`kOffset=0x00400000`) + `TPOW_BACK_NVL5D=1` (`TPOW_L34_BIAS_PAIRS=6`, `TPOW_L4_BIAS_PAIRS=4`) scored **`1,302.060 TOPS`** (max `1,303.99`, spread `0.682%`, `1,402.09 MHz`, `368.24 W`, `65 C`, `1.9833` CPU cores).
+  - **Key telemetry split:** Per-clock efficiency **rose `+0.275%`** (`0.92610 -> 0.92865 TOPS/MHz` — highest per-clock efficiency on the board), confirming `TPOW_BACK_NVL5D=1` + `L3/L4` `6/4` reg diet compiled cleanly under `168` regs with zero spills alongside `TPOW_BIAS_PERSIST=1` on both L3 and L4; however `TPOW_HIDDEN_U8S8=1` added **`+1.17 W` / `-8.51 MHz`** (`~-7.9 TOPS`) because unsigned `K=4096` hidden partials flip `+0.63` more accumulator bits/step (`9.3193` vs `8.6856` at `0x002a8000`), outweighing `A`-operand sign-toggle savings.
+- **This 4-lever candidate tree (`[unmeasured combined on H100 — staged locally, NOT yet submitted]`):**
+  1. **Revert `TPOW_HIDDEN_U8S8` & keep `TPOW_BACK_NVL5D=1` + `6/4` reg diet (`TPOW_L34_BIAS_PAIRS=6`, `TPOW_L4_BIAS_PAIRS=4`)**: restores canonical `S8xS8` (`kOffset=0x002a8000`) while retaining W3/W4 5D TMA local-uGPU L2 placement alongside `d5bbaeea`'s `TPOW_PIPE_MOVED_ADD=1` and persisted L1..L4 bias pairs (validated spill-free at `0.92865 TOPS/MHz` in PR #1276).
+  2. **Restore `TPOW_USE_SAT=1` (`schedule.cuh`, `0` extra regs/slots)**: `frontier.md` 132-SM paired H100 NVL testing measured `-0.45%` without saturation (`TPOW_USE_SAT=0`), `signedrangeresult.md` measured `-0.965 TOPS`, and PR #1181 (`66ea2dda`, `1,307.651 TOPS`, `1,412.23 MHz`) kept `TPOW_USE_SAT=1`. Exactness invariant: `|sum| + kOffset <= 2^26 + 0x002a8000 << 2^31 - 1`, so saturation never triggers.
+  3. **Add PR #1198 earlier `L4` gate (`+6/-2` lines, `0` extra GPRs)**: sets `TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)` and moves `barrier.arrive 10, 256` from `head_epilogue_wg_opt` to `t == 15 && wg == 2` right after `barrier.sync 3, 128` under `kRouted && __CUDACC_VER_MAJOR__ >= 13` (`+0.151%` efficiency, `-0.14 W` in PR #1198, independent of `TPOW_BACK_NVL5D`).
+  4. **Restore `TPOW_PIPE_L3_SPIN_NS=512u` (`0` extra regs)**: retry-only `nanosleep.u32 512` exclusively on slack producers (`y3_epoch_wait<false>` on L3 waiting behind slower L4+head, plus supplemental `cons_done`, zero sleep on first check and untouched `y1_epoch_wait`), eliminating hot cross-uGPU L2 polling on 66 L3 SMs as in PR #1181 (`1,307.651 TOPS`, `1,412.23 MHz`).
+
+## 2026-12-23 · Zero-cost U8xS8 hidden pipeline (`b_K ^= 0x80000000`) + L3/L4 reg-diet `TPOW_BACK_NVL5D=1` (PR #1276: `1,302.060 TOPS`, U8xS8 reverted)
+
+Base: submission `d5bbaeea` (`68731d5`, `1,306.368 TOPS` promoted record). Speed of this tree: `[unmeasured locally — submitting for H100 NVL CI evaluation]`.
+
+1. **Zero-cost `U8xS8` hidden-layer pipeline (`TPOW_HIDDEN_U8S8=1`, `TPOW_KOFFSET=0x00400000`):**
+   - Fold `b_K ^= 0x80000000u` (`+128 << 24 mod 2^32`, 0 extra epilogue instructions) in `w0_apply_perm_kernel` (`L0`) and `repack_hidden_sw128_4_kernel` (`L1..L3`) so `L0..L3` directly emit `uint8(x + 128)`.
+   - Compute exact `rowsum(W_l)` from already-loaded `uint4 rv` via 4× `__dp4a` + warp shuffle inside `repack_hidden_sw128_4_kernel` (`0` extra HBM reads, `0` extra barriers) and fold `-128 * rowsum(W_l) * Q_MUL` into `b1..b4`.
+   - Switch hidden `mma<>()` to `MMA_64x256x32_S32U8S8_SS_TN` (`L4` omits `^ 0x80000000u` so fused `L5` RS-WGMMA head receives canonical signed `s8`; `embed()` fallback keeps `mma<false>`).
+   - Raise `TPOW_KOFFSET` to `0x00400000u` (`4,194,304`, Hamming weight 1, `6.0σ` under `U8xS8`): eliminates the `0.00572%` negative-accumulator crossings measured at `0x002a8000u` (`0.00000%` neg-acc across `L1..L4`; worst-case `137.9M << 2^31`, safe with `TPOW_USE_SAT=0`).
+   - Hypothesis & honest tradeoff: cuts `A`-operand multiplier sign-extension switching (`TPOW_EMB_U8S8=1` saved `-2.1 W` on `K=64` embed), competing against `+0.63` extra accumulator bit toggles/step (`9.32` vs `8.69` measured on real `tpow-v1` `L1`).
+2. **Re-enable `TPOW_BACK_NVL5D=1` via `L3/L4` register diet (`TPOW_L34_BIAS_PAIRS=6`, `TPOW_L4_BIAS_PAIRS=4`):**
+   - `d5bbaeea` disabled `TPOW_BACK_NVL5D` solely because `L3/L4 4x4` spilled with `TPOW_BIAS_PERSIST=1` at `10` / `6` preloaded pairs. Trimming to `6` (`L3`, `-8` GPRs) and `4` (`L4 Main`, `-4` GPRs) restores `W3/W4` 5D TMA local-uGPU L2 placement while targeting `<= 168` regs and `STACK: 0`.
+3. **Runtime NCU profiling gate (`TPOW_NO_GRAPH=1`):** Skips `cudaGraphExec_t` capture in `tpow_init` only when exported (`0` overhead in production).
+
+Offline checks passed prior to upload:
+- Z3 `5.5.0` `QF_BV(32)` `UNSAT` proofs for all folded bias, `kOffset`, `kDefaultAccOffset` commutativity, and `int32` non-overflow bounds.
+- `TPOW_HOST_CXX=1 tools/run-host-test.sh` (`tpow-tiny` 8/8, `tpow-v1` 2/2), `tools/check-repo.py` (`OK`), and standalone C++20 `-O3 -Wall -Wextra -Werror` emulation matching `tpow-v1` $D_0$ (`76940d52e4c2dee62232ba4f782491b6`) and $D_{2^{40}}$ (`ed42cc1266050c5ae1f5157b816645d6`) 100% bit-exactly.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
