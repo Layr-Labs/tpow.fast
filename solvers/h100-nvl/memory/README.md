@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Counted returns at the two retained slots, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep its transfer layout. In the
+CUDA 13 square paths, only the three other row ranks can issue an
+overwrite on the next visit's first two steps. Keep BAR6 and BAR7
+and count those row votes as 5+1+1 or 1+1+1 on the normal phases.
+This takes the standard notifications per cluster visit from 1280
+to 1216. L4 still returns its additional upper credits separately.
+Against PR 1237 the front and back add 32 and 24 sm_90a slots
+respectively with no change in register count and no spills. A host
+dependency test checked 24832 events and six bad configurations.
+GPU result pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
