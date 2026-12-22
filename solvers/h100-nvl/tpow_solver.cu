@@ -73,7 +73,10 @@
 #endif
 // Wave #63 Super-Union 1-flag A/B macros:
 #ifndef TPOW_BACK_NVL5D
-#define TPOW_BACK_NVL5D 0     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
+#define TPOW_BACK_NVL5D 1     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), paired w/ TPOW_L34_BIAS_PAIRS=6 reg diet); 0: 1D UBLKCP W3/W4
+#endif
+#ifndef TPOW_HIDDEN_U8S8
+#define TPOW_HIDDEN_U8S8 1    // 1: zero-cost U8xS8 hidden-layer pipeline (L0..L3 fold b_K^=0x80000000; L1..L4 fold -128*rowsum(W_l)*Q_MUL + MMA_64x256x32_S32U8S8_SS_TN; L4 emits s8 for L5 head)
 #endif
 #ifndef TPOW_NVL5D_L2P
 #define TPOW_NVL5D_L2P 128    // 128: L2_128B (live proven); 64: L2_64B; 0: NONE (256 killed in PR #1119: -2.64T/+0.84W)
@@ -344,7 +347,10 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_PIPE_L3_SPIN_NS 0u  // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
 #endif
 #ifndef TPOW_L34_BIAS_PAIRS
-#define TPOW_L34_BIAS_PAIRS 10     // Routed CUDA 13 L3 bias preloads (L4 Main capped at 8 to prevent spills).
+#define TPOW_L34_BIAS_PAIRS 6      // Routed CUDA 13 L3 bias preloads (6 saves 8 GPRs vs 10 so TPOW_BACK_NVL5D=1 + TPOW_BIAS_PERSIST=1 stay <=168 regs, STACK:0).
+#endif
+#ifndef TPOW_L4_BIAS_PAIRS
+#define TPOW_L4_BIAS_PAIRS 4       // Routed CUDA 13 L4 Main bias preloads (4 saves 4 GPRs vs 6 so L4+head w/ TPOW_BACK_NVL5D=1 stays <=168 regs, STACK:0).
 #endif
 #ifndef TPOW_L34_ADVANCE_SS
 #define TPOW_L34_ADVANCE_SS 1      // 1: advance_ss descriptor stepping in routed L3/L4 Main (mirrors Front L12)
@@ -404,6 +410,8 @@ static_assert(0 <= TPOW_HEAD_UBLK_DEFER && TPOW_HEAD_UBLK_DEFER <= 1);
 static_assert(0 <= TPOW_W5_TMA && TPOW_W5_TMA <= 1);
 static_assert(0 <= TPOW_RED_EF && TPOW_RED_EF <= 1);
 static_assert(0 <= TPOW_ISSUE_DIET && TPOW_ISSUE_DIET <= 1);
+static_assert(0 <= TPOW_HIDDEN_U8S8 && TPOW_HIDDEN_U8S8 <= 1);
+static_assert(2 <= TPOW_L4_BIAS_PAIRS && TPOW_L4_BIAS_PAIRS <= 8);
 static_assert(0 <= TPOW_RF_BANK_SWAP && TPOW_RF_BANK_SWAP <= 1);
 static_assert(0 <= TPOW_KOFF_DUAL && TPOW_KOFF_DUAL <= 1);
 static_assert(!TPOW_HEAD_REDG || (TPOW_HEAD_OPT && TPOW_HEAD_WGMMA));
@@ -628,7 +636,7 @@ __device__ __forceinline__ void advance_ss(uint64_t& a, uint64_t& b, int da, int
 }
 
 template<size_t... I>
-__device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+__device__ __forceinline__ void mma_s8(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
     using namespace cute::SM90::GMMA;
     auto scale = add ? ScaleOut::One : ScaleOut::Zero;
@@ -642,14 +650,38 @@ __device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool ad
 #endif
 }
 
+template<size_t... I>
+__device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+    using namespace cute::SM90::GMMA;
+    auto scale = add ? ScaleOut::One : ScaleOut::Zero;
+#if TPOW_HIDDEN_U8S8
+#if TPOW_USE_SAT
+    MMA_64x256x32_S32U8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x256x32_S32U8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#else
+#if TPOW_USE_SAT
+    MMA_64x256x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x256x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#endif
+#else
+    (void)a; (void)b; (void)c; (void)add;
+#endif
+}
+
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
 }
 
 // Add a positive accumulator offset to reduce sign transitions. Bias preparation
-// subtracts it before Q_MUL. The absolute dot product is bounded by 2^26.
+// subtracts it before Q_MUL. Bounds: |c| <= 2^26 (S8xS8) or <= 4096*128*255 (U8xS8).
+// Under U8xS8, sigma(c') = 699k -> 0x00400000 (4.19M, Hamming weight 1) keeps >6.0 sigma positive.
 #ifndef TPOW_KOFFSET
-#define TPOW_KOFFSET 0x002a8000u
+#define TPOW_KOFFSET (TPOW_HIDDEN_U8S8 ? 0x00400000u : 0x002a8000u)
 #endif
 constexpr uint32_t kOffset = TPOW_KOFFSET;
 
@@ -822,8 +854,8 @@ __global__ void __launch_bounds__(128) embed(const int8_t* __restrict__ x, const
     uint64_t b = a + 4096 / 16;
     uint32_t c[128] = {};
     cute::warpgroup_arrive();
-    mma(a, b, c, false, std::make_index_sequence<128>{});
-    mma(a + 2, b + 2, c, true, std::make_index_sequence<128>{});
+    mma_s8(a, b, c, false, std::make_index_sequence<128>{});
+    mma_s8(a + 2, b + 2, c, true, std::make_index_sequence<128>{});
     cute::warpgroup_commit_batch();
     cute::warpgroup_wait<0>();
     #pragma unroll
@@ -982,7 +1014,7 @@ __device__ __forceinline__ void release_stage(unsigned empty, unsigned slot) {
 }
 
 // Offset each partial sum to suppress high-bit toggling power on random INT8 data.
-static_assert((1u << 26) + kOffset < (1u << 31));
+static_assert((TPOW_HIDDEN_U8S8 ? (4096u * 128u * 255u) : (1u << 26)) + kOffset < (1u << 31));
 constexpr int kStages = 2;  // Return indices use t mod 4 for two physical stages.
 // Retained W (or X) removes a multicast edge at t=0,1. A fast peer can
 // release that stage before a slow issuer has seen the t=14,15 returns.
@@ -3455,7 +3487,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                             TPOW_HEAD_UBLK_OPT && TPOW_HEAD_UBLK_DEFER;
 
 #if TPOW_BIAS_PERSIST
-            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
+            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L4_BIAS_PAIRS : 6) : 4;
             constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
             constexpr bool kPersistBiasL4 = (M == 4);
             uint2 first_bias[kFirstBiasPairsL4];
@@ -3470,7 +3502,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 const unsigned bank_cur = is_sup_c ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
 #if !TPOW_BIAS_PERSIST
-                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
+                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L4_BIAS_PAIRS : 6) : 4;
                 constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
                 constexpr bool kPersistBiasL4 = false;
                 uint2 first_bias[kFirstBiasPairsL4];
@@ -4978,6 +5010,9 @@ chain1024_u8(const uint8_t* __restrict__ dist_u8, uint16_t* __restrict__ perm) {
 #if TPOW_EMBED_V4 && TPOW_EMB_U8S8
 static_assert(TPOW_W0_PERM_ACTIVE == 1, "TPOW_EMB_U8S8 requires TPOW_W0_PERM_ACTIVE == 1 (bias fold in w0_apply_perm_kernel)");
 #endif
+#if TPOW_HIDDEN_U8S8
+static_assert(TPOW_W0_PERM_ACTIVE == 1, "TPOW_HIDDEN_U8S8 requires TPOW_W0_PERM_ACTIVE == 1 (bias folds in w0_apply_perm_kernel and repack_hidden_sw128_4_kernel)");
+#endif
 
 #if TPOW_W0_PERM_ACTIVE
 // Binary Tensor Core (BMMA.XOR.POPC) 128x128 exact Hamming distance matrix for W0 (512 bits/row = 2 k256 steps).
@@ -5250,6 +5285,7 @@ w0_apply_perm_kernel(const int8_t* __restrict__ raw_w0, const uint32_t* __restri
     uint4* d = reinterpret_cast<uint4*>(dst_w0 + size_t(r) * 64u);
     const uint4 v0 = s[0], v1 = s[1], v2 = s[2], v3 = s[3];
     d[0] = v0; d[1] = v1; d[2] = v2; d[3] = v3;
+    uint32_t b0_folded = raw_b0[src];
 #if TPOW_EMBED_V4 && TPOW_EMB_U8S8
     int rsum = 0;
     rsum = __dp4a(int(v0.x), 0x01010101, rsum); rsum = __dp4a(int(v0.y), 0x01010101, rsum);
@@ -5260,10 +5296,13 @@ w0_apply_perm_kernel(const int8_t* __restrict__ raw_w0, const uint32_t* __restri
     rsum = __dp4a(int(v2.z), 0x01010101, rsum); rsum = __dp4a(int(v2.w), 0x01010101, rsum);
     rsum = __dp4a(int(v3.x), 0x01010101, rsum); rsum = __dp4a(int(v3.y), 0x01010101, rsum);
     rsum = __dp4a(int(v3.z), 0x01010101, rsum); rsum = __dp4a(int(v3.w), 0x01010101, rsum);
-    dst_b0[r] = raw_b0[src] - uint32_t(rsum * 128) * tpow::Q_MUL;
-#else
-    dst_b0[r] = raw_b0[src];
+    b0_folded -= uint32_t(rsum * 128) * tpow::Q_MUL;
 #endif
+#if TPOW_HIDDEN_U8S8
+    // Zero-cost Thm B3b: XOR bit 31 adds 128<<24 mod 2^32 so L0 emits u8(x1+128) for L1 U8xS8.
+    b0_folded ^= 0x80000000u;
+#endif
+    dst_b0[r] = b0_folded;
 }
 #endif
 
@@ -5276,6 +5315,9 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
                              uint32_t* __restrict__ b1, uint32_t* __restrict__ b2,
                              uint32_t* __restrict__ b3, uint32_t* __restrict__ b4) {
     __shared__ __align__(16) uint8_t s_row[4096];
+#if TPOW_HIDDEN_U8S8
+    __shared__ int s_rsum[8];
+#endif
 #if TPOW_REVERSE_REPACK
     // Grid heights 3 and 1 select W4..W2 and W1. Height 4 keeps the unsplit fallback.
     const int layer = (gridDim.y == 1u) ? 0 : (3 - int(blockIdx.y));
@@ -5300,9 +5342,33 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
                      : "=r"(rv.x), "=r"(rv.y), "=r"(rv.z), "=r"(rv.w)
                      : "l"(reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u) + tid), "l"(ef_pol));
         reinterpret_cast<uint4*>(s_row)[tid] = rv;
+#if TPOW_HIDDEN_U8S8
+        // Exact rowsum(W_l[src_row]) from already-loaded rv (0 extra HBM reads; permutation-invariant).
+        int ps = 0;
+        ps = __dp4a(int(rv.x), 0x01010101, ps);
+        ps = __dp4a(int(rv.y), 0x01010101, ps);
+        ps = __dp4a(int(rv.z), 0x01010101, ps);
+        ps = __dp4a(int(rv.w), 0x01010101, ps);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ps += __shfl_down_sync(0xffffffffu, ps, off);
+        if ((tid & 31) == 0) s_rsum[tid >> 5] = ps;
+#endif
     }
+#if !TPOW_HIDDEN_U8S8
     if (tid == 0) dst_b[TPOW_RF_BANK_SWAP ? (t ^ 1) : t] = raw_b[src_row];
+#endif
     __syncthreads();
+#if TPOW_HIDDEN_U8S8
+    if (tid == 0) {
+        const int rsum = s_rsum[0] + s_rsum[1] + s_rsum[2] + s_rsum[3]
+                       + s_rsum[4] + s_rsum[5] + s_rsum[6] + s_rsum[7];
+        // Fold -128*rowsum(W_l) for incoming u8(x_l+128), and XOR 0x80000000 on L1..L3 so outputs
+        // are u8(x_{l+1}+128). L4 (layer==3) emits signed s8 directly for the fused L5 RS-WGMMA head.
+        uint32_t bf = raw_b[src_row] - uint32_t(rsum * 128) * tpow::Q_MUL;
+        if (layer < 3) bf ^= 0x80000000u;
+        dst_b[TPOW_RF_BANK_SWAP ? (t ^ 1) : t] = bf;
+    }
+#endif
 
     const int panel = tid >> 3;        // 0..31
     const int vec = tid & 7;           // 0..7 (16 bytes each)
@@ -7719,6 +7785,10 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     S.host_start[0][0] = S.host_start[0][1] = kPipeBlocks;
 #endif
 #if TPOW_GRID_GRAPHS
+    // AKO4X NCU profiling gate: export TPOW_NO_GRAPH=1 to launch every kernel directly for ncu attribution.
+    const char* no_graph_env = std::getenv("TPOW_NO_GRAPH");
+    const bool no_graph = (no_graph_env != nullptr && no_graph_env[0] == '1');
+    if (!no_graph) {
     try_capture_grid_graphs();
 #if TPOW_PARC4
 #if TPOW_W0_PERM_ACTIVE
@@ -7759,6 +7829,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         destroy_grid_graphs();
     }
 #endif
+    }
 #endif
     if (amx::supported()) {
         // The untimed dummy model checks both the packing path and the
