@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Carry five W panels through the paired L3 loop, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep the sixteen paired steps
+in the main third layer. At the turn, retain the odd panel
+from step 13 as well as both pairs from steps 14 and 15.
+Group 2 gets its own two activation slices first. The other
+groups wait on three local barriers for the rest. Over 16644
+transitions the 48 regular CTAs receive 24.381 GiB fewer
+weight bytes. The trade includes five more bias reads per
+thread and extra waits. Host traces checked copy ranges,
+credits, descriptors and a graph of five consecutive visits.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
