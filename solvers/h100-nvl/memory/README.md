@@ -1,5 +1,13 @@
 # H100 NVL: solver notes
 
+## Saturating only the long signed reductions, 2026-12-22
+
+PR 1198 is the control at 1307.403 TOPS on H100 NVL. Set the SAT
+bit solely for the 4096-term products. All partial sums remain in
+[-63799296, 69894144]. The sm_90a dumps differ by one bit at 1120
+sites on CUDA 13.4.92 and 816 on CUDA 12.8.93. All other encodings
+match. Both host suites and 2097152 partial sums passed. Timing pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

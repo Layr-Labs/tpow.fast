@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -627,16 +627,19 @@ __device__ __forceinline__ void advance_ss(uint64_t& a, uint64_t& b, int da, int
                  : "+l"(a), "+l"(b) : "r"(da), "r"(db));
 }
 
-template<size_t... I>
+// Use the saturating encoding only for full-width hidden dots. The largest
+// absolute partial sum is at most 4096 * 128 * 128 + kOffset. Neither
+// signed overflow nor clipping is reachable. Keep the two-step input path
+// and 32-column projection under the original TPOW_USE_SAT setting.
+template<bool FullDepth = true, size_t... I>
 __device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
     using namespace cute::SM90::GMMA;
     auto scale = add ? ScaleOut::One : ScaleOut::Zero;
-#if TPOW_USE_SAT
-    MMA_64x256x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
-#else
-    MMA_64x256x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
-#endif
+    if constexpr (FullDepth || TPOW_USE_SAT)
+        MMA_64x256x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+    else
+        MMA_64x256x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
 #else
     (void)a; (void)b; (void)c; (void)add;
 #endif
@@ -652,6 +655,7 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 #define TPOW_KOFFSET 0x002a8000u
 #endif
 constexpr uint32_t kOffset = TPOW_KOFFSET;
+static_assert(uint64_t(kOffset) + 4096ull * 128u * 128u < (1ull << 31));
 
 // Carry-free SWAR paired 64-bit head reduction offset (adapted from 0x471 53523dd4).
 // Each partial sums 256 signed int8 products (|sum| <= 2^22). Starting every accumulator
@@ -822,8 +826,8 @@ __global__ void __launch_bounds__(128) embed(const int8_t* __restrict__ x, const
     uint64_t b = a + 4096 / 16;
     uint32_t c[128] = {};
     cute::warpgroup_arrive();
-    mma(a, b, c, false, std::make_index_sequence<128>{});
-    mma(a + 2, b + 2, c, true, std::make_index_sequence<128>{});
+    mma<false>(a, b, c, false, std::make_index_sequence<128>{});
+    mma<false>(a + 2, b + 2, c, true, std::make_index_sequence<128>{});
     cute::warpgroup_commit_batch();
     cute::warpgroup_wait<0>();
     #pragma unroll
@@ -1472,7 +1476,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -3610,6 +3614,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && TPOW_HEAD_REDG && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
