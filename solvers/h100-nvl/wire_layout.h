@@ -22,9 +22,25 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+// Within one MiB exchange the low panel bit with strip bit 0.
+// Both halves of a given strip stay in the same 512 KiB region.
+// A group of four strips has two strips in each region.
+constexpr unsigned kWHalfStride = 1u << 15;
+WIRE_HD constexpr unsigned strip_origin(unsigned fc) {
+    return (fc * 0x88000u) & 0xf0000u;
+}
+WIRE_HD constexpr unsigned pair_origin(unsigned even_panel) {
+    return even_panel << 19;
+}
+WIRE_HD constexpr unsigned panel_offset(unsigned panel) {
+    return pair_origin(panel & ~1u) + (panel & 1u) * kWHalfStride;
+}
+WIRE_HD constexpr unsigned panel_origin(unsigned panel, unsigned col) {
+    return strip_origin(col >> 8) + panel_offset(panel);
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return panel_origin(packed_k >> 7, row) + panel_byte<W>(row & 255u, packed_k & 127u);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
