@@ -73,7 +73,7 @@
 #endif
 // Wave #63 Super-Union 1-flag A/B macros:
 #ifndef TPOW_BACK_NVL5D
-#define TPOW_BACK_NVL5D 0     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
+#define TPOW_BACK_NVL5D 1     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
 #endif
 #ifndef TPOW_NVL5D_L2P
 #define TPOW_NVL5D_L2P 128    // 128: L2_128B (live proven); 64: L2_64B; 0: NONE (256 killed in PR #1119: -2.64T/+0.84W)
@@ -337,11 +337,8 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #ifndef TPOW_PIPE_SUP_STEAL
 #define TPOW_PIPE_SUP_STEAL 1      // The regular groups take 4 final strips on prefilled L12 and 8 on L34.
 #endif
-#ifndef TPOW_PIPE_MOVED_ADD
-#define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
-#endif
 #ifndef TPOW_PIPE_L3_SPIN_NS
-#define TPOW_PIPE_L3_SPIN_NS 0u  // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
+#define TPOW_PIPE_L3_SPIN_NS 512u  // >0: retry-only nanosleep.u32 on slack producers (L3 Main/Mid/SideReg cons_done + L1 Sup_uA sup_cons_done)
 #endif
 #ifndef TPOW_L34_BIAS_PAIRS
 #define TPOW_L34_BIAS_PAIRS 10     // Routed CUDA 13 L3 bias preloads (L4 Main capped at 8 to prevent spills).
@@ -351,9 +348,6 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #endif
 #ifndef TPOW_L34_PEEL_L3
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
-#endif
-#ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -466,7 +460,7 @@ constexpr size_t kPipeRingSupBytes  = 768ull * 4096ull;
 constexpr size_t kPipeSyncWords =
     size_t(kPipeRowStride) * 4ull * 2ull + size_t(kPipeMaxSteps) * 8ull;
 constexpr unsigned kPipeMovedL34 =
-    TPOW_PIPE_SUP_STEAL ? (((kLayerK >= 80u) ? 5u : ((kLayerK >= 64u) ? 4u : 2u)) + TPOW_PIPE_MOVED_ADD) : 0u;
+    TPOW_PIPE_SUP_STEAL ? ((kLayerK >= 80u) ? 5u : ((kLayerK >= 64u) ? 4u : 2u)) : 0u;
 static_assert(32u > 4u * kPipeMovedL34);
 
 // PR 1096 applied a single 48-unit schedule across grid boundaries.
@@ -2550,15 +2544,17 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     const uint32_t bw = low + 192 * 8;
     constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
 
-#if TPOW_BIAS_PERSIST
+    // A live Main CTA uses a fixed bias panel throughout all visits.
+    // The peeled loop spills the accumulator array with CUDA 12.
+    // The lead's two-CTA clusters have a separate bias register limit.
     constexpr bool kPeel = kRouted && __CUDACC_VER_MAJOR__ >= 13;
     constexpr bool kPeelMidSide = !kRouted && Front && (__CUDACC_VER_MAJOR__ >= 13);
     constexpr bool kAdvL12 = (kRouted || (Front && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
     // H2 Mid/Side prefetch count from PR805 07116395 (b79ae36).
     constexpr int kFirstBiasPairs = (!Front && M == 1) ? 2 : (kPeel ? 10 : (kPeelMidSide ? 8 : 4));
-    constexpr bool kPersistBiasL12 = (M == 4) && Front;
+    // Fixed panels, following PR 1177. Alternating panels still reload.
+    constexpr bool kKeepL12 = (M == 4) && Front && (__CUDACC_VER_MAJOR__ >= 13);
     uint2 first_bias[kFirstBiasPairs];
-#endif
 
     #pragma unroll 1
     for (unsigned iter = 0; iter < my_steps; ++iter) {
@@ -2567,18 +2563,6 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         for (int i = 0; i < 128; ++i) c[i] = next[i];
         const unsigned bank_cur = (M == 1 && ((cta_meta & 2u) != 0u)) ? (iter & 1u) : 0u;
         const auto* tile_bias = cached + bank_cur * 256;
-        // A live Main CTA uses a fixed bias panel throughout all visits.
-        // The peeled loop spills the accumulator array with CUDA 12.
-        // The lead's two-CTA clusters have a separate bias register limit.
-#if !TPOW_BIAS_PERSIST
-        constexpr bool kPeel = kRouted && __CUDACC_VER_MAJOR__ >= 13;
-        constexpr bool kPeelMidSide = !kRouted && Front && (__CUDACC_VER_MAJOR__ >= 13);
-        constexpr bool kAdvL12 = (kRouted || (Front && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
-        // H2 Mid/Side prefetch count from PR805 07116395 (b79ae36).
-        constexpr int kFirstBiasPairs = (!Front && M == 1) ? 2 : (kPeel ? 10 : (kPeelMidSide ? 8 : 4));
-        constexpr bool kPersistBiasL12 = false;
-        uint2 first_bias[kFirstBiasPairs];
-#endif
 
 #define TPOW_L12_STAGE_INLINE(t_) do { \
             const unsigned t = (t_); \
@@ -2718,7 +2702,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 release_stage<M, N, kRouted, kLivePair, kAltMid>(release + 8u * (t & 2u), 0); \
             } \
             if (t == 15) { \
-                if (!kPersistBiasL12 || iter == 0u) { \
+                if (!kKeepL12 || iter == 0u) { \
                     for (int j = 0; j < kFirstBiasPairs; ++j) { \
                         unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
                         asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
@@ -3120,14 +3104,13 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
             for (auto& v : next) v = kOffset;
             constexpr bool kBatch8En = (TPOW_WGMMA_BATCH8 == 1 || TPOW_WGMMA_BATCH8 == 2);
 
-#if TPOW_BIAS_PERSIST
             static_assert(4 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
             constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4 || Regular == 1) && (__CUDACC_VER_MAJOR__ >= 13);
             constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (Regular == 1 || kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
             constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
-            constexpr bool kPersistBiasL3 = (M == 4 || Regular == 1);
+            // Fixed panels, following PR 1177. Alternating panels still reload.
+            constexpr bool kKeepL3 = (M == 4 || Regular == 1) && (__CUDACC_VER_MAJOR__ >= 13);
             uint2 first_bias[kFirstBiasPairsL3];
-#endif
 
             #pragma unroll 1
             for (unsigned iter = 0; iter < my_steps_l3; ++iter) {
@@ -3136,14 +3119,6 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 for (int i = 0; i < 128; ++i) c[i] = next[i];
                 const unsigned bank_cur = ((Regular >= 0) ? (Regular == 0) : (M == 1 && (!SwapAB || ((cta_meta & 2u) != 0u)))) ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
-#if !TPOW_BIAS_PERSIST
-                static_assert(4 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
-                constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4 || Regular == 1) && (__CUDACC_VER_MAJOR__ >= 13);
-                constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (Regular == 1 || kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
-                constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
-                constexpr bool kPersistBiasL3 = false;
-                uint2 first_bias[kFirstBiasPairsL3];
-#endif
 
 #define TPOW_L3_STAGE_INLINE(t_) do { \
                     const unsigned t = (t_); \
@@ -3214,7 +3189,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         release_stage<M, N, kRouted, kLivePairL34, kAltMid>(release + 8u * (t & 2u), 0); \
                     } \
                     if (t == 15) { \
-                        if (!kPersistBiasL3 || iter == 0u) { \
+                        if (!kKeepL3 || iter == 0u) { \
                             for (int j = 0; j < kFirstBiasPairsL3; ++j) { \
                                 unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
                                 asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
@@ -3454,12 +3429,11 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
             constexpr bool kHeadUblkDefer = TPOW_HEAD_OPT && TPOW_HEAD_WGMMA && !TPOW_HEAD_REDG &&
                                             TPOW_HEAD_UBLK_OPT && TPOW_HEAD_UBLK_DEFER;
 
-#if TPOW_BIAS_PERSIST
             constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
             constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
-            constexpr bool kPersistBiasL4 = (M == 4);
+            // Fixed panels, following PR 1177. Alternating panels still reload.
+            constexpr bool kKeepL4 = (M == 4) && (__CUDACC_VER_MAJOR__ >= 13);
             uint2 first_bias[kFirstBiasPairsL4];
-#endif
 
             #pragma unroll 1
             for (unsigned iter = 0; iter < my_steps_l4; ++iter) {
@@ -3469,12 +3443,6 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 const bool is_sup_c = (M == 1) ? (SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
                 const unsigned bank_cur = is_sup_c ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
-#if !TPOW_BIAS_PERSIST
-                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
-                constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
-                constexpr bool kPersistBiasL4 = false;
-                uint2 first_bias[kFirstBiasPairsL4];
-#endif
 
 #if TPOW_BACK_NVL5D && TPOW_X_TMA128
 #define TPOW_L4_H4HI_EXTRA_ARGS , bweights, x_ring
@@ -3649,8 +3617,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             } \
                         } \
                         if (t == 15) { \
-                            if (!kPersistBiasL4 || iter == 0u) { \
+                            { \
                                 for (int j = 0; j < kFirstBiasPairsL4; ++j) { \
+                                    if (kKeepL4 && (!kRouted || j < 3) && iter != 0u) continue; \
                                     unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
                                     asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
                                                  : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
@@ -7900,6 +7869,11 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     const bool overlap_b0 = !online_start && S.use_cluster16 &&
                             S.has_bundle0_post_graph && n_units >= uint64_t(kBatchUnits);
     if (overlap_b0) {
+        if (assist && cpu_pack) {
+            amx::begin(seed, first_unit + n_units, n_units);
+            amx::launch_cpu(S.host_model, seed);
+            host.running = true;
+        }
         // Only the startup graph reads a full standalone input in the active
         // pipe. Put it immediately after its own three output grids.
         static_assert(2u * kLeadGrids <= kLayerK + 1u);
@@ -7959,13 +7933,10 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         gpu_done_scheduled = uint64_t(kLeadUnits);
         bundle_idx = 1;
 
-        // 3. Start the optional CPU suffix while the opening graph runs.
-        if (assist) {
+        // 3. Start the optional non-cpu_pack CPU suffix while the opening graph runs.
+        if (assist && !cpu_pack) {
             amx::begin(seed, first_unit + n_units, n_units);
-            if (cpu_pack) {
-                amx::launch_cpu(S.host_model, seed);
-                host.running = true;
-            } else if (gpu_done_scheduled < gpu_units) {
+            if (gpu_done_scheduled < gpu_units) {
                 CK(cudaEventSynchronize(S.host_ready));
                 amx::launch(S.host_model);
                 host.running = true;

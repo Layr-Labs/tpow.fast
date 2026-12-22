@@ -2917,6 +2917,51 @@ __host__ __device__ __forceinline__ unsigned joint_cost(
     return best;
 }
 
+// Directed 3-way cycles + 2-way swaps in joint_exchange.
+// A proposal takes data for i from j, for j from k and for k from i (k == i for swaps).
+// Lowest cyclic rotation identifies a triple; repeated low digit identifies a pair.
+__host__ __device__ __forceinline__ unsigned joint_proposal(
+        const unsigned (&cost)[16][17], unsigned i, unsigned j) {
+    unsigned best = ~0u;
+    if (i != j) {
+        const int ij = int(cost[i][j] >> 3) - int(cost[i][i] >> 3);
+        const int jj = int(cost[j][j] >> 3);
+        #pragma unroll 4
+        for (unsigned k = 0u; k < 16u; ++k) {
+            const int d = ij + (int(cost[j][k] >> 3) - jj)
+                             + (int(cost[k][i] >> 3) - int(cost[k][k] >> 3));
+            if (k == j || d >= 0) continue;
+            unsigned code;
+            if (k == i) {
+                code = (i < j) ? 272u * i + j : 272u * j + i;
+            } else if (i < j && i < k) {
+                code = 256u * i + 16u * j + k;
+            } else if (j < k) {
+                code = 256u * j + 16u * k + i;
+            } else {
+                code = 256u * k + 16u * i + j;
+            }
+            // MODE 3 cost is bounded by 255*(126 + 4*(22+8+64)) = 128010;
+            // 6 * 128010 = 768060 < (1 << 20), so (1 << 20) + 2*d stays strictly in (0, 2^20).
+            const int delta = 2 * d;
+            const unsigned key = (unsigned((1 << 20) + delta) << 12) | code;
+            best = key < best ? key : best;
+        }
+    }
+    return best;
+}
+
+__host__ __device__ __forceinline__ unsigned joint_source(
+        const unsigned* pick, unsigned i) {
+    const unsigned key = pick[i];
+    const unsigned a = (key >> 8) & 15u, b = (key >> 4) & 15u, c = key & 15u;
+    // Every member must agree on the same improvement and orientation.
+    // Accepted cycles are consequently disjoint; all other quads stay unchanged.
+    if (key == ~0u || pick[a] != key || pick[b] != key || pick[c] != key) return i;
+    if (a == b) return (i == a) ? c : a;
+    return (i == a) ? b : (i == b) ? c : a;
+}
+
 __global__ void __launch_bounds__(256)
 joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
                uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
@@ -2930,20 +2975,16 @@ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ col
     cost[i][j] = joint_cost(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
                             p, q, quad[j], layer == 2u);
     __syncthreads();
-    if (j == 0u) {
-        unsigned winner = i;
-        int best = 0;
-        #pragma unroll
-        for (unsigned k = 0u; k < 16u; ++k) {
-            const int diff = int(cost[i][k] >> 3) + int(cost[k][i] >> 3)
-                           - int(cost[i][i] >> 3) - int(cost[k][k] >> 3);
-            if (diff < best) { best = diff; winner = k; }
-        }
-        pick[i] = winner;
+    unsigned key = joint_proposal(cost, i, j);
+    #pragma unroll
+    for (unsigned d = 8u; d != 0u; d >>= 1) {
+        const unsigned other = __shfl_xor_sync(0xffffffffu, key, d, 16);
+        key = other < key ? other : key;
     }
+    if (j == 0u) pick[i] = key;
     __syncthreads();
     if (j < 4u) {
-        const unsigned k = (pick[pick[i]] == i) ? pick[i] : i;
+        const unsigned k = joint_source(pick, i);
         const unsigned r = cost[i][k] & 7u;
         p[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
     }
