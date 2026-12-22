@@ -355,6 +355,28 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #ifndef TPOW_BIAS_PERSIST
 #define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
 #endif
+// Number of 64-bit bias pairs that each body keeps in registers.
+#ifndef TPOW_BP12_MAIN
+#define TPOW_BP12_MAIN 12
+#endif
+#ifndef TPOW_BP12_MID
+#define TPOW_BP12_MID 12
+#endif
+#ifndef TPOW_BP3_MAIN
+#define TPOW_BP3_MAIN 10
+#endif
+#ifndef TPOW_BP3_MID
+#define TPOW_BP3_MID 10
+#endif
+#ifndef TPOW_BP3_SIDE
+#define TPOW_BP3_SIDE 8
+#endif
+#ifndef TPOW_BP4_MAIN
+#define TPOW_BP4_MAIN 6
+#endif
+#ifndef TPOW_BP4_MID
+#define TPOW_BP4_MID 10
+#endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
 #endif
@@ -2555,7 +2577,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     constexpr bool kPeelMidSide = !kRouted && Front && (__CUDACC_VER_MAJOR__ >= 13);
     constexpr bool kAdvL12 = (kRouted || (Front && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
     // H2 Mid/Side prefetch count from PR805 07116395 (b79ae36).
-    constexpr int kFirstBiasPairs = (!Front && M == 1) ? 2 : (kPeel ? 10 : (kPeelMidSide ? 8 : 4));
+    constexpr int kFirstBiasPairs = (!Front && M == 1) ? 2 : (kPeel ? TPOW_BP12_MAIN : (kPeelMidSide ? (M == 4 ? TPOW_BP12_MID : 8) : 4));
     constexpr bool kPersistBiasL12 = (M == 4) && Front;
     uint2 first_bias[kFirstBiasPairs];
 #endif
@@ -2575,7 +2597,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         constexpr bool kPeelMidSide = !kRouted && Front && (__CUDACC_VER_MAJOR__ >= 13);
         constexpr bool kAdvL12 = (kRouted || (Front && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
         // H2 Mid/Side prefetch count from PR805 07116395 (b79ae36).
-        constexpr int kFirstBiasPairs = (!Front && M == 1) ? 2 : (kPeel ? 10 : (kPeelMidSide ? 8 : 4));
+        constexpr int kFirstBiasPairs = (!Front && M == 1) ? 2 : (kPeel ? TPOW_BP12_MAIN : (kPeelMidSide ? (M == 4 ? TPOW_BP12_MID : 8) : 4));
         constexpr bool kPersistBiasL12 = false;
         uint2 first_bias[kFirstBiasPairs];
 #endif
@@ -2633,11 +2655,18 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                                  :: "l"(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u)) : "memory"); \
                 } \
             } \
-            if (t == 14u && tid < 32 && elected) { \
-                if constexpr (Front && Role == 1) { \
-                    if (iter) y1_epoch_wait<false>(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u), iter - 1u); \
-                    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" \
-                                 :: "r"(ready + 8u) : "memory"); \
+            if constexpr (Front && Role == 1) { \
+                if (t == 14u) { \
+                    /* Slots 6 and 7 belong to release_stage. Reserve 11 for this 64-thread handoff. */ \
+                    if (tid < 32u) asm volatile("barrier.arrive 11, 64;" ::: "memory"); \
+                    if (tid - 32u < 32u) { \
+                        if (elected && iter) y1_epoch_wait<false>(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u), iter - 1u); \
+                        asm volatile("barrier.sync 11, 64;" ::: "memory"); \
+                        if (elected) { \
+                            asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" \
+                                         :: "r"(ready + 8u) : "memory"); \
+                        } \
+                    } \
                 } \
             } \
             if (t == 14u && (Front ? (Role == 1 && tid - 32u < 32u) : tid < 32u) && elected) { \
@@ -3124,7 +3153,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
             static_assert(4 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
             constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4 || Regular == 1) && (__CUDACC_VER_MAJOR__ >= 13);
             constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (Regular == 1 || kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
-            constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
+            constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_BP3_MAIN : TPOW_BP3_MID) : ((Regular == 1 && __CUDACC_VER_MAJOR__ >= 13) ? TPOW_BP3_SIDE : 4);
             constexpr bool kPersistBiasL3 = (M == 4 || Regular == 1);
             uint2 first_bias[kFirstBiasPairsL3];
 #endif
@@ -3140,7 +3169,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 static_assert(4 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
                 constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4 || Regular == 1) && (__CUDACC_VER_MAJOR__ >= 13);
                 constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (Regular == 1 || kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
-                constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : 6) : 4;
+                constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_BP3_MAIN : TPOW_BP3_MID) : ((Regular == 1 && __CUDACC_VER_MAJOR__ >= 13) ? TPOW_BP3_SIDE : 4);
                 constexpr bool kPersistBiasL3 = false;
                 uint2 first_bias[kFirstBiasPairsL3];
 #endif
@@ -3455,7 +3484,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                             TPOW_HEAD_UBLK_OPT && TPOW_HEAD_UBLK_DEFER;
 
 #if TPOW_BIAS_PERSIST
-            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
+            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_BP4_MAIN : TPOW_BP4_MID) : 4;
             constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
             constexpr bool kPersistBiasL4 = (M == 4);
             uint2 first_bias[kFirstBiasPairsL4];
@@ -3470,7 +3499,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 const unsigned bank_cur = is_sup_c ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
 #if !TPOW_BIAS_PERSIST
-                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
+                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_BP4_MAIN : TPOW_BP4_MID) : 4;
                 constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
                 constexpr bool kPersistBiasL4 = false;
                 uint2 first_bias[kFirstBiasPairsL4];
@@ -7900,6 +7929,11 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     const bool overlap_b0 = !online_start && S.use_cluster16 &&
                             S.has_bundle0_post_graph && n_units >= uint64_t(kBatchUnits);
     if (overlap_b0) {
+        if (assist && cpu_pack) {
+            amx::begin(seed, first_unit + n_units, n_units);
+            amx::launch_cpu(S.host_model, seed);
+            host.running = true;
+        }
         // Only the startup graph reads a full standalone input in the active
         // pipe. Put it immediately after its own three output grids.
         static_assert(2u * kLeadGrids <= kLayerK + 1u);
@@ -7959,13 +7993,10 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
         gpu_done_scheduled = uint64_t(kLeadUnits);
         bundle_idx = 1;
 
-        // 3. Start the optional CPU suffix while the opening graph runs.
-        if (assist) {
+        // 3. Start the optional non-cpu_pack CPU suffix while the opening graph runs.
+        if (assist && !cpu_pack) {
             amx::begin(seed, first_unit + n_units, n_units);
-            if (cpu_pack) {
-                amx::launch_cpu(S.host_model, seed);
-                host.running = true;
-            } else if (gpu_done_scheduled < gpu_units) {
+            if (gpu_done_scheduled < gpu_units) {
                 CK(cudaEventSynchronize(S.host_ready));
                 amx::launch(S.host_model);
                 host.running = true;

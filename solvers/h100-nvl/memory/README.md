@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## 2026-12-22: more bias pairs in registers on the d5bbaeea worker
+
+The kernels with free registers keep 8 to 12 bias pairs. The barrier 11 handoff is from PR 1175 and the CPU settings are from PR 1179. Built with nvcc 13.4.92, zero stack. Not run on a GPU before submission. See [more-bias-pairs-on-d5bbaeea.md](more-bias-pairs-on-d5bbaeea.md).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
