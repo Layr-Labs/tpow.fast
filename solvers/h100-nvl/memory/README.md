@@ -1,5 +1,14 @@
 # H100 NVL: solver notes
 
+## One 2D tensor map for linear W3 and W4, 2026-12-22
+
+PR 1198 is the control. Keep its 2D activation route after the
+1305.704 TOPS measurement in PR 1225. Share a descriptor between the
+adjacent closing weight matrices. The two 16 KiB transfers are unchanged.
+The 4x4 and 4x2 closing functions lose 56 and 40 slots on CUDA 13.4.92,
+sm_90a, with no stack. Host checks covered 33554432 byte locations.
+The previous 3D weight experiment used more static slots. GPU timing pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
