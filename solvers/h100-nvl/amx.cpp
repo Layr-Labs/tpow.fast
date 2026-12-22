@@ -400,8 +400,11 @@ template<class T> struct Atomic {
     }
 };
 struct alignas(64) Scratch {
-    int8_t buf[max_batch+1][rows*width];
-    uint32_t head[max_job * 128];
+    union {
+        int8_t buf[max_batch+1][rows*width];
+        alignas(64) uint8_t vnni_buf[2u * (96u * 16u * width)];
+    };
+    alignas(64) uint32_t head[max_job * 128];
     int32_t sums[2][32*32];
 };
 struct alignas(64) Args {
@@ -434,7 +437,11 @@ bool unlimited;
 alignas(64) Atomic<bool> stop, closing, approaching;
 #if TPOW_LATE_JOIN
 alignas(64) Atomic<unsigned> drain_stage;
+alignas(64) Atomic<uint64_t> eta_end_ns;
+alignas(64) Atomic<uint64_t> vnni_ns_per_unit;
 #endif
+unsigned vnni_claim0 = 24u;
+unsigned vnni_claim_max = 96u;
 alignas(64) Atomic<unsigned> next;
 Atomic<unsigned> ready[max_units / grain];
 alignas(64) uint8_t results[max_units*16];
@@ -1130,26 +1137,24 @@ void xor80_inplace(uint8_t* ptr, size_t n_bytes) {
     _mm256_zeroupper();
 }
 
-// Zero-spill (rsp_vec = 0) panel-level 6x64 B-streamed AVX-512 VNNI microkernels:
-//   zmm0..zmm23  = 6 rows x 4 ZMMs (64 cols) int32 accumulators
-//   zmm24..zmm29 = 6 broadcast A rows from contiguous [p_i][k64][r][0..63] (0 4K aliasing!)
-//   zmm30..zmm31 = 2 ping-pong W ZMMs from contiguous 256B/k4 linear W stream
-//   64B-aligned single-store q(c,b) epilogue (vpmulld + vpaddd + vpsrld + vpackusdw/wb + vpermd + vmovdqa64,
-//   0 microcoded vpmovdb-to-mem) + pi_cnt panel loop inside asm (1 vzeroupper/panel instead of 32/panel).
+// Zero-spill (rsp_vec = 0) op-cache-fit u1 6x64 AVX-512 VNNI microkernels:
+//   zmm0..zmm23  = 6 rows x 4 ZMMs (64 cols) int32 accumulators (0.417 loads/FMA!)
+//   zmm24..zmm29 = 6 broadcast A rows from contiguous [pi][k64][r=0..5][0..63] (24 KiB/pi < 32 KiB Zen-4 L1D!)
+//   zmm30..zmm31 = 2 ping-pong W ZMMs (earlyw load schedule hides W L1/L2 latency)
+//   64B-aligned single-store PACK64 epilogue (vpackusdw/wb + vpermd + vmovdqa64, 0 microcoded vpmovdb-to-mem!)
 alignas(64) static constexpr uint32_t kVnniPermDeint[16] = {
     0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15
 };
 
-#define VNNI_STEP_6x64_BSTR(QOFF, WOFF, PF_STR) \
+#define VNNI_STEP_6x64_EARLYW(QOFF, WOFF) \
+    "vmovdqa64 " #WOFF "+0(%[wp]), %%zmm30\n\t" \
     "vpbroadcastd " #QOFF "+0(%[ap]), %%zmm24\n\t" \
     "vpbroadcastd " #QOFF "+64(%[ap]), %%zmm25\n\t" \
     "vpbroadcastd " #QOFF "+128(%[ap]), %%zmm26\n\t" \
+    "vmovdqa64 " #WOFF "+64(%[wp]), %%zmm31\n\t" \
     "vpbroadcastd " #QOFF "+192(%[ap]), %%zmm27\n\t" \
     "vpbroadcastd " #QOFF "+256(%[ap]), %%zmm28\n\t" \
     "vpbroadcastd " #QOFF "+320(%[ap]), %%zmm29\n\t" \
-    "vmovdqa64 " #WOFF "+0(%[wp]), %%zmm30\n\t" \
-    "vmovdqa64 " #WOFF "+64(%[wp]), %%zmm31\n\t" \
-    PF_STR \
     "vpdpbusd %%zmm30, %%zmm24, %%zmm0\n\t" \
     "vpdpbusd %%zmm30, %%zmm25, %%zmm4\n\t" \
     "vpdpbusd %%zmm30, %%zmm26, %%zmm8\n\t" \
@@ -1177,12 +1182,6 @@ alignas(64) static constexpr uint32_t kVnniPermDeint[16] = {
     "vpdpbusd %%zmm31, %%zmm28, %%zmm19\n\t" \
     "vpdpbusd %%zmm31, %%zmm29, %%zmm23\n\t"
 
-#define VNNI_PF_W_T0(OFF) \
-    "prefetcht0 " #OFF "+0(%[wp])\n\t" \
-    "prefetcht0 " #OFF "+64(%[wp])\n\t" \
-    "prefetcht0 " #OFF "+128(%[wp])\n\t" \
-    "prefetcht0 " #OFF "+192(%[wp])\n\t"
-
 #define VNNI_EPILOGUE_PACK64_ROW_64(R, C0, C1, C2, C3) \
     "vpmulld %%zmm24, %%" #C0 ", %%" #C0 "\n\t" \
     "vpmulld %%zmm24, %%" #C1 ", %%" #C1 "\n\t" \
@@ -1202,23 +1201,19 @@ alignas(64) static constexpr uint32_t kVnniPermDeint[16] = {
     "vpermd %%" #C0 ", %%zmm29, %%" #C0 "\n\t" \
     "vmovdqa64 %%" #C0 ", " #R "*64(%[y])\n\t"
 
-#define VNNI_EPILOGUE_ROW_64(R, C0, C1, C2, C3) \
-    "vpmulld %%zmm24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpmulld %%zmm24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpmulld %%zmm24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpmulld %%zmm24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpaddd  %%zmm25, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpaddd  %%zmm26, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpaddd  %%zmm27, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpaddd  %%zmm28, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpsrld  $24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpsrld  $24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpsrld  $24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpsrld  $24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpmovdb %%" #C0 ", " #R "*64+0(%[y])\n\t" \
-    "vpmovdb %%" #C1 ", " #R "*64+16(%[y])\n\t" \
-    "vpmovdb %%" #C2 ", " #R "*64+32(%[y])\n\t" \
-    "vpmovdb %%" #C3 ", " #R "*64+48(%[y])\n\t"
+#define VNNI_EPI_6x64_ALL \
+    "vpbroadcastd (%[qm]), %%zmm24\n\t" \
+    "vmovdqu32   0(%[bias]), %%zmm25\n\t" \
+    "vmovdqu32  64(%[bias]), %%zmm26\n\t" \
+    "vmovdqu32 128(%[bias]), %%zmm27\n\t" \
+    "vmovdqu32 192(%[bias]), %%zmm28\n\t" \
+    "vmovdqa64 (%[pm]), %%zmm29\n\t" \
+    VNNI_EPILOGUE_PACK64_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3) \
+    VNNI_EPILOGUE_PACK64_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7) \
+    VNNI_EPILOGUE_PACK64_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11) \
+    VNNI_EPILOGUE_PACK64_ROW_64(3, zmm12, zmm13, zmm14, zmm15) \
+    VNNI_EPILOGUE_PACK64_ROW_64(4, zmm16, zmm17, zmm18, zmm19) \
+    VNNI_EPILOGUE_PACK64_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
 
 #define VNNI_ZERO_0_23 \
     "vpxord %%zmm0, %%zmm0, %%zmm0\n\t"   "vpxord %%zmm1, %%zmm1, %%zmm1\n\t" \
@@ -1241,57 +1236,48 @@ alignas(64) static constexpr uint32_t kVnniPermDeint[16] = {
     "zmm24","zmm25","zmm26","zmm27","zmm28","zmm29","zmm30","zmm31", \
     "cc","memory"
 
-// Branchless K=64 panel-level L0 embed microkernel (16 k4 steps fully unrolled, rsp_vec = 0).
 VNNI_ISA __attribute__((noinline))
-void panel_l0_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp,
+void panel_l0_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_base,
                    const uint32_t* bias, uint8_t* y) {
     if (!pi_cnt) return;
     const uint32_t* qm = &kVnniQMul;
     const uint32_t* pm = kVnniPermDeint;
+    uint64_t qcnt;
+    const uint8_t* wp;
     asm volatile(
         ".p2align 5\n\t"
         "0:\n\t"
+        "movq %[wpb], %[wp]\n\t"
+        "movq $16, %[qcnt]\n\t"
         VNNI_ZERO_0_23
-        VNNI_STEP_6x64_BSTR(0,  0,    "") VNNI_STEP_6x64_BSTR(4,  256,  "")
-        VNNI_STEP_6x64_BSTR(8,  512,  "") VNNI_STEP_6x64_BSTR(12, 768,  "")
-        VNNI_STEP_6x64_BSTR(16, 1024, "") VNNI_STEP_6x64_BSTR(20, 1280, "")
-        VNNI_STEP_6x64_BSTR(24, 1536, "") VNNI_STEP_6x64_BSTR(28, 1792, "")
-        VNNI_STEP_6x64_BSTR(32, 2048, "") VNNI_STEP_6x64_BSTR(36, 2304, "")
-        VNNI_STEP_6x64_BSTR(40, 2560, "") VNNI_STEP_6x64_BSTR(44, 2816, "")
-        VNNI_STEP_6x64_BSTR(48, 3072, "") VNNI_STEP_6x64_BSTR(52, 3328, "")
-        VNNI_STEP_6x64_BSTR(56, 3584, "") VNNI_STEP_6x64_BSTR(60, 3840, "")
-        "vpbroadcastd (%[qm]), %%zmm24\n\t"
-        "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-        "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-        "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-        "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-        "vmovdqa64 (%[pm]), %%zmm29\n\t"
-        VNNI_EPILOGUE_PACK64_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-        VNNI_EPILOGUE_PACK64_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-        VNNI_EPILOGUE_PACK64_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-        VNNI_EPILOGUE_PACK64_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-        VNNI_EPILOGUE_PACK64_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-        VNNI_EPILOGUE_PACK64_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
-        "addq $384, %[ap]\n\t"
+        ".p2align 4\n\t"
+        "1:\n\t"
+        VNNI_STEP_6x64_EARLYW(0, 0)
+        "addq $4, %[ap]\n\t"
+        "addq $256, %[wp]\n\t"
+        "decq %[qcnt]\n\t"
+        "jnz 1b\n\t"
+        VNNI_EPI_6x64_ALL
+        "addq $320, %[ap]\n\t"
         "addq $24576, %[y]\n\t"
         "decq %[pic]\n\t"
         "jnz 0b\n\t"
-        : [ap]"+r"(ap), [y]"+r"(y), [pic]"+r"(pi_cnt)
-        : [wp]"r"(wp), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
+        : [ap]"+r"(ap), [y]"+r"(y), [pic]"+r"(pi_cnt), [wp]"=&r"(wp), [qcnt]"=&r"(qcnt)
+        : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
         : VNNI_CLOBBER_ALL_ZMM
     );
 }
 
-// Panel-level K=4096 hidden microkernel (rsp_vec = 0, 1 vzeroupper/panel).
-// PfMode: 0 = no next-panel prefetch, 1 = 256B/k64 (16 pi taps = 256 KiB), 2 = 512B/k64 (8 pi taps = 256 KiB in 3u drain).
+// Op-cache-fit u1 K=4096 6x64 panel runner (38-insn inner loop + 64B PACK64 store epilogue, rsp_vec=0, vzu=1).
 template<int PfMode>
 VNNI_ISA __attribute__((noinline))
-void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_base,
-                       const uint32_t* bias, uint8_t* y, const uint8_t* pf_nxt) {
+void panel_hidden_6x64_u1(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_base,
+                          const uint32_t* bias, uint8_t* y, const uint8_t* pf_nxt) {
     if (!pi_cnt) return;
     uint64_t kcnt, qcnt;
     const uint8_t* wp;
     const uint32_t* qm = &kVnniQMul;
+    const uint32_t* pm = kVnniPermDeint;
     if constexpr (PfMode == 0) {
         asm volatile(
             ".p2align 5\n\t"
@@ -1301,36 +1287,23 @@ void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_bas
             VNNI_ZERO_0_23
             ".p2align 5\n\t"
             "1:\n\t"
-            "movq $4, %[qcnt]\n\t"
+            "movq $16, %[qcnt]\n\t"
             ".p2align 4\n\t"
             "2:\n\t"
-            VNNI_STEP_6x64_BSTR(0, 0, "")
-            VNNI_STEP_6x64_BSTR(4, 256, "")
-            VNNI_STEP_6x64_BSTR(8, 512, "")
-            VNNI_STEP_6x64_BSTR(12, 768, "")
-            "addq $16, %[ap]\n\t"
-            "addq $1024, %[wp]\n\t"
+            VNNI_STEP_6x64_EARLYW(0, 0)
+            "addq $4, %[ap]\n\t"
+            "addq $256, %[wp]\n\t"
             "decq %[qcnt]\n\t"
             "jnz 2b\n\t"
             "addq $320, %[ap]\n\t"
             "decq %[kcnt]\n\t"
             "jnz 1b\n\t"
-            "vpbroadcastd (%[qm]), %%zmm24\n\t"
-            "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-            "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-            "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-            "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
+            VNNI_EPI_6x64_ALL
             "addq $24576, %[y]\n\t"
             "decq %[pic]\n\t"
             "jnz 0b\n\t"
             : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
             : VNNI_CLOBBER_ALL_ZMM
         );
     } else if constexpr (PfMode == 1) {
@@ -1347,43 +1320,23 @@ void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_bas
             "prefetcht1 128(%[pfn])\n\t"
             "prefetcht1 192(%[pfn])\n\t"
             "addq $256, %[pfn]\n\t"
-            "movq $4, %[qcnt]\n\t"
+            "movq $16, %[qcnt]\n\t"
             ".p2align 4\n\t"
             "2:\n\t"
-#if TPOW_VNNI_PACK16
-            VNNI_STEP_6x64_BSTR(0, 0,   "")
-            VNNI_STEP_6x64_BSTR(4, 256, "")
-            VNNI_STEP_6x64_BSTR(8, 512, "")
-            VNNI_STEP_6x64_BSTR(12, 768, "")
-#else
-            VNNI_STEP_6x64_BSTR(0, 0,   VNNI_PF_W_T0(1024))
-            VNNI_STEP_6x64_BSTR(4, 256, VNNI_PF_W_T0(1280))
-            VNNI_STEP_6x64_BSTR(8, 512, VNNI_PF_W_T0(1536))
-            VNNI_STEP_6x64_BSTR(12, 768, VNNI_PF_W_T0(1792))
-#endif
-            "addq $16, %[ap]\n\t"
-            "addq $1024, %[wp]\n\t"
+            VNNI_STEP_6x64_EARLYW(0, 0)
+            "addq $4, %[ap]\n\t"
+            "addq $256, %[wp]\n\t"
             "decq %[qcnt]\n\t"
             "jnz 2b\n\t"
             "addq $320, %[ap]\n\t"
             "decq %[kcnt]\n\t"
             "jnz 1b\n\t"
-            "vpbroadcastd (%[qm]), %%zmm24\n\t"
-            "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-            "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-            "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-            "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
+            VNNI_EPI_6x64_ALL
             "addq $24576, %[y]\n\t"
             "decq %[pic]\n\t"
             "jnz 0b\n\t"
             : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
             : VNNI_CLOBBER_ALL_ZMM
         );
     } else {
@@ -1404,213 +1357,217 @@ void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_bas
             "prefetcht1 384(%[pfn])\n\t"
             "prefetcht1 448(%[pfn])\n\t"
             "addq $512, %[pfn]\n\t"
-            "movq $4, %[qcnt]\n\t"
+            "movq $16, %[qcnt]\n\t"
             ".p2align 4\n\t"
             "2:\n\t"
-            VNNI_STEP_6x64_BSTR(0, 0,   "")
-            VNNI_STEP_6x64_BSTR(4, 256, "")
-            VNNI_STEP_6x64_BSTR(8, 512, "")
-            VNNI_STEP_6x64_BSTR(12, 768, "")
-            "addq $16, %[ap]\n\t"
-            "addq $1024, %[wp]\n\t"
+            VNNI_STEP_6x64_EARLYW(0, 0)
+            "addq $4, %[ap]\n\t"
+            "addq $256, %[wp]\n\t"
             "decq %[qcnt]\n\t"
             "jnz 2b\n\t"
             "addq $320, %[ap]\n\t"
             "decq %[kcnt]\n\t"
             "jnz 1b\n\t"
-            "vpbroadcastd (%[qm]), %%zmm24\n\t"
-            "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-            "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-            "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-            "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
+            VNNI_EPI_6x64_ALL
             "addq $24576, %[y]\n\t"
             "decq %[pic]\n\t"
             "jnz 0b\n\t"
             : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
             : VNNI_CLOBBER_ALL_ZMM
         );
     }
 }
 
-#undef VNNI_STEP_6x64_BSTR
-#undef VNNI_PF_W_T0
+#define VNNI_HEAD_6x32_EPI_ROW(R, C0, C1) \
+    "vpmulld %%zmm24, %%" #C0 ", %%" #C0 "\n\t" \
+    "vpmulld %%zmm24, %%" #C1 ", %%" #C1 "\n\t" \
+    "vpaddd  %%zmm25, %%" #C0 ", %%" #C0 "\n\t" \
+    "vpaddd  %%zmm26, %%" #C1 ", %%" #C1 "\n\t" \
+    "vpsrld  $24, %%" #C0 ", %%" #C0 "\n\t" \
+    "vpsrld  $24, %%" #C1 ", %%" #C1 "\n\t" \
+    "vpmovdb %%" #C0 ", %%xmm28\n\t" \
+    "vpmovdb %%" #C1 ", %%xmm29\n\t" \
+    "vinserti32x4 $1, %%xmm29, %%ymm28, %%ymm28\n\t" \
+    "vmovdqu32 %%ymm28, " #R "*32(%[y])\n\t"
+
+// Zero-spill inline-ASM K=4096 N=32 L5 head microkernel for 6-row pi blocks (192B/pi, exact full blocks).
+VNNI_ISA __attribute__((noinline))
+void panel_head_6x32_full(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_base,
+                          const uint32_t* bias, uint8_t* y) {
+    if (!pi_cnt) return;
+    uint64_t kcnt, qcnt;
+    const uint8_t* wp;
+    const uint32_t* qm = &kVnniQMul;
+    asm volatile(
+        ".p2align 5\n\t"
+        "0:\n\t"
+        "movq %[wpb], %[wp]\n\t"
+        "movq $64, %[kcnt]\n\t"
+        "vpxord %%zmm0, %%zmm0, %%zmm0\n\t"   "vpxord %%zmm1, %%zmm1, %%zmm1\n\t"
+        "vpxord %%zmm2, %%zmm2, %%zmm2\n\t"   "vpxord %%zmm3, %%zmm3, %%zmm3\n\t"
+        "vpxord %%zmm4, %%zmm4, %%zmm4\n\t"   "vpxord %%zmm5, %%zmm5, %%zmm5\n\t"
+        "vpxord %%zmm6, %%zmm6, %%zmm6\n\t"   "vpxord %%zmm7, %%zmm7, %%zmm7\n\t"
+        "vpxord %%zmm8, %%zmm8, %%zmm8\n\t"   "vpxord %%zmm9, %%zmm9, %%zmm9\n\t"
+        "vpxord %%zmm10, %%zmm10, %%zmm10\n\t" "vpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+        ".p2align 5\n\t"
+        "1:\n\t"
+        "movq $16, %[qcnt]\n\t"
+        ".p2align 4\n\t"
+        "2:\n\t"
+        "vmovdqa64   0(%[wp]), %%zmm20\n\t"
+        "vmovdqa64  64(%[wp]), %%zmm21\n\t"
+        "vpbroadcastd   0(%[ap]), %%zmm12\n\t"
+        "vpbroadcastd  64(%[ap]), %%zmm13\n\t"
+        "vpbroadcastd 128(%[ap]), %%zmm14\n\t"
+        "vpbroadcastd 192(%[ap]), %%zmm15\n\t"
+        "vpbroadcastd 256(%[ap]), %%zmm16\n\t"
+        "vpbroadcastd 320(%[ap]), %%zmm17\n\t"
+        "vpdpbusd %%zmm20, %%zmm12, %%zmm0\n\t"
+        "vpdpbusd %%zmm20, %%zmm13, %%zmm2\n\t"
+        "vpdpbusd %%zmm20, %%zmm14, %%zmm4\n\t"
+        "vpdpbusd %%zmm20, %%zmm15, %%zmm6\n\t"
+        "vpdpbusd %%zmm20, %%zmm16, %%zmm8\n\t"
+        "vpdpbusd %%zmm20, %%zmm17, %%zmm10\n\t"
+        "vpdpbusd %%zmm21, %%zmm12, %%zmm1\n\t"
+        "vpdpbusd %%zmm21, %%zmm13, %%zmm3\n\t"
+        "vpdpbusd %%zmm21, %%zmm14, %%zmm5\n\t"
+        "vpdpbusd %%zmm21, %%zmm15, %%zmm7\n\t"
+        "vpdpbusd %%zmm21, %%zmm16, %%zmm9\n\t"
+        "vpdpbusd %%zmm21, %%zmm17, %%zmm11\n\t"
+        "addq $4, %[ap]\n\t"
+        "addq $128, %[wp]\n\t"
+        "decq %[qcnt]\n\t"
+        "jnz 2b\n\t"
+        "addq $320, %[ap]\n\t"
+        "decq %[kcnt]\n\t"
+        "jnz 1b\n\t"
+        "vpbroadcastd (%[qm]), %%zmm24\n\t"
+        "vmovdqu32  0(%[bias]), %%zmm25\n\t"
+        "vmovdqu32 64(%[bias]), %%zmm26\n\t"
+        VNNI_HEAD_6x32_EPI_ROW(0, zmm0, zmm1)
+        VNNI_HEAD_6x32_EPI_ROW(1, zmm2, zmm3)
+        VNNI_HEAD_6x32_EPI_ROW(2, zmm4, zmm5)
+        VNNI_HEAD_6x32_EPI_ROW(3, zmm6, zmm7)
+        VNNI_HEAD_6x32_EPI_ROW(4, zmm8, zmm9)
+        VNNI_HEAD_6x32_EPI_ROW(5, zmm10, zmm11)
+        "addq $192, %[y]\n\t"
+        "decq %[pic]\n\t"
+        "jnz 0b\n\t"
+        : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
+        : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+        : VNNI_CLOBBER_ALL_ZMM
+    );
+}
+
+#undef VNNI_STEP_6x64_EARLYW
 #undef VNNI_EPILOGUE_PACK64_ROW_64
-#undef VNNI_EPILOGUE_ROW_64
+#undef VNNI_EPI_6x64_ALL
+#undef VNNI_HEAD_6x32_EPI_ROW
 #undef VNNI_ZERO_0_23
 #undef VNNI_CLOBBER_ALL_ZMM
 
-template<int depth>
-bool vnni_layer_6x64(int count_rows, const uint8_t* a, const int8_t* w,
-                     const uint32_t* bias, uint8_t* y, bool reverse) {
-    const int n_pi = (count_rows + 5) / 6;
-    constexpr int n_panels = width / 64;
-    if constexpr (depth == 64) {
-        (void)reverse;
-        for (int p = 0; p < n_panels; ++p) {
-            if (closing.load() || stop.load()) return false;
-            const int j = p * 64;
-            const uint8_t* wp_panel = reinterpret_cast<const uint8_t*>(w) + size_t(j) * 64u;
-            panel_l0_6x64(uint64_t(n_pi), a, wp_panel, bias + j, y + size_t(p) * 384u);
-        }
-        return true;
-    }
-    for (int jp = 0; jp < n_panels; ++jp) {
-        if (closing.load() || stop.load()) return false;
-        if ((jp & 15) == 0 && !budget()) return false;
-        const int p = reverse ? (n_panels - 1 - jp) : jp;
-        const int j = p * 64;
-        const uint8_t* wp_panel = reinterpret_cast<const uint8_t*>(w) + size_t(j) * width;
-        uint8_t* y0 = y + size_t(p) * 384u;
-#if TPOW_VNNI_PACK16
-        if (jp + 1 < n_panels) {
-            const int pn = reverse ? (n_panels - 2 - jp) : (jp + 1);
-            const uint8_t* wp_next = reinterpret_cast<const uint8_t*>(w) + size_t(pn * 64) * width;
-            if (n_pi >= 16) {
-                const int pf_start = n_pi - 16;
-                if (pf_start > 0) {
-                    panel_hidden_6x64<0>(uint64_t(pf_start), a, wp_panel, bias + j, y0, nullptr);
-                }
-                panel_hidden_6x64<1>(16ull, a + size_t(pf_start) * 24576u, wp_panel,
-                                     bias + j, y0 + size_t(pf_start) * 24576u, wp_next);
-            } else if (n_pi >= 8) {
-                const int pf_start = n_pi - 8;
-                if (pf_start > 0) {
-                    panel_hidden_6x64<0>(uint64_t(pf_start), a, wp_panel, bias + j, y0, nullptr);
-                }
-                panel_hidden_6x64<2>(8ull, a + size_t(pf_start) * 24576u, wp_panel,
-                                     bias + j, y0 + size_t(pf_start) * 24576u, wp_next);
-            } else {
-                panel_hidden_6x64<1>(uint64_t(n_pi), a, wp_panel, bias + j, y0, wp_next);
-            }
-        } else {
-            panel_hidden_6x64<0>(uint64_t(n_pi), a, wp_panel, bias + j, y0, nullptr);
-        }
-#else
-        const int pn = (jp + 1 < n_panels) ? (reverse ? (n_panels - 2 - jp) : (jp + 1)) : p;
-        const uint8_t* wp_next = reinterpret_cast<const uint8_t*>(w) + size_t(pn * 64) * width;
-        const int pf_taps = (n_pi >= 16) ? 16 : n_pi;
-        const int pf_start = n_pi - pf_taps;
-        for (int pi = 0; pi < n_pi; ++pi) {
-            const uint8_t* pfn = (pi >= pf_start) ? (wp_next + size_t(pi - pf_start) * 16384u) : wp_panel;
-            panel_hidden_6x64<1>(1ull, a + size_t(pi) * 24576u, wp_panel, bias + j,
-                                 y0 + size_t(pi) * 24576u, pfn);
-        }
-#endif
-    }
-    return true;
-}
-
-VNNI_ISA __attribute__((noinline))
-bool vnni_head_6x32(int count_rows, const uint8_t* a, const int8_t* w,
-                    const uint32_t* bias, uint8_t* y) {
-    const __m512i vqmul = _mm512_set1_epi32(int(tpow::Q_MUL));
-    const __m512i b0 = _mm512_loadu_si512(bias);
-    const __m512i b1 = _mm512_loadu_si512(bias + 16);
-    const int n_pi = (count_rows + 5) / 6;
-    typedef int32_t i32_a __attribute__((__may_alias__));
-    for (int pi = 0; pi < n_pi; ++pi) {
-        if (closing.load() || stop.load()) { _mm256_zeroupper(); return false; }
-        __m512i c0[6], c1[6];
-        #pragma GCC unroll 6
-        for (int r = 0; r < 6; ++r) { c0[r] = _mm512_setzero_si512(); c1[r] = _mm512_setzero_si512(); }
-        const uint8_t* ap = a + size_t(pi) * (6u * width);
-        const uint8_t* wp = reinterpret_cast<const uint8_t*>(w);
-        for (int k64 = 0; k64 < width / 64; ++k64, ap += 384, wp += 2048) {
-            const i32_a* a32 = reinterpret_cast<const i32_a*>(ap);
-            #pragma GCC unroll 4
-            for (int q = 0; q < 16; ++q) {
-                const __m512i bv0 = _mm512_load_si512(wp + q * 128 + 0);
-                const __m512i bv1 = _mm512_load_si512(wp + q * 128 + 64);
-                #pragma GCC unroll 6
-                for (int r = 0; r < 6; ++r) {
-                    const __m512i av = _mm512_set1_epi32(a32[r * 16 + q]);
-                    c0[r] = _mm512_dpbusd_epi32(c0[r], av, bv0);
-                    c1[r] = _mm512_dpbusd_epi32(c1[r], av, bv1);
-                }
-            }
-        }
-        const int row0 = pi * 6;
-        for (int r = 0; r < 6; ++r) {
-            if (row0 + r >= count_rows) break;
-            const __m512i m0 = _mm512_add_epi32(_mm512_mullo_epi32(c0[r], vqmul), b0);
-            const __m512i m1 = _mm512_add_epi32(_mm512_mullo_epi32(c1[r], vqmul), b1);
-            uint8_t* dst_r = y + size_t(row0 + r) * 32u;
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_r),      _mm512_cvtepi32_epi8(_mm512_srli_epi32(m0, 24)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_r + 16), _mm512_cvtepi32_epi8(_mm512_srli_epi32(m1, 24)));
-        }
-    }
-    _mm256_zeroupper();
-    return true;
-}
-
-constexpr unsigned kVnniChunk = 12u; // 192 rows -> 768 KiB A + 256 KiB W = 1 MiB Zen 4 L2
-constexpr unsigned kVnniBatch = 2u;  // 24 units/claim (384 rows) -> W_l (16 MiB) stays hot in 32 MiB CCD L3!
-static_assert(size_t(kVnniBatch + 1u) * size_t(kVnniChunk * 16u) * width <= sizeof(Scratch::buf));
-static_assert(kVnniChunk <= max_job);
+constexpr unsigned kVnniClaimMax = 96u;
+constexpr size_t kVnniPageBytes = size_t(kVnniClaimMax * 16u) * width; // 6 MiB
+static_assert(2u * kVnniPageBytes <= sizeof(Scratch::vnni_buf));
 
 bool calculate_vnni(Args& arg, uint64_t first, unsigned units, uint8_t* output) {
     auto& s = arg.batch;
-    constexpr size_t kSlotBytes = size_t(kVnniChunk * 16u) * width;
-    uint8_t* base_arena = reinterpret_cast<uint8_t*>(s.buf[0]);
-    for (unsigned u0 = 0; u0 < units; u0 += kVnniChunk * kVnniBatch) {
+    uint8_t* base_arena = s.vnni_buf;
+    uint8_t* page[2] = { base_arena, base_arena + kVnniPageBytes };
+    constexpr unsigned n_panels = width / 64u; // 64 panels of 64 cols (256 KiB each)
+
+    for (unsigned u0 = 0; u0 < units; u0 += kVnniClaimMax) {
         if (closing.load() || stop.load()) return false;
-        const unsigned rem = (units - u0 < kVnniChunk * kVnniBatch) ? (units - u0) : (kVnniChunk * kVnniBatch);
-        const unsigned chunks = (rem + kVnniChunk - 1u) / kVnniChunk;
-        unsigned csz[4];
-        policy::Slots slots(chunks);
-        for (unsigned b = 0; b < chunks; ++b) {
-            const unsigned off = b * kVnniChunk;
-            const unsigned n = (rem - off < kVnniChunk) ? (rem - off) : kVnniChunk;
-            csz[b] = n;
-            uint8_t* xbuf = base_arena + size_t(slots.spare) * kSlotBytes;
+        const unsigned rem = (units - u0 < kVnniClaimMax) ? (units - u0) : kVnniClaimMax;
+        const unsigned count_rows = rem * 16u;
+        const unsigned n_pi = (count_rows + 5u) / 6u;
+
+        uint8_t* xbuf = page[1];
 #if TPOW_VNNI_PACK16
-            gen_x0_fast512(inputs_fast512, first + u0 + off, n, xbuf);
+        gen_x0_fast512(inputs_fast512, first + u0, rem, xbuf);
 #else
-            if (sha_ni) {
-                amx_sha::gen_x0_xor80(inputs_sha, first + u0 + off, n, xbuf);
-            } else {
-                for (unsigned i = 0; i < n * 32u; ++i)
-                    prg_block_scalar(inputs, (first + u0 + off) * 32ull + i, xbuf + size_t(i) * 32u);
-                xor80_inplace(xbuf, size_t(n) * 1024u);
-            }
-#endif
-            if (!vnni_layer_6x64<64>(int(n * 16u), xbuf, model->w, model->b,
-                                     base_arena + size_t(slots.live[b]) * kSlotBytes, false))
-                return false;
-#if !TPOW_VNNI_PACK16
-            if (b + 1u < chunks && sha_ni) vnni_zeroupper();
-#endif
+        if (sha_ni) {
+            amx_sha::gen_x0_xor80(inputs_sha, first + u0, rem, xbuf);
+        } else {
+            for (unsigned i = 0; i < rem * 32u; ++i)
+                prg_block_scalar(inputs, (first + u0) * 32ull + i, xbuf + size_t(i) * 32u);
+            xor80_inplace(xbuf, size_t(rem) * 1024u);
         }
+#endif
+        const unsigned pad_rows = n_pi * 6u - count_rows;
+        if (pad_rows) __builtin_memset(xbuf + size_t(count_rows) * 64u, 0, size_t(pad_rows) * 64u);
+
+        for (unsigned p = 0; p < n_panels; ++p) {
+            if (closing.load() || stop.load()) return false;
+            const uint8_t* wp0 = reinterpret_cast<const uint8_t*>(model->w) + size_t(p) * 4096u;
+            panel_l0_6x64(uint64_t(n_pi), xbuf, wp0, model->b + size_t(p) * 64u, page[0] + size_t(p) * 384u);
+        }
+
         for (int l = 1; l <= 4; ++l) {
-            for (unsigned b = 0; b < chunks; ++b) {
-                if (!vnni_layer_6x64<width>(int(csz[b] * 16u),
-                                            base_arena + size_t(slots.live[b]) * kSlotBytes,
-                                            model->w + start(l), model->b + size_t(l) * width,
-                                            base_arena + size_t(slots.spare) * kSlotBytes,
-                                            (b & 1u) != 0u))
-                    return false;
-                slots.publish(b);
+            const uint8_t* src_page = page[(l - 1) & 1];
+            uint8_t*       dst_page = page[l & 1];
+            const uint8_t* w_layer  = reinterpret_cast<const uint8_t*>(model->w + start(l));
+            const uint32_t* b_layer = model->b + size_t(l) * width;
+            const bool rev = ((l & 1) == 0);
+            for (unsigned jp = 0; jp < n_panels; ++jp) {
+                if (closing.load() || stop.load()) return false;
+                if ((jp & 3u) == 0u && !budget()) return false;
+                const unsigned p = rev ? (n_panels - 1u - jp) : jp;
+                const uint8_t* wp_panel = w_layer + size_t(p) * 262144u;
+                uint8_t* y0 = dst_page + size_t(p) * 384u;
+                const uint8_t* wp_next = nullptr;
+                if (jp + 1u < n_panels) {
+                    const unsigned pn = rev ? (n_panels - 2u - jp) : (jp + 1u);
+                    wp_next = w_layer + size_t(pn) * 262144u;
+                } else if (l < 4) {
+                    const unsigned pn = (((l + 1) & 1) == 0) ? (n_panels - 1u) : 0u;
+                    wp_next = reinterpret_cast<const uint8_t*>(model->w + start(l + 1)) + size_t(pn) * 262144u;
+                }
+                if (wp_next) {
+                    if (n_pi >= 16u) {
+                        const unsigned pf_start = n_pi - 16u;
+                        if (pf_start > 0u) {
+                            panel_hidden_6x64_u1<0>(uint64_t(pf_start), src_page, wp_panel, b_layer + size_t(p) * 64u, y0, nullptr);
+                        }
+                        panel_hidden_6x64_u1<1>(16ull, src_page + size_t(pf_start) * 24576u, wp_panel,
+                                                b_layer + size_t(p) * 64u, y0 + size_t(pf_start) * 24576u, wp_next);
+                    } else if (n_pi >= 8u) {
+                        const unsigned pf_start = n_pi - 8u;
+                        if (pf_start > 0u) {
+                            panel_hidden_6x64_u1<0>(uint64_t(pf_start), src_page, wp_panel, b_layer + size_t(p) * 64u, y0, nullptr);
+                        }
+                        panel_hidden_6x64_u1<2>(8ull, src_page + size_t(pf_start) * 24576u, wp_panel,
+                                                b_layer + size_t(p) * 64u, y0 + size_t(pf_start) * 24576u, wp_next);
+                    } else {
+                        panel_hidden_6x64_u1<1>(uint64_t(n_pi), src_page, wp_panel, b_layer + size_t(p) * 64u, y0, wp_next);
+                    }
+                } else {
+                    panel_hidden_6x64_u1<0>(uint64_t(n_pi), src_page, wp_panel, b_layer + size_t(p) * 64u, y0, nullptr);
+                }
             }
         }
-        for (unsigned b = 0; b < chunks; ++b) {
-            const unsigned off = b * kVnniChunk;
-            if (!vnni_head_6x32(int(csz[b] * 16u), base_arena + size_t(slots.live[b]) * kSlotBytes,
-                                model->w + start(5), model->b + 5u * width,
-                                reinterpret_cast<uint8_t*>(s.head)))
-                return false;
+
+        // L5 head + SHA-256 digests in L1-hot sub-batches of <= 9 units (multiple of 3 -> 24 pi = 4.5 KiB)
+        // For non-multiples of 3 (rem % 3 != 0), s.head holds up to max_job * 512 B (12 KiB), safe for last padded pi!
+        const uint8_t* w5 = reinterpret_cast<const uint8_t*>(model->w + start(5));
+        const uint32_t* b5 = model->b + 5u * width;
+        constexpr unsigned kHeadSub = 9u;
+        static_assert(kHeadSub + 1u <= max_job);
+        for (unsigned off = 0; off < rem; off += kHeadSub) {
+            if (closing.load() || stop.load()) return false;
+            const unsigned nu = (rem - off < kHeadSub) ? (rem - off) : kHeadSub;
+            const unsigned pi_sub = (nu * 16u + 5u) / 6u;
+            const unsigned pi_off = (off * 16u) / 6u; // exact because off is always a multiple of 9 (and 3)!
+            panel_head_6x32_full(uint64_t(pi_sub), page[0] + size_t(pi_off) * 24576u,
+                                 w5, b5, reinterpret_cast<uint8_t*>(s.head));
             if (sha_ni) {
-                amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, csz[b],
+                amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, nu,
                                            s.head, output + (u0 + off) * 16u);
             } else {
-                for (unsigned i = 0; i < csz[b]; ++i)
-                    tpow::unit_digest_512_mid(digest, first + u0 + off + i, s.head + i * 128u, output + (u0 + off + i) * 16u);
+                for (unsigned i = 0; i < nu; ++i)
+                    tpow::unit_digest_512_mid(digest, first + u0 + off + i,
+                                              s.head + i * 128u, output + (u0 + off + i) * 16u);
             }
         }
     }
@@ -1685,12 +1642,35 @@ Job claim(const Args& arg) {
         unsigned n;
         if (vnni_mode) {
             const unsigned ds = drain_stage.load();
-            n = (ds >= 2u) ? 3u : ((ds == 1u) ? 12u : 24u);
+            if (ds >= 2u) {
+                n = 3u;
+            } else {
+                const uint64_t eta = eta_end_ns.load();
+                if (eta != ~0ull) {
+                    const uint64_t wall = now(CLOCK_MONOTONIC);
+                    if (wall >= eta) {
+                        n = 3u;
+                    } else {
+                        const uint64_t rem_ns = eta - wall;
+                        const uint64_t ns_u = vnni_ns_per_unit.load();
+                        const uint64_t safe_rem = (rem_ns * 72ull) / 100ull;
+                        const uint64_t can_u = ns_u ? (safe_rem / ns_u) : (rem_ns / 4500000ull);
+                        if (can_u >= 96ull && vnni_claim0 >= 96u)      n = 96u;
+                        else if (can_u >= 48ull && vnni_claim0 >= 48u) n = 48u;
+                        else if (can_u >= 24ull)                       n = 24u;
+                        else if (can_u >= 12ull)                       n = 12u;
+                        else if (can_u >= 6ull)                        n = 6u;
+                        else                                           n = 3u;
+                    }
+                } else {
+                    n = (ds == 1u) ? 18u : vnni_claim0;
+                }
+            }
         } else {
             n = plan.big*(approaching.load() ? 1 : plan.batch);
         }
 #else
-        unsigned n = vnni_mode ? (approaching.load() ? 3u : 24u)
+        unsigned n = vnni_mode ? (approaching.load() ? 3u : vnni_claim0)
                                : (plan.big*(approaching.load() ? 1 : plan.batch));
 #endif
         if (n>capacity-before) n=capacity-before;
@@ -1707,7 +1687,16 @@ void consume(Args& arg) {
         auto* dst=results+(max_units-job.delta)*16;
 #if T8_NATIVE && TPOW_VNNI_SUFFIX
         if (vnni_mode) {
+            const uint64_t t0 = now(CLOCK_MONOTONIC);
             if (!calculate_vnni(arg, end_unit - job.delta, job.count, dst)) break;
+            if (job.count >= 12u) {
+                const uint64_t dt = now(CLOCK_MONOTONIC) - t0;
+                const uint64_t per_u = dt / job.count;
+                if (per_u > 100000ull && per_u < 100000000ull) {
+                    const uint64_t prev = vnni_ns_per_unit.load();
+                    vnni_ns_per_unit.store(prev ? ((prev * 3ull + per_u) >> 2) : per_u);
+                }
+            }
             ready[(job.delta - job.count) / grain].store(job.count);
             continue;
         }
@@ -1845,6 +1834,10 @@ void* worker(void* p) {
 void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
     cpu_start=now(CLOCK_PROCESS_CPUTIME_ID);
     wall_start=now(CLOCK_MONOTONIC);
+#if T8_NATIVE && TPOW_VNNI_SUFFIX
+    vnni_claim0 = (cpuOnly ? (cap <= 48u ? 24u : vnni_claim_max)
+                           : (cap < 65536u ? 24u : vnni_claim_max));
+#endif
 #if TPOW_LATE_JOIN
     if (vnni_mode && !cpuOnly && cap > 16384u) cap = 16384u;
 #endif
@@ -1867,6 +1860,8 @@ void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
     next.store(0); stop.store(false); closing.store(false); approaching.store(false);
 #if TPOW_LATE_JOIN
     drain_stage.store(0u);
+    eta_end_ns.store(~0ull);
+    vnni_ns_per_unit.store(0ull);
 #endif
     for (unsigned i=0;i<capacity/grain;++i) ready[i].store(0);
     for (int i=0;i<plan.workers;++i) {
@@ -1937,11 +1932,27 @@ bool supported() {
     while(found>=2 && !policy::select(cores,n,ids,found)) --found;
     if(found<threads) return false;
     for (int i=0;i<found;++i) args[i].cpu=ids[i];
+#if TPOW_VNNI_SUFFIX
+    if (vnni_mode) {
+        const int l3_0 = l3_domain(args[0].cpu);
+        const int l3_1 = (found >= 2) ? l3_domain(args[1].cpu) : -1;
+        const bool same_l3 = (l3_0 >= 0 && l3_1 >= 0 && l3_0 == l3_1);
+        vnni_claim_max = same_l3 ? 48u : 96u;
+    }
+#endif
 #ifdef MADV_HUGEPAGE
     {
         const uintptr_t p0 = reinterpret_cast<uintptr_t>(&args[0]) & ~uintptr_t(4095u);
         const uintptr_t p1 = (reinterpret_cast<uintptr_t>(&args[0]) + sizeof(args) + 4095u) & ~uintptr_t(4095u);
         (void)madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_HUGEPAGE);
+    }
+#endif
+#if TPOW_VNNI_SUFFIX
+    if (vnni_mode) {
+        for (int i = 0; i < plan.workers; ++i) {
+            volatile uint8_t* p = args[i].batch.vnni_buf;
+            for (size_t off = 0; off < sizeof(args[i].batch.vnni_buf); off += 4096u) p[off] = 0u;
+        }
     }
 #endif
 #ifdef TPOW_AMX_BENCH
@@ -1988,17 +1999,31 @@ void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
     unsigned done=completed();
     // Two full GPU batches remain queued or about to be queued at
     // the penultimate observation. Use small claims for the drain.
-    const uint64_t lead = vnni_mode ? (uint64_t(3) * batch + done + grid)
+    const uint64_t lead = vnni_mode ? (uint64_t(2) * batch + done + grid)
                                     : (uint64_t(2) * batch + done + grid + 2 * plan.big * plan.batch * threads);
 #if TPOW_LATE_JOIN
     if (vnni_mode) {
         const uint64_t rem = n - confirmed;
-        if (rem <= uint64_t(2) * batch + done + grid) {
-            drain_stage.store(2u);
+        if (confirmed > 0u && nowWall > wall_start) {
+            const uint64_t elapsed = nowWall - wall_start;
+            const uint64_t est_rem = uint64_t((static_cast<unsigned __int128>(elapsed) * rem) / confirmed);
+            eta_end_ns.store(nowWall + est_rem);
+        }
+        if (rem <= uint64_t(1) * batch + done + grid) {
+            // Only force 3u when actually within ~120ms of end if ETA is available
+            const uint64_t eta = eta_end_ns.load();
+            if (eta == ~0ull || eta <= nowWall + 120000000ull) {
+                drain_stage.store(2u);
+            }
             approaching.store(true);
         } else if (rem <= lead) {
-            if (drain_stage.load() < 1u) drain_stage.store(1u);
-            approaching.store(true);
+            const uint64_t eta = eta_end_ns.load();
+            if (eta == ~0ull) {
+                if (drain_stage.load() < 1u) drain_stage.store(1u);
+                approaching.store(true);
+            } else if (eta <= nowWall + 900000000ull) {
+                approaching.store(true);
+            }
         }
         return;
     }
