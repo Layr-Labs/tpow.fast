@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Keep one lead signal into the last closing step, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Combine the first-commit
+arrival on barrier nine from PR 1200 with the independent
+last step tested in PR 1195. The local join on barrier three
+still guards the 8192 bytes reused for the projection. Each
+group checks the transfer before it reads that slice. The
+square closing body falls from 3720 to 3688 slots on CUDA 13.
+The host order model passed 24290 events and ten negative
+controls. An earlier start could delay the third group.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
