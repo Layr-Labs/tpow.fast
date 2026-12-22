@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1184,6 +1184,24 @@ struct BackWeightMaps {
 __device__ __constant__ unsigned kBackWeightPhase;
 #endif
 __device__ __constant__ unsigned kFrontWeightPhase;
+#if __CUDACC_VER_MAJOR__ >= 13
+// Opening variant of PR 1230. Store all coordinates in issue order
+// once the shared front weight phase has been chosen.
+using FrontCoords = uchar4[2][16][32];
+__device__ __constant__ FrontCoords c_front_coords;
+inline void build_front_coords(FrontCoords& out, unsigned phase) {
+    for (unsigned role = 0; role < 2; ++role)
+        for (unsigned col = 0; col < 16; ++col)
+            for (unsigned panel = 0; panel < 32; panel += 1) {
+                const unsigned bit = ((phase >> (panel >> 1u)) ^ (0x6996u >> col) ^ role) & 1u;
+                const unsigned y = ((col & 1u) << 6u) | (bit << 5u);
+                const unsigned z = col & 2u;
+                const unsigned w = (col & 4u) >> 1u;
+                const unsigned v = (panel << 2u) | ((col & 8u) >> 2u);
+                out[role][col][panel] = make_uchar4(y, z, w, v);
+            }
+}
+#endif
 
 #if TPOW_X_TMA128
 constexpr unsigned kXLine = 128u;
@@ -1472,7 +1490,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -2491,11 +2509,17 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             if constexpr (Front) {
                 const CUtensorMap* wm = &weights->both;
                 auto load_weight = [&](unsigned panel, unsigned target) {
+#if __CUDACC_VER_MAJOR__ >= 13
+                    const auto coords = c_front_coords[unsigned(!is_L1)][col_t][panel];
+                    const unsigned y = coords.x, z = coords.y;
+                    const unsigned w = coords.z, v = coords.w;
+#else
                     const unsigned pbit = ((kFrontWeightPhase >> (panel >> 1u)) ^ (0x6996u >> col_t) ^ unsigned(!is_L1)) & 1u;
                     const unsigned y = ((col_t & 1u) << 6u) | (pbit << 5u);
                     const unsigned z = (col_t & 2u);
                     const unsigned w = (col_t & 4u) >> 1u;
                     const unsigned v = (panel << 2u) | ((col_t & 8u) >> 2u);
+#endif
                     if constexpr (M == 1) {
                         asm volatile("cp.async.bulk.tensor.5d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
                                      "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8;"
@@ -3610,6 +3634,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
@@ -7345,6 +7373,14 @@ void discover_ugpu_cluster_map() {
                     return;
                 }
                 const unsigned front_order = weight_order_nvl(samples, n_probe_sms, h_smids, h_map) & 65535u;
+#if __CUDACC_VER_MAJOR__ >= 13
+                FrontCoords coords;
+                build_front_coords(coords, front_order);
+                if (cudaMemcpyToSymbol(c_front_coords, coords, sizeof(coords)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return;
+                }
+#endif
                 if (cudaMemcpyToSymbol(kFrontWeightPhase, &front_order, sizeof(front_order)) != cudaSuccess) {
                     (void)cudaGetLastError();
                     return;
