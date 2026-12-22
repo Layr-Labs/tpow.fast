@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## Keep each fixed weight coordinate across the return join
+
+Split the earlier packed word into the four invariant parts of a
+five dimensional request and its phase bits. Pair this layout with
+the alternating collector of PR 1302 and the separate startup pair.
+The regular writers keep the bounded retry. The final layer uses
+the 16 KiB early activation and shared projection election. The
+opening square uses 166 registers with no stack. The experiment
+compares shorter issue paths against the longer register lifetimes.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
