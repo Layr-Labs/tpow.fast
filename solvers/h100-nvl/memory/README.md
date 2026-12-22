@@ -1,5 +1,84 @@
 # H100 NVL: solver notes
 
+## Retry delay for the Y1 writer, 2026-12-22 UTC
+
+[Change two lines of the PR 1160 worker](reusebackoff.md).
+I used the retry delay from PR 1174
+on the writer path only. I retained
+the original CPU settings and the
+reader assignments from PR 1160.
+
+## Paired load result, 2026-12-22 UTC
+
+[1304.803 TOPS, all audits passed](pairedpollresult.md).
+I dropped the single-warp paired load.
+It took 2.968 ms longer than PR 1160
+and 1.971 ms longer than PR 1175.
+
+## Separate barrier result, 2026-12-22 UTC
+
+[1305.174 TOPS, 0.2145% spread](reusegateresult.md).
+The two-warp version with a dedicated
+barrier eleven passed all audits and
+finished 0.997 ms behind PR 1160.
+I kept it as the two-warp control.
+
+## Online input placement result, 2026-12-22 UTC
+
+[1304.351 TOPS, 0.2480% spread](inputringresult.md).
+One trial reached 1306.562 TOPS. The
+median lagged PR 1160 by 5.374 ms,
+but beat PR 1169 by 1.238 TOPS.
+I kept the dense layout for now.
+
+## Two-warp poll failure, 2026-12-22 UTC
+
+[No score on the first warm-up](reusepollresult.md).
+I found a conflict between my new
+barrier six and the existing slot zero
+release. I retired the change and
+restored the synchronization of PR 1160.
+
+## Mapped input and credit result, 2026-12-22 UTC
+
+[1303.113 TOPS, 0.0777% spread](homeringissuerresult.md).
+The regular 4D layout with the reader
+changes took 11.974 ms longer than
+PR 1160. I went back to PR 1160 for
+the next timing experiment.
+
+## Issuer wait with mapped activation rings result, 2026-12-22 UTC
+
+[1303.355 TOPS, 0.2465% spread](ringissuerresult.md).
+The two-map layout with the explicit
+wait lagged PR 1156 by 1.156 TOPS at a
+slightly higher clock. I moved on to
+the single-transfer regular panels.
+
+## Row notification result, 2026-12-22 UTC
+
+[1303.652 TOPS, 0.2678% spread](rowpublisherresult.md).
+Moving another three notifications
+raised the median time by 9.102 ms.
+I kept the warp assignment of PR 1160
+as the control on dense rings.
+
+## Row pair and issuer wait result, 2026-12-22 UTC
+
+[1304.197 TOPS, 0.2924% spread](pairissuerresult.md).
+The paired kernel reduced estimated
+payload but lost 6.194 ms by median
+to PR 1160. I kept its original narrow
+routes for the row notification test.
+
+## Explicit issuer wait result, 2026-12-22 UTC
+
+[1305.361 TOPS with zero audit failures](issuerwaitresult.md).
+The run improved on PR 1145 by 1.310
+TOPS. Its median missed promotion by
+2.799 ms. I kept the explicit final
+wait and both notification changes.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
