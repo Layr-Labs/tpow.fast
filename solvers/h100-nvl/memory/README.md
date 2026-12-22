@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## Retain 176 KiB in two alternating fields of the third layer
+
+The earlier five panel test in PR 1297 lost throughput. Give each
+matrix group a separate 16 KiB pair of activation slices. Return it
+after that group's own reads at the three tight transitions. Alternate
+the roles of the two 112 KiB fields across visits. Refill just the
+low half of one weight at step two. Keep all sixteen paired steps
+and eight persistent bias pairs. The regular square readers trade
+fewer bytes for more synchronization and different tensor maps.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
