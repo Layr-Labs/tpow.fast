@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## A short view of the last W4 panel, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep its full-panel view. The square
+closing kernel now takes its two half-panel instructions from a second
+view with eight rows of 2048 bytes. Extract the column from metadata
+at each use to avoid saving an extra value across visits. This removes
+four transfers from general to uniform registers with no stack or
+spills. All 62 other native functions match in CUDA 13.4. Host checks
+covered all 33554432 full-map and 16777216 half-map byte positions.
+The original gate, byte budgets and weight retention still apply.
+The ranked effect is pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
