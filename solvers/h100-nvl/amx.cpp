@@ -400,8 +400,12 @@ template<class T> struct Atomic {
     }
 };
 struct alignas(64) Scratch {
-    int8_t buf[max_batch+1][rows*width];
-    uint32_t head[max_job * 128];
+    union {
+        int8_t buf[max_batch+1][rows*width];
+        alignas(64) uint8_t vnni_buf[2u * (96u * 16u * width)]; // 12 MiB 2-page ping-pong arena for 96-unit VNNI claims
+    };
+    alignas(64) uint32_t head[(max_job > 15u ? max_job : 15u) * 128];
+    alignas(64) uint32_t row_corr[96u * 16u]; // 6 KiB L1-hot per-row -128*sum(A_s8) correction for {1to16} VNNI
     int32_t sums[2][32*32];
 };
 struct alignas(64) Args {
@@ -434,7 +438,9 @@ bool unlimited;
 alignas(64) Atomic<bool> stop, closing, approaching;
 #if TPOW_LATE_JOIN
 alignas(64) Atomic<unsigned> drain_stage;
+alignas(64) Atomic<uint64_t> eta_end_ns;
 #endif
+unsigned vnni_claim0 = 24u;
 alignas(64) Atomic<unsigned> next;
 Atomic<unsigned> ready[max_units / grain];
 alignas(64) uint8_t results[max_units*16];
@@ -721,13 +727,13 @@ static inline VNNI_ISA __m512i vnni_add_reg32(__m512i v, uint32_t scalar) {
     d = c; c = b; b = a; a = _mm512_add_epi32(t1_, _mm512_add_epi32(S0_, mj_)); \
 } while (0)
 
-// Zero-spill (rsp_vec=0) 16-way vertical AVX-512 SHA-256 weight panel packer + direct VNNI store
-// + vpdpbusd row-sum. Loops over the entire panel inside one VNNI_ISA function so GCC emits exactly
-// 1 vzeroupper per panel (256 total vs 131,072 per-call transitions) before pure-SSE bias SHA-NI.
+// Zero-spill (rsp_vec=0) 16-way vertical AVX-512 SHA-256 weight panel packer + direct unsigned-W (w^0x80)
+// VNNI store (no rsum needed since A stays signed s8 and W is unsigned u8!). Loops over the entire panel
+// inside one VNNI_ISA function so GCC emits exactly 1 vzeroupper per panel before pure-SSE bias SHA-NI.
 VNNI_ISA __attribute__((noinline))
 void pack_vnni_panel_fast512(const FastWeightPrg512& fm, unsigned j0, uint32_t stripes,
                              unsigned k64_blocks, unsigned g16_cnt, size_t k4_stride_bytes,
-                             uint8_t* panel_w, int32_t rsum[4][16]) {
+                             uint8_t* panel_w) {
     alignas(64) static constexpr uint32_t K[64] = TPOW_SHA256_K;
     alignas(16) static constexpr uint8_t kBswap[16] = {3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12};
     alignas(64) static constexpr uint32_t kIv[8] = {
@@ -738,7 +744,6 @@ void pack_vnni_panel_fast512(const FastWeightPrg512& fm, unsigned j0, uint32_t s
     for (unsigned k64 = 0; k64 < k64_blocks; ++k64) {
         uint8_t* k64_dst = panel_w + size_t(k64) * 16u * k4_stride_bytes;
         for (unsigned g = 0; g < g16_cnt; ++g) {
-            int32_t* rsum16 = rsum[g];
             for (unsigned h2 = 0; h2 < 2u; ++h2) {
                 const uint32_t base_c = (j0 + g * 16u) * stripes + k64 * 2u + h2;
                 uint8_t* dst_base = k64_dst + size_t(h2 * 8u) * k4_stride_bytes + size_t(g) * 64u;
@@ -818,27 +823,25 @@ void pack_vnni_panel_fast512(const FastWeightPrg512& fm, unsigned j0, uint32_t s
                 #undef VNNI_STEP34
 
                 const __m512i bswap_mask = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kBswap)));
-                const __m512i ones = _mm512_set1_epi8(1);
-                __m512i rs = _mm512_load_si512(rsum16);
+                const __m512i x80 = _mm512_set1_epi32(int(0x80808080u));
 
-                const __m512i o0 = _mm512_shuffle_epi8(vnni_add_bcst32(a,   &kIv[0]), bswap_mask);
-                const __m512i o1 = _mm512_shuffle_epi8(vnni_add_bcst32(b,   &kIv[1]), bswap_mask);
-                const __m512i o2 = _mm512_shuffle_epi8(vnni_add_bcst32(c,   &kIv[2]), bswap_mask);
-                const __m512i o3 = _mm512_shuffle_epi8(vnni_add_bcst32(d,   &kIv[3]), bswap_mask);
-                const __m512i o4 = _mm512_shuffle_epi8(vnni_add_bcst32(e,   &kIv[4]), bswap_mask);
-                const __m512i o5 = _mm512_shuffle_epi8(vnni_add_bcst32(f,   &kIv[5]), bswap_mask);
-                const __m512i o6 = _mm512_shuffle_epi8(vnni_add_bcst32(g_s, &kIv[6]), bswap_mask);
-                const __m512i o7 = _mm512_shuffle_epi8(vnni_add_bcst32(h,   &kIv[7]), bswap_mask);
+                const __m512i o0 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(a,   &kIv[0]), bswap_mask), x80);
+                const __m512i o1 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(b,   &kIv[1]), bswap_mask), x80);
+                const __m512i o2 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(c,   &kIv[2]), bswap_mask), x80);
+                const __m512i o3 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(d,   &kIv[3]), bswap_mask), x80);
+                const __m512i o4 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(e,   &kIv[4]), bswap_mask), x80);
+                const __m512i o5 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(f,   &kIv[5]), bswap_mask), x80);
+                const __m512i o6 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(g_s, &kIv[6]), bswap_mask), x80);
+                const __m512i o7 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(h,   &kIv[7]), bswap_mask), x80);
 
-                rs = _mm512_dpbusd_epi32(rs, ones, o0); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 0u * k4_stride_bytes), o0);
-                rs = _mm512_dpbusd_epi32(rs, ones, o1); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 1u * k4_stride_bytes), o1);
-                rs = _mm512_dpbusd_epi32(rs, ones, o2); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 2u * k4_stride_bytes), o2);
-                rs = _mm512_dpbusd_epi32(rs, ones, o3); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 3u * k4_stride_bytes), o3);
-                rs = _mm512_dpbusd_epi32(rs, ones, o4); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 4u * k4_stride_bytes), o4);
-                rs = _mm512_dpbusd_epi32(rs, ones, o5); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 5u * k4_stride_bytes), o5);
-                rs = _mm512_dpbusd_epi32(rs, ones, o6); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 6u * k4_stride_bytes), o6);
-                rs = _mm512_dpbusd_epi32(rs, ones, o7); _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 7u * k4_stride_bytes), o7);
-                _mm512_store_si512(rsum16, rs);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 0u * k4_stride_bytes), o0);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 1u * k4_stride_bytes), o1);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 2u * k4_stride_bytes), o2);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 3u * k4_stride_bytes), o3);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 4u * k4_stride_bytes), o4);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 5u * k4_stride_bytes), o5);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 6u * k4_stride_bytes), o6);
+                _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + 7u * k4_stride_bytes), o7);
             }
         }
     }
@@ -953,15 +956,14 @@ void gen_x0_fast512(const FastX0Prg512& fx, uint64_t first_unit, unsigned n_unit
         #undef VNNI_STEP34
 
         const __m512i bswap_mask = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kBswap)));
-        const __m512i x80 = _mm512_set1_epi32(int(0x80808080u));
-        const __m512i o0 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(a,   &kIv[0]), bswap_mask), x80);
-        const __m512i o1 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(b,   &kIv[1]), bswap_mask), x80);
-        const __m512i o2 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(c,   &kIv[2]), bswap_mask), x80);
-        const __m512i o3 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(d,   &kIv[3]), bswap_mask), x80);
-        const __m512i o4 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(e,   &kIv[4]), bswap_mask), x80);
-        const __m512i o5 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(f,   &kIv[5]), bswap_mask), x80);
-        const __m512i o6 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(g_s, &kIv[6]), bswap_mask), x80);
-        const __m512i o7 = _mm512_xor_si512(_mm512_shuffle_epi8(vnni_add_bcst32(h,   &kIv[7]), bswap_mask), x80);
+        const __m512i o0 = _mm512_shuffle_epi8(vnni_add_bcst32(a,   &kIv[0]), bswap_mask);
+        const __m512i o1 = _mm512_shuffle_epi8(vnni_add_bcst32(b,   &kIv[1]), bswap_mask);
+        const __m512i o2 = _mm512_shuffle_epi8(vnni_add_bcst32(c,   &kIv[2]), bswap_mask);
+        const __m512i o3 = _mm512_shuffle_epi8(vnni_add_bcst32(d,   &kIv[3]), bswap_mask);
+        const __m512i o4 = _mm512_shuffle_epi8(vnni_add_bcst32(e,   &kIv[4]), bswap_mask);
+        const __m512i o5 = _mm512_shuffle_epi8(vnni_add_bcst32(f,   &kIv[5]), bswap_mask);
+        const __m512i o6 = _mm512_shuffle_epi8(vnni_add_bcst32(g_s, &kIv[6]), bswap_mask);
+        const __m512i o7 = _mm512_shuffle_epi8(vnni_add_bcst32(h,   &kIv[7]), bswap_mask);
 
         const __m512i t0 = _mm512_unpacklo_epi32(o0, o1), t1 = _mm512_unpackhi_epi32(o0, o1);
         const __m512i t2 = _mm512_unpacklo_epi32(o2, o3), t3 = _mm512_unpackhi_epi32(o2, o3);
@@ -1003,9 +1005,8 @@ void gen_x0_fast512(const FastX0Prg512& fx, uint64_t first_unit, unsigned n_unit
 #undef VNNI_RND_SC_512
 #endif
 
-VNNI_ISA __attribute__((noinline))
-void transpose16x16_accum(const uint32_t* src16x16, uint8_t* dst_base,
-                          size_t k4_stride_bytes, int32_t* rsum16) {
+[[maybe_unused]] VNNI_ISA __attribute__((noinline))
+void transpose16x16_u8(const uint32_t* src16x16, uint8_t* dst_base, size_t k4_stride_bytes) {
     __m512i r[16];
     #pragma GCC unroll 16
     for (int i = 0; i < 16; ++i) r[i] = _mm512_load_si512(src16x16 + i * 16);
@@ -1023,32 +1024,26 @@ void transpose16x16_accum(const uint32_t* src16x16, uint8_t* dst_base,
         u[g + 2] = _mm512_unpacklo_epi64(t0[g + 1], t0[g + 3]);
         u[g + 3] = _mm512_unpackhi_epi64(t0[g + 1], t0[g + 3]);
     }
-    __m512i rs = _mm512_load_si512(rsum16);
-    const __m512i ones = _mm512_set1_epi8(1);
+    const __m512i x80 = _mm512_set1_epi32(int(0x80808080u));
     #pragma GCC unroll 4
     for (int c = 0; c < 4; ++c) {
         __m512i v0 = _mm512_shuffle_i32x4(u[0 + c],  u[4 + c],  0x44);
         __m512i v1 = _mm512_shuffle_i32x4(u[0 + c],  u[4 + c],  0xEE);
         __m512i v2 = _mm512_shuffle_i32x4(u[8 + c],  u[12 + c], 0x44);
         __m512i v3 = _mm512_shuffle_i32x4(u[8 + c],  u[12 + c], 0xEE);
-        __m512i w0 = _mm512_shuffle_i32x4(v0, v2, 0x88);
-        __m512i w1 = _mm512_shuffle_i32x4(v0, v2, 0xDD);
-        __m512i w2 = _mm512_shuffle_i32x4(v1, v3, 0x88);
-        __m512i w3 = _mm512_shuffle_i32x4(v1, v3, 0xDD);
-        rs = _mm512_dpbusd_epi32(rs, ones, w0);
-        rs = _mm512_dpbusd_epi32(rs, ones, w1);
-        rs = _mm512_dpbusd_epi32(rs, ones, w2);
-        rs = _mm512_dpbusd_epi32(rs, ones, w3);
+        __m512i w0 = _mm512_xor_si512(_mm512_shuffle_i32x4(v0, v2, 0x88), x80);
+        __m512i w1 = _mm512_xor_si512(_mm512_shuffle_i32x4(v0, v2, 0xDD), x80);
+        __m512i w2 = _mm512_xor_si512(_mm512_shuffle_i32x4(v1, v3, 0x88), x80);
+        __m512i w3 = _mm512_xor_si512(_mm512_shuffle_i32x4(v1, v3, 0xDD), x80);
         _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + size_t(0 + c)  * k4_stride_bytes), w0);
         _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + size_t(4 + c)  * k4_stride_bytes), w1);
         _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + size_t(8 + c)  * k4_stride_bytes), w2);
         _mm512_store_si512(reinterpret_cast<__m512i*>(dst_base + size_t(12 + c) * k4_stride_bytes), w3);
     }
-    _mm512_store_si512(rsum16, rs);
     _mm256_zeroupper();
 }
 
-VNNI_ISA __attribute__((noinline)) void vnni_zeroupper() { _mm256_zeroupper(); }
+[[maybe_unused]] VNNI_ISA __attribute__((noinline)) void vnni_zeroupper() { _mm256_zeroupper(); }
 
 // Contiguous 64-col panel packer (32-col for L5): 16-way zero-spill AVX-512 SHA-256 + direct VNNI store
 // + vpdpbusd row-sum + hoisted vzeroupper once per panel (zero AVX-SSE transition penalty).
@@ -1058,7 +1053,7 @@ bool pack_vnni_worker(Model* dst, const tpow::SeedWords& sw, unsigned worker_id,
     for (int l = 5; l >= 0; --l) {
         const unsigned in = in_width(l), out = out_width(l);
         const unsigned stripes = in / 32u, k64_blocks = in / 64u;
-        const unsigned nr_layer = (l == 5) ? 32u : 64u;
+        const unsigned nr_layer = 32u; // 8x32 ZEN8-WSTAT layout: 128 x 128 KiB panels (L1..L4), 128 x 2 KiB (L0), 1 x 128 KiB (L5)
         const unsigned n_panels = out / nr_layer;
         const unsigned g16_cnt = nr_layer / 16u;
         const size_t k4_stride = size_t(nr_layer) * 4u;
@@ -1076,9 +1071,8 @@ bool pack_vnni_worker(Model* dst, const tpow::SeedWords& sw, unsigned worker_id,
             if (closing.load() || stop.load()) return false;
             const unsigned j0 = p * nr_layer;
             uint8_t* panel_w = dst_w + size_t(j0) * in;
-            alignas(64) int32_t rsum[4][16]{};
 #if TPOW_VNNI_PACK16
-            pack_vnni_panel_fast512(fm_w, j0, stripes, k64_blocks, g16_cnt, k4_stride, panel_w, rsum);
+            pack_vnni_panel_fast512(fm_w, j0, stripes, k64_blocks, g16_cnt, k4_stride, panel_w);
 #else
             alignas(64) uint32_t tmp[16][16];
             for (unsigned k64 = 0; k64 < k64_blocks; ++k64) {
@@ -1095,7 +1089,7 @@ bool pack_vnni_worker(Model* dst, const tpow::SeedWords& sw, unsigned worker_id,
                             prg_block_scalar(mw_raw, c0 + 1ull, row_dst + 32);
                         }
                     }
-                    transpose16x16_accum(&tmp[0][0], k64_dst + size_t(g) * 64u, k4_stride, rsum[g]);
+                    transpose16x16_u8(&tmp[0][0], k64_dst + size_t(g) * 64u, k4_stride);
                 }
             }
 #endif
@@ -1110,9 +1104,7 @@ bool pack_vnni_worker(Model* dst, const tpow::SeedWords& sw, unsigned worker_id,
                     prg_block_scalar(mb_raw, bc + 1ull, reinterpret_cast<uint8_t*>(braw + 8));
                 }
                 for (unsigned r = 0; r < 16; ++r) {
-                    uint32_t b_mul = (braw[r] - uint32_t(128 * rsum[g][r])) * tpow::Q_MUL;
-                    if (l < 5) b_mul += 0x80000000u;
-                    dst_b[jb + r] = b_mul;
+                    dst_b[jb + r] = braw[r] * tpow::Q_MUL;
                 }
             }
         }
@@ -1120,7 +1112,7 @@ bool pack_vnni_worker(Model* dst, const tpow::SeedWords& sw, unsigned worker_id,
     return true;
 }
 
-VNNI_ISA __attribute__((noinline))
+[[maybe_unused]] VNNI_ISA __attribute__((noinline))
 void xor80_inplace(uint8_t* ptr, size_t n_bytes) {
     const __m512i mask = _mm512_set1_epi8(char(0x80));
     for (size_t i = 0; i < n_bytes; i += 64) {
@@ -1130,109 +1122,51 @@ void xor80_inplace(uint8_t* ptr, size_t n_bytes) {
     _mm256_zeroupper();
 }
 
-// Zero-spill (rsp_vec = 0) panel-level 6x64 B-streamed AVX-512 VNNI microkernels:
-//   zmm0..zmm23  = 6 rows x 4 ZMMs (64 cols) int32 accumulators
-//   zmm24..zmm29 = 6 broadcast A rows from contiguous [p_i][k64][r][0..63] (0 4K aliasing!)
-//   zmm30..zmm31 = 2 ping-pong W ZMMs from contiguous 256B/k4 linear W stream
-//   64B-aligned single-store q(c,b) epilogue (vpmulld + vpaddd + vpsrld + vpackusdw/wb + vpermd + vmovdqa64,
-//   0 microcoded vpmovdb-to-mem) + pi_cnt panel loop inside asm (1 vzeroupper/panel instead of 32/panel).
-alignas(64) static constexpr uint32_t kVnniPermDeint[16] = {
-    0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15
-};
+// Zero-spill AVX-512 row-sum correction: row_corr[r] = uint32_t(-128 * sum_{k=0}^{K-1} int8_t(A[r, k])).
+// Computed ONCE per layer per pi block (~0.024% of L1..L4 compute) so ALL 128 panels execute pure
+// embedded-broadcast `vpdpbusd disp(%[ap]){1to16}, %zmmW_u8, %zmmC` with 0 vpbroadcastd in K-loops!
+VNNI_ISA __attribute__((noinline))
+void compute_rowcorr_k64(unsigned total_rows, const uint8_t* xbuf, uint32_t* rc) {
+    const __m512i ones = _mm512_set1_epi8(1);
+    const __m512i zero = _mm512_setzero_si512();
+    for (unsigned r = 0; r < total_rows; ++r) {
+        const __m512i v = _mm512_dpbusd_epi32(zero, ones, _mm512_load_si512(xbuf + size_t(r) * 64u));
+        rc[r] = uint32_t(-128 * _mm512_reduce_add_epi32(v));
+    }
+}
 
-#define VNNI_STEP_6x64_BSTR(QOFF, WOFF, PF_STR) \
-    "vpbroadcastd " #QOFF "+0(%[ap]), %%zmm24\n\t" \
-    "vpbroadcastd " #QOFF "+64(%[ap]), %%zmm25\n\t" \
-    "vpbroadcastd " #QOFF "+128(%[ap]), %%zmm26\n\t" \
-    "vpbroadcastd " #QOFF "+192(%[ap]), %%zmm27\n\t" \
-    "vpbroadcastd " #QOFF "+256(%[ap]), %%zmm28\n\t" \
-    "vpbroadcastd " #QOFF "+320(%[ap]), %%zmm29\n\t" \
-    "vmovdqa64 " #WOFF "+0(%[wp]), %%zmm30\n\t" \
-    "vmovdqa64 " #WOFF "+64(%[wp]), %%zmm31\n\t" \
-    PF_STR \
-    "vpdpbusd %%zmm30, %%zmm24, %%zmm0\n\t" \
-    "vpdpbusd %%zmm30, %%zmm25, %%zmm4\n\t" \
-    "vpdpbusd %%zmm30, %%zmm26, %%zmm8\n\t" \
-    "vpdpbusd %%zmm30, %%zmm27, %%zmm12\n\t" \
-    "vpdpbusd %%zmm30, %%zmm28, %%zmm16\n\t" \
-    "vpdpbusd %%zmm30, %%zmm29, %%zmm20\n\t" \
-    "vmovdqa64 " #WOFF "+128(%[wp]), %%zmm30\n\t" \
-    "vpdpbusd %%zmm31, %%zmm24, %%zmm1\n\t" \
-    "vpdpbusd %%zmm31, %%zmm25, %%zmm5\n\t" \
-    "vpdpbusd %%zmm31, %%zmm26, %%zmm9\n\t" \
-    "vpdpbusd %%zmm31, %%zmm27, %%zmm13\n\t" \
-    "vpdpbusd %%zmm31, %%zmm28, %%zmm17\n\t" \
-    "vpdpbusd %%zmm31, %%zmm29, %%zmm21\n\t" \
-    "vmovdqa64 " #WOFF "+192(%[wp]), %%zmm31\n\t" \
-    "vpdpbusd %%zmm30, %%zmm24, %%zmm2\n\t" \
-    "vpdpbusd %%zmm30, %%zmm25, %%zmm6\n\t" \
-    "vpdpbusd %%zmm30, %%zmm26, %%zmm10\n\t" \
-    "vpdpbusd %%zmm30, %%zmm27, %%zmm14\n\t" \
-    "vpdpbusd %%zmm30, %%zmm28, %%zmm18\n\t" \
-    "vpdpbusd %%zmm30, %%zmm29, %%zmm22\n\t" \
-    "vpdpbusd %%zmm31, %%zmm24, %%zmm3\n\t" \
-    "vpdpbusd %%zmm31, %%zmm25, %%zmm7\n\t" \
-    "vpdpbusd %%zmm31, %%zmm26, %%zmm11\n\t" \
-    "vpdpbusd %%zmm31, %%zmm27, %%zmm15\n\t" \
-    "vpdpbusd %%zmm31, %%zmm28, %%zmm19\n\t" \
-    "vpdpbusd %%zmm31, %%zmm29, %%zmm23\n\t"
+template<unsigned MR>
+VNNI_ISA __attribute__((noinline))
+void compute_rowcorr_k4096(unsigned n_pi, const uint8_t* page, uint32_t* rc) {
+    const __m512i ones = _mm512_set1_epi8(1);
+    for (unsigned pi = 0; pi < n_pi; ++pi) {
+        const uint8_t* a_pi = page + size_t(pi) * MR * 4096u;
+        uint32_t* out_rc = rc + size_t(pi) * MR;
+        __m512i s[MR];
+        #pragma GCC unroll 15
+        for (unsigned r = 0; r < MR; ++r) s[r] = _mm512_setzero_si512();
+        for (unsigned k64 = 0; k64 < 64u; ++k64) {
+            const uint8_t* ak = a_pi + size_t(k64) * MR * 64u;
+            #pragma GCC unroll 15
+            for (unsigned r = 0; r < MR; ++r)
+                s[r] = _mm512_dpbusd_epi32(s[r], ones, _mm512_load_si512(ak + size_t(r) * 64u));
+        }
+        #pragma GCC unroll 15
+        for (unsigned r = 0; r < MR; ++r)
+            out_rc[r] = uint32_t(-128 * _mm512_reduce_add_epi32(s[r]));
+    }
+}
 
-#define VNNI_PF_W_T0(OFF) \
-    "prefetcht0 " #OFF "+0(%[wp])\n\t" \
-    "prefetcht0 " #OFF "+64(%[wp])\n\t" \
-    "prefetcht0 " #OFF "+128(%[wp])\n\t" \
-    "prefetcht0 " #OFF "+192(%[wp])\n\t"
-
-#define VNNI_EPILOGUE_PACK64_ROW_64(R, C0, C1, C2, C3) \
-    "vpmulld %%zmm24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpmulld %%zmm24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpmulld %%zmm24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpmulld %%zmm24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpaddd  %%zmm25, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpaddd  %%zmm26, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpaddd  %%zmm27, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpaddd  %%zmm28, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpsrld  $24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpsrld  $24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpsrld  $24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpsrld  $24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpackusdw %%" #C1 ", %%" #C0 ", %%" #C0 "\n\t" \
-    "vpackusdw %%" #C3 ", %%" #C2 ", %%" #C2 "\n\t" \
-    "vpackuswb %%" #C2 ", %%" #C0 ", %%" #C0 "\n\t" \
-    "vpermd %%" #C0 ", %%zmm29, %%" #C0 "\n\t" \
-    "vmovdqa64 %%" #C0 ", " #R "*64(%[y])\n\t"
-
-#define VNNI_EPILOGUE_ROW_64(R, C0, C1, C2, C3) \
-    "vpmulld %%zmm24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpmulld %%zmm24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpmulld %%zmm24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpmulld %%zmm24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpaddd  %%zmm25, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpaddd  %%zmm26, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpaddd  %%zmm27, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpaddd  %%zmm28, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpsrld  $24, %%" #C0 ", %%" #C0 "\n\t" \
-    "vpsrld  $24, %%" #C1 ", %%" #C1 "\n\t" \
-    "vpsrld  $24, %%" #C2 ", %%" #C2 "\n\t" \
-    "vpsrld  $24, %%" #C3 ", %%" #C3 "\n\t" \
-    "vpmovdb %%" #C0 ", " #R "*64+0(%[y])\n\t" \
-    "vpmovdb %%" #C1 ", " #R "*64+16(%[y])\n\t" \
-    "vpmovdb %%" #C2 ", " #R "*64+32(%[y])\n\t" \
-    "vpmovdb %%" #C3 ", " #R "*64+48(%[y])\n\t"
-
-#define VNNI_ZERO_0_23 \
-    "vpxord %%zmm0, %%zmm0, %%zmm0\n\t"   "vpxord %%zmm1, %%zmm1, %%zmm1\n\t" \
-    "vpxord %%zmm2, %%zmm2, %%zmm2\n\t"   "vpxord %%zmm3, %%zmm3, %%zmm3\n\t" \
-    "vpxord %%zmm4, %%zmm4, %%zmm4\n\t"   "vpxord %%zmm5, %%zmm5, %%zmm5\n\t" \
-    "vpxord %%zmm6, %%zmm6, %%zmm6\n\t"   "vpxord %%zmm7, %%zmm7, %%zmm7\n\t" \
-    "vpxord %%zmm8, %%zmm8, %%zmm8\n\t"   "vpxord %%zmm9, %%zmm9, %%zmm9\n\t" \
-    "vpxord %%zmm10, %%zmm10, %%zmm10\n\t" "vpxord %%zmm11, %%zmm11, %%zmm11\n\t" \
-    "vpxord %%zmm12, %%zmm12, %%zmm12\n\t" "vpxord %%zmm13, %%zmm13, %%zmm13\n\t" \
-    "vpxord %%zmm14, %%zmm14, %%zmm14\n\t" "vpxord %%zmm15, %%zmm15, %%zmm15\n\t" \
-    "vpxord %%zmm16, %%zmm16, %%zmm16\n\t" "vpxord %%zmm17, %%zmm17, %%zmm17\n\t" \
-    "vpxord %%zmm18, %%zmm18, %%zmm18\n\t" "vpxord %%zmm19, %%zmm19, %%zmm19\n\t" \
-    "vpxord %%zmm20, %%zmm20, %%zmm20\n\t" "vpxord %%zmm21, %%zmm21, %%zmm21\n\t" \
-    "vpxord %%zmm22, %%zmm22, %%zmm22\n\t" "vpxord %%zmm23, %%zmm23, %%zmm23\n\t"
+// =================================================================================================
+// Wave #58 Zero-spill (zstk = 0, vzu = 1, 0 vpbroadcastd in K-loops!) Unsigned-W + Signed-A {1to16}
+// Zen-4 AVX-512 VNNI Microkernels:
+//   - 15x32 (90u steady-state, 45u/15u drain): zmm0..29 = 30 accs, zmm30..31 = 2 software-pipelined W
+//     ZMMs (15-cycle L2 hide > 14c Zen-4 L2 hit!), dual ap/ap2 pointers -> 100% EVEX disp8*4 encoding!
+//     Cuts L2 W read BW -20.0% vs 12x32 (17.07 vs 21.33 MiB/u, -46.7% vs 8x32) and cuts loop insns
+//     -32.6% (1.067 vs 1.583 insns/vpdpbusd, zero FP1/FP2 broadcast contention)!
+//   - 12x32 (3u/6u/12u drain tail): zmm0..23 = 24 accs, zmm24..27 = 4 ping-pong W ZMMs, 0 vpbroadcastd!
+//   - 8x32 (arbitrary rem fallback): zmm0..15 = 16 accs, zmm16..19 = 4 ping-pong W ZMMs, 0 vpbroadcastd!
+// =================================================================================================
 
 #define VNNI_CLOBBER_ALL_ZMM \
     "zmm0","zmm1","zmm2","zmm3","zmm4","zmm5","zmm6","zmm7", \
@@ -1241,376 +1175,910 @@ alignas(64) static constexpr uint32_t kVnniPermDeint[16] = {
     "zmm24","zmm25","zmm26","zmm27","zmm28","zmm29","zmm30","zmm31", \
     "cc","memory"
 
-// Branchless K=64 panel-level L0 embed microkernel (16 k4 steps fully unrolled, rsp_vec = 0).
+// --- 8x32 {1to16} fallback (0 spills, 0 vpbroadcastd in K-loop) ---
+#define VNNI_8x32_INIT \
+    "vpbroadcastd  0(%[rc]), %%zmm0\n\t"  "vmovdqa64 %%zmm0,  %%zmm1\n\t" \
+    "vpbroadcastd  4(%[rc]), %%zmm2\n\t"  "vmovdqa64 %%zmm2,  %%zmm3\n\t" \
+    "vpbroadcastd  8(%[rc]), %%zmm4\n\t"  "vmovdqa64 %%zmm4,  %%zmm5\n\t" \
+    "vpbroadcastd 12(%[rc]), %%zmm6\n\t"  "vmovdqa64 %%zmm6,  %%zmm7\n\t" \
+    "vpbroadcastd 16(%[rc]), %%zmm8\n\t"  "vmovdqa64 %%zmm8,  %%zmm9\n\t" \
+    "vpbroadcastd 20(%[rc]), %%zmm10\n\t" "vmovdqa64 %%zmm10, %%zmm11\n\t" \
+    "vpbroadcastd 24(%[rc]), %%zmm12\n\t" "vmovdqa64 %%zmm12, %%zmm13\n\t" \
+    "vpbroadcastd 28(%[rc]), %%zmm14\n\t" "vmovdqa64 %%zmm14, %%zmm15\n\t"
+
+#define VNNI_8x32_FMA_HALF(WREG, QOFF, C0, C1, C2, C3, C4, C5, C6, C7) \
+    "vpdpbusd " #QOFF "+0(%[ap])%{1to16%},   %%" #WREG ", %%" #C0 "\n\t" \
+    "vpdpbusd " #QOFF "+64(%[ap])%{1to16%},  %%" #WREG ", %%" #C1 "\n\t" \
+    "vpdpbusd " #QOFF "+128(%[ap])%{1to16%}, %%" #WREG ", %%" #C2 "\n\t" \
+    "vpdpbusd " #QOFF "+192(%[ap])%{1to16%}, %%" #WREG ", %%" #C3 "\n\t" \
+    "vpdpbusd " #QOFF "+256(%[ap])%{1to16%}, %%" #WREG ", %%" #C4 "\n\t" \
+    "vpdpbusd " #QOFF "+320(%[ap])%{1to16%}, %%" #WREG ", %%" #C5 "\n\t" \
+    "vpdpbusd " #QOFF "+384(%[ap])%{1to16%}, %%" #WREG ", %%" #C6 "\n\t" \
+    "vpdpbusd " #QOFF "+448(%[ap])%{1to16%}, %%" #WREG ", %%" #C7 "\n\t"
+
+#define VNNI_8x32_STEP4(WOFF0, QOFF0) \
+    "vmovdqa64 " #WOFF0 "+0(%[wp]), %%zmm16\n\t" \
+    "vmovdqa64 " #WOFF0 "+64(%[wp]), %%zmm17\n\t" \
+    VNNI_8x32_FMA_HALF(zmm16, QOFF0+0,  zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14) \
+    "vmovdqa64 " #WOFF0 "+128(%[wp]), %%zmm18\n\t" \
+    "vmovdqa64 " #WOFF0 "+192(%[wp]), %%zmm19\n\t" \
+    VNNI_8x32_FMA_HALF(zmm17, QOFF0+0,  zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15) \
+    VNNI_8x32_FMA_HALF(zmm18, QOFF0+4,  zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14) \
+    "vmovdqa64 " #WOFF0 "+256(%[wp]), %%zmm16\n\t" \
+    "vmovdqa64 " #WOFF0 "+320(%[wp]), %%zmm17\n\t" \
+    VNNI_8x32_FMA_HALF(zmm19, QOFF0+4,  zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15) \
+    VNNI_8x32_FMA_HALF(zmm16, QOFF0+8,  zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14) \
+    "vmovdqa64 " #WOFF0 "+384(%[wp]), %%zmm18\n\t" \
+    "vmovdqa64 " #WOFF0 "+448(%[wp]), %%zmm19\n\t" \
+    VNNI_8x32_FMA_HALF(zmm17, QOFF0+8,  zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15) \
+    VNNI_8x32_FMA_HALF(zmm18, QOFF0+12, zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14) \
+    VNNI_8x32_FMA_HALF(zmm19, QOFF0+12, zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15)
+
+#define VNNI_EPI_ROW_REG(R, STRIDE, C0, C1, QM, B0, B1, T0, T1) \
+    "vpmulld %%" #QM ", %%" #C0 ", %%" #C0 "\n\t" \
+    "vpmulld %%" #QM ", %%" #C1 ", %%" #C1 "\n\t" \
+    "vpaddd  %%" #B0 ", %%" #C0 ", %%" #C0 "\n\t" \
+    "vpaddd  %%" #B1 ", %%" #C1 ", %%" #C1 "\n\t" \
+    "vpsrld  $24, %%" #C0 ", %%" #C0 "\n\t" \
+    "vpsrld  $24, %%" #C1 ", %%" #C1 "\n\t" \
+    "vpmovdb %%" #C0 ", %%xmm" #T0 "\n\t" \
+    "vpmovdb %%" #C1 ", %%xmm" #T1 "\n\t" \
+    "vinserti32x4 $1, %%xmm" #T1 ", %%ymm" #T0 ", %%ymm" #T0 "\n\t" \
+    "vmovdqa32 %%ymm" #T0 ", " #R "*" #STRIDE "(%[y])\n\t"
+
+#define VNNI_EPI_ROW_MEM(R, STRIDE, C0, C1) \
+    "vpmulld (%[qm])%{1to16%}, %%" #C0 ", %%" #C0 "\n\t" \
+    "vpmulld (%[qm])%{1to16%}, %%" #C1 ", %%" #C1 "\n\t" \
+    "vpaddd   0(%[bias]), %%" #C0 ", %%" #C0 "\n\t" \
+    "vpaddd  64(%[bias]), %%" #C1 ", %%" #C1 "\n\t" \
+    "vpsrld  $24, %%" #C0 ", %%" #C0 "\n\t" \
+    "vpsrld  $24, %%" #C1 ", %%" #C1 "\n\t" \
+    "vpmovdb %%" #C0 ", %%xmm30\n\t" \
+    "vpmovdb %%" #C1 ", %%xmm31\n\t" \
+    "vinserti32x4 $1, %%xmm31, %%ymm30, %%ymm30\n\t" \
+    "vmovdqa32 %%ymm30, " #R "*" #STRIDE "(%[y])\n\t"
+
+#define VNNI_EPI_8x32_ALL(STRIDE) \
+    "vpbroadcastd (%[qm]), %%zmm24\n\t" \
+    "vmovdqu32  0(%[bias]), %%zmm25\n\t" \
+    "vmovdqu32 64(%[bias]), %%zmm26\n\t" \
+    VNNI_EPI_ROW_REG(0, STRIDE, zmm0,  zmm1,  zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(1, STRIDE, zmm2,  zmm3,  zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(2, STRIDE, zmm4,  zmm5,  zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(3, STRIDE, zmm6,  zmm7,  zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(4, STRIDE, zmm8,  zmm9,  zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(5, STRIDE, zmm10, zmm11, zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(6, STRIDE, zmm12, zmm13, zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(7, STRIDE, zmm14, zmm15, zmm24, zmm25, zmm26, 28, 29)
+
 VNNI_ISA __attribute__((noinline))
-void panel_l0_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp,
-                   const uint32_t* bias, uint8_t* y) {
+void panel_l0_8x32(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp,
+                   const uint32_t* bias, uint8_t* y, const uint32_t* rc) {
     if (!pi_cnt) return;
     const uint32_t* qm = &kVnniQMul;
-    const uint32_t* pm = kVnniPermDeint;
     asm volatile(
         ".p2align 5\n\t"
         "0:\n\t"
-        VNNI_ZERO_0_23
-        VNNI_STEP_6x64_BSTR(0,  0,    "") VNNI_STEP_6x64_BSTR(4,  256,  "")
-        VNNI_STEP_6x64_BSTR(8,  512,  "") VNNI_STEP_6x64_BSTR(12, 768,  "")
-        VNNI_STEP_6x64_BSTR(16, 1024, "") VNNI_STEP_6x64_BSTR(20, 1280, "")
-        VNNI_STEP_6x64_BSTR(24, 1536, "") VNNI_STEP_6x64_BSTR(28, 1792, "")
-        VNNI_STEP_6x64_BSTR(32, 2048, "") VNNI_STEP_6x64_BSTR(36, 2304, "")
-        VNNI_STEP_6x64_BSTR(40, 2560, "") VNNI_STEP_6x64_BSTR(44, 2816, "")
-        VNNI_STEP_6x64_BSTR(48, 3072, "") VNNI_STEP_6x64_BSTR(52, 3328, "")
-        VNNI_STEP_6x64_BSTR(56, 3584, "") VNNI_STEP_6x64_BSTR(60, 3840, "")
-        "vpbroadcastd (%[qm]), %%zmm24\n\t"
-        "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-        "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-        "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-        "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-        "vmovdqa64 (%[pm]), %%zmm29\n\t"
-        VNNI_EPILOGUE_PACK64_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-        VNNI_EPILOGUE_PACK64_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-        VNNI_EPILOGUE_PACK64_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-        VNNI_EPILOGUE_PACK64_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-        VNNI_EPILOGUE_PACK64_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-        VNNI_EPILOGUE_PACK64_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
-        "addq $384, %[ap]\n\t"
-        "addq $24576, %[y]\n\t"
+        VNNI_8x32_INIT
+        VNNI_8x32_STEP4(0,    0)
+        VNNI_8x32_STEP4(512,  16)
+        VNNI_8x32_STEP4(1024, 32)
+        VNNI_8x32_STEP4(1536, 48)
+        VNNI_EPI_8x32_ALL(64)
+        "addq $512, %[ap]\n\t"
+        "addq $32768, %[y]\n\t"
+        "addq $32, %[rc]\n\t"
         "decq %[pic]\n\t"
         "jnz 0b\n\t"
-        : [ap]"+r"(ap), [y]"+r"(y), [pic]"+r"(pi_cnt)
-        : [wp]"r"(wp), [bias]"r"(bias), [qm]"r"(qm), [pm]"r"(pm)
+        : [ap]"+r"(ap), [y]"+r"(y), [pic]"+r"(pi_cnt), [rc]"+r"(rc)
+        : [wp]"r"(wp), [bias]"r"(bias), [qm]"r"(qm)
         : VNNI_CLOBBER_ALL_ZMM
     );
 }
 
-// Panel-level K=4096 hidden microkernel (rsp_vec = 0, 1 vzeroupper/panel).
-// PfMode: 0 = no next-panel prefetch, 1 = 256B/k64 (16 pi taps = 256 KiB), 2 = 512B/k64 (8 pi taps = 256 KiB in 3u drain).
 template<int PfMode>
 VNNI_ISA __attribute__((noinline))
-void panel_hidden_6x64(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_base,
-                       const uint32_t* bias, uint8_t* y, const uint8_t* pf_nxt) {
+void panel_hidden_8x32_stripe(int p_start, int p_step, unsigned cnt,
+                              const uint8_t* a_pi, const uint8_t* w_layer,
+                              const uint32_t* b_layer, uint8_t* y_pi,
+                              const uint8_t* pf_nxt, const uint32_t* rc) {
+    const uint32_t* qm = &kVnniQMul;
+    int p = p_start;
+    for (unsigned idx = 0; idx < cnt; ++idx, p += p_step) {
+        const uint8_t* ap = a_pi;
+        const uint8_t* wp = w_layer + size_t(p) * 131072u;
+        const uint32_t* bias = b_layer + size_t(p) * 32u;
+        uint8_t* y = y_pi + size_t(p >> 1) * 512u + size_t(p & 1) * 32u;
+        uint64_t kcnt, qcnt;
+        if constexpr (PfMode == 1) {
+            if (idx + 1u == cnt) {
+                asm volatile(
+                    "movq $64, %[kcnt]\n\t"
+                    VNNI_8x32_INIT
+                    ".p2align 5\n\t"
+                    "1:\n\t"
+                    "prefetcht1   0(%[pfn])\n\t"
+                    "prefetcht1  64(%[pfn])\n\t"
+                    "prefetcht1 128(%[pfn])\n\t"
+                    "prefetcht1 192(%[pfn])\n\t"
+                    "addq $256, %[pfn]\n\t"
+                    "movq $4, %[qcnt]\n\t"
+                    ".p2align 4\n\t"
+                    "2:\n\t"
+                    VNNI_8x32_STEP4(0, 0)
+                    "addq $16, %[ap]\n\t"
+                    "addq $512, %[wp]\n\t"
+                    "decq %[qcnt]\n\t"
+                    "jnz 2b\n\t"
+                    "addq $448, %[ap]\n\t"
+                    "decq %[kcnt]\n\t"
+                    "jnz 1b\n\t"
+                    VNNI_EPI_8x32_ALL(64)
+                    : [ap]"+r"(ap), [wp]"+r"(wp), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
+                    : [y]"r"(y), [bias]"r"(bias), [qm]"r"(qm), [rc]"r"(rc)
+                    : VNNI_CLOBBER_ALL_ZMM
+                );
+                continue;
+            }
+        }
+        asm volatile(
+            "movq $64, %[kcnt]\n\t"
+            VNNI_8x32_INIT
+            ".p2align 5\n\t"
+            "1:\n\t"
+            "movq $4, %[qcnt]\n\t"
+            ".p2align 4\n\t"
+            "2:\n\t"
+            VNNI_8x32_STEP4(0, 0)
+            "addq $16, %[ap]\n\t"
+            "addq $512, %[wp]\n\t"
+            "decq %[qcnt]\n\t"
+            "jnz 2b\n\t"
+            "addq $448, %[ap]\n\t"
+            "decq %[kcnt]\n\t"
+            "jnz 1b\n\t"
+            VNNI_EPI_8x32_ALL(64)
+            : [ap]"+r"(ap), [wp]"+r"(wp), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
+            : [y]"r"(y), [bias]"r"(bias), [qm]"r"(qm), [rc]"r"(rc)
+            : VNNI_CLOBBER_ALL_ZMM
+        );
+    }
+}
+
+VNNI_ISA __attribute__((noinline))
+void panel_head_8x32(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_base,
+                     const uint32_t* bias, uint8_t* y, const uint32_t* rc) {
     if (!pi_cnt) return;
     uint64_t kcnt, qcnt;
     const uint8_t* wp;
     const uint32_t* qm = &kVnniQMul;
-    if constexpr (PfMode == 0) {
-        asm volatile(
-            ".p2align 5\n\t"
-            "0:\n\t"
-            "movq %[wpb], %[wp]\n\t"
-            "movq $64, %[kcnt]\n\t"
-            VNNI_ZERO_0_23
-            ".p2align 5\n\t"
-            "1:\n\t"
-            "movq $4, %[qcnt]\n\t"
-            ".p2align 4\n\t"
-            "2:\n\t"
-            VNNI_STEP_6x64_BSTR(0, 0, "")
-            VNNI_STEP_6x64_BSTR(4, 256, "")
-            VNNI_STEP_6x64_BSTR(8, 512, "")
-            VNNI_STEP_6x64_BSTR(12, 768, "")
-            "addq $16, %[ap]\n\t"
-            "addq $1024, %[wp]\n\t"
-            "decq %[qcnt]\n\t"
-            "jnz 2b\n\t"
-            "addq $320, %[ap]\n\t"
-            "decq %[kcnt]\n\t"
-            "jnz 1b\n\t"
-            "vpbroadcastd (%[qm]), %%zmm24\n\t"
-            "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-            "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-            "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-            "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
-            "addq $24576, %[y]\n\t"
-            "decq %[pic]\n\t"
-            "jnz 0b\n\t"
-            : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
-            : VNNI_CLOBBER_ALL_ZMM
-        );
-    } else if constexpr (PfMode == 1) {
-        asm volatile(
-            ".p2align 5\n\t"
-            "0:\n\t"
-            "movq %[wpb], %[wp]\n\t"
-            "movq $64, %[kcnt]\n\t"
-            VNNI_ZERO_0_23
-            ".p2align 5\n\t"
-            "1:\n\t"
-            "prefetcht1   0(%[pfn])\n\t"
-            "prefetcht1  64(%[pfn])\n\t"
-            "prefetcht1 128(%[pfn])\n\t"
-            "prefetcht1 192(%[pfn])\n\t"
-            "addq $256, %[pfn]\n\t"
-            "movq $4, %[qcnt]\n\t"
-            ".p2align 4\n\t"
-            "2:\n\t"
-#if TPOW_VNNI_PACK16
-            VNNI_STEP_6x64_BSTR(0, 0,   "")
-            VNNI_STEP_6x64_BSTR(4, 256, "")
-            VNNI_STEP_6x64_BSTR(8, 512, "")
-            VNNI_STEP_6x64_BSTR(12, 768, "")
-#else
-            VNNI_STEP_6x64_BSTR(0, 0,   VNNI_PF_W_T0(1024))
-            VNNI_STEP_6x64_BSTR(4, 256, VNNI_PF_W_T0(1280))
-            VNNI_STEP_6x64_BSTR(8, 512, VNNI_PF_W_T0(1536))
-            VNNI_STEP_6x64_BSTR(12, 768, VNNI_PF_W_T0(1792))
-#endif
-            "addq $16, %[ap]\n\t"
-            "addq $1024, %[wp]\n\t"
-            "decq %[qcnt]\n\t"
-            "jnz 2b\n\t"
-            "addq $320, %[ap]\n\t"
-            "decq %[kcnt]\n\t"
-            "jnz 1b\n\t"
-            "vpbroadcastd (%[qm]), %%zmm24\n\t"
-            "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-            "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-            "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-            "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
-            "addq $24576, %[y]\n\t"
-            "decq %[pic]\n\t"
-            "jnz 0b\n\t"
-            : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
-            : VNNI_CLOBBER_ALL_ZMM
-        );
-    } else {
-        asm volatile(
-            ".p2align 5\n\t"
-            "0:\n\t"
-            "movq %[wpb], %[wp]\n\t"
-            "movq $64, %[kcnt]\n\t"
-            VNNI_ZERO_0_23
-            ".p2align 5\n\t"
-            "1:\n\t"
-            "prefetcht1   0(%[pfn])\n\t"
-            "prefetcht1  64(%[pfn])\n\t"
-            "prefetcht1 128(%[pfn])\n\t"
-            "prefetcht1 192(%[pfn])\n\t"
-            "prefetcht1 256(%[pfn])\n\t"
-            "prefetcht1 320(%[pfn])\n\t"
-            "prefetcht1 384(%[pfn])\n\t"
-            "prefetcht1 448(%[pfn])\n\t"
-            "addq $512, %[pfn]\n\t"
-            "movq $4, %[qcnt]\n\t"
-            ".p2align 4\n\t"
-            "2:\n\t"
-            VNNI_STEP_6x64_BSTR(0, 0,   "")
-            VNNI_STEP_6x64_BSTR(4, 256, "")
-            VNNI_STEP_6x64_BSTR(8, 512, "")
-            VNNI_STEP_6x64_BSTR(12, 768, "")
-            "addq $16, %[ap]\n\t"
-            "addq $1024, %[wp]\n\t"
-            "decq %[qcnt]\n\t"
-            "jnz 2b\n\t"
-            "addq $320, %[ap]\n\t"
-            "decq %[kcnt]\n\t"
-            "jnz 1b\n\t"
-            "vpbroadcastd (%[qm]), %%zmm24\n\t"
-            "vmovdqu32   0(%[bias]), %%zmm25\n\t"
-            "vmovdqu32  64(%[bias]), %%zmm26\n\t"
-            "vmovdqu32 128(%[bias]), %%zmm27\n\t"
-            "vmovdqu32 192(%[bias]), %%zmm28\n\t"
-            VNNI_EPILOGUE_ROW_64(0, zmm0,  zmm1,  zmm2,  zmm3)
-            VNNI_EPILOGUE_ROW_64(1, zmm4,  zmm5,  zmm6,  zmm7)
-            VNNI_EPILOGUE_ROW_64(2, zmm8,  zmm9,  zmm10, zmm11)
-            VNNI_EPILOGUE_ROW_64(3, zmm12, zmm13, zmm14, zmm15)
-            VNNI_EPILOGUE_ROW_64(4, zmm16, zmm17, zmm18, zmm19)
-            VNNI_EPILOGUE_ROW_64(5, zmm20, zmm21, zmm22, zmm23)
-            "addq $24576, %[y]\n\t"
-            "decq %[pic]\n\t"
-            "jnz 0b\n\t"
-            : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
-            : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
-            : VNNI_CLOBBER_ALL_ZMM
-        );
-    }
+    asm volatile(
+        ".p2align 5\n\t"
+        "0:\n\t"
+        "movq %[wpb], %[wp]\n\t"
+        "movq $64, %[kcnt]\n\t"
+        VNNI_8x32_INIT
+        ".p2align 5\n\t"
+        "1:\n\t"
+        "movq $4, %[qcnt]\n\t"
+        ".p2align 4\n\t"
+        "2:\n\t"
+        VNNI_8x32_STEP4(0, 0)
+        "addq $16, %[ap]\n\t"
+        "addq $512, %[wp]\n\t"
+        "decq %[qcnt]\n\t"
+        "jnz 2b\n\t"
+        "addq $448, %[ap]\n\t"
+        "decq %[kcnt]\n\t"
+        "jnz 1b\n\t"
+        VNNI_EPI_8x32_ALL(32)
+        "addq $256, %[y]\n\t"
+        "addq $32, %[rc]\n\t"
+        "decq %[pic]\n\t"
+        "jnz 0b\n\t"
+        : [ap]"+r"(ap), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [rc]"+r"(rc), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
+        : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+        : VNNI_CLOBBER_ALL_ZMM
+    );
 }
 
-#undef VNNI_STEP_6x64_BSTR
-#undef VNNI_PF_W_T0
-#undef VNNI_EPILOGUE_PACK64_ROW_64
-#undef VNNI_EPILOGUE_ROW_64
-#undef VNNI_ZERO_0_23
-#undef VNNI_CLOBBER_ALL_ZMM
+// --- 12x32 {1to16} drain tail (3u/6u/12u, 0 spills, 4 ping-pong W ZMMs, 0 vpbroadcastd in K-loop) ---
+#define VNNI_12x32_INIT \
+    VNNI_8x32_INIT \
+    "vpbroadcastd 32(%[rc]), %%zmm16\n\t" "vmovdqa64 %%zmm16, %%zmm17\n\t" \
+    "vpbroadcastd 36(%[rc]), %%zmm18\n\t" "vmovdqa64 %%zmm18, %%zmm19\n\t" \
+    "vpbroadcastd 40(%[rc]), %%zmm20\n\t" "vmovdqa64 %%zmm20, %%zmm21\n\t" \
+    "vpbroadcastd 44(%[rc]), %%zmm22\n\t" "vmovdqa64 %%zmm22, %%zmm23\n\t"
 
-template<int depth>
-bool vnni_layer_6x64(int count_rows, const uint8_t* a, const int8_t* w,
-                     const uint32_t* bias, uint8_t* y, bool reverse) {
-    const int n_pi = (count_rows + 5) / 6;
-    constexpr int n_panels = width / 64;
-    if constexpr (depth == 64) {
-        (void)reverse;
-        for (int p = 0; p < n_panels; ++p) {
-            if (closing.load() || stop.load()) return false;
-            const int j = p * 64;
-            const uint8_t* wp_panel = reinterpret_cast<const uint8_t*>(w) + size_t(j) * 64u;
-            panel_l0_6x64(uint64_t(n_pi), a, wp_panel, bias + j, y + size_t(p) * 384u);
-        }
-        return true;
-    }
-    for (int jp = 0; jp < n_panels; ++jp) {
-        if (closing.load() || stop.load()) return false;
-        if ((jp & 15) == 0 && !budget()) return false;
-        const int p = reverse ? (n_panels - 1 - jp) : jp;
-        const int j = p * 64;
-        const uint8_t* wp_panel = reinterpret_cast<const uint8_t*>(w) + size_t(j) * width;
-        uint8_t* y0 = y + size_t(p) * 384u;
-#if TPOW_VNNI_PACK16
-        if (jp + 1 < n_panels) {
-            const int pn = reverse ? (n_panels - 2 - jp) : (jp + 1);
-            const uint8_t* wp_next = reinterpret_cast<const uint8_t*>(w) + size_t(pn * 64) * width;
-            if (n_pi >= 16) {
-                const int pf_start = n_pi - 16;
-                if (pf_start > 0) {
-                    panel_hidden_6x64<0>(uint64_t(pf_start), a, wp_panel, bias + j, y0, nullptr);
-                }
-                panel_hidden_6x64<1>(16ull, a + size_t(pf_start) * 24576u, wp_panel,
-                                     bias + j, y0 + size_t(pf_start) * 24576u, wp_next);
-            } else if (n_pi >= 8) {
-                const int pf_start = n_pi - 8;
-                if (pf_start > 0) {
-                    panel_hidden_6x64<0>(uint64_t(pf_start), a, wp_panel, bias + j, y0, nullptr);
-                }
-                panel_hidden_6x64<2>(8ull, a + size_t(pf_start) * 24576u, wp_panel,
-                                     bias + j, y0 + size_t(pf_start) * 24576u, wp_next);
-            } else {
-                panel_hidden_6x64<1>(uint64_t(n_pi), a, wp_panel, bias + j, y0, wp_next);
+#define VNNI_12x32_FMA_HALF(WREG, QOFF, C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11) \
+    VNNI_8x32_FMA_HALF(WREG, QOFF, C0, C1, C2, C3, C4, C5, C6, C7) \
+    "vpdpbusd " #QOFF "+0(%[ap2])%{1to16%},   %%" #WREG ", %%" #C8 "\n\t" \
+    "vpdpbusd " #QOFF "+64(%[ap2])%{1to16%},  %%" #WREG ", %%" #C9 "\n\t" \
+    "vpdpbusd " #QOFF "+128(%[ap2])%{1to16%}, %%" #WREG ", %%" #C10 "\n\t" \
+    "vpdpbusd " #QOFF "+192(%[ap2])%{1to16%}, %%" #WREG ", %%" #C11 "\n\t"
+
+#define VNNI_12x32_STEP2(WOFF0, QOFF0) \
+    "vmovdqa64 " #WOFF0 "+0(%[wp]), %%zmm24\n\t" \
+    "vmovdqa64 " #WOFF0 "+64(%[wp]), %%zmm25\n\t" \
+    VNNI_12x32_FMA_HALF(zmm24, QOFF0+0, zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22) \
+    "vmovdqa64 " #WOFF0 "+128(%[wp]), %%zmm26\n\t" \
+    "vmovdqa64 " #WOFF0 "+192(%[wp]), %%zmm27\n\t" \
+    VNNI_12x32_FMA_HALF(zmm25, QOFF0+0, zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23) \
+    VNNI_12x32_FMA_HALF(zmm26, QOFF0+4, zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22) \
+    VNNI_12x32_FMA_HALF(zmm27, QOFF0+4, zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23)
+
+#define VNNI_EPI_12x32_ALL(STRIDE) \
+    VNNI_EPI_8x32_ALL(STRIDE) \
+    VNNI_EPI_ROW_REG(8,  STRIDE, zmm16, zmm17, zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(9,  STRIDE, zmm18, zmm19, zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(10, STRIDE, zmm20, zmm21, zmm24, zmm25, zmm26, 28, 29) \
+    VNNI_EPI_ROW_REG(11, STRIDE, zmm22, zmm23, zmm24, zmm25, zmm26, 28, 29)
+
+VNNI_ISA __attribute__((noinline))
+void panel_l0_12x32(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp,
+                    const uint32_t* bias, uint8_t* y, const uint32_t* rc) {
+    if (!pi_cnt) return;
+    const uint8_t* ap2 = ap + 512u;
+    const uint32_t* qm = &kVnniQMul;
+    asm volatile(
+        ".p2align 5\n\t"
+        "0:\n\t"
+        VNNI_12x32_INIT
+        VNNI_12x32_STEP2(0,    0)
+        VNNI_12x32_STEP2(256,  8)
+        VNNI_12x32_STEP2(512,  16)
+        VNNI_12x32_STEP2(768,  24)
+        VNNI_12x32_STEP2(1024, 32)
+        VNNI_12x32_STEP2(1280, 40)
+        VNNI_12x32_STEP2(1536, 48)
+        VNNI_12x32_STEP2(1792, 56)
+        VNNI_EPI_12x32_ALL(64)
+        "addq $768, %[ap]\n\t"
+        "addq $768, %[ap2]\n\t"
+        "addq $49152, %[y]\n\t"
+        "addq $48, %[rc]\n\t"
+        "decq %[pic]\n\t"
+        "jnz 0b\n\t"
+        : [ap]"+r"(ap), [ap2]"+r"(ap2), [y]"+r"(y), [pic]"+r"(pi_cnt), [rc]"+r"(rc)
+        : [wp]"r"(wp), [bias]"r"(bias), [qm]"r"(qm)
+        : VNNI_CLOBBER_ALL_ZMM
+    );
+}
+
+template<int PfMode>
+VNNI_ISA __attribute__((noinline))
+void panel_hidden_12x32_stripe(int p_start, int p_step, unsigned cnt,
+                               const uint8_t* a_pi, const uint8_t* w_layer,
+                               const uint32_t* b_layer, uint8_t* y_pi,
+                               const uint8_t* pf_nxt, const uint32_t* rc) {
+    const uint32_t* qm = &kVnniQMul;
+    int p = p_start;
+    for (unsigned idx = 0; idx < cnt; ++idx, p += p_step) {
+        const uint8_t* ap = a_pi;
+        const uint8_t* ap2 = a_pi + 512u;
+        const uint8_t* wp = w_layer + size_t(p) * 131072u;
+        const uint32_t* bias = b_layer + size_t(p) * 32u;
+        uint8_t* y = y_pi + size_t(p >> 1) * 768u + size_t(p & 1) * 32u;
+        uint64_t kcnt, qcnt;
+        if constexpr (PfMode == 1) {
+            if (idx + 1u == cnt) {
+                asm volatile(
+                    "movq $64, %[kcnt]\n\t"
+                    VNNI_12x32_INIT
+                    ".p2align 5\n\t"
+                    "1:\n\t"
+                    "prefetcht1   0(%[pfn])\n\t"
+                    "prefetcht1  64(%[pfn])\n\t"
+                    "prefetcht1 128(%[pfn])\n\t"
+                    "prefetcht1 192(%[pfn])\n\t"
+                    "addq $256, %[pfn]\n\t"
+                    "movq $8, %[qcnt]\n\t"
+                    ".p2align 4\n\t"
+                    "2:\n\t"
+                    VNNI_12x32_STEP2(0, 0)
+                    "addq $8, %[ap]\n\t"
+                    "addq $8, %[ap2]\n\t"
+                    "addq $256, %[wp]\n\t"
+                    "decq %[qcnt]\n\t"
+                    "jnz 2b\n\t"
+                    "addq $704, %[ap]\n\t"
+                    "addq $704, %[ap2]\n\t"
+                    "decq %[kcnt]\n\t"
+                    "jnz 1b\n\t"
+                    VNNI_EPI_12x32_ALL(64)
+                    : [ap]"+r"(ap), [ap2]"+r"(ap2), [wp]"+r"(wp), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
+                    : [y]"r"(y), [bias]"r"(bias), [qm]"r"(qm), [rc]"r"(rc)
+                    : VNNI_CLOBBER_ALL_ZMM
+                );
+                continue;
             }
-        } else {
-            panel_hidden_6x64<0>(uint64_t(n_pi), a, wp_panel, bias + j, y0, nullptr);
         }
-#else
-        const int pn = (jp + 1 < n_panels) ? (reverse ? (n_panels - 2 - jp) : (jp + 1)) : p;
-        const uint8_t* wp_next = reinterpret_cast<const uint8_t*>(w) + size_t(pn * 64) * width;
-        const int pf_taps = (n_pi >= 16) ? 16 : n_pi;
-        const int pf_start = n_pi - pf_taps;
-        for (int pi = 0; pi < n_pi; ++pi) {
-            const uint8_t* pfn = (pi >= pf_start) ? (wp_next + size_t(pi - pf_start) * 16384u) : wp_panel;
-            panel_hidden_6x64<1>(1ull, a + size_t(pi) * 24576u, wp_panel, bias + j,
-                                 y0 + size_t(pi) * 24576u, pfn);
-        }
-#endif
+        asm volatile(
+            "movq $64, %[kcnt]\n\t"
+            VNNI_12x32_INIT
+            ".p2align 5\n\t"
+            "1:\n\t"
+            "movq $8, %[qcnt]\n\t"
+            ".p2align 4\n\t"
+            "2:\n\t"
+            VNNI_12x32_STEP2(0, 0)
+            "addq $8, %[ap]\n\t"
+            "addq $8, %[ap2]\n\t"
+            "addq $256, %[wp]\n\t"
+            "decq %[qcnt]\n\t"
+            "jnz 2b\n\t"
+            "addq $704, %[ap]\n\t"
+            "addq $704, %[ap2]\n\t"
+            "decq %[kcnt]\n\t"
+            "jnz 1b\n\t"
+            VNNI_EPI_12x32_ALL(64)
+            : [ap]"+r"(ap), [ap2]"+r"(ap2), [wp]"+r"(wp), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
+            : [y]"r"(y), [bias]"r"(bias), [qm]"r"(qm), [rc]"r"(rc)
+            : VNNI_CLOBBER_ALL_ZMM
+        );
     }
-    return true;
 }
 
 VNNI_ISA __attribute__((noinline))
-bool vnni_head_6x32(int count_rows, const uint8_t* a, const int8_t* w,
-                    const uint32_t* bias, uint8_t* y) {
-    const __m512i vqmul = _mm512_set1_epi32(int(tpow::Q_MUL));
-    const __m512i b0 = _mm512_loadu_si512(bias);
-    const __m512i b1 = _mm512_loadu_si512(bias + 16);
-    const int n_pi = (count_rows + 5) / 6;
-    typedef int32_t i32_a __attribute__((__may_alias__));
-    for (int pi = 0; pi < n_pi; ++pi) {
-        if (closing.load() || stop.load()) { _mm256_zeroupper(); return false; }
-        __m512i c0[6], c1[6];
-        #pragma GCC unroll 6
-        for (int r = 0; r < 6; ++r) { c0[r] = _mm512_setzero_si512(); c1[r] = _mm512_setzero_si512(); }
-        const uint8_t* ap = a + size_t(pi) * (6u * width);
-        const uint8_t* wp = reinterpret_cast<const uint8_t*>(w);
-        for (int k64 = 0; k64 < width / 64; ++k64, ap += 384, wp += 2048) {
-            const i32_a* a32 = reinterpret_cast<const i32_a*>(ap);
-            #pragma GCC unroll 4
-            for (int q = 0; q < 16; ++q) {
-                const __m512i bv0 = _mm512_load_si512(wp + q * 128 + 0);
-                const __m512i bv1 = _mm512_load_si512(wp + q * 128 + 64);
-                #pragma GCC unroll 6
-                for (int r = 0; r < 6; ++r) {
-                    const __m512i av = _mm512_set1_epi32(a32[r * 16 + q]);
-                    c0[r] = _mm512_dpbusd_epi32(c0[r], av, bv0);
-                    c1[r] = _mm512_dpbusd_epi32(c1[r], av, bv1);
-                }
-            }
-        }
-        const int row0 = pi * 6;
-        for (int r = 0; r < 6; ++r) {
-            if (row0 + r >= count_rows) break;
-            const __m512i m0 = _mm512_add_epi32(_mm512_mullo_epi32(c0[r], vqmul), b0);
-            const __m512i m1 = _mm512_add_epi32(_mm512_mullo_epi32(c1[r], vqmul), b1);
-            uint8_t* dst_r = y + size_t(row0 + r) * 32u;
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_r),      _mm512_cvtepi32_epi8(_mm512_srli_epi32(m0, 24)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_r + 16), _mm512_cvtepi32_epi8(_mm512_srli_epi32(m1, 24)));
-        }
-    }
-    _mm256_zeroupper();
-    return true;
+void panel_head_12x32(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_base,
+                      const uint32_t* bias, uint8_t* y, const uint32_t* rc) {
+    if (!pi_cnt) return;
+    const uint8_t* ap2 = ap + 512u;
+    uint64_t kcnt, qcnt;
+    const uint8_t* wp;
+    const uint32_t* qm = &kVnniQMul;
+    asm volatile(
+        ".p2align 5\n\t"
+        "0:\n\t"
+        "movq %[wpb], %[wp]\n\t"
+        "movq $64, %[kcnt]\n\t"
+        VNNI_12x32_INIT
+        ".p2align 5\n\t"
+        "1:\n\t"
+        "movq $8, %[qcnt]\n\t"
+        ".p2align 4\n\t"
+        "2:\n\t"
+        VNNI_12x32_STEP2(0, 0)
+        "addq $8, %[ap]\n\t"
+        "addq $8, %[ap2]\n\t"
+        "addq $256, %[wp]\n\t"
+        "decq %[qcnt]\n\t"
+        "jnz 2b\n\t"
+        "addq $704, %[ap]\n\t"
+        "addq $704, %[ap2]\n\t"
+        "decq %[kcnt]\n\t"
+        "jnz 1b\n\t"
+        VNNI_EPI_12x32_ALL(32)
+        "addq $384, %[y]\n\t"
+        "addq $48, %[rc]\n\t"
+        "decq %[pic]\n\t"
+        "jnz 0b\n\t"
+        : [ap]"+r"(ap), [ap2]"+r"(ap2), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [rc]"+r"(rc), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
+        : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+        : VNNI_CLOBBER_ALL_ZMM
+    );
 }
 
-constexpr unsigned kVnniChunk = 12u; // 192 rows -> 768 KiB A + 256 KiB W = 1 MiB Zen 4 L2
-constexpr unsigned kVnniBatch = 2u;  // 24 units/claim (384 rows) -> W_l (16 MiB) stays hot in 32 MiB CCD L3!
-static_assert(size_t(kVnniBatch + 1u) * size_t(kVnniChunk * 16u) * width <= sizeof(Scratch::buf));
-static_assert(kVnniChunk <= max_job);
+// --- 15x32 {1to16} PRIMARY STEADY-STATE KERNEL (90u/45u/15u, 30 accs + 2 SW-pipelined W ZMMs, 0 spills, 0 vpbroadcastd!) ---
+// Wave #59 STEP4_PIPE: 100% software-pipelined W loads across ALL 1,024 K-steps (15-cycle hide > 14-cyc Zen-4 L2 hit!),
+// 4x K4 unroll (qcnt=4, -50% loop branches/adds, 1.108 insns/vpdpbusd, 100% compact EVEX disp8, 0 OOB bytes!).
+#define VNNI_15x32_INIT \
+    VNNI_12x32_INIT \
+    "vpbroadcastd 48(%[rc]), %%zmm24\n\t" "vmovdqa64 %%zmm24, %%zmm25\n\t" \
+    "vpbroadcastd 52(%[rc]), %%zmm26\n\t" "vmovdqa64 %%zmm26, %%zmm27\n\t" \
+    "vpbroadcastd 56(%[rc]), %%zmm28\n\t" "vmovdqa64 %%zmm28, %%zmm29\n\t"
+
+#define VNNI_15x32_FMA_HALF(WREG, QOFF, C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14) \
+    VNNI_12x32_FMA_HALF(WREG, QOFF, C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11) \
+    "vpdpbusd " #QOFF "+256(%[ap2])%{1to16%}, %%" #WREG ", %%" #C12 "\n\t" \
+    "vpdpbusd " #QOFF "+320(%[ap2])%{1to16%}, %%" #WREG ", %%" #C13 "\n\t" \
+    "vpdpbusd " #QOFF "+384(%[ap2])%{1to16%}, %%" #WREG ", %%" #C14 "\n\t"
+
+// Software-pipelined 4x K4 step: entry zmm30/31 = W(k), wp = &W(k+1); exit zmm30/31 = W(k+4), wp unchanged.
+#define VNNI_15x32_STEP4_PIPE(WOFF0, QOFF0) \
+    VNNI_15x32_FMA_HALF(zmm30, QOFF0+0,  zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22, zmm24, zmm26, zmm28) \
+    "vmovdqa64 " #WOFF0 "+0(%[wp]), %%zmm30\n\t" \
+    VNNI_15x32_FMA_HALF(zmm31, QOFF0+0,  zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23, zmm25, zmm27, zmm29) \
+    "vmovdqa64 " #WOFF0 "+64(%[wp]), %%zmm31\n\t" \
+    VNNI_15x32_FMA_HALF(zmm30, QOFF0+4,  zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22, zmm24, zmm26, zmm28) \
+    "vmovdqa64 " #WOFF0 "+128(%[wp]), %%zmm30\n\t" \
+    VNNI_15x32_FMA_HALF(zmm31, QOFF0+4,  zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23, zmm25, zmm27, zmm29) \
+    "vmovdqa64 " #WOFF0 "+192(%[wp]), %%zmm31\n\t" \
+    VNNI_15x32_FMA_HALF(zmm30, QOFF0+8,  zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22, zmm24, zmm26, zmm28) \
+    "vmovdqa64 " #WOFF0 "+256(%[wp]), %%zmm30\n\t" \
+    VNNI_15x32_FMA_HALF(zmm31, QOFF0+8,  zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23, zmm25, zmm27, zmm29) \
+    "vmovdqa64 " #WOFF0 "+320(%[wp]), %%zmm31\n\t" \
+    VNNI_15x32_FMA_HALF(zmm30, QOFF0+12, zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22, zmm24, zmm26, zmm28) \
+    "vmovdqa64 " #WOFF0 "+384(%[wp]), %%zmm30\n\t" \
+    VNNI_15x32_FMA_HALF(zmm31, QOFF0+12, zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23, zmm25, zmm27, zmm29) \
+    "vmovdqa64 " #WOFF0 "+448(%[wp]), %%zmm31\n\t"
+
+// Final 4x K4 step of a panel: stops loading after W(k+3) so 0 bytes are read past panel end!
+#define VNNI_15x32_STEP4_LAST(WOFF0, QOFF0) \
+    VNNI_15x32_FMA_HALF(zmm30, QOFF0+0,  zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22, zmm24, zmm26, zmm28) \
+    "vmovdqa64 " #WOFF0 "+0(%[wp]), %%zmm30\n\t" \
+    VNNI_15x32_FMA_HALF(zmm31, QOFF0+0,  zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23, zmm25, zmm27, zmm29) \
+    "vmovdqa64 " #WOFF0 "+64(%[wp]), %%zmm31\n\t" \
+    VNNI_15x32_FMA_HALF(zmm30, QOFF0+4,  zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22, zmm24, zmm26, zmm28) \
+    "vmovdqa64 " #WOFF0 "+128(%[wp]), %%zmm30\n\t" \
+    VNNI_15x32_FMA_HALF(zmm31, QOFF0+4,  zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23, zmm25, zmm27, zmm29) \
+    "vmovdqa64 " #WOFF0 "+192(%[wp]), %%zmm31\n\t" \
+    VNNI_15x32_FMA_HALF(zmm30, QOFF0+8,  zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22, zmm24, zmm26, zmm28) \
+    "vmovdqa64 " #WOFF0 "+256(%[wp]), %%zmm30\n\t" \
+    VNNI_15x32_FMA_HALF(zmm31, QOFF0+8,  zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23, zmm25, zmm27, zmm29) \
+    "vmovdqa64 " #WOFF0 "+320(%[wp]), %%zmm31\n\t" \
+    VNNI_15x32_FMA_HALF(zmm30, QOFF0+12, zmm0, zmm2, zmm4, zmm6, zmm8, zmm10, zmm12, zmm14, zmm16, zmm18, zmm20, zmm22, zmm24, zmm26, zmm28) \
+    VNNI_15x32_FMA_HALF(zmm31, QOFF0+12, zmm1, zmm3, zmm5, zmm7, zmm9, zmm11, zmm13, zmm15, zmm17, zmm19, zmm21, zmm23, zmm25, zmm27, zmm29)
+
+#define VNNI_EPI_15x32_ALL(STRIDE) \
+    VNNI_EPI_ROW_MEM(0, STRIDE, zmm0, zmm1) \
+    VNNI_EPI_ROW_MEM(1, STRIDE, zmm2, zmm3) \
+    "vpbroadcastd (%[qm]), %%zmm0\n\t" \
+    "vmovdqu32  0(%[bias]), %%zmm1\n\t" \
+    "vmovdqu32 64(%[bias]), %%zmm2\n\t" \
+    VNNI_EPI_ROW_REG(2,  STRIDE, zmm4,  zmm5,  zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(3,  STRIDE, zmm6,  zmm7,  zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(4,  STRIDE, zmm8,  zmm9,  zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(5,  STRIDE, zmm10, zmm11, zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(6,  STRIDE, zmm12, zmm13, zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(7,  STRIDE, zmm14, zmm15, zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(8,  STRIDE, zmm16, zmm17, zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(9,  STRIDE, zmm18, zmm19, zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(10, STRIDE, zmm20, zmm21, zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(11, STRIDE, zmm22, zmm23, zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(12, STRIDE, zmm24, zmm25, zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(13, STRIDE, zmm26, zmm27, zmm0, zmm1, zmm2, 30, 31) \
+    VNNI_EPI_ROW_REG(14, STRIDE, zmm28, zmm29, zmm0, zmm1, zmm2, 30, 31)
+
+VNNI_ISA __attribute__((noinline))
+void panel_l0_15x32(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp,
+                    const uint32_t* bias, uint8_t* y, const uint32_t* rc) {
+    if (!pi_cnt) return;
+    const uint8_t* ap2 = ap + 512u;
+    const uint8_t* wp1 = wp + 128u;
+    const uint32_t* qm = &kVnniQMul;
+    asm volatile(
+        ".p2align 5\n\t"
+        "0:\n\t"
+        "vmovdqa64  0(%[wp0]), %%zmm30\n\t"
+        "vmovdqa64 64(%[wp0]), %%zmm31\n\t"
+        VNNI_15x32_INIT
+        VNNI_15x32_STEP4_PIPE(0,    0)
+        VNNI_15x32_STEP4_PIPE(512,  16)
+        VNNI_15x32_STEP4_PIPE(1024, 32)
+        VNNI_15x32_STEP4_LAST(1536, 48)
+        VNNI_EPI_15x32_ALL(64)
+        "addq $960, %[ap]\n\t"
+        "addq $960, %[ap2]\n\t"
+        "addq $61440, %[y]\n\t"
+        "addq $60, %[rc]\n\t"
+        "decq %[pic]\n\t"
+        "jnz 0b\n\t"
+        : [ap]"+r"(ap), [ap2]"+r"(ap2), [y]"+r"(y), [pic]"+r"(pi_cnt), [rc]"+r"(rc)
+        : [wp0]"r"(wp), [wp]"r"(wp1), [bias]"r"(bias), [qm]"r"(qm)
+        : VNNI_CLOBBER_ALL_ZMM
+    );
+}
+
+template<int PfMode>
+VNNI_ISA __attribute__((noinline))
+void panel_hidden_15x32_stripe(int p_start, int p_step, unsigned cnt,
+                               const uint8_t* a_pi, const uint8_t* w_layer,
+                               const uint32_t* b_layer, uint8_t* y_pi,
+                               const uint8_t* pf_nxt, const uint32_t* rc) {
+    const uint32_t* qm = &kVnniQMul;
+    int p = p_start;
+    for (unsigned idx = 0; idx < cnt; ++idx, p += p_step) {
+        const uint8_t* ap = a_pi;
+        const uint8_t* ap2 = a_pi + 512u;
+        const uint8_t* wp = w_layer + size_t(p) * 131072u;
+        const uint32_t* bias = b_layer + size_t(p) * 32u;
+        uint8_t* y = y_pi + size_t(p >> 1) * 960u + size_t(p & 1) * 32u;
+        uint64_t kcnt, qcnt;
+        if constexpr (PfMode == 1) {
+            if (idx + 1u == cnt) {
+                asm volatile(
+                    "vmovdqa64  0(%[wp]), %%zmm30\n\t"
+                    "vmovdqa64 64(%[wp]), %%zmm31\n\t"
+                    "addq $128, %[wp]\n\t"
+                    "movq $63, %[kcnt]\n\t"
+                    VNNI_15x32_INIT
+                    ".p2align 5\n\t"
+                    "1:\n\t"
+                    "prefetcht1   0(%[pfn])\n\t"
+                    "prefetcht1  64(%[pfn])\n\t"
+                    "prefetcht1 128(%[pfn])\n\t"
+                    "prefetcht1 192(%[pfn])\n\t"
+                    "addq $256, %[pfn]\n\t"
+                    "movq $4, %[qcnt]\n\t"
+                    ".p2align 4\n\t"
+                    "2:\n\t"
+                    VNNI_15x32_STEP4_PIPE(0, 0)
+                    "addq $16, %[ap]\n\t"
+                    "addq $16, %[ap2]\n\t"
+                    "addq $512, %[wp]\n\t"
+                    "decq %[qcnt]\n\t"
+                    "jnz 2b\n\t"
+                    "addq $896, %[ap]\n\t"
+                    "addq $896, %[ap2]\n\t"
+                    "decq %[kcnt]\n\t"
+                    "jnz 1b\n\t"
+                    "prefetcht1   0(%[pfn])\n\t"
+                    "prefetcht1  64(%[pfn])\n\t"
+                    "prefetcht1 128(%[pfn])\n\t"
+                    "prefetcht1 192(%[pfn])\n\t"
+                    "movq $3, %[qcnt]\n\t"
+                    ".p2align 4\n\t"
+                    "3:\n\t"
+                    VNNI_15x32_STEP4_PIPE(0, 0)
+                    "addq $16, %[ap]\n\t"
+                    "addq $16, %[ap2]\n\t"
+                    "addq $512, %[wp]\n\t"
+                    "decq %[qcnt]\n\t"
+                    "jnz 3b\n\t"
+                    VNNI_15x32_STEP4_LAST(0, 0)
+                    VNNI_EPI_15x32_ALL(64)
+                    : [ap]"+r"(ap), [ap2]"+r"(ap2), [wp]"+r"(wp), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt), [pfn]"+r"(pf_nxt)
+                    : [y]"r"(y), [bias]"r"(bias), [qm]"r"(qm), [rc]"r"(rc)
+                    : VNNI_CLOBBER_ALL_ZMM
+                );
+                continue;
+            }
+        }
+        asm volatile(
+            "vmovdqa64  0(%[wp]), %%zmm30\n\t"
+            "vmovdqa64 64(%[wp]), %%zmm31\n\t"
+            "addq $128, %[wp]\n\t"
+            "movq $63, %[kcnt]\n\t"
+            VNNI_15x32_INIT
+            ".p2align 5\n\t"
+            "1:\n\t"
+            "movq $4, %[qcnt]\n\t"
+            ".p2align 4\n\t"
+            "2:\n\t"
+            VNNI_15x32_STEP4_PIPE(0, 0)
+            "addq $16, %[ap]\n\t"
+            "addq $16, %[ap2]\n\t"
+            "addq $512, %[wp]\n\t"
+            "decq %[qcnt]\n\t"
+            "jnz 2b\n\t"
+            "addq $896, %[ap]\n\t"
+            "addq $896, %[ap2]\n\t"
+            "decq %[kcnt]\n\t"
+            "jnz 1b\n\t"
+            "movq $3, %[qcnt]\n\t"
+            ".p2align 4\n\t"
+            "3:\n\t"
+            VNNI_15x32_STEP4_PIPE(0, 0)
+            "addq $16, %[ap]\n\t"
+            "addq $16, %[ap2]\n\t"
+            "addq $512, %[wp]\n\t"
+            "decq %[qcnt]\n\t"
+            "jnz 3b\n\t"
+            VNNI_15x32_STEP4_LAST(0, 0)
+            VNNI_EPI_15x32_ALL(64)
+            : [ap]"+r"(ap), [ap2]"+r"(ap2), [wp]"+r"(wp), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
+            : [y]"r"(y), [bias]"r"(bias), [qm]"r"(qm), [rc]"r"(rc)
+            : VNNI_CLOBBER_ALL_ZMM
+        );
+    }
+}
+
+VNNI_ISA __attribute__((noinline))
+void panel_head_15x32(uint64_t pi_cnt, const uint8_t* ap, const uint8_t* wp_base,
+                      const uint32_t* bias, uint8_t* y, const uint32_t* rc) {
+    if (!pi_cnt) return;
+    const uint8_t* ap2 = ap + 512u;
+    uint64_t kcnt, qcnt;
+    const uint8_t* wp;
+    const uint32_t* qm = &kVnniQMul;
+    asm volatile(
+        ".p2align 5\n\t"
+        "0:\n\t"
+        "vmovdqa64  0(%[wpb]), %%zmm30\n\t"
+        "vmovdqa64 64(%[wpb]), %%zmm31\n\t"
+        "leaq 128(%[wpb]), %[wp]\n\t"
+        "movq $63, %[kcnt]\n\t"
+        VNNI_15x32_INIT
+        ".p2align 5\n\t"
+        "1:\n\t"
+        "movq $4, %[qcnt]\n\t"
+        ".p2align 4\n\t"
+        "2:\n\t"
+        VNNI_15x32_STEP4_PIPE(0, 0)
+        "addq $16, %[ap]\n\t"
+        "addq $16, %[ap2]\n\t"
+        "addq $512, %[wp]\n\t"
+        "decq %[qcnt]\n\t"
+        "jnz 2b\n\t"
+        "addq $896, %[ap]\n\t"
+        "addq $896, %[ap2]\n\t"
+        "decq %[kcnt]\n\t"
+        "jnz 1b\n\t"
+        "movq $3, %[qcnt]\n\t"
+        ".p2align 4\n\t"
+        "3:\n\t"
+        VNNI_15x32_STEP4_PIPE(0, 0)
+        "addq $16, %[ap]\n\t"
+        "addq $16, %[ap2]\n\t"
+        "addq $512, %[wp]\n\t"
+        "decq %[qcnt]\n\t"
+        "jnz 3b\n\t"
+        VNNI_15x32_STEP4_LAST(0, 0)
+        VNNI_EPI_15x32_ALL(32)
+        "addq $912, %[ap]\n\t"
+        "addq $912, %[ap2]\n\t"
+        "addq $480, %[y]\n\t"
+        "addq $60, %[rc]\n\t"
+        "decq %[pic]\n\t"
+        "jnz 0b\n\t"
+        : [ap]"+r"(ap), [ap2]"+r"(ap2), [wp]"=&r"(wp), [y]"+r"(y), [pic]"+r"(pi_cnt), [rc]"+r"(rc), [kcnt]"=&r"(kcnt), [qcnt]"=&r"(qcnt)
+        : [wpb]"r"(wp_base), [bias]"r"(bias), [qm]"r"(qm)
+        : VNNI_CLOBBER_ALL_ZMM
+    );
+}
+
+#undef VNNI_15x32_INIT
+#undef VNNI_15x32_FMA_HALF
+#undef VNNI_15x32_STEP4_PIPE
+#undef VNNI_15x32_STEP4_LAST
+#undef VNNI_EPI_15x32_ALL
+#undef VNNI_12x32_INIT
+#undef VNNI_12x32_FMA_HALF
+#undef VNNI_12x32_STEP2
+#undef VNNI_EPI_12x32_ALL
+#undef VNNI_8x32_INIT
+#undef VNNI_8x32_FMA_HALF
+#undef VNNI_8x32_STEP4
+#undef VNNI_EPI_8x32_ALL
+#undef VNNI_EPI_ROW_REG
+#undef VNNI_EPI_ROW_MEM
+#undef VNNI_CLOBBER_ALL_ZMM
+
+// Zero-init-cost L2/L3-aware W-stationary stripe tiling for 15x32 {1to16} AVX-512 VNNI:
+//   - Zen 4 (1 MiB 8-way L2, 32 MiB CCD L3): stripe=6 panels (768 KiB W resident in L2), 90u claims
+//     -> 17.07 MiB/u L2 W reads (-20% vs 12x32, -46.7% vs 8x32), 6.41 MiB/u 4-layer DRAM!
+//   - Xeon SPR (2 MiB 16-way L2):            stripe=12 panels (1.50 MiB W resident in L2), 90u claims
+struct VnniTile { unsigned chunk_u, stripe; };
+VnniTile vnni_tile = {3u, 6u};
+
+constexpr unsigned kVnniClaimMax = 90u;
+constexpr size_t kVnniPageBytes = size_t(96u * 16u) * width; // 6,291,456 B (6.00 MiB)
+static_assert(2u * kVnniPageBytes <= sizeof(Scratch::vnni_buf));
+static_assert(12u <= max_job);
 
 bool calculate_vnni(Args& arg, uint64_t first, unsigned units, uint8_t* output) {
     auto& s = arg.batch;
-    constexpr size_t kSlotBytes = size_t(kVnniChunk * 16u) * width;
-    uint8_t* base_arena = reinterpret_cast<uint8_t*>(s.buf[0]);
-    for (unsigned u0 = 0; u0 < units; u0 += kVnniChunk * kVnniBatch) {
+    uint8_t* base_arena = s.vnni_buf;
+    uint8_t* page[2] = { base_arena, base_arena + kVnniPageBytes };
+    const unsigned stripe = vnni_tile.stripe;
+
+    for (unsigned u0 = 0; u0 < units; u0 += kVnniClaimMax) {
         if (closing.load() || stop.load()) return false;
-        const unsigned rem = (units - u0 < kVnniChunk * kVnniBatch) ? (units - u0) : (kVnniChunk * kVnniBatch);
-        const unsigned chunks = (rem + kVnniChunk - 1u) / kVnniChunk;
-        unsigned csz[4];
-        policy::Slots slots(chunks);
-        for (unsigned b = 0; b < chunks; ++b) {
-            const unsigned off = b * kVnniChunk;
-            const unsigned n = (rem - off < kVnniChunk) ? (rem - off) : kVnniChunk;
-            csz[b] = n;
-            uint8_t* xbuf = base_arena + size_t(slots.spare) * kSlotBytes;
+        const unsigned rem = (units - u0 < kVnniClaimMax) ? (units - u0) : kVnniClaimMax;
+
+        // Layer 0 (embed K=64 -> 4096): generate all rem*1024B <= 90 KiB signed X0 into page[1] (100% L2-hot),
+        // then compute per-row -128*sum(X0_s8) into s.row_corr (L1-hot).
+        uint8_t* xbuf = page[1];
 #if TPOW_VNNI_PACK16
-            gen_x0_fast512(inputs_fast512, first + u0 + off, n, xbuf);
+        gen_x0_fast512(inputs_fast512, first + u0, rem, xbuf);
 #else
-            if (sha_ni) {
-                amx_sha::gen_x0_xor80(inputs_sha, first + u0 + off, n, xbuf);
-            } else {
-                for (unsigned i = 0; i < n * 32u; ++i)
-                    prg_block_scalar(inputs, (first + u0 + off) * 32ull + i, xbuf + size_t(i) * 32u);
-                xor80_inplace(xbuf, size_t(n) * 1024u);
-            }
-#endif
-            if (!vnni_layer_6x64<64>(int(n * 16u), xbuf, model->w, model->b,
-                                     base_arena + size_t(slots.live[b]) * kSlotBytes, false))
-                return false;
-#if !TPOW_VNNI_PACK16
-            if (b + 1u < chunks && sha_ni) vnni_zeroupper();
-#endif
+        if (sha_ni) {
+            amx_sha::gen_x0_xor80(inputs_sha, first + u0, rem, xbuf);
+            xor80_inplace(xbuf, size_t(rem) * 1024u);
+        } else {
+            for (unsigned i = 0; i < rem * 32u; ++i)
+                prg_block_scalar(inputs, (first + u0) * 32ull + i, xbuf + size_t(i) * 32u);
         }
-        for (int l = 1; l <= 4; ++l) {
-            for (unsigned b = 0; b < chunks; ++b) {
-                if (!vnni_layer_6x64<width>(int(csz[b] * 16u),
-                                            base_arena + size_t(slots.live[b]) * kSlotBytes,
-                                            model->w + start(l), model->b + size_t(l) * width,
-                                            base_arena + size_t(slots.spare) * kSlotBytes,
-                                            (b & 1u) != 0u))
-                    return false;
-                slots.publish(b);
+#endif
+        compute_rowcorr_k64(rem * 16u, xbuf, s.row_corr);
+        constexpr unsigned n_panels = width / 32u; // 128 panels of 32 cols
+        const bool use_15 = ((rem % 15u) == 0u);
+        const bool use_12 = !use_15 && ((rem % 3u) == 0u);
+        if (use_15) {
+            const unsigned n_pi15 = (rem / 15u) * 16u; // 16x15 = 240 rows per 15 units
+            for (unsigned p = 0; p < n_panels; ++p) {
+                if (closing.load() || stop.load()) return false;
+                const uint8_t* wp0 = reinterpret_cast<const uint8_t*>(model->w) + size_t(p) * 2048u;
+                uint8_t* y0 = page[0] + size_t(p >> 1) * 960u + size_t(p & 1u) * 32u;
+                panel_l0_15x32(uint64_t(n_pi15), xbuf, wp0, model->b + size_t(p) * 32u, y0, s.row_corr);
             }
-        }
-        for (unsigned b = 0; b < chunks; ++b) {
-            const unsigned off = b * kVnniChunk;
-            if (!vnni_head_6x32(int(csz[b] * 16u), base_arena + size_t(slots.live[b]) * kSlotBytes,
-                                model->w + start(5), model->b + 5u * width,
-                                reinterpret_cast<uint8_t*>(s.head)))
-                return false;
-            if (sha_ni) {
-                amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, csz[b],
-                                           s.head, output + (u0 + off) * 16u);
-            } else {
-                for (unsigned i = 0; i < csz[b]; ++i)
-                    tpow::unit_digest_512_mid(digest, first + u0 + off + i, s.head + i * 128u, output + (u0 + off + i) * 16u);
+            bool pi_rev = true;
+            for (int l = 1; l <= 4; ++l) {
+                const uint8_t* src_page = page[(l - 1) & 1];
+                uint8_t*       dst_page = page[l & 1];
+                const uint8_t* w_layer  = reinterpret_cast<const uint8_t*>(model->w + start(l));
+                const uint32_t* b_layer = model->b + size_t(l) * width;
+                compute_rowcorr_k4096<15u>(n_pi15, src_page, s.row_corr);
+                unsigned stripe_idx = 0u;
+                for (unsigned js = 0; js < n_panels; js += stripe, ++stripe_idx) {
+                    if ((stripe_idx & 1u) == 0u && !budget()) return false;
+                    const unsigned hi = (js + stripe < n_panels) ? (js + stripe) : n_panels;
+                    const unsigned cnt = hi - js;
+                    const uint8_t* pf_base = nullptr;
+                    if (hi < n_panels) {
+                        pf_base = w_layer + size_t(hi) * 131072u;
+                    } else if (l < 4) {
+                        pf_base = reinterpret_cast<const uint8_t*>(model->w + start(l + 1));
+                    }
+                    const unsigned pf_taps = (n_pi15 >= 8u) ? 8u : n_pi15;
+                    const unsigned pf_start = n_pi15 - pf_taps;
+                    for (unsigned pi_i = 0; pi_i < n_pi15; ++pi_i) {
+                        if (closing.load() || stop.load()) return false;
+                        const unsigned pi = pi_rev ? (n_pi15 - 1u - pi_i) : pi_i;
+                        const bool p_rev = ((pi_i & 1u) != 0u);
+                        const int p_start = p_rev ? int(hi - 1u) : int(js);
+                        const int p_step  = p_rev ? -1 : 1;
+                        const uint8_t* a_pi = src_page + size_t(pi) * 61440u;
+                        uint8_t*       y_pi = dst_page + size_t(pi) * 61440u;
+                        const uint32_t* rc_pi = s.row_corr + size_t(pi) * 15u;
+                        if (pf_base && pi_i >= pf_start) {
+                            const uint8_t* pfn = pf_base + size_t(pi_i - pf_start) * 16384u;
+                            panel_hidden_15x32_stripe<1>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, pfn, rc_pi);
+                        } else {
+                            panel_hidden_15x32_stripe<0>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, nullptr, rc_pi);
+                        }
+                    }
+                    pi_rev = !pi_rev;
+                }
+            }
+            compute_rowcorr_k4096<15u>(n_pi15, page[0], s.row_corr);
+            constexpr unsigned kHeadSub15 = 15u; // 15 units = 16 x 15-row pi = 7.5 KiB in s.head (L1-hot)
+            const unsigned n_sub = rem / kHeadSub15;
+            const uint8_t* w5 = reinterpret_cast<const uint8_t*>(model->w + start(5));
+            const uint32_t* b5 = model->b + 5u * width;
+            for (unsigned si = 0; si < n_sub; ++si) {
+                if (closing.load() || stop.load()) return false;
+                const unsigned sb = pi_rev ? (n_sub - 1u - si) : si;
+                const unsigned off = sb * kHeadSub15;
+                panel_head_15x32(16ull, page[0] + size_t(off) * 65536u,
+                                 w5, b5, reinterpret_cast<uint8_t*>(s.head), s.row_corr + size_t(off) * 16u);
+                if (sha_ni) {
+                    amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, kHeadSub15,
+                                               s.head, output + (u0 + off) * 16u);
+                } else {
+                    for (unsigned i = 0; i < kHeadSub15; ++i)
+                        tpow::unit_digest_512_mid(digest, first + u0 + off + i,
+                                                  s.head + i * 128u, output + (u0 + off + i) * 16u);
+                }
+            }
+        } else if (use_12) {
+            const unsigned n_pi12 = (rem / 3u) * 4u; // 4x12 = 48 rows per 3 units
+            for (unsigned p = 0; p < n_panels; ++p) {
+                if (closing.load() || stop.load()) return false;
+                const uint8_t* wp0 = reinterpret_cast<const uint8_t*>(model->w) + size_t(p) * 2048u;
+                uint8_t* y0 = page[0] + size_t(p >> 1) * 768u + size_t(p & 1u) * 32u;
+                panel_l0_12x32(uint64_t(n_pi12), xbuf, wp0, model->b + size_t(p) * 32u, y0, s.row_corr);
+            }
+            bool pi_rev = true;
+            for (int l = 1; l <= 4; ++l) {
+                const uint8_t* src_page = page[(l - 1) & 1];
+                uint8_t*       dst_page = page[l & 1];
+                const uint8_t* w_layer  = reinterpret_cast<const uint8_t*>(model->w + start(l));
+                const uint32_t* b_layer = model->b + size_t(l) * width;
+                compute_rowcorr_k4096<12u>(n_pi12, src_page, s.row_corr);
+                unsigned stripe_idx = 0u;
+                for (unsigned js = 0; js < n_panels; js += stripe, ++stripe_idx) {
+                    if ((stripe_idx & 1u) == 0u && !budget()) return false;
+                    const unsigned hi = (js + stripe < n_panels) ? (js + stripe) : n_panels;
+                    const unsigned cnt = hi - js;
+                    const uint8_t* pf_base = nullptr;
+                    if (hi < n_panels) {
+                        pf_base = w_layer + size_t(hi) * 131072u;
+                    } else if (l < 4) {
+                        pf_base = reinterpret_cast<const uint8_t*>(model->w + start(l + 1));
+                    }
+                    const unsigned pf_taps = (n_pi12 >= 8u) ? 8u : n_pi12;
+                    const unsigned pf_start = n_pi12 - pf_taps;
+                    for (unsigned pi_i = 0; pi_i < n_pi12; ++pi_i) {
+                        if (closing.load() || stop.load()) return false;
+                        const unsigned pi = pi_rev ? (n_pi12 - 1u - pi_i) : pi_i;
+                        const bool p_rev = ((pi_i & 1u) != 0u);
+                        const int p_start = p_rev ? int(hi - 1u) : int(js);
+                        const int p_step  = p_rev ? -1 : 1;
+                        const uint8_t* a_pi = src_page + size_t(pi) * 49152u;
+                        uint8_t*       y_pi = dst_page + size_t(pi) * 49152u;
+                        const uint32_t* rc_pi = s.row_corr + size_t(pi) * 12u;
+                        if (pf_base && pi_i >= pf_start) {
+                            const uint8_t* pfn = pf_base + size_t(pi_i - pf_start) * 16384u;
+                            panel_hidden_12x32_stripe<1>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, pfn, rc_pi);
+                        } else {
+                            panel_hidden_12x32_stripe<0>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, nullptr, rc_pi);
+                        }
+                    }
+                    pi_rev = !pi_rev;
+                }
+            }
+            compute_rowcorr_k4096<12u>(n_pi12, page[0], s.row_corr);
+            constexpr unsigned kHeadSub12 = 9u; // 9 units = 12 x 12-row pi = 4.5 KiB in s.head (L1-hot)
+            static_assert(kHeadSub12 <= max_job && (kHeadSub12 % 3u) == 0u);
+            const unsigned n_sub = (rem + kHeadSub12 - 1u) / kHeadSub12;
+            const uint8_t* w5 = reinterpret_cast<const uint8_t*>(model->w + start(5));
+            const uint32_t* b5 = model->b + 5u * width;
+            for (unsigned si = 0; si < n_sub; ++si) {
+                if (closing.load() || stop.load()) return false;
+                const unsigned sb = pi_rev ? (n_sub - 1u - si) : si;
+                const unsigned off = sb * kHeadSub12;
+                const unsigned nu = (rem - off < kHeadSub12) ? (rem - off) : kHeadSub12;
+                panel_head_12x32(uint64_t((nu / 3u) * 4u), page[0] + size_t(off) * 65536u,
+                                 w5, b5, reinterpret_cast<uint8_t*>(s.head), s.row_corr + size_t(off) * 16u);
+                if (sha_ni) {
+                    amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, nu,
+                                               s.head, output + (u0 + off) * 16u);
+                } else {
+                    for (unsigned i = 0; i < nu; ++i)
+                        tpow::unit_digest_512_mid(digest, first + u0 + off + i,
+                                                  s.head + i * 128u, output + (u0 + off + i) * 16u);
+                }
+            }
+        } else {
+            const unsigned n_pi = rem * 2u;
+            for (unsigned p = 0; p < n_panels; ++p) {
+                if (closing.load() || stop.load()) return false;
+                const uint8_t* wp0 = reinterpret_cast<const uint8_t*>(model->w) + size_t(p) * 2048u;
+                uint8_t* y0 = page[0] + size_t(p >> 1) * 512u + size_t(p & 1u) * 32u;
+                panel_l0_8x32(uint64_t(n_pi), xbuf, wp0, model->b + size_t(p) * 32u, y0, s.row_corr);
+            }
+            bool pi_rev = true;
+            for (int l = 1; l <= 4; ++l) {
+                const uint8_t* src_page = page[(l - 1) & 1];
+                uint8_t*       dst_page = page[l & 1];
+                const uint8_t* w_layer  = reinterpret_cast<const uint8_t*>(model->w + start(l));
+                const uint32_t* b_layer = model->b + size_t(l) * width;
+                compute_rowcorr_k4096<8u>(n_pi, src_page, s.row_corr);
+                unsigned stripe_idx = 0u;
+                for (unsigned js = 0; js < n_panels; js += stripe, ++stripe_idx) {
+                    if ((stripe_idx & 1u) == 0u && !budget()) return false;
+                    const unsigned hi = (js + stripe < n_panels) ? (js + stripe) : n_panels;
+                    const unsigned cnt = hi - js;
+                    const uint8_t* pf_base = nullptr;
+                    if (hi < n_panels) {
+                        pf_base = w_layer + size_t(hi) * 131072u;
+                    } else if (l < 4) {
+                        pf_base = reinterpret_cast<const uint8_t*>(model->w + start(l + 1));
+                    }
+                    const unsigned pf_taps = (n_pi >= 8u) ? 8u : n_pi;
+                    const unsigned pf_start = n_pi - pf_taps;
+                    for (unsigned pi_i = 0; pi_i < n_pi; ++pi_i) {
+                        if (closing.load() || stop.load()) return false;
+                        const unsigned pi = pi_rev ? (n_pi - 1u - pi_i) : pi_i;
+                        const bool p_rev = ((pi_i & 1u) != 0u);
+                        const int p_start = p_rev ? int(hi - 1u) : int(js);
+                        const int p_step  = p_rev ? -1 : 1;
+                        const uint8_t* a_pi = src_page + size_t(pi) * 32768u;
+                        uint8_t*       y_pi = dst_page + size_t(pi) * 32768u;
+                        const uint32_t* rc_pi = s.row_corr + size_t(pi) * 8u;
+                        if (pf_base && pi_i >= pf_start) {
+                            const uint8_t* pfn = pf_base + size_t(pi_i - pf_start) * 16384u;
+                            panel_hidden_8x32_stripe<1>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, pfn, rc_pi);
+                        } else {
+                            panel_hidden_8x32_stripe<0>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, nullptr, rc_pi);
+                        }
+                    }
+                    pi_rev = !pi_rev;
+                }
+            }
+            compute_rowcorr_k4096<8u>(n_pi, page[0], s.row_corr);
+            constexpr unsigned kHeadSub = 8u;
+            static_assert(kHeadSub <= max_job);
+            const unsigned n_sub = (rem + kHeadSub - 1u) / kHeadSub;
+            const uint8_t* w5 = reinterpret_cast<const uint8_t*>(model->w + start(5));
+            const uint32_t* b5 = model->b + 5u * width;
+            for (unsigned si = 0; si < n_sub; ++si) {
+                if (closing.load() || stop.load()) return false;
+                const unsigned sb = pi_rev ? (n_sub - 1u - si) : si;
+                const unsigned off = sb * kHeadSub;
+                const unsigned nu = (rem - off < kHeadSub) ? (rem - off) : kHeadSub;
+                panel_head_8x32(uint64_t(nu * 2u), page[0] + size_t(off) * 65536u,
+                                w5, b5, reinterpret_cast<uint8_t*>(s.head), s.row_corr + size_t(off) * 16u);
+                if (sha_ni) {
+                    amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, nu,
+                                               s.head, output + (u0 + off) * 16u);
+                } else {
+                    for (unsigned i = 0; i < nu; ++i)
+                        tpow::unit_digest_512_mid(digest, first + u0 + off + i,
+                                                  s.head + i * 128u, output + (u0 + off + i) * 16u);
+                }
             }
         }
     }
@@ -1679,18 +2147,33 @@ bool calculate(Args& arg,uint64_t first,unsigned units,uint8_t* output) {
 }
 
 Job claim(const Args& arg) {
+    (void)arg;
     unsigned before=next.load();
     while (before<capacity && !closing.load() && budget()) {
 #if TPOW_LATE_JOIN
         unsigned n;
         if (vnni_mode) {
-            const unsigned ds = drain_stage.load();
-            n = (ds >= 2u) ? 3u : ((ds == 1u) ? 12u : 24u);
+            const uint64_t eta = eta_end_ns.load();
+            if (eta != ~0ull) {
+                const uint64_t wall = now(CLOCK_MONOTONIC);
+                if (wall >= eta) {
+                    n = 3u;
+                } else {
+                    const uint64_t rem_ns = eta - wall;
+                    if (rem_ns <= 110000000ull)      n = 3u;
+                    else if (rem_ns <= 280000000ull) n = 15u;
+                    else if (rem_ns <= 650000000ull) n = 45u;
+                    else                             n = vnni_claim0;
+                }
+            } else {
+                const unsigned ds = drain_stage.load();
+                n = (ds >= 2u) ? 3u : ((ds == 1u) ? 15u : vnni_claim0);
+            }
         } else {
             n = plan.big*(approaching.load() ? 1 : plan.batch);
         }
 #else
-        unsigned n = vnni_mode ? (approaching.load() ? 3u : 24u)
+        unsigned n = vnni_mode ? (approaching.load() ? 3u : vnni_claim0)
                                : (plan.big*(approaching.load() ? 1 : plan.batch));
 #endif
         if (n>capacity-before) n=capacity-before;
@@ -1752,6 +2235,44 @@ int l3_domain(int cpu) {
     fclose(f);
     return value;
 }
+#if TPOW_VNNI_SUFFIX
+unsigned detect_l2_kb(int cpu) {
+    char path[160];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index2/size", cpu);
+    if (FILE* f = fopen(path, "r")) {
+        unsigned val = 0;
+        char unit = 'K';
+        const int nr = fscanf(f, "%u%c", &val, &unit);
+        fclose(f);
+        if (nr >= 1 && val > 0) {
+            if (nr >= 2 && (unit == 'M' || unit == 'm')) return val * 1024u;
+            return val;
+        }
+    }
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (__get_cpuid(0, &a, &b, &c, &d)) {
+        const bool is_amd = (b == 0x68747541u);
+        const unsigned leaf = is_amd ? 0x8000001du : 0x04u;
+        for (unsigned sub = 0; sub < 8u; ++sub) {
+            if (!__get_cpuid_count(leaf, sub, &a, &b, &c, &d)) break;
+            if ((a & 0x1fu) == 0u) break;
+            if (((a >> 5) & 7u) == 2u) {
+                const uint64_t ways  = ((b >> 22) & 0x3ffu) + 1ull;
+                const uint64_t parts = ((b >> 12) & 0x3ffu) + 1ull;
+                const uint64_t line  = (b & 0xfffu) + 1ull;
+                const uint64_t sets  = uint64_t(c) + 1ull;
+                const uint64_t kb = (ways * parts * line * sets) >> 10;
+                if (kb >= 256ull && kb <= 16384ull) return unsigned(kb);
+            }
+        }
+        if (is_amd && __get_cpuid(0x80000006u, &a, &b, &c, &d)) {
+            const unsigned kb = (c >> 16) & 0xffffu;
+            if (kb >= 256u && kb <= 16384u) return kb;
+        }
+    }
+    return 1024u; // default Zen 4 1 MiB L2
+}
+#endif
 bool bind(Args& arg) {
     cpu_set_t mask;
     CPU_ZERO(&mask);
@@ -1845,8 +2366,12 @@ void* worker(void* p) {
 void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
     cpu_start=now(CLOCK_PROCESS_CPUTIME_ID);
     wall_start=now(CLOCK_MONOTONIC);
+#if T8_NATIVE && TPOW_VNNI_SUFFIX
+    vnni_claim0 = (cpuOnly ? (cap <= 48u ? 30u : kVnniClaimMax)
+                           : (cap < 65536u ? 30u : kVnniClaimMax));
+#endif
 #if TPOW_LATE_JOIN
-    if (vnni_mode && !cpuOnly && cap > 16384u) cap = 16384u;
+    if (vnni_mode && !cpuOnly && cap > 16380u) cap = 16380u;
 #endif
     capacity=cpu_start && wall_start ? cap : 0;
     end_unit=end;
@@ -1867,6 +2392,7 @@ void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
     next.store(0); stop.store(false); closing.store(false); approaching.store(false);
 #if TPOW_LATE_JOIN
     drain_stage.store(0u);
+    eta_end_ns.store(~0ull);
 #endif
     for (unsigned i=0;i<capacity/grain;++i) ready[i].store(0);
     for (int i=0;i<plan.workers;++i) {
@@ -1937,11 +2463,26 @@ bool supported() {
     while(found>=2 && !policy::select(cores,n,ids,found)) --found;
     if(found<threads) return false;
     for (int i=0;i<found;++i) args[i].cpu=ids[i];
+#if TPOW_VNNI_SUFFIX
+    if (vnni_mode) {
+        const unsigned l2_kb = detect_l2_kb(args[0].cpu);
+        vnni_tile = (l2_kb >= 1536u) ? VnniTile{3u, 12u} : VnniTile{3u, 6u};
+    }
+#endif
 #ifdef MADV_HUGEPAGE
     {
         const uintptr_t p0 = reinterpret_cast<uintptr_t>(&args[0]) & ~uintptr_t(4095u);
         const uintptr_t p1 = (reinterpret_cast<uintptr_t>(&args[0]) + sizeof(args) + 4095u) & ~uintptr_t(4095u);
         (void)madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_HUGEPAGE);
+    }
+#endif
+#if TPOW_VNNI_SUFFIX
+    // Pre-fault the 2 x 12 MiB VNNI ping-pong arenas during untimed tpow_init (0 minor faults in tpow_run)
+    if (vnni_mode) {
+        for (int i = 0; i < plan.workers; ++i) {
+            volatile uint8_t* p = args[i].batch.vnni_buf;
+            for (size_t off = 0; off < sizeof(args[i].batch.vnni_buf); off += 4096u) p[off] = 0u;
+        }
     }
 #endif
 #ifdef TPOW_AMX_BENCH
@@ -1987,18 +2528,34 @@ void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
     if (nowWall<wall_start || confirmed>n) { cancel(); return; }
     unsigned done=completed();
     // Two full GPU batches remain queued or about to be queued at
-    // the penultimate observation. Use small claims for the drain.
-    const uint64_t lead = vnni_mode ? (uint64_t(3) * batch + done + grid)
+    // the penultimate observation. Step VNNI claims down 96 -> 18 -> 3 cleanly
+    // so full-speed 96u claims run through Bundle 8 and 3u only runs in the final ~110 ms.
+    const uint64_t lead = vnni_mode ? (uint64_t(2) * batch + done + grid)
                                     : (uint64_t(2) * batch + done + grid + 2 * plan.big * plan.batch * threads);
 #if TPOW_LATE_JOIN
     if (vnni_mode) {
         const uint64_t rem = n - confirmed;
-        if (rem <= uint64_t(2) * batch + done + grid) {
+        // Predict exact pre_tail_l4 join timestamp (subtract completed CPU suffix + ~2 grids of
+        // final-tail/pre-tail-L4 margin; caller passes effective GPU progress incl. deferred L12!).
+        if (confirmed > 0u && nowWall > wall_start) {
+            const uint64_t elapsed = nowWall - wall_start;
+            const uint64_t margin = uint64_t(done) + 2ull * uint64_t(grid);
+            const uint64_t join_target = (n > margin) ? (n - margin) : n;
+            const uint64_t rem_join = (join_target > confirmed) ? (join_target - confirmed) : 0ull;
+            const uint64_t est_rem = uint64_t((static_cast<unsigned __int128>(elapsed) * rem_join) / confirmed);
+            eta_end_ns.store(nowWall + est_rem);
+        }
+        if (rem <= uint64_t(1) * batch + done + grid) {
             drain_stage.store(2u);
             approaching.store(true);
         } else if (rem <= lead) {
-            if (drain_stage.load() < 1u) drain_stage.store(1u);
-            approaching.store(true);
+            const uint64_t eta = eta_end_ns.load();
+            if (eta == ~0ull) {
+                if (drain_stage.load() < 1u) drain_stage.store(1u);
+                approaching.store(true);
+            } else if (eta <= nowWall + 900000000ull) {
+                approaching.store(true);
+            }
         }
         return;
     }
@@ -2019,8 +2576,8 @@ bool check(const Model* weights,const uint8_t* seed,const uint8_t* reference) {
            __builtin_memcmp(suffix(count),reference,count*16)==0;
 }
 bool check_cpu(Model* weights,const uint8_t* seed,const uint8_t* reference) {
-    // 32 units tests both worker threads, 2x12 serpentine chunks, AND an 8-unit non-multiple-of-6 tail!
-    const unsigned count = 32u;
+    // 36 units tests BOTH worker threads: 30u on primary 15x32 {1to16} AND 6u on 12x32 {1to16} drain tail!
+    const unsigned count = 36u;
     reset(seed, count, count, true);
     launch_cpu(weights, seed);
     return wait_pool() == count && __builtin_memcmp(suffix(count), reference, count * 16u) == 0;
