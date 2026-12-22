@@ -223,7 +223,11 @@ __device__ __noinline__ void single_digest(const DigestInput* input, unsigned of
                                            const uint32_t* row, uint8_t* result) {
     alignas(16) uint8_t dig[16];
     tpow::unit_digest_512_mid(input->mid, input->first + offset, row, dig);
-    reinterpret_cast<uint4*>(result)[offset] = *reinterpret_cast<const uint4*>(dig);
+    const uint4 d4 = *reinterpret_cast<const uint4*>(dig);
+    uint64_t dpol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(dpol));
+    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(reinterpret_cast<uint4*>(result) + offset), "r"(d4.x), "r"(d4.y), "r"(d4.z), "r"(d4.w), "l"(dpol) : "memory");
 }
 
 __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsigned run, unsigned phase,
@@ -251,19 +255,11 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
             asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
                          :: "l"(src+i), "r"(0u), "l"(policy) : "memory");
             const uint32_t u = start + word, f = lane;
-            const uint32_t slice = f >> 3, g = f & 7u;
-            const uint32_t n = slice >> 2, e = slice & 3u;
-            const uint32_t c0 = n * 8u + (e & 1u);
+            const uint32_t c0 = tpow_schedule::head_pair_col(f);
             const uint32_t q = detail::pack_top(
-                v.x * kQMul + prev.bias[c0 + 0], v.y * kQMul + prev.bias[c0 + 2],
-                v.z * kQMul + prev.bias[c0 + 4], v.w * kQMul + prev.bias[c0 + 6]);
-            const uint32_t q_peer = __shfl_xor_sync(0xffffffffu, q, 8);
-            if ((e & 1u) == 0u) {
-                const uint32_t w0 = __byte_perm(q, q_peer, 0x5140);
-                const uint32_t w1 = __byte_perm(q, q_peer, 0x7362);
-                const uint32_t row_u = g + ((e >> 1) << 3);
-                reinterpret_cast<uint2*>(&sy[u][0])[row_u * 4u + n] = make_uint2(w0, w1);
-            }
+                v.x * kQMul + prev.bias[c0 + 0], v.y * kQMul + prev.bias[c0 + 1],
+                v.z * kQMul + prev.bias[c0 + 2], v.w * kQMul + prev.bias[c0 + 3]);
+            sy[u][tpow_schedule::head_pair_word(f)] = q;
         }
     }
     if (start + chunk != kRunUnits) return;
@@ -353,7 +349,7 @@ embed_panel_v4_body(
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
-            if (step >= kXSlots) wait_parity_short(empty_bar + slot * 8, phase ^ 1u);
+            if (step >= kXSlots) wait_parity(empty_bar + slot * 8, phase ^ 1u);
             const unsigned local = unsigned(x0_row_base + mt * BM) * 2u + q;
             uint32_t w[8]{};
             if (local < fpr.blocks) fast_prg_block(fpr, fpr.first + local, w);
