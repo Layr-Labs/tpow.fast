@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Load two starts together with a late bias pair, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep its transfer and return schedule.
+Use the spare 1 KiB bias bank in regular CUDA 13 square L1 through L3.
+Each of 64 records contains two original bias words and two copies
+of the accumulator offset. Stage it once per block. Sixteen late
+vector reads per thread now supply 32 starts for the next visit.
+Keep eight early pairs in the opening and six in L3. Static slots
+fall from 4664 to 4616 and 3720 to 3696 respectively at zero stack
+on sm_90a. Host tests verified 50331648 bytes and the corresponding
+starts across both bank orders and four prefetch configurations.
+GPU measurement pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
