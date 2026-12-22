@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Balanced L4 tail transfers, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS on the H100 NVL at 366.11 W
+and 1409.80 MHz with a 0.3636 percent spread. Its cooler first
+trials make attribution uncertain. Keep its selector and weight
+map. For the last step send two 56 KiB panels. Each block issues
+one 12 KiB activation copy and one 16 KiB weight copy. The low
+handshake uses three remote arrivals with the original 3 or 7
+credits. C++ checks covered 44040192 received bytes. The event
+model covered up to eight visits. CUDA 13.4.92 sm_90a adds eight
+static slots in the closing square with 168 registers and no stack.
+Hardware synchronization and performance await a ranked run.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
