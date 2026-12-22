@@ -1,5 +1,14 @@
 # H100 NVL: solver notes
 
+## Opening weight selectors in the block word
+
+The CUDA 13 opening square and middle blocks put sixteen phase bits
+in the high half of the existing metadata. This uses the fixed column
+and role of each block. The paired layout, activation maps and PR 1198
+closing path stay intact. All 268435456 coordinate comparisons passed
+on the host. The square opening kernel dropped from 4664 to 4456 static
+slots at 164 registers with CUDA 13.4.92. GPU measurement pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
