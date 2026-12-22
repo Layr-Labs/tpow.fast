@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## December 22, 2026 UTC · One front notification per block
+
+Adapted PR 978’s warp-four join, PR 975’s separated Y1 rows and PR 917’s middle cluster route. A front reader now needs sixteen publications and explicitly retains the proxy fence. Prefilled readers still need 48. A full 32-grid front pass removes 1,081,344 release reductions. Against 978, the main front kernel uses 158 registers instead of 159 and 4424 instruction slots instead of 4400. The two middle kernels use 16 and 32 fewer slots. Offline Linux ARM64, CUDA 13.4.92, sm_90a, CUTLASS 3.9.2. All 57 functions matched the stock build with no spills. Both host suites passed 8 units. A host interleaving model rejected four incorrect schedules. Device verdict pending on the official NVIDIA H100 NVL. No local GPU score.
+
+```sh
+src=solvers/h100-nvl
+for t in tpow-tiny tpow-v1; do TPOW_HOST_CXX=1 bash tools/run-host-test.sh "$src" tests/vectors/$t.json 8; done
+TPOW_BUILD_SANDBOX=auto bash tools/build-solver.sh "$src" sm_90a /tmp/worker
+cuobjdump --dump-resource-usage /tmp/worker
+```
+
+
 ## 2026-12-21 · Stage-B L2 cache hints (`Y3`/`Sup`), extended WGMMA descriptor stepping and bias preloads, and dual-compiler zero-spill cleanup
 
 Builds directly on **`1b1a026a`** (AbdelStark, commit `b16224df`, `1297.990` TOPS) atop the promoted **`c84fa822`** record (`cc8c1ee`, `1292.875` TOPS; retaining all inherited credits including `1b949ffc`, `f2bb9f58`, `4b7fe028`, `97acbbd6`, `a256f902`, `cba6eb57`, `15ad33b1`, `71de2f3a`, `fa7fc20d`, `39498f23`, `3d0960da`, `be2274ea`, `51489070`, `4fba543c`, `6da32bca`, `c4e58fff`, `d82e7c4b`, `68bb7c5c`, `c6783d7c`). Measured code commit: `71adf30fada157b2f54a9f0c493d8b0bebcca59b` (differs from `b16224df` only in `amx.cpp` `+3/-0` and `tpow_solver.cu` `+219/-106`; vs `cc8c1ee`: `amx.cpp` `+3/-0`, `embed_panel_v4.cuh` `+66/-50`, `memory/README.md` `+58/-0` prior to this entry, `schedule.cuh` `+1/-1`, `tpow_solver.cu` `+487/-327`).
