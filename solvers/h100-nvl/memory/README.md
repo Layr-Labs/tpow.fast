@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## Paired L2 weights with a two-plane input box
+
+Rotate only the four L2 pairs, following PR 1146. Two 24 KiB
+activation panels arrive in one private TMA box. The two weight
+panels arrive by multicast. X0, X1, W0, W1 now share an unchanged
+112 KiB stage. The two descriptor advances at the panel boundary
+become 1278 and 512. The host model checked 2196480 steps. The side
+entry has 162 registers and zero stack on CUDA 13.4.92. GPU speed
+pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
