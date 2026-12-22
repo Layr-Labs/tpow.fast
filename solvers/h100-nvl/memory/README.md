@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## Four late activation slices on the closing step, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. On CUDA 13 each of the three
+active early sources now sends 16 KiB. Every rank then sends
+8 KiB of input. The busiest late ranks issue 24 KiB in place
+of 28 KiB. The original upper and lower credit sets still
+cover the issuing ranks. This costs one extra transfer per
+receiver. The host trace checked all 1065280 regular last
+steps in one full bundle. The CUDA 12 streams are unchanged.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
