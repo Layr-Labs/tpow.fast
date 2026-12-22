@@ -73,7 +73,7 @@
 #endif
 // Wave #63 Super-Union 1-flag A/B macros:
 #ifndef TPOW_BACK_NVL5D
-#define TPOW_BACK_NVL5D 0     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
+#define TPOW_BACK_NVL5D 1     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
 #endif
 #ifndef TPOW_NVL5D_L2P
 #define TPOW_NVL5D_L2P 128    // 128: L2_128B (live proven); 64: L2_64B; 0: NONE (256 killed in PR #1119: -2.64T/+0.84W)
@@ -353,7 +353,7 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST (__CUDACC_VER_MAJOR__ >= 13)  // Keep the CUDA 12 closing frame small.
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -1288,11 +1288,21 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
         asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
 #if TPOW_BACK_NVL5D
         const unsigned wp = panel + unsigned(Early);
+#if __CUDACC_VER_MAJOR__ >= 13
+        // The upper half word carries the phase of every adjacent panel pair.
+        const unsigned flip = ((0x6996u >> fc) ^ unsigned(!SwapAB)) & 1u;
+        unsigned code = ((kBackWeightPhase ^ (0u - flip)) << 16u) | fc;
+        asm volatile("" : "+r"(code));
+        const unsigned y = ((code & 1u) << 6u) | ((code >> (11u + (wp >> 1u))) & 32u);
+        const unsigned z = code & 2u, w = (code >> 1u) & 2u;
+        const unsigned v = (wp << 2u) | ((code >> 2u) & 2u) | half_bit;
+#else
         const unsigned pbit = ((kBackWeightPhase >> (wp >> 1u)) ^ (0x6996u >> fc) ^ unsigned(!SwapAB)) & 1u;
         const unsigned y = ((fc & 1u) << 6u) | (pbit << 5u);
         const unsigned z = (fc & 2u);
         const unsigned w = (fc & 4u) >> 1u;
         const unsigned v = (wp << 2u) | ((fc & 8u) >> 2u) | half_bit;
+#endif
         asm volatile("cp.async.bulk.tensor.5d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                      "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8, %9;"
                      :: "r"(dst), "l"(&bweights->half), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v),
@@ -1311,7 +1321,14 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
 __device__ __forceinline__ void return_h4_high(unsigned release) {
     static_assert(TPOW_HOIST_MAPA && TPOW_ASYM_REL);
     if (threadIdx.x >= 32u) return;
+    // Rank is only needed by this warp, at the end of stage thirteen.
+#if __CUDACC_VER_MAJOR__ >= 13
+    unsigned rid;
+    asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(rid));
+    const unsigned rank = rid & 15u;
+#else
     const unsigned rank = blockIdx.x & 15u;
+#endif
     const unsigned lane = threadIdx.x & 31u;
     if constexpr (kDenseReturn) {
         const unsigned tmask = c_h4_hi_tmask[rank];
@@ -1472,7 +1489,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
 #endif
     cute::warpgroup_commit_batch();
-    if constexpr (Routed) {
+    if constexpr (Routed && __CUDACC_VER_MAJOR__ < 13) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
@@ -3388,11 +3405,21 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
 #if TPOW_BACK_NVL5D
                     const CUtensorMap* wm = &bweights->both;
                     auto load_w4 = [&](unsigned panel, unsigned target, uint16_t mask) {
+#if __CUDACC_VER_MAJOR__ >= 13
+                        // The upper half word carries the phase of every adjacent panel pair.
+                        const unsigned flip = ((0x6996u >> col_t) ^ unsigned(!SwapAB)) & 1u;
+                        unsigned code = ((kBackWeightPhase ^ (0u - flip)) << 16u) | col_t;
+                        asm volatile("" : "+r"(code));
+                        const unsigned y = ((code & 1u) << 6u) | ((code >> (11u + (panel >> 1u))) & 32u);
+                        const unsigned z = code & 2u, w = (code >> 1u) & 2u;
+                        const unsigned v = (panel << 2u) | ((code >> 2u) & 2u);
+#else
                         const unsigned pbit = ((kBackWeightPhase >> (panel >> 1u)) ^ (0x6996u >> col_t) ^ unsigned(!SwapAB)) & 1u;
                         const unsigned y = ((col_t & 1u) << 6u) | (pbit << 5u);
                         const unsigned z = (col_t & 2u);
                         const unsigned w = (col_t & 4u) >> 1u;
                         const unsigned v = (panel << 2u) | ((col_t & 8u) >> 2u);
+#endif
                         if constexpr (M == 1) {
                             (void)mask;
                             asm volatile("cp.async.bulk.tensor.5d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
@@ -3610,6 +3637,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t == 15 && wg == 2) { \
                             cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                            /* Earlier L4 gate adapted from 0xChqrles, PR 1195. */ \
+                            /* The upper X slice of WG2 is free. WG0 can issue while WG2 requests W5. */ \
+                            if constexpr (kRouted && __CUDACC_VER_MAJOR__ >= 13) \
+                                asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
                             const char* src5; \
