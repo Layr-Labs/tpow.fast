@@ -1,5 +1,14 @@
 # H100 NVL: solver notes
 
+## Ordinary shared reset vector, 2026-12-22
+
+PR 1219 passed 7182 audits on H100 NVL at 1296.917 TOPS, 0.5813% spread,
+1408.38 MHz, 368.99 W, 66 C and 1.98386 CPU cores. Keep its two-pair
+layout and L4 handoff. Allow PTX to reuse the fixed reset vector.
+CUDA 13.4.92, sm_90a, emits 2 and 1 reset reads in the two 4x4 paths
+instead of 32 and 16. The functions now have 4616 and 3736 static
+slots with no stack. Host checks passed. GPU timing is pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
