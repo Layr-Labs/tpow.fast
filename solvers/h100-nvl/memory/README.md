@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Three-axis transfers for the first hidden output, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. Keep the 88 positions of its
+first ring. Inside the available upper weight staging area,
+store six pieces 160 KiB apart per panel. The second panel
+adds 16 KiB. Readers choose three or six pieces with a single
+request. The page convention follows PR 1087 and the spacing
+follows PR 1162. Host checks covered 69206016 placements and
+9437184 vector reads. The square opening function grows by
+64 slots at 164 registers. Remote writes and added address
+work may offset the predicted locality at the readers.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
