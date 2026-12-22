@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Stripe closing weights over four adjacent pages, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. For CUDA 13, repack the last
+two square matrices into the upper half of the raw allocation.
+One 3D load reads eight 4 KiB pieces at 1 MiB intervals. The
+complementary origins for the two roles depend on a majority
+of four page phases. Both the full and split views reproduce
+the original shared bytes. The local fraction averages 68.75
+percent over all 16-bit phase patterns in the placement model.
+The square closing function grows by 48 static slots and keeps
+168 registers. The device run tests whether the locality gain
+covers that cost and the additional preparation pass.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
