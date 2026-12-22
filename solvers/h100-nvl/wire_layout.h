@@ -22,9 +22,34 @@ WIRE_HD constexpr unsigned panel_byte(unsigned r,unsigned k) {
     const unsigned x=(k/W)*256*W + r*W + k%W;
     return x ^ ((x>>3)&(W-16));
 }
+// Only the order of whole 32 KiB weight panels in global memory
+// changes. Both the producer and every reader pass the first
+// weight row of the strip, always a multiple of 256.
+WIRE_HD constexpr unsigned weight_strip(unsigned first_row) {
+    // first_row is the strip number shifted by 8. Duplicate it at
+    // bits 16 and 20, keeping its low two bits at 16..17 and high
+    // two bits at 22..23. The four strips in each 4 MiB group can
+    // then consume one contiguous 256 KiB range for a whole step.
+    return (first_row * 4352u) & 0xc30000u;
+}
+WIRE_HD constexpr unsigned weight_panel(unsigned panel, unsigned first_row) {
+    // Bits 18..21 select the pair. Bit 15 selects its second half.
+    return weight_strip(first_row) + ((panel * 131072u) & 0x3c0000u) + ((panel & 1u) << 15);
+}
+template<bool Routed>
+WIRE_HD constexpr unsigned issued_panel(unsigned even, unsigned half, unsigned first_row) {
+    // Keep the two contributions separate on the hot routed paths.
+    // Other kernels benefit from the lower register pressure of
+    // forming the packed panel number first.
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
+    if constexpr (Routed)
+        return weight_strip(first_row) + even * 131072u + half * 32768u;
+#endif
+    return weight_panel(even + half, first_row);
+}
 template<unsigned W>
 WIRE_HD constexpr unsigned address(unsigned row,unsigned packed_k) {
-    return (packed_k/128*4096+row/256*256)*128 + panel_byte<W>(row%256,packed_k%128);
+    return weight_panel(packed_k/128,row & ~255u) + panel_byte<W>(row%256,packed_k%128);
 }
 template<unsigned W>
 WIRE_HD constexpr unsigned prg_vector(unsigned off,unsigned i) {
