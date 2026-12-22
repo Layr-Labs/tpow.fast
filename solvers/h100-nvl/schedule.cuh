@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 32
+#define TPOW_LAYER_BATCH_K 81
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -67,7 +67,7 @@ namespace tpow_schedule {
 static_assert(0 <= TPOW_SIDE_TOPO && TPOW_SIDE_TOPO <= 2);
 static_assert(0 <= TPOW_STAGGER_T && TPOW_STAGGER_T < 16);
 static_assert(TPOW_TILES_PER_BLOCK == 128 || TPOW_TILES_PER_BLOCK == 256 || TPOW_TILES_PER_BLOCK == 512);
-static_assert(1 <= TPOW_LAYER_BATCH_K && TPOW_LAYER_BATCH_K <= 32);
+static_assert(1 <= TPOW_LAYER_BATCH_K && TPOW_LAYER_BATCH_K <= 81);
 static_assert(0 <= TPOW_CONTIG_L13 && TPOW_CONTIG_L13 <= 1);
 static_assert(TPOW_BLOCK384 == 1 || (TPOW_LAYER_BATCH_K == 1 && TPOW_CONTIG_L13 == 0));
 static_assert(TPOW_BLOCK_TILES == 2 || TPOW_BLOCK_TILES == 4 || TPOW_BLOCK_TILES == 8);
@@ -82,7 +82,7 @@ constexpr unsigned kActStride = kActRows * 128;
 constexpr size_t kGridActBytes = size_t(kRows) * 4096ull;
 static_assert(kRows == kTilesPerBlock * 1584u && kRows % kActRows == 0 && kRows % 128 == 0);
 static_assert(static_cast<unsigned long long>(kRows) * 4096ull < (1ull << 32));
-static_assert(2ull * size_t(kLayerK) * kGridActBytes <= 70ull * 1024ull * 1024ull * 1024ull);
+static_assert((size_t(kLayerK) + 1u) * kGridActBytes <= 70ull * 1024ull * 1024ull * 1024ull);
 
 // SW128 stays entirely within a row. All 192-row transfers start on a
 // multiple of 192, so even a two-panel copy needs no boundary fixup.
@@ -128,6 +128,15 @@ SCHED_HD constexpr auto act_offset_tile_sel(unsigned panel, unsigned tile_row) {
     } else {
         return act_offset_tile(panel, tile_row);
     }
+}
+
+// The H4 visit starts from the high K bands on even visits and the low
+// bands on odd visits. Their first 12 K256 reads retire the overlap.
+constexpr unsigned kY3Overlap = 12u, kY3Prefix = 12u;
+SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
+    static_assert(TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2 && TPOW_KREUSE);
+    constexpr unsigned pitch = 32u - 2u * kY3Overlap;
+    return ((row >> 1u) * (32u + pitch) + (visit & 1u) * pitch) * kActStride;
 }
 
 struct Tile {
