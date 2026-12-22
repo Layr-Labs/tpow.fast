@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## Exchange two opening groups across the partitions, 2026-12-22
+
+PR 1237 measured 1309.636 TOPS. For online CUDA 13 visits give
+each partition 32 blocks of L1, 32 of L2 and two embedding
+blocks. The paired weight pack and all its readers flip the
+same page selector for columns zero through seven. The two
+layers can now issue different parts of their work on each
+side. Extra traffic between partitions is a possible cost.
+The host checks covered every permutation of the main and
+side assignments independently and 8388608 weight vectors.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
