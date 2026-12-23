@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## Combine the assignment, opening collector and projection ring, 2026-12-23
+
+Apply the channel assignment of PR 1264 before packing the
+weights. In the regular opening grid use the fixed coordinates
+and alternating return collector of PR 1302. Keep the four
+projection slots and single vector exchange of PR 1321.
+The compiler retained the closing kernel bodies. In the new
+opening body six constant references move by sixteen bytes to
+account for the changed table. Separate host checks cover the
+assignment, the credit routes and the ordered projection sums.
+The individual medians cannot predict the joint result.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
