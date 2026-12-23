@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Consume four projection sums with one exchange, 2026-12-22
+
+PR 1304 finishes projection sums in layer three and joins
+the contributing warps. Fold its vector read and later
+clear into one GPU scope 128 bit exchange. Keep the four
+strip ring, bias folding and last three regular strips.
+PR 1305 supplies the elected projection weight issuer.
+The CUDA 13.4.92 build contains one ATOMG exchange site
+and no stack in any of 64 functions. Both physical vector
+coverage and the publication ordering passed host checks.
+CUDA 12 retains the direct path. Exchange throughput and
+the effect on the board power budget remain unmeasured.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
