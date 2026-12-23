@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Compute some hidden rows on the input producers, 2026-12-23
+
+On the mapped CUDA 13 path, a pair of source blocks also
+handles one extra 128 row strip per forty regular visits.
+Only its third warpgroup runs the additional two layers.
+The first two keep issuing the ordinary input halves.
+The full bundle retains 17019 of 17160 regular visits.
+Both hidden layers still process all rows. The closing
+schedule is unchanged. The main risks are contention for
+memory bandwidth and a delay to the next input. The CPU
+checks cover row coverage, both dense products and the
+dependencies between producers and consumers.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
