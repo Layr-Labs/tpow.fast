@@ -1,5 +1,26 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Nine-lever zero-spill stack with FullWrap960 K+32 channel auction on d5bbaeea
+
+Base: promoted record `d5bbaeea-8617-47ae-aca2-939360b9111a` (`68731d5`, `1,306.368` TOPS). Only `solvers/h100-nvl/tpow_solver.cu`, `solvers/h100-nvl/parc4_perm.cuh`, and this note differ from `d5bbaeea`; all other source files are byte-identical to `d5bbaeea`. Local development had no local NVIDIA GPU/`nvcc`; live H100 NVL timing is deferred to the ranked runner.
+
+Nine orthogonal, switch-guarded levers (`TPOW_W4WAY=1`, `TPOW_SIDE_BIAS_KEEP=1`, `TPOW_D4_K_WEIGHT=16` with `FullWrap960`, `TPOW_L2_REFILL8=1`, `TPOW_TAIL_FUSE=1`, `TPOW_PIPE_MOVED_ADD=2`, `TPOW_PRODUCER_NAP=1`, `TPOW_EARLY_BAR10=1`, `TPOW_PIPE_RING_ALIGN2M=1`):
+
+1. **`TPOW_D4_K_WEIGHT=16` + `FullWrap960` (`parc4_perm.cuh`, `tpow_solver.cu`)**: Extends the odd-chain `-4` shifted Par32-D4 auction (`7a8e87fe`) to score **all `960/960`** within-group K+32 successor column edges across W1->W2, W2->W3, and reverse-panel W3->W4 by scoring both predecessor `(s-4) mod 32` (`s=4..31`) and already-written wraparound successor `(s+4) mod 32` (`s=28..31`, including Phase 5 close `s=31` via 32-bit unpack so worst-case `66,818` never overflows 16 bits). Aliases `col_tail[4096]` over `costs[4][256]` (keeping static SMEM unchanged at `45,120 B <= 48 KiB`), uses GPU-scope `par32_st_gpu_u16`/`par32_ld_gpu_u16` on `perm`, and eliminates all 16 post-hoc `joint_exchange` launches. Real `tpow-v1` seed benchmark (`W1..W4`): `K+32` savings rise from `88.60` (`d5bbaeea`) and `109.47` (`7a8e87fe`) to **`118.00` bits/col** (`+29.40` bits/col = `+33.2%` over `d5bbaeea`, `+8.53` bits/col over `7a8e87fe`), while modeled 6-axis row+col power rises from `2.1597 W` to `2.2233 W` (`+0.0636 W`).
+2. **`TPOW_W4WAY=1` (`tpow_solver.cu`)**: 4-way 16 KiB half-panel 5D TMA weight multicast (`encode_nvl_weights_5d(..., 1u)`) across all 4 row ranks of Front `Main<4,4>` L1/L2 clusters with exact `count = 7` `empty` mbarrier init and `tid < 7` / `x_mask | w_mask` return (`9fb4f456`).
+3. **`TPOW_SIDE_BIAS_KEEP=1` (`tpow_solver.cu`)**: Persists constant L2 `1x2` regular side-pair `first_bias` words in registers across all visits on CUDA 13+ (`f165c736`).
+4. **`TPOW_L2_REFILL8=1` (`tpow_solver.cu`)**: Generalizes `epilogue<..., EpiRefill4>` to `{0, 2, 4, 8}`; uses `8` (1/8 shared refill) on square L2 and `4` (1/4) on square L3 on CUDA 13+ (`e4b5f3b4`).
+5. **`TPOW_EARLY_BAR10=1` (`tpow_solver.cu`)**: Moves WG2's `barrier.arrive 10, 256` from `head_epilogue_wg_opt` to `hidden_pipe_l34_body` `t == 15 && wg == 2` immediately after `warpgroup_wait<1>()` and `barrier.sync 3, 128` on CUDA 13+ (`364f8d89`).
+6. **`TPOW_PRODUCER_NAP=1` (`tpow_solver.cu`)**: Proportional `nanosleep.u32` (`min((goal - seen) * 32, 512)` ns) strictly on the retry path of `y1_epoch_wait` and `y3_epoch_wait` on CUDA 13+ (`b20a3800`, `f165c736`).
+7. **`TPOW_PIPE_MOVED_ADD=2` (`tpow_solver.cu`)**: Shifts one additional 4-row strip from L3/L4 supplemental pairs to the regular clusters (`0a52f0c1`, `f165c736`).
+8. **`TPOW_PIPE_RING_ALIGN2M=1` (`tpow_solver.cu`)**: Allocates `S.pipe_ring` 2 MiB-aligned right after `S.row_popc` (`9a9fb54f`).
+9. **`TPOW_TAIL_FUSE=1` (`tpow_solver.cu`)**: Host-only GPU-first startup in `tpow_run`'s online branch, early pre-final CPU join ~7–12 ms before `PreFinal-L34` ends via `S.pre_tail_l12` + `nanosleep` (zero GPU bubble, zero extra CPU spin), and bounded `40 ms` `cudaEventQuery` + `pause` poll on the final post-join `drain_pending` (`6ea03289`, `9fb4f456`).
+
+Checks:
+- Full C++17 static type-check & template instantiation (`clang++ -std=c++17 -fsyntax-only`) across all 4 macro configurations (`CUDA 13 ON/OFF`, `CUDA 12 ON/OFF`) on `parc4_perm.cuh` and `tpow_solver.cu`: zero errors.
+- Standalone `-fsanitize=address,undefined` C++17 verification: 100,663,296 bytes of 5D TMA half-panel coverage (`TPOW_W4WAY`), exact 7-arrival cluster mbarrier check across all 16 ranks (CUDA 12 & 13), exact 960/960 `FullWrap960` edge/causality check + 800,000 SWAR/32-bit Phase 5 orientation checks (zero overflow), `EpiRefill4 in {0,2,4,8}` exact single-write coverage, `EARLY_BAR10` disjoint SMEM check, and `TAIL_FUSE` scheduling invariants across 12 edge sizes.
+- Official host KATs (`tpow-v1.json` 2 units, `tpow-tiny.json` 4 units) and `tools/check-repo.py`: all PASS.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
