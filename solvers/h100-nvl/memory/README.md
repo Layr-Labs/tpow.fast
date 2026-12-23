@@ -1,5 +1,12 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Pure `e4b5f3b4` + 3 Zero-Register Silicon-Proven Energy & L2-Parity Wins
+
+- Base: clean `e4b5f3b4` (PR #1457, all-time #1 last-3 mean `1,310.765`, trial 3 `1,312.30`, `1,416.69 MHz`, `365.79 W`) with all L2 eviction hints, `LoadMask`, `parc4_perm.cuh`, `amx.cpp`, `TPOW_L34_BIAS_PAIRS=9`, and `TPOW_X_TMA_L2P=128` strictly untouched.
+- Added `TPOW_HEAD_START_ODD = 0x42c000u` (`9a9fb54f` / PR #1435, `-2.92 J` GH100 / `-6.24 J` H200, 0 extra regs/insns).
+- Added 2 MiB-aligned `S.pipe_ring` allocation immediately after `S.row_popc` (`9a9fb54f` / PR #1435, `+0.118%` / `-6.77 J`, 0 extra regs/insns).
+- Added PR #1237 (`b4601822`) zero-toggle `pack_top` (`0x3270`/`0x5713` on CUDA 13+) across `tpow_solver.cu` (`L1..L4` + `head`) and `embed_panel_v4.cuh` (`L0` + `reduce_digest`), 0 extra regs/insns.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
