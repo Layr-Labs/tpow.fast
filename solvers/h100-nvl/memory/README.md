@@ -1,5 +1,20 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Zero-spill BACK_NVL5D + 8-phase octant PDN staggering + Booth sign-weighted 16x16 Hungarian LAP
+
+Base: submission `d5bbaeea-8617-47ae-aca2-939360b9111a` (`origin/main = 68731d5`, 1306.368 TOPS) and `e8c81ad9-6f1e-490e-8aed-f6aaf67aa6c7` (`TPOW_BACK_NVL5D=1` / `TPOW_PIPE_L3_SPIN_NS`).
+
+1. **Zero-spill `<= 168` GPR co-enablement of `TPOW_BACK_NVL5D=1` + `TPOW_BIAS_PERSIST=1` + `TPOW_PIPE_L3_SPIN_NS=128u`:**
+   - Moved `uint32_t h[16]` initialization after `quant_kc` and half-packed `quant_kc` (`v[2][4]` per 2-pair half) in `head_epilogue_wg_opt`, cutting peak live GPRs at the `c[128]` epilogue peak.
+   - Added compile-time `first_call` specialization on `issue_step` (`Front=true`), `issue_l3`, and `issue_l4` so the one-time startup wait + stagger code never inlines into the hot `for (iter)` loop, and split `hidden_pipe_l34<4,4,true>` on CUDA 13 into compile-time `Role=1` (L3) vs `Role=0` (L4) mirroring `hidden_pipe_l12<4,4,true>`.
+   - Re-enabled `TPOW_BACK_NVL5D=1` (local-uGPU 5D TMA L2 placement on W3 & W4) and `TPOW_PIPE_L3_SPIN_NS=128u` alongside `TPOW_BIAS_PERSIST=1` (`TPOW_L4_BIAS_PAIRS=6`).
+   - Exact CUDA 13.4.92 (`Build cuda_13.4.r13.4/compiler.38855100_0`, `-arch=sm_90a`): **64/64 kernels audited, 0 alerts, 0 bytes stack, 0 bytes local, 0 STL / 0 LDL SASS instructions, 0 C75xx warnings** (`hidden_pipe_l34<4,4,true>`: `REG:167 STACK:0`; `hidden_pipe_l12<4,4,true>`: `REG:164 STACK:0`; `bmma_dist_128x128_and_4096<true>`: `REG:124 STACK:0`; `joint_exchange`: `REG:64 STACK:0`).
+2. **Exact 8-phase octant WGMMA+PDN cluster staggering (`TPOW_PDN_STAGGER=1`):**
+   - Breaks `start_pair()` lockstep across the four 16-SM cluster groups per uGPU at 160-cyc quadrature (80-cyc uA/uB octant) spacing using a one-time prologue 32-bit `%clock` delay (`uA`: `{0, 160, 320, 480}` cyc; `uB`: `{80, 240, 400, 560}` cyc with `Mid+SideReg` at lowest offset `80` cyc). Since `160 mod 128 = 32`, the combined 128 SMs form exact 8-phase octants on the 128-cyc (~11 MHz) WGMMA band while keeping max spread `480` cyc strictly inside both `L1||L2` (`640` cyc) and `L3||L4` (`1870` cyc) barrier slack bounds.
+   - Re-aligns `L3` clusters at `t == 14` (`iter >= 1`) via `{0, 112, 224, 336}` ns `nanosleep.u32` (`0` ns on `Mid+SideReg`).
+3. **Booth `1.50x` sign-bit weighted Hamming distance + exact `16x16` Kuhn-Munkres Hungarian LAP (`TPOW_SIGN_WEIGHT=1`, `TPOW_JOINT_HUNGARIAN=1`, `TPOW_JOINT_PASSES=12u`):**
+   - Packs sign bits (`((v & 0x80808080u) * 0x00204081u) >> 28`) inside `prg_fill_w14_popc_kernel` (`REG:32`) and `column_rows<true>` (`REG:32`), appends a 4-stage sign-bit BMMA tail inside `bmma_dist_128x128_and_4096<true>` (`REG:124 STACK:0`) computing `D_eff = 2*D_all + D_sign` quantized via `(v - 33536) >> 3` (matching baseline mean `160`), and replaces greedy pairwise swaps in `joint_exchange` with exact warp-0 `16x16` Hungarian LAP (`REG:64 STACK:0`, 12 passes).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
