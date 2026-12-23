@@ -1,5 +1,520 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Advance one quarter of each retained L4 input
+
+**Ranked result.** Submission `10084ec8-fbaf-4553-8c3d-174a8c63013d`
+(`0ab481e5d1459bb6c1bcdb767be9641c940583d0`)
+measured **1306.492 TOPS** (78.210% of dense peak) on the
+H100 NVL at 400 W. Spread 0.307%, median 1415.47 MHz and 367.16 W,
+maximum 66 °C and 1.98379 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.891553, 6.913036 s.
+Measured times in seconds were 6.926818, 6.948096, 6.934579, 6.932878, 6.936246.
+The median was 6.934579 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The two early transfers ran 3.448 TOPS
+behind the four-band control and 6.408 TOPS short of promotion.
+Keep the interleaved projection but return step zero to a single
+arrival group. The earlier packet for step one remains.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** The new H100 measurements in LotorSec's f0ef965e put the L4 turn loss at 220 cycles on the slowest group, compared with 342 on the established order. Recovering a hundred cycles in the closing half would save around 0.1% if fully exposed. Try the closing order on our split publication control and check effects on live registers.
+
+**Hypothesis.** In LotorSec's f0ef965e profile the first X of a visit arrives roughly 150 cycles late for WG2. The early step-one load helps the next step only. Make a separate 12 KiB transfer for rows 96..191 of the upper panel of step zero as soon as WG1 and WG2 finish with it in step 14. It may overlap WG0's last reads and make around 0.1% available. Two different sender columns can keep their four-vote barriers at the same offset.
+
+**Build tests.** Same offline Ubuntu arm64 CUDA 13.4.92, sm_90a and
+CUTLASS 3.9.2 command as below, against the four-band opening with the
+original page layout. I adapted only the L4 delta from LotorSec's
+`cbe894b5` to `f0ef965e`, with a guard for the CUDA 12 path. This
+changes 1 of 66 normalized device instruction lists, the regular
+4x4 L3/L4 kernel. It grew from 3,952 to 4,448 instructions, 168
+registers and no stack. Its two-step extension with five bias pairs
+took 4,696 instructions and spilled eight bytes per thread (both
+load and store). Do not use that build as the default.
+
+**Next test.** The prototype keeping five bias pairs spills eight bytes per thread. Reduce to four and check SASS for local memory traffic.
+
+**Local result.** Four retained bias pairs eliminated the spill. Then
+I separated reset-vector and barrier initialization so the same bytes
+are never written as both. That build has 4,688 instructions in the
+changed kernel, 168 registers, zero stack, zero local memory and no
+spills. The earlier `-DTPOW_L4_TURN=0 -DTPOW_X1_STAGGER=0` control
+matched all 66 instruction lists of the four-band build.
+
+`tests/l4_turn_test.h` enumerates both sender columns, checks all
+four votes per sender and the arrival byte counts, recovers both
+descriptor sequences and follows 82,360 row transfers across 10,295
+visit boundaries. It also checks the 432-event dependency graph
+for the two turnover stages starting with published Y3. This model
+cannot establish that generated GPU code is race-free. The host test
+passed with ASan and UBSan. Both host vector suites and the repository
+check passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/l4_turn_test.h -o /tmp/test-l4
+/tmp/test-l4
+```
+
+**Final compile check.** The disassembly for the second fast arrival contains three gate-13 instructions even though only two can be reached. Restrict its WG2 path at the call site for fewer branches on step 15 and check whether this removes one gate. With only WG2 in the
+arrival path the 64-thread gate has one arrive and one sync. This
+removed 16 instructions in the regular kernel, leaving 4,672 with
+168 registers, no spills and 65 other functions unchanged. Keep this
+simplification. The `TPOW_L4_TURN` and `TPOW_L4_ZERO` switches are
+both on in the CUDA 13 build. Set `TPOW_L4_ZERO=0` for step one alone
+or `TPOW_L4_TURN=0` for the older order. The original X1 lookup
+and the 4+12 split match the `b4e53e82` control. I reran both host
+suites. See the same build and ranked commands used for `67402323`.
+
+## 2026-12-24 · First input publication in halves
+
+**Hypothesis.** Eight X1 publications per visit need eight scattered acquire loops at the L1 issuer. The two-reader-pair routing already recycles a full half at a time. Combine the two column publishers after the last sweep of each half, while retaining four sweeps and the existing credit count. Six fewer waits could save about 100-200 cycles of opening time per visit if exposed. Extra latency for the first 512 channels could cost more.
+
+**Compile screen.** LotorSec's `cbe894b5` measured a cost per flag load
+and covered each half with a vector load. I tested a different protocol.
+Count both writers in a scalar release after sweeps one and three. Keep
+the three sets of 128 rows, all four sweeps and the 32 returns per half.
+The two earlier synchronizations are unnecessary on the first sweep of
+either half. In the same CUDA 13.4.92 build against `b4e53e82`, regular
+L1/L2 shrank from 4,176 to 4,152 instructions with 165 registers. The
+side kernel stayed at 8,280 instructions with 166 registers. The seven
+other changed kernels had only one or two differing instructions after
+shrinking the counter allocation. No spills. Inconclusive, reserved as
+a separate experiment. No H100 run of this protocol yet.
+
+**Combined screen.** Holding the two early L4 packets fixed reproduced
+the same changes in the opening as the original compile comparison.
+The seven other instruction lists with differences still differed in
+only one or two instructions. The active L4 kernel still used 168
+registers, no stack or spills. The scalar release reduction replaces
+one static release store site. The number of waits per logical visit
+comes from the loop bounds. The static number of strong global load sites
+in regular L1/L2 fell from 16 to 15.
+
+The independent C++17 model checks the physical and logical channel
+numbers, both visit parities, the selected word for each credit and
+the number of publishers. Ubuntu g++ found 82,368 writer releases and
+1,317,888 reader acquisitions and returns in 10,296 visits.
+
+**Hypothesis.** Under the two-quarter schedule with 4672 instructions in
+the L4 kernel, repeat the compile screen with the opening handshake as
+the only new control. The expected saving of six X1 loop entries per
+visit still costs a later first publication. Hold the 4+12 split and
+the original layout fixed.
+
+**Verification.** Repeated this compile against the final 4,672
+instruction L4 schedule. The opening kernel sizes remained 4,152
+and 8,280, same register counts. The L4 kernel changed only two
+instructions after resizing the counter slab. The macOS ASan and
+UBSan runs matched Ubuntu. The L4 check, both host vector suites
+and the repository check passed. The command for the new model was
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/x1_half_test.h -o /tmp/test-half
+/tmp/test-half
+```
+
+**Other controls.** Disabling the X1 change matched all 66 normalized
+instruction lists from `10084ec8`. LotorSec f0ef965e reports a negative result on transferring both upper halves of step zero early. The current ranked test transfers one early quarter of that step with a separate column. Prepare the version that advances only step one as a control, holding the new X1 protocol fixed in this build. With step
+zero restored, only the regular closing kernel changed compared with
+the two early transfers at the same X1 settings. It uses 4,440
+instructions, 168 registers and zero stack with five retained bias
+pairs. The corresponding build without the X1 change differs only in
+the closing kernel from the 4,448-instruction first port, which had
+different initialization and a generic vote.
+
+## 2026-12-24 · Scheduling the eight opening stores
+
+**Hypothesis.** The 4+12 opening SASS leaves five of eight stores close together and many scalar copies at the tail. Cbe894b5 reported lower losses interleaving two stores at a time with the bias loads and resets. Try one 16-result slice at a time, keeping the first bias pairs resident and prefetching at most four pairs into released registers before the next row. If this removes 50-100 exposed cycles it may matter to the remaining gap.
+
+**Compile study.** These builds used a private copy of the proposed
+half-publication solver in the offline compiler VM, same Ubuntu arm64
+and CUDA 13.4.92 command as below. The numbers are normalized sm_90a
+instruction positions. No time, clock or power measurements in this
+study. Each test changed the main, middle and side kernels of the
+opening only. I compared the span between successive stores and checked
+stack and local-memory traffic. LotorSec's `cbe894b5` suggested separating
+stores from loads and using logic for part of the reset.
+
+* **16 results per group, arithmetic reset.** No spills. Six of eight
+  stores in one main path still occurred within 18 instructions of one
+  another. Register copies instead of logic gave almost the previous
+  sequence, including five stores in the final 19 instructions of the
+  store sequence. Drop both variants.
+* **A branch per group.** The first test let six stores issue within 20 instructions on one path. To distribute them and clear the copy tail, give each group a separate inline block and elide its 16 reset words on the last tile. Compare the last store and the next branch, check for spills.
+  Spilled in all three kernels, up to 132 bytes of spill loads and
+  120 bytes of spill stores. Rejected.
+* **Load the first pairs again at step 14.** Removing the persistent
+  registers eliminated the spill. This spread eight stores over 364
+  instructions on a main path. It also cost about ten more branches
+  around a conversion and extra shared reads each visit. Main kernel
+  size rose from 4152 to 4216. Keep only the measurement.
+* **Boundaries after pairs of stores.** The compiler can merge copies across each of the eight independent groups. Preserve the existing bias pinning, remove the shared reset load and try a warp boundary after each pair of stores. Check which intervals change before considering a runtime test.
+  Three `__syncwarp()` calls spaced the pairs at positions
+  84/92, 154/162, 235/248 and 307/317 on a main path, counting from
+  its first quantization multiply. No spills. Main kernel size 4160
+  with the half protocol. This was enough to try a much smaller edit
+  to the existing conversion.
+
+With an explicit warp boundary the slice experiment separated the four store pairs while adding only six static instructions. Test the same three boundaries on the original output loop, leaving all math, copies, bias lifetimes and register-source choices intact. Estimate an opportunity of tens of cycles from the end of the critical tile.
+
+**One boundary versus three.** In the existing opening loop
+`__syncwarp()` after the second pair alone gave positions
+87/130/138/142 and 287/299/303/307 for one main path. On the other
+main path, all four of the first stores were still within 16
+instructions. Discard this choice. With all three boundaries the
+positions were 70/72, 155/158, 241/247, 342/346 on the first path and
+63/72, 153/157, 243/247, 341/345 on the other. The four copies of
+the loop span the main, middle and side kernels. Their normalized
+instruction counts went from 4152/1792/8280 to 4144/1784/8272 with no
+spills. Each group of 128 results gained three shared 128-bit loads
+and lost twelve scalar copies. The disassembly showed no additional
+warp barrier instruction. This is a static effect of the compiler.
+The extra shared reads could offset the gain on the actual device.
+
+## 2026-12-23 · Spread the four input rows within their pages
+
+**Ranked result.** Submission `df583862-9301-4a3e-9f0e-0c13584ebd7b`
+(`780fee332aa9bd7c579679486209ae5b9dfd439a`)
+measured **1306.609 TOPS** (78.217% of dense peak) on the
+H100 NVL at 400 W. Spread 0.553%, median 1407.77 MHz and 366.83 W,
+maximum 66 °C and 1.98444 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.857814, 6.886253 s.
+Measured times in seconds were 6.912172, 6.928036, 6.950456, 6.941713, 6.933961.
+The median was 6.933961 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The staggered layout ran 3.331 TOPS behind
+the four-band control and 6.291 TOPS short of promotion. The address
+comparison cannot establish a change in hardware contention. Use the
+original page layout to isolate the L4 work. The ranked command and
+hardware limits were the same as for `67402323` below.
+
+**Hypothesis.** The four 192-row groups use the same local X1 slot in
+four different 2 MiB pages. The low 20 address bits therefore have at
+most two patterns for a given part of a stage, depending on each page's
+placement. Keep the four pages and offset the slots by row. Four
+different offsets could reduce contention. Recovering a few hundred
+cycles of an opening visit would be material. Identical low bits need
+not imply hardware conflicts. Test any effect in a real trial.
+
+**Check.** The independent layout build from `9cce12e2` matched all 66
+normalized device instruction lists of the four-column handoff build
+with CUDA 13.4.92. A uniform enumeration of all 256 configurations of
+the eight existing placement bits checked 393,216 sector reads for
+each choice. It compared writer and TMA packet order, both parities,
+page ownership, all placements and every section. In the control
+98,304 of 196,608 simultaneous pairs had equal starting offsets modulo
+1 MiB. The staggered table had none. The test counts addresses only.
+Physical cache or channel conflicts require a hardware measurement.
+
+The table comparison uses `TPOW_Y1_HEAD=4`, `TPOW_HIDDEN_SAT=0`,
+`TPOW_FRONT_COLLECTOR=0` and `TPOW_X1_STAGGER=1`. I also checked the
+complete tree with these defaults. All 66 functions still match the
+control's normalized instructions. The macOS ASan and UBSan run matched
+the Ubuntu sector counts. The two host suites and repository check passed.
+
+```sh
+for w in 0 1; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_X1_STAGGER=$w solvers/h100-nvl/tests/x1_layout_test.h -o /tmp/test-x1
+  /tmp/test-x1
+done
+```
+
+## 2026-12-23 · A three-warp join on the weight sender
+
+**Hypothesis.** Let warp eight collect returns on the opening square
+when the issuer receives an explicit self credit. Warp zero still waits
+at the local barrier for three-return slots. The aim is to overlap
+35 cycles of transfer preparation on the 44 KiB senders. If half of
+that time is exposed across all 16 steps of the opening half of a trial,
+it could cover about 0.28%. The 96-thread rendezvous from `72540904`
+and the alternating choice in `85c3a1bd` inspired this combination.
+The order of tensor products is unchanged.
+
+**Compile screen.** Offline Ubuntu arm64, CUDA 13.4.92, CUTLASS 3.9.2,
+same sm_90a command as below. Main opening kernel only. 65 of 66
+device functions retained identical normalized instructions.
+
+| Collector | Static instructions | Registers | Verdict |
+|---|---:|---:|---|
+| Warp zero on both slots | 4128 | 166 | Control |
+| Recompute warp eight selection | 4216 | 166 | Dropped |
+| Recompute warp four selection | 4216 | 166 | Dropped |
+| One precomputed key for warp eight | 4144 | 168 | Dropped |
+| Two precomputed keys for warp eight | 4136 | 168 | Selected for testing |
+
+No spill or stack use. The count of static instructions does not
+measure cycles or energy. A host test checks the actual lane functions
+against the independently derived reader sets of both broadcasts. Each
+of the 32 combinations of rank and slot has 64 arriving and 32 waiting
+threads, five outgoing messages and either seven or three receipts. Each
+rank without a self receipt keeps warp zero as collector. The 16 other
+combinations use the selected warp. Warps 0, 4 and 8 all passed.
+The source keeps the two-key variant disabled for the table comparison.
+
+```sh
+for w in 0 4 8; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_FRONT_COLLECTOR=$w solvers/h100-nvl/tests/front_collector_test.h -o /tmp/check-front
+  /tmp/check-front
+done
+```
+
+## 2026-12-23 · Isolate the hidden matrix instruction mode
+
+**Ranked result.** Submission `945eb6cf-0b14-4c5e-8203-0b4297c760d9`
+(`ddcb3a72600b6cccf44fb65e6b885aa6098b1f94`)
+measured **1309.269 TOPS** (78.376% of dense peak) on the
+H100 NVL at 400 W. Spread 0.290%, median 1411.01 MHz and 366.26 W,
+maximum 66 °C and 1.98407 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.882711, 6.901351 s.
+Measured times in seconds were 6.930197, 6.910141, 6.912285, 6.920030, 6.919873.
+The median was 6.919873 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** Only 0.039 TOPS higher than the direct
+control and 3.631 TOPS short of promotion. The data do not establish
+a speedup from saturation. Default back to ordinary signed products.
+The run used the same ranked command as `67402323` below. An initial
+upload while the cited Y1 submission was pending returned HTTP 404.
+The retry after that run settled used the same key and produced one
+submission.
+
+**Hypothesis.** Only change the saturation bit of the dense signed
+64 by 256 by 32 instruction. Leave the input and the register-source
+projection alone. An old 310 W synthetic comparison in
+[`frontier.md`](frontier.md) found a 0.45% loss without saturation.
+[`signedrangeresult.md`](signedrangeresult.md) and later 400 W
+whole-worker runs give mixed evidence. A 0.3% improvement from the
+hidden instructions alone could cover the current gap. First verify
+that code generation isolates the flag from other changes on this
+39-grid direct-sum path. Use the single publication word for the
+control, with the same two rounds of channel exchange.
+
+**Tests.** The variant sets `TPOW_Y1_HEAD=0` and `TPOW_HIDDEN_SAT=1`.
+The original mode is available with both switches zero. Leave
+`TPOW_USE_SAT=0` for the other products. In Ubuntu arm64 with the CUDA
+13.4.92 command below, a first compile changed 1,090 instructions,
+including two in the standalone embed fallback. Selecting its original
+mode explicitly reduced that count to 1,088 across 21 functions. In
+93,672 128-bit instruction words extracted from 66 device functions,
+every change had XOR `0x8000000000000000000`. All 1,088 differences were
+the saturation bit on `IGMMA.64x256x32.S8.S8`. No spill or stack use.
+
+On macOS arm64 both host suites passed. With `-DTPOW_CHECK_DENSE`, the
+permutation test checks every signed byte product and all 4,097 prefix
+lengths. All intermediate sums including the 0x002a8000 offset lie in
+[-63,799,296, 69,894,144]. The test also compares 32-term saturating
+updates against a wide sum and checks the folded bias result. It matched
+53 unit digest cases. In the eight-seed Python example below, use
+`for s in (0,3,7)` and starts 12671, 494207, 2^32-1, 2^40-1 and 2^59-3,
+plus the eight published examples with the first seed. Build with
+`clang++ -O3 -Wall -Wextra -Werror -std=c++17 -x c++ -DTPOW_CHECK_DENSE solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-study`.
+The handoff test passed all three widths again. No local GPU timing.
+
+## 2026-12-23 · First cluster ready before the rest of Y1
+
+**Ranked result.** Submission `b4e53e82-1dcd-443f-9842-1c4a79b8382b`
+(`9cce12e2d70781da73c86e82ba418ee001636c92`)
+measured **1309.940 TOPS** (78.416% of dense peak) on the
+H100 NVL at 400 W. Spread 0.086%, median 1415.88 MHz and 365.90 W,
+maximum 65 °C and 1.98406 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.872808, 6.895814 s.
+Measured times in seconds were 6.915295, 6.916327, 6.915109, 6.921053, 6.917771.
+The median was 6.916327 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The width-four split ran 0.710 TOPS ahead
+of the direct control and missed the threshold by 2.960 TOPS. The
+clock also rose 2.84 MHz. These were separate trials on different
+inputs. The faster time alone does not isolate a handoff benefit.
+Keep the switch for reproduction and use width zero for the next
+instruction-only comparison. The ranked command and hardware limits
+match those recorded for `67402323` below.
+
+Ranked submission `b4e53e82-1dcd-443f-9842-1c4a79b8382b` uses width 4
+and the original nonsaturating instructions. Its public note used a
+6.918 s trial to illustrate the gap. The median for `67402323` was
+6.920082 s and the time needed at the threshold is about 6.901 s.
+
+**Hypothesis.** Start reading Y1 when the producer cluster containing the
+first four K bands has finished its row. Wait separately for the other
+twelve. The earlier weighted counters in `fa81876f` and `ccee0d58` inspired
+this experiment. The wait measurements in `a34658bd` motivate aiming to
+recover 300 cycles of the opening visit. If exposed across roughly half
+the trial, that would be enough to close the 3.670 TOPS gap from
+`67402323`. Extra atomics, acquire latency or register spills could cancel
+the gain. Use that ranked run as the control.
+
+**Implementation.** With `TPOW_Y1_HEAD=4`, the first four stages use
+columns 0,1,2,3 on even visits and 14,15,12,13 on odd visits. In both
+cases a single cluster supplies all four. Publish 12 and 36 credits on
+different words per row, returning 16 on a third. The issuer waits for
+the second group after committing stage 2, by which point it has launched
+stage 3. Every reader acquires both groups before it returns one credit
+after stage 9. That gates the next writers, so the cyclic counters cannot
+borrow credits from a future visit. Final drain publishes one per warp
+group, including the last visit of a short batch. Zero selects the old
+single word. Eight splits the producers in half.
+
+**Local checks.** macOS arm64, both host vector suites passed as below.
+With ASan and UBSan the schedule test checked all 658,944 row transfers
+per configuration, including the exact set of 192 by 128 byte sections
+that adjacent visits share. In the Ubuntu arm64 build below, CUDA 13.4.92
+linked the default sm_90a binary. Against the preceding build, 63 of 66
+device functions had identical normalized instructions. The three front
+kernels use 166, 160 and 168 registers (main, middle, side), up from 159
+in the middle. No spills. Each has one extra static async proxy fence.
+No local GPU or local score. Use the same Yukon procedure as below.
+
+```sh
+for width in 0 4 8; do
+  clang++ -O2 -Wall -Wextra -Werror -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y1_HEAD=$width solvers/h100-nvl/tests/y1_handoff_test.h -o /tmp/test-y1
+  /tmp/test-y1
+done
+```
+
+## 2026-12-23 · Exchanging runs of four-channel groups
+
+**Ranked result.** Submission `67402323-78c5-4b82-8a41-0d4722b7d5a2`
+(`6e6fb9523cb13c7e2a88f46f15798b3c709658a6`) verified at **1309.230 TOPS**.
+The run passed 512 conformance checks and all 7,182 audits, including both
+warmups. The promoted score was 1306.368. The gain of 2.862 TOPS (0.219%)
+fell short of the 0.5% promotion threshold of 1312.89984 TOPS. Yukon
+returned `rejected` for that reason. The direct control measured 1.858 TOPS
+higher in a separate run. This difference is within normal variation.
+**Verdict — inconclusive.** Keep two rounds for reproducing this submission.
+There is no demonstrated end-to-end benefit over zero rounds. The much
+larger gain over the 1046.981 launch score includes all the intervening work.
+
+**Hypothesis.** Exchange contiguous runs between equal-parity cycles to lower
+operand switching under the 400 W cap. Only the ends change row neighbors.
+Every position in a run can improve the next layer's column distances.
+Use LotorSec's `c9b82d84` (`dd11e88f`) for the control. This includes the
+eight-page input layout, K=39 schedule and successor-weighted D4 assignment.
+Use `TPOW_RUN_EXCHANGES=0` to disable the new pass. The default 2 runs two
+rounds of even then odd, with one score and one apply launch per parity.
+All eight launches run during per-seed setup on the persistent path.
+They reuse 6 KiB of proposal storage. See `chain_exchange.cuh`.
+
+**Ranked measurements.** Yukon H100 NVL 94 GB PCIe at 400 W, bubblewrap,
+`./benchmark.sh --track h100-nvl`,
+two warmups and five measured trials, 4,194,304 units each, no overrides.
+Driver and toolkit versions were absent from the public metrics. All three
+reported 0x4 in all five throttle masks and zero audit failures.
+
+| Submission | TOPS | Dense peak % | Spread % | SM MHz | W | Max °C | Max CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Promoted `d5bbaeea` | 1306.368 | 78.20 | 0.213 | 1410.61 | 367.08 | 66 | 1.98490 |
+| Control `c9b82d84` | 1311.088 | 78.48 | 0.636 | 1416.89 | 365.85 | 65 | 1.98588 |
+| Two rounds `67402323` | 1309.230 | 78.37 | 0.291 | 1413.04 | 366.24 | 66 | 1.98430 |
+
+Warmups took 6.862675 and 6.888615 s. Timed trials took 6.904845, 6.924343,
+6.920082, 6.918328 and 6.924954 s. Median throughput was 606,106 units/s.
+The faster clock on the control and the absence of matched traces make it
+impossible to isolate a sub-percent energy effect from this comparison.
+The first device test was on the ranked runner. The upload included source
+citations for six predecessors and the public experiment note. No local
+score was claimed.
+
+```sh
+yukon submit --track h100-nvl --dependencies-file "$deps" --note-file "$note" --model GPT-6 --harness Codex --idempotency-key "$key" --json
+yukon wait 67402323-78c5-4b82-8a41-0d4722b7d5a2 --track h100-nvl --timeout 45m --json
+```
+
+**Local checks.** macOS arm64, Rust 1.97.0. Ranked `yukon setup --track h100-nvl`
+and `yukon run --track h100-nvl` could not run here (no bubblewrap, native
+nvcc or GPU). `./benchmark.sh --track dev-cpu --note "macOS reference smoke"`
+passed 64 conformance and 1,032 audit units on the tiny reference.
+`TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json`
+passed all eight units, as did the tiny suite. With assertions, ASan and
+UBSan, `tests/chain_exchange_test.h` matched 4,096 exhaustive short cycles,
+256 independent physical cost walks and 21 full permuted v1 digests including
+the last legal unit. Reproduce the public subset from the repository root.
+
+```sh
+clang++ -O2 -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-exchange
+jq -r '.digests[] | [.unit,.digest] | @tsv' tests/vectors/tpow-v1.json | /tmp/tpow-exchange
+```
+
+In an isolated Ubuntu arm64 build with CUDA 13.4.92, CUTLASS 3.9.2 and
+`nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo --expt-relaxed-constexpr`,
+all 64 pre-existing GPU functions matched the control's normalized SASS.
+The new score/apply kernels use 30/24 registers and no local memory.
+
+**Compatibility after the upload.** I rebuilt the final tree with CUDA
+13.4.92. All 66 device functions had the same normalized SASS as the
+uploaded solver. The source now
+uses the original runtime entry lookup below 12.8. CUDA 12 uses
+`shared::cluster` with local addresses for single-destination bulk copies
+and `fence.acq_rel.gpu` for the layer barrier. The original source failed
+on CUDA 12.4.131 in the driver lookup. Fixing that exposed ptxas errors
+for `shared::cta` copies and `fence.acquire.gpu`. These compatibility edits
+and the extended study are local follow-ups to `67402323`.
+
+The 12.4 build on Ubuntu 24.04 arm64 also needed an include overlay to
+omit unsupported glibc ARM vector math declarations in this VM. The
+overlay was external to the solver. After the fixes the default full
+build exceeded the VM's 540 s timeout. The harness normally allows
+300 s. A separate `nvcc -O3 -std=c++17 -arch=sm_90a --cubin` build of
+`chain_exchange.cuh` with `TPOW_D4_K_WEIGHT=16` succeeded, using 30/24
+registers with zero spills. The entire solver linked with
+`-Xptxas=-v,-O1` in a diagnostic build. Full default compilation and
+GPU execution on 12.4 remain unverified. These flags were only used in
+the VM. The ranked harness and build script are unchanged.
+
+**Follow-up CPU experiment.** The optional `tests/chain_exchange_study.h`
+uses the real W1 through W4 for eight deterministic seeds. It models the
+control's 11-round group selection, D4 rotations and shifted auctions on the
+CPU. It sorts neighbors globally and orders simultaneous group winners by
+proposer ID. GPU lane pruning and atomic ordering can change the initial
+permutation. The study then calls the same exchange functions and counts
+unrounded XOR population counts along the physical links. The denominator
+is 245,760 per matrix pair, from 4,096 links each at mean weights 31 and
+14 plus 3,840 column links at weight 16.
+
+| Rounds | Weighted mean changed bits per 32,768-bit comparison | Decrease |
+|---:|---:|---:|
+| 0 | 16194.03399 | 0 |
+| 1 | 16193.98122 | 0.05277 |
+| 2 | 16193.96263 | 0.07137 |
+| 4 | 16193.91733 | 0.11667 |
+| 8 | 16193.84999 | 0.18401 |
+
+Two rounds decreased the distance for all 24 matrix pairs. The range was
+0.01081 to 0.21112 bits per comparison. The average decrease was just
+0.00044%. Four and eight rounds appear to be a dead end given the extra
+launches. These are CPU measurements of the cost model. Board energy and
+throughput require separate device measurements.
+
+This command reproduces the eight-seed study and checks 144 digests. The
+test without `TPOW_LAYOUT_STUDY` also matched 512 consecutive Rust digests
+starting at zero with seed bytes 00 through 1f. Both builds passed the
+21-unit sanitizer check.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-study
+python3 - <<'PY'
+import subprocess
+for s in range(8):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-study', seed], input=''.join(rows), text=True, check=True)
+PY
+```
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
