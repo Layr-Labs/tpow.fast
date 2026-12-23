@@ -430,8 +430,12 @@ embed_panel_v4_body(
             }
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
+            // The live opening places the two 8 KiB output panels
+            // of each 64-row group next to each other in their K pair.
+            constexpr bool paired = OnlineChunks && TPOW_FRONT_TURN;
             int8_t* dst0 = y_panel
                 + tpow_schedule::act_offset_64(unsigned(col*2 + chunk*(32/chunks)), unsigned(r0 & ~63))
+                + (paired ? ((unsigned(r0) % 384u) & ~63u) * 128u : 0u)
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
@@ -462,7 +466,7 @@ embed_panel_v4_body(
 
                 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
-                    int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
+                    int8_t* base_r0 = dst0 + (g >= 2 ? (paired ? 8192u : tpow_schedule::kActStride) : 0u) + ((g & 1) ? 4096u : 0u);
                     uint32_t o0[4], o1[4];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {

@@ -1,5 +1,18 @@
 # H100 NVL: solver notes
 
+## Retain five weight panels in the first two layers, 2026-12-23
+
+Start from PR 1237. In the CUDA 13 square opening kernels,
+rotate three 32 KiB regions to keep a fifth weight panel.
+Pair the two activation halves of each group in memory.
+At a visit boundary each group can return its own space.
+The last group also waits for the other two commits before
+each of its first two products. In a full online bundle
+the new layout avoids 15743451136 bytes of source requests.
+The tradeoff is extra descriptor arithmetic and local waits.
+The CPU tests include complete signed dot products and
+dependency graphs with injected failures.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
