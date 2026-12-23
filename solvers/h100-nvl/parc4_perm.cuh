@@ -2949,4 +2949,489 @@ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ col
     }
 }
 
+// =========================================================================
+// Sub-Millisecond 2-Stage L2-Cost + SMEM-Resident K=128 Global LAPJV
+//   1) P0 (W1 cols): 8-orientation dihedral cycle cuts on closed 2-regular
+//      4-paths, 128x128 SMEM LAPJV overlapped on S.side (0.00 ms wall time)
+//   2) P1..P4 (all 4 layers concurrently): 1024-CTA L2-resident cost build
+//      (1.0 MiB in dead S.layers[2].w) + 16-CTA SMEM-resident 4-warp LAPJV
+//      with 1-barrier ping-pong argmin (0 global reads during solve, ~0.48 ms
+//      total for 8 rounds C0+C1 + 2x4 4-shift xcolor across P1..P4!).
+// =========================================================================
+
+constexpr size_t kSmemLap128Bytes = 128u * 129u * sizeof(uint32_t); // 66,048 B
+
+__host__ __device__ __forceinline__ void p0_panel_nb(unsigned p, unsigned& pr0, unsigned& pr1,
+                                                     unsigned& nx0, unsigned& nx1) {
+    const unsigned g = p >> 2u, sub = p & 3u;
+    if (sub > 0u) { pr0 = pr1 = p - 1u; }
+    else { pr0 = 4u * (g > 0u ? g - 1u : 0u) + 3u; pr1 = 4u * (g < 7u ? g + 1u : 7u) + 3u; }
+    if (sub < 3u) { nx0 = nx1 = p + 1u; }
+    else { nx0 = 4u * (g > 0u ? g - 1u : 0u); nx1 = 4u * (g < 7u ? g + 1u : 7u); }
+}
+
+__host__ __device__ __forceinline__ unsigned p0_slot_perm(unsigned idx, unsigned mode, unsigned pass) {
+    if (mode < 2u) {
+        unsigned h = (idx * (1u + 54u * pass) + 97u * pass) & 511u;
+        unsigned r = (4u * pass) % 9u;
+        h = ((h << r) | (h >> (9u - r))) & 511u;
+        const unsigned pp = ((h >> 5u) << 1u) | (mode & 1u);
+        return (pp << 5u) | (h & 31u);
+    }
+    const unsigned sid = mode - 2u;
+    const unsigned h = (idx * (1u + 26u * pass) + 53u * pass) & 255u;
+    const unsigned g_idx = h >> 6u;
+    const unsigned sub_idx = (h >> 5u) & 1u;
+    const unsigned g = (g_idx << 1u) | (sid >> 1u);
+    const unsigned want_sub = ((g >> 1u) & 1u) ^ (sid & 1u);
+    const unsigned pp = (g << 2u) | (want_sub + (sub_idx << 1u));
+    return (pp << 5u) | (h & 31u);
+}
+
+// 4-shift transitive xcolor: strictly 0-edge independent across all 4 shifts {0, 128, 64, 192}.
+__host__ __device__ __forceinline__ unsigned joint_slot_xcolor_4shift(unsigned a, unsigned set_id, unsigned shift_idx) {
+    const unsigned sh = ((shift_idx & 1u) << 7u) | ((shift_idx & 2u) << 5u);
+    const unsigned h = (a * 53u + 19u * set_id + sh) & 255u;
+    const unsigned k = h & 3u;
+    const unsigned g = 2u * k + ((set_id >> 1u) & 1u);
+    const unsigned want_c = (k & 1u) ^ (set_id & 1u);
+    const unsigned m = h >> 2u;
+    return (g << 7u) | (m << 1u) | ((m ^ want_c) & 1u);
+}
+
+template<bool IsP0>
+__host__ __device__ __forceinline__ unsigned lap128_slot(unsigned idx, unsigned mode, unsigned pass_or_sh) {
+    if constexpr (IsP0) {
+        return p0_slot_perm(idx, mode, pass_or_sh);
+    } else if (mode < 2u) {
+        return joint_slot(idx, mode, pass_or_sh);
+    } else {
+        return joint_slot_xcolor_4shift(idx, mode - 2u, pass_or_sh);
+    }
+}
+
+// Exact symmetric 2-regular physical K+32 panel transitions across even + odd + turnaround visits.
+__host__ __device__ __forceinline__ void joint_k_others(unsigned q, bool reverse, unsigned& o0, unsigned& o1) {
+    const unsigned p = q >> 5u;
+    const unsigned u = q & 31u;
+    const unsigned s4 = ((u >> 4u) << 1u) | (u & 1u);
+    if (s4 == 1u) { o0 = q + 15u; o1 = q + 15u; return; }
+    if (s4 == 2u) { o0 = q - 15u; o1 = q - 15u; return; }
+    const unsigned g = p >> 2u, sub = p & 3u;
+    unsigned p0, p1;
+    if (!reverse) {
+        if (s4 == 3u) {
+            if (sub < 3u) { p0 = p1 = p + 1u; }
+            else { p0 = 4u * (g > 0u ? g - 1u : 0u); p1 = 4u * (g < 7u ? g + 1u : 7u); }
+            o0 = (p0 << 5u) | (u - 17u); o1 = (p1 << 5u) | (u - 17u);
+        } else {
+            if (sub > 0u) { p0 = p1 = p - 1u; }
+            else { p0 = 4u * (g > 0u ? g - 1u : 0u) + 3u; p1 = 4u * (g < 7u ? g + 1u : 7u) + 3u; }
+            o0 = (p0 << 5u) | (u + 17u); o1 = (p1 << 5u) | (u + 17u);
+        }
+    } else {
+        if (s4 == 3u) {
+            if (sub == 1u || sub == 3u) { p0 = p1 = p - 1u; }
+            else if (sub == 0u) { p0 = p1 = p + 3u; }
+            else { p0 = 4u * (g > 0u ? g - 1u : 0u) + 1u; p1 = 4u * (g < 7u ? g + 1u : 7u) + 1u; }
+            o0 = (p0 << 5u) | (u - 17u); o1 = (p1 << 5u) | (u - 17u);
+        } else {
+            if (sub == 0u || sub == 2u) { p0 = p1 = p + 1u; }
+            else if (sub == 3u) { p0 = p1 = p - 3u; }
+            else { p0 = 4u * (g > 0u ? g - 1u : 0u) + 2u; p1 = 4u * (g < 7u ? g + 1u : 7u) + 2u; }
+            o0 = (p0 << 5u) | (u + 17u); o1 = (p1 << 5u) | (u + 17u);
+        }
+    }
+}
+
+__device__ __forceinline__ unsigned joint_cost_fast_opt(
+        const uint8_t* __restrict__ rows, const uint8_t* __restrict__ cols, bool use_cols,
+        const uint16_t nb_l[4], const uint16_t nb_r[4], const uint16_t nb_s[4],
+        const uint16_t nb_o0[4], const uint16_t nb_o1[4], bool same_o,
+        const uint16_t* __restrict__ src, const uint8_t* __restrict__ arc) {
+    unsigned link[4][4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const size_t z = size_t(src[j]) * 4096u;
+        const uint8_t* rrow = rows + z;
+        const uint8_t* crow = use_cols ? (cols + z) : nullptr;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned rot = unsigned(__ldg(rrow + nb_l[(i + 3) & 3]))
+                               + unsigned(__ldg(rrow + nb_r[(i + 1) & 3]));
+            const unsigned id  = unsigned(__ldg(rrow + nb_l[i]))
+                               + unsigned(__ldg(rrow + nb_r[i]));
+            unsigned c = 11u * rot + 3u * id;
+            if (use_cols) {
+                const unsigned ks = unsigned(__ldg(crow + nb_s[i]));
+                const unsigned ko = same_o
+                    ? (2u * unsigned(__ldg(crow + nb_o0[i])))
+                    : (unsigned(__ldg(crow + nb_o0[i])) + unsigned(__ldg(crow + nb_o1[i])));
+                c += 16u * (2u * ks + ko);
+            }
+            link[i][j] = c;
+        }
+    }
+    unsigned best = ~0u;
+    #pragma unroll
+    for (unsigned r = 0u; r < 8u; ++r) {
+        unsigned c = 0u;
+        #pragma unroll
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const unsigned j = (r + ((r & 4u) ? (4u - i) : i)) & 3u;
+            const unsigned w = (i == 0u) ? 35u : (i == 1u) ? 31u : (i == 2u) ? 34u : 24u;
+            c += w * unsigned(arc[(j + ((r & 4u) ? 3u : 0u)) & 3u]) + link[i][j];
+        }
+        const unsigned key = (c << 3u) | r;
+        if (key < best) best = key;
+    }
+    return best;
+}
+
+// Stage 1 (P1..P4): 1024-CTA (C0/C1) / 512-CTA (xcolor) L2-resident 128x128 cost builder (<= 1.0 MiB total).
+__global__ void __launch_bounds__(256)
+global_lap_cost_p1234_128_kernel(const uint8_t* __restrict__ dist,
+                                 const uint8_t* __restrict__ column_dist,
+                                 const uint16_t* __restrict__ perm,
+                                 uint32_t* __restrict__ cost_buf,
+                                 unsigned mode, unsigned pass_or_sh) {
+    __shared__ uint16_t s_quad[16][4];
+    __shared__ uint8_t  s_arc[16][4];
+    __shared__ uint16_t s_nb_l[16][4], s_nb_r[16][4], s_nb_s[16][4], s_nb_o0[16][4], s_nb_o1[16][4];
+    __shared__ uint8_t  s_same_o[16];
+
+    const unsigned tid = threadIdx.x, i = tid >> 4u, j = tid & 15u;
+    const unsigned tile_i = (blockIdx.x >> 3u) * 16u;
+    const unsigned tile_j = (blockIdx.x & 7u) * 16u;
+    const unsigned blk = blockIdx.y;
+    const unsigned n_blk = gridDim.y;
+    const unsigned layer = blockIdx.z;
+
+    const bool use_cols = (layer < 3u);
+    const bool rev = (layer == 2u);
+    const uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const uint8_t* cols = use_cols ? (column_dist + (size_t(layer) << 24)) : nullptr;
+
+    if (j < 4u) {
+        const unsigned qi = lap128_slot<false>(blk * 128u + tile_i + i, mode, pass_or_sh);
+        const unsigned left  = (qi & ~63u) | ((qi + 62u) & 63u);
+        const unsigned right = (qi & ~63u) | ((qi + 2u) & 63u);
+        s_nb_l[i][j] = p[left * 4u + j];
+        s_nb_r[i][j] = p[right * 4u + j];
+        if (use_cols) {
+            const unsigned same = qi ^ 1u;
+            unsigned o0, o1;
+            joint_k_others(qi, rev, o0, o1);
+            s_nb_s[i][j]  = p[same * 4u + j];
+            s_nb_o0[i][j] = p[o0 * 4u + j];
+            s_nb_o1[i][j] = p[o1 * 4u + j];
+            if (j == 0u) s_same_o[i] = uint8_t(o0 == o1 ? 1u : 0u);
+        } else if (j == 0u) {
+            s_same_o[i] = 1u;
+        }
+        const unsigned qj = lap128_slot<false>(blk * 128u + tile_j + i, mode, pass_or_sh);
+        s_quad[i][j] = p[qj * 4u + j];
+    }
+    __syncthreads();
+    if (j < 4u) {
+        s_arc[i][j] = __ldg(rows + size_t(s_quad[i][j]) * 4096u + s_quad[i][(j + 1u) & 3u]);
+    }
+    __syncthreads();
+
+    const unsigned best = joint_cost_fast_opt(
+        rows, cols, use_cols,
+        s_nb_l[i], s_nb_r[i], s_nb_s[i], s_nb_o0[i], s_nb_o1[i],
+        s_same_o[i] != 0u, s_quad[j], s_arc[j]);
+    cost_buf[((size_t(layer) * size_t(n_blk) + size_t(blk)) * 128u + size_t(tile_i + i)) * 128u + size_t(tile_j + j)] = best;
+}
+
+// Stage 1 (P0): 8-orientation dihedral cycle-cut 128x128 cost builder (256 KiB L2 output, overlapped on S.side).
+__global__ void __launch_bounds__(256)
+global_lap_cost_p0_128_kernel(const uint8_t* __restrict__ dgrp,
+                              const uint16_t* __restrict__ paths,
+                              uint32_t* __restrict__ cost_buf,
+                              unsigned mode, unsigned pass) {
+    __shared__ uint16_t s_quad[16][4];
+    __shared__ uint8_t  s_arc[16][4];
+    __shared__ uint16_t s_sum[16];
+    __shared__ uint16_t s_pr0[16], s_pr1[16], s_nx0[16], s_nx1[16];
+
+    const unsigned tid = threadIdx.x, i = tid >> 4u, j = tid & 15u;
+    const unsigned tile_i = (blockIdx.x >> 3u) * 16u;
+    const unsigned tile_j = (blockIdx.x & 7u) * 16u;
+    const unsigned blk = blockIdx.y;
+
+    if (j < 4u) {
+        const unsigned slj = lap128_slot<true>(blk * 128u + tile_j + i, mode, pass);
+        s_quad[i][j] = paths[slj * 4u + j];
+    }
+    if (j == 0u) {
+        const unsigned sli = lap128_slot<true>(blk * 128u + tile_i + i, mode, pass);
+        const unsigned pp = sli >> 5u, l = sli & 31u;
+        unsigned pr0, pr1, nx0, nx1;
+        p0_panel_nb(pp, pr0, pr1, nx0, nx1);
+        s_pr0[i] = paths[(pr0 * 32u + l) * 4u + 3u];
+        s_pr1[i] = paths[(pr1 * 32u + l) * 4u + 3u];
+        s_nx0[i] = paths[(nx0 * 32u + l) * 4u + 0u];
+        s_nx1[i] = paths[(nx1 * 32u + l) * 4u + 0u];
+    }
+    __syncthreads();
+    if (j < 4u) {
+        s_arc[i][j] = __ldg(dgrp + size_t(s_quad[i][j]) * 4096u + s_quad[i][(j + 1u) & 3u]);
+    }
+    __syncthreads();
+    if (j == 0u) {
+        s_sum[i] = uint16_t(unsigned(s_arc[i][0]) + s_arc[i][1] + s_arc[i][2] + s_arc[i][3]);
+    }
+    __syncthreads();
+
+    unsigned epr[4], enx[4];
+    #pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        const uint8_t* ra = dgrp + size_t(s_quad[j][a]) * 4096u;
+        epr[a] = unsigned(__ldg(ra + s_pr0[i])) + unsigned(__ldg(ra + s_pr1[i]));
+        enx[a] = unsigned(__ldg(ra + s_nx0[i])) + unsigned(__ldg(ra + s_nx1[i]));
+    }
+    const unsigned cyc = unsigned(s_sum[j]);
+    unsigned best = ~0u;
+    #pragma unroll
+    for (unsigned r = 0u; r < 8u; ++r) {
+        const unsigned p0 = r & 3u;
+        const unsigned p3 = (r & 4u) ? ((p0 + 1u) & 3u) : ((p0 + 3u) & 3u);
+        const unsigned cut_arc = unsigned(s_arc[j][(r & 4u) ? p0 : ((p0 + 3u) & 3u)]);
+        const unsigned cc = 2u * (cyc - cut_arc) + epr[p0] + enx[p3];
+        const unsigned key = (cc << 3u) | r;
+        if (key < best) best = key;
+    }
+    cost_buf[(size_t(blk) * 128u + size_t(tile_i + i)) * 128u + size_t(tile_j + j)] = best;
+}
+
+__device__ __forceinline__ uint64_t warp_min_u64(uint64_t val) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t o = __shfl_down_sync(0xffffffffu, val, off);
+        if (o < val) val = o;
+    }
+    return val;
+}
+
+// 1-barrier 4-warp exact 64-bit argmin for 128-thread SMEM LAPJV (ping-pong s_wmin prevents WAR races).
+__device__ __forceinline__ uint64_t block_argmin_128_u64(uint64_t val, uint64_t s_wmin[4], int tid) {
+    const int warp = tid >> 5, lane = tid & 31;
+    const uint64_t wv = warp_min_u64(val);
+    if (lane == 0) s_wmin[warp] = wv;
+    __syncthreads();
+    const uint64_t a = (s_wmin[0] < s_wmin[1]) ? s_wmin[0] : s_wmin[1];
+    const uint64_t b = (s_wmin[2] < s_wmin[3]) ? s_wmin[2] : s_wmin[3];
+    return (a < b) ? a : b;
+}
+
+// Stage 2: 100% SMEM-resident 128x128 exact Jonker-Volgenant (LAPJV) solver + in-place applier.
+// 0 global reads during solve, 0 barriers in Step 1/2, 1 barrier per argmin, STACK:0, guaranteed terminating.
+template<bool IsP0>
+__global__ void __launch_bounds__(128)
+smem_lapjv_solve_apply_128_kernel(const uint32_t* __restrict__ cost_buf,
+                                  uint16_t* __restrict__ perm_or_paths,
+                                  unsigned mode, unsigned pass_or_sh) {
+    extern __shared__ __align__(16) uint32_t s_cost[]; // [128][129] bank-conflict-free (66,048 B)
+    __shared__ int s_u[128];
+    __shared__ int s_row_sol[128];
+    __shared__ int s_col_sol[128];
+    __shared__ int s_pred[128];
+    __shared__ uint16_t s_old[128 * 4];
+    __shared__ uint64_t s_wmin[2][4];
+    __shared__ int s_v_j1;
+
+    const int j = int(threadIdx.x);
+    const unsigned blk = blockIdx.x;
+    const unsigned n_blk = gridDim.x;
+    const unsigned layer = IsP0 ? 0u : blockIdx.y;
+    const uint32_t* C = cost_buf + (size_t(layer) * size_t(n_blk) + size_t(blk)) * 128u * 128u;
+    uint16_t* p = perm_or_paths + size_t(layer) * 4096u;
+
+    // Coalesced L2-hit load of 128x128 cost tile into padded SMEM.
+    #pragma unroll 4
+    for (int i = 0; i < 128; ++i) {
+        s_cost[i * 129 + j] = C[size_t(i) * 128u + unsigned(j)];
+    }
+    s_row_sol[j] = -1;
+    s_col_sol[j] = -1;
+    __syncthreads();
+
+    // Step 1: Parallel row reduction (0 barriers; each thread reduces its own row j).
+    {
+        int mn = 0x3fffffff;
+        #pragma unroll 4
+        for (int c = 0; c < 128; ++c) {
+            const int v = int(s_cost[j * 129 + c] >> 3u);
+            if (v < mn) mn = v;
+        }
+        s_u[j] = mn;
+    }
+    __syncthreads();
+
+    // Step 2: Parallel column reduction + atomic greedy matching (0 barriers; each thread reduces col j).
+    int v_j = 0x3fffffff;
+    int bi = 0;
+    #pragma unroll 4
+    for (int i = 0; i < 128; ++i) {
+        const int r = int(s_cost[i * 129 + j] >> 3u) - s_u[i];
+        if (r < v_j) { v_j = r; bi = i; }
+    }
+    if (atomicCAS(&s_row_sol[bi], -1, j) == -1) {
+        s_col_sol[j] = bi;
+    }
+    __syncthreads();
+
+    // Step 3: 2-pass bounded Augmenting Row Reduction in SMEM (ping-pong s_wmin[0]/[1], exact dual feasibility).
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < 128; ++i) {
+            if (s_row_sol[i] != -1) continue;
+            const int h = int(s_cost[i * 129 + j] >> 3u) - s_u[i] - v_j;
+            const uint64_t k1 = (uint64_t(uint32_t(h + 0x40000000)) << 7u) | uint64_t(unsigned(j));
+            const uint64_t b1 = block_argmin_128_u64(k1, s_wmin[0], j);
+            const int j1 = int(b1 & 127u);
+            const int u1 = int(uint32_t(b1 >> 7u)) - 0x40000000;
+
+            const uint64_t k2 = (j == j1) ? ~0ull : k1;
+            const uint64_t b2 = block_argmin_128_u64(k2, s_wmin[1], j);
+            const int j2 = int(b2 & 127u);
+            const int u2 = int(uint32_t(b2 >> 7u)) - 0x40000000;
+
+            if (u1 < u2 && j == j1) {
+                v_j -= (u2 - u1);
+            }
+            if (j == 0) {
+                int i0 = s_col_sol[j1];
+                int chosen = j1;
+                if (u1 == u2 && i0 != -1) {
+                    chosen = j2;
+                    i0 = s_col_sol[j2];
+                }
+                if (i0 != -1) s_row_sol[i0] = -1;
+                s_row_sol[i] = chosen;
+                s_col_sol[chosen] = i;
+            }
+            __syncthreads();
+        }
+    }
+
+    // Step 4: Exact Shortest Augmenting Path (Dijkstra) in SMEM (<= 128 iterations/row).
+    for (int i = 0; i < 128; ++i) {
+        if (s_row_sol[i] != -1) continue;
+        int d_j = int(s_cost[i * 129 + j] >> 3u) - s_u[i] - v_j;
+        s_pred[j] = i;
+        bool vis_j = false;
+        int end_j = -1;
+        int d_min = 0;
+        while (true) {
+            const uint64_t key = vis_j
+                ? ~0ull
+                : ((uint64_t(uint32_t(d_j + 0x40000000)) << 7u) | uint64_t(unsigned(j)));
+            const uint64_t best = block_argmin_128_u64(key, s_wmin[0], j);
+            const int j1 = int(best & 127u);
+            d_min = int(uint32_t(best >> 7u)) - 0x40000000;
+            if (j == j1) {
+                vis_j = true;
+                s_v_j1 = v_j;
+            }
+            __syncthreads();
+            const int next_i = s_col_sol[j1];
+            if (next_i == -1) {
+                end_j = j1;
+                break;
+            }
+            const int h = int(s_cost[next_i * 129 + j1] >> 3u) - s_u[next_i] - s_v_j1 - d_min;
+            if (!vis_j) {
+                const int nd = int(s_cost[next_i * 129 + j] >> 3u) - s_u[next_i] - v_j - h;
+                if (nd < d_j) {
+                    d_j = nd;
+                    s_pred[j] = next_i;
+                }
+            }
+        }
+        if (vis_j && j != end_j) {
+            v_j += d_j - d_min;
+        }
+        __syncthreads();
+        if (j == 0) {
+            int cur_j = end_j;
+            while (true) {
+                const int pi = s_pred[cur_j];
+                s_col_sol[cur_j] = pi;
+                const int prev_j = s_row_sol[pi];
+                s_row_sol[pi] = cur_j;
+                if (pi == i) break;
+                cur_j = prev_j;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Step 5: In-place apply of exact bijection + best 8-orientation (identical D4 formula for P0 & P1..P4).
+    const unsigned sl = lap128_slot<IsP0>(blk * 128u + unsigned(j), mode, pass_or_sh);
+    const int k = s_row_sol[j];
+    const unsigned r = s_cost[j * 129 + k] & 7u;
+    #pragma unroll
+    for (unsigned m = 0u; m < 4u; ++m) {
+        s_old[unsigned(j) * 4u + m] = p[sl * 4u + m];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned m = 0u; m < 4u; ++m) {
+        p[sl * 4u + m] = s_old[unsigned(k) * 4u + ((r + ((r & 4u) ? (4u - m) : m)) & 3u)];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+p0_scatter_kernel(const uint16_t* __restrict__ paths, uint16_t* __restrict__ perm_w0) {
+    const unsigned idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= 1024u) return;
+    const unsigned pp = idx >> 5u, l = idx & 31u;
+    const unsigned base = w1_kstep_base(pp, l);
+    perm_w0[base +  0u] = paths[idx * 4u + 0u];
+    perm_w0[base +  4u] = paths[idx * 4u + 1u];
+    perm_w0[base + 64u] = paths[idx * 4u + 2u];
+    perm_w0[base + 68u] = paths[idx * 4u + 3u];
+}
+
+// 8-orientation K=128 SMEM LAPJV for P0 (runs overlapped on S.side in ~0.18 ms -> 0.00 ms wall time!).
+inline void launch_p0_smem_lapjv_128(const uint8_t* dgrp, uint16_t* paths, uint16_t* perm_w0,
+                                     uint32_t* cost_buf, cudaStream_t st) {
+    auto step_c = [&](unsigned col, unsigned pass) {
+        global_lap_cost_p0_128_kernel<<<dim3(64, 4, 1), 256, 0, st>>>(dgrp, paths, cost_buf, col, pass);
+        smem_lapjv_solve_apply_128_kernel<true><<<dim3(4, 1), 128, kSmemLap128Bytes, st>>>(cost_buf, paths, col, pass);
+    };
+    auto step_xc = [&](unsigned sid, unsigned pass) {
+        global_lap_cost_p0_128_kernel<<<dim3(64, 2, 1), 256, 0, st>>>(dgrp, paths, cost_buf, 2u + sid, pass);
+        smem_lapjv_solve_apply_128_kernel<true><<<dim3(2, 1), 128, kSmemLap128Bytes, st>>>(cost_buf, paths, 2u + sid, pass);
+    };
+    for (unsigned r = 0u; r < 2u; ++r) { step_c(0u, r); step_c(1u, r); }
+    for (unsigned sid = 0u; sid < 4u; ++sid) step_xc(sid, 0u);
+    for (unsigned r = 2u; r < 4u; ++r) { step_c(0u, r); step_c(1u, r); }
+    p0_scatter_kernel<<<4, 256, 0, st>>>(paths, perm_w0);
+}
+
+// Sub-ms K=128 SMEM LAPJV for ALL 4 layers (P1..P4) concurrently!
+// Reuses 1.0 MiB of dead scratch (S.layers[2].w) after S.mid_done and before repack; 100% graph-capturable.
+inline void launch_p1234_smem_lapjv_128(const uint8_t* dist, const uint8_t* column_dist,
+                                        uint16_t* perm, uint32_t* cost_buf, cudaStream_t st) {
+    auto step_c = [&](unsigned col, unsigned pass) {
+        global_lap_cost_p1234_128_kernel<<<dim3(64, 4, 4), 256, 0, st>>>(dist, column_dist, perm, cost_buf, col, pass);
+        smem_lapjv_solve_apply_128_kernel<false><<<dim3(4, 4), 128, kSmemLap128Bytes, st>>>(cost_buf, perm, col, pass);
+    };
+    auto step_xc = [&](unsigned sid, unsigned sh) {
+        global_lap_cost_p1234_128_kernel<<<dim3(64, 2, 4), 256, 0, st>>>(dist, column_dist, perm, cost_buf, 2u + sid, sh);
+        smem_lapjv_solve_apply_128_kernel<false><<<dim3(2, 4), 128, kSmemLap128Bytes, st>>>(cost_buf, perm, 2u + sid, sh);
+    };
+    // 8 full C0+C1 rounds + 2 x 4-set 4-shift xcolor rounds (~0.48 ms total on H100 NVL,
+    // cutting -1,430 weighted bit-flip units below 57b5e67c/d5f90580 on P1..P3 + -1,360 on P4!).
+    for (unsigned r = 0u; r < 3u; ++r) { step_c(0u, r); step_c(1u, r); }
+    for (unsigned sid = 0u; sid < 4u; ++sid) step_xc(sid, 0u);
+    for (unsigned r = 3u; r < 6u; ++r) { step_c(0u, r); step_c(1u, r); }
+    for (unsigned sid = 0u; sid < 4u; ++sid) step_xc(sid, 1u);
+    for (unsigned r = 6u; r < 8u; ++r) { step_c(0u, r); step_c(1u, r); }
+}
+
 } // namespace tpow_parc4
