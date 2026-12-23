@@ -487,6 +487,17 @@ parc4_tail_kernel(const uint8_t* __restrict__ dist_u8,
         const int d_idx = int(block_min(best, 1) & kMask);
         if ((d_idx >> 2) == tid) { perm[g0 + 4 * q + 3] = uint16_t(base_row + d_idx); used |= uint8_t(1u << (d_idx & 3)); }
     }
+#if __CUDACC_VER_MAJOR__ >= 13
+    if constexpr (OpenPath) {
+        // One thread owns each complete path, including those accepted earlier.
+        // [a,b,c,d] -> [a,d,b,c] pairs a-b and d-c at K XOR 16, b-c at K XOR 1.
+        __syncthreads();
+        auto* const paths = reinterpret_cast<uint2*>(perm + g0);
+        const uint2 p = paths[tid];
+        paths[tid] = make_uint2(__byte_perm(p.x, p.y, 0x7610u),
+                                __byte_perm(p.x, p.y, 0x5432u));
+    }
+#endif
 }
 
 // 32-Chain Parallel D4 Chainer init (STACK:0: zero local arrays; perm[] read-only -> zero cross-CTA race!)
