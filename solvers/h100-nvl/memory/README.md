@@ -1,5 +1,13 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Pure `0a52f0c1` (`1,311.584`) + 3 Zero-Register Energy & L2-Parity Wins
+
+- Base: clean `0a52f0c1` (PR #1473, all-time #1 `1,311.584 TOPS`, `0.92912 T/MHz`, `365.49 W`: `TPOW_JIT_ZERO=0`, `TPOW_PIPE_MOVED_ADD=2`, `TPOW_L34_BIAS_PAIRS=10` on `e4b5f3b4`).
+- Added `TPOW_HEAD_START_ODD = 0x42c000u` (`9a9fb54f` / PR #1435, `-2.92 J` GH100 / `-6.24 J` H200, 0 extra regs/insns).
+- Added 2 MiB-aligned `S.pipe_ring` immediately after `S.row_popc` (`9a9fb54f` / PR #1435, `+0.118%` / `-6.77 J`, 0 extra regs/insns).
+- Added PR #1237 (`b4601822`) zero-toggle `pack_top` (`0x3270`/`0x5713` on CUDA 13+) across `tpow_solver.cu` (`L1..L4` + `head`) and `embed_panel_v4.cuh` (`L0` + `reduce_digest`), 0 extra regs/insns.
+- Proven `+0.00242 T/MHz` IPC lift in `105f74be` (`0.92741` vs `e4b5f3b4`'s `0.92499 T/MHz`); cleanly avoids `d30a8e09` DFMA (`-11.7 TOPS` / `+3.22 W`).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
