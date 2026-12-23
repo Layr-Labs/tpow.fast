@@ -196,6 +196,52 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #endif
 }
 
+template <size_t... I>
+__device__ __forceinline__ void mma_64x128x32(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+    using namespace cute::SM90::GMMA;
+    auto scale = add ? ScaleOut::One : ScaleOut::Zero;
+#if TPOW_EMB_U8S8
+#if TPOW_USE_SAT
+    MMA_64x128x32_S32U8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x128x32_S32U8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#else
+#if TPOW_USE_SAT
+    MMA_64x128x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x128x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#endif
+#else
+    (void)a; (void)b; (void)c; (void)add;
+#endif
+}
+
+template <size_t... I>
+__device__ __forceinline__ void mma_64x64x32(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+    using namespace cute::SM90::GMMA;
+    auto scale = add ? ScaleOut::One : ScaleOut::Zero;
+#if TPOW_EMB_U8S8
+#if TPOW_USE_SAT
+    MMA_64x64x32_S32U8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x64x32_S32U8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#else
+#if TPOW_USE_SAT
+    MMA_64x64x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x64x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#endif
+#else
+    (void)a; (void)b; (void)c; (void)add;
+#endif
+}
+
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
 }
@@ -214,6 +260,8 @@ struct DeferredDigest {
     uint32_t* partials;
     const uint32_t* bias;
     uint8_t* result;
+    const uint32_t* packed;   // requantised rows of units below packed_units
+    uint32_t packed_units;
 };
 
 constexpr int kRunUnits = 32;
