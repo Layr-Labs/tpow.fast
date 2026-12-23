@@ -110,6 +110,8 @@ void launch_cpu(Model* model, const uint8_t* seed);
 unsigned completed();
 void observe(uint64_t n, uint64_t gpu_progress, unsigned batch, unsigned grid);
 unsigned join();
+unsigned lock_tail(uint64_t safe_gpu_rem_ns, uint64_t gpu_left_units);
+unsigned join_locked();
 const uint8_t* suffix(unsigned count);
 
 #ifdef TPOW_AMX_BENCH
