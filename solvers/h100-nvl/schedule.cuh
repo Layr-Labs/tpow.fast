@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -153,7 +153,14 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
+// The reader returns the overlapping bands after the first 8 reads.
+// The writer can reuse those locations after all readers have returned.
+constexpr unsigned kY1Prefix = 8u;
+#else
 constexpr unsigned kY1Prefix = 10u;
+#endif
+static_assert(2u <= kY1Prefix && kY1Prefix <= 14u && !(kY1Prefix & 1u));
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;
