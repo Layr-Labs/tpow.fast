@@ -2864,9 +2864,9 @@ kpath_w1_chain_scatter_kernel(const uint8_t* __restrict__ dgrp,
     }
 }
 
-// Joint (row W_l + col W_{l+1}) K+32 exchange (adapted from Wave #63 Astra C2):
-// q's color is bit0 XOR bit1. All N-chain neighbors and both K32 neighbors have the other color.
-// Each half pass permutes only its own color in disjoint groups of 16, zero grid-wide barrier.
+// Joint (row W_l + col W_{l+1}) closed 2-regular K+32 + exact 16x16 half-warp Hungarian exchange
+// (synthesizing 49a5e251 exact Hungarian, 62b09176 hoisted my_match + shared-neighbor fast cost, and
+// 5e049300 closed 2-regular even+odd+turnaround K+32 graph + zero-extra-launch 16==16 xcolor sets).
 __host__ __device__ constexpr unsigned joint_slot(unsigned a, unsigned color, unsigned pass) {
     unsigned h = (a * (1u + 54u * pass) + 97u * pass) & 511u;
     unsigned r = (4u * pass) % 9u;
@@ -2874,31 +2874,90 @@ __host__ __device__ constexpr unsigned joint_slot(unsigned a, unsigned color, un
     return h * 2u + ((h ^ color) & 1u);
 }
 
-__host__ __device__ __forceinline__ unsigned joint_cost(
-        const uint8_t* rows, const uint8_t* cols, const uint16_t* p,
-        unsigned q, const uint16_t* src, bool reverse) {
-    const unsigned left = (q & ~63u) | ((q + 62u) & 63u);
-    const unsigned right = (q & ~63u) | ((q + 2u) & 63u);
-    // Packed K advances by 32 bytes. Within a panel it connects q^1 and q+/-15.
-    // W4 visits panels backwards (delta = -49). Skip the 7 four-panel parity boundaries.
-    const unsigned same = q ^ 1u;
-    const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
-    const int delta = (!internal && reverse) ? -49 : 15;
-    const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
-    const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
-    constexpr unsigned kw = 32u;
-    unsigned arc[4], link[4][4];
+// Four strictly zero-edge 256-quad mixed-color independent sets (8 color-0 + 8 color-1 per CTA).
+__host__ __device__ constexpr unsigned joint_slot_xcolor(unsigned a, unsigned set_id) {
+    const unsigned h = (a * 53u + 19u * set_id) & 255u;
+    const unsigned k = h & 3u;
+    const unsigned g = 2u * k + (set_id >> 1u);
+    const unsigned want_c = (k & 1u) ^ (set_id & 1u);
+    const unsigned m = h >> 2u;
+    return (g << 7u) | (m << 1u) | ((m ^ want_c) & 1u);
+}
+
+// Exact symmetric 2-regular physical K+32 panel transitions across even + odd + turnaround visits.
+__host__ __device__ __forceinline__ void joint_k_others(unsigned q, bool reverse, unsigned& o0, unsigned& o1) {
+    const unsigned p = q >> 5u;
+    const unsigned u = q & 31u;
+    const unsigned s4 = ((u >> 4u) << 1u) | (u & 1u);
+    if (s4 == 1u) { o0 = q + 15u; o1 = q + 15u; return; }
+    if (s4 == 2u) { o0 = q - 15u; o1 = q - 15u; return; }
+    const unsigned g = p >> 2u, sub = p & 3u;
+    unsigned p0, p1;
+    if (!reverse) {
+        if (s4 == 3u) {
+            if (sub < 3u) { p0 = p1 = p + 1u; }
+            else {
+                p0 = 4u * (g > 0u ? g - 1u : 0u);
+                p1 = 4u * (g < 7u ? g + 1u : 7u);
+            }
+            o0 = (p0 << 5u) | (u - 17u);
+            o1 = (p1 << 5u) | (u - 17u);
+        } else {
+            if (sub > 0u) { p0 = p1 = p - 1u; }
+            else {
+                p0 = 4u * (g > 0u ? g - 1u : 0u) + 3u;
+                p1 = 4u * (g < 7u ? g + 1u : 7u) + 3u;
+            }
+            o0 = (p0 << 5u) | (u + 17u);
+            o1 = (p1 << 5u) | (u + 17u);
+        }
+    } else {
+        if (s4 == 3u) {
+            if (sub == 1u)      { p0 = p1 = p - 1u; }
+            else if (sub == 0u) { p0 = p1 = p + 3u; }
+            else if (sub == 3u) { p0 = p1 = p - 1u; }
+            else {
+                p0 = 4u * (g > 0u ? g - 1u : 0u) + 1u;
+                p1 = 4u * (g < 7u ? g + 1u : 7u) + 1u;
+            }
+            o0 = (p0 << 5u) | (u - 17u);
+            o1 = (p1 << 5u) | (u - 17u);
+        } else {
+            if (sub == 0u)      { p0 = p1 = p + 1u; }
+            else if (sub == 3u) { p0 = p1 = p - 3u; }
+            else if (sub == 2u) { p0 = p1 = p + 1u; }
+            else {
+                p0 = 4u * (g > 0u ? g - 1u : 0u) + 2u;
+                p1 = 4u * (g < 7u ? g + 1u : 7u) + 2u;
+            }
+            o0 = (p0 << 5u) | (u + 17u);
+            o1 = (p1 << 5u) | (u + 17u);
+        }
+    }
+}
+
+__device__ __forceinline__ unsigned joint_cost_fast(
+        const uint8_t* __restrict__ rows, const uint8_t* __restrict__ cols,
+        const uint16_t nb_l[4], const uint16_t nb_r[4], const uint16_t nb_s[4],
+        const uint16_t nb_o0[4], const uint16_t nb_o1[4], bool same_o,
+        const uint16_t* __restrict__ src, const uint8_t* __restrict__ arc) {
+    unsigned link[4][4];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const unsigned z = src[j] * 4096u;
-        arc[j] = rows[z + src[(j + 1) & 3]];
+        const size_t z = size_t(src[j]) * 4096u;
+        const uint8_t* rrow = rows + z;
+        const uint8_t* crow = cols + z;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const unsigned rot = rows[z + p[left * 4u + ((i + 3) & 3)]] +
-                                 rows[z + p[right * 4u + ((i + 1) & 3)]];
-            const unsigned id  = rows[z + p[left * 4u + i]] + rows[z + p[right * 4u + i]];
-            const unsigned k   = cols[z + p[same * 4u + i]] + (valid ? cols[z + p[other * 4u + i]] : 0u);
-            link[i][j] = 11u * rot + 3u * id + kw * k;
+            const unsigned rot = unsigned(__ldg(rrow + nb_l[(i + 3) & 3]))
+                               + unsigned(__ldg(rrow + nb_r[(i + 1) & 3]));
+            const unsigned id  = unsigned(__ldg(rrow + nb_l[i]))
+                               + unsigned(__ldg(rrow + nb_r[i]));
+            const unsigned ks  = unsigned(__ldg(crow + nb_s[i]));
+            const unsigned ko  = same_o
+                ? (2u * unsigned(__ldg(crow + nb_o0[i])))
+                : (unsigned(__ldg(crow + nb_o0[i])) + unsigned(__ldg(crow + nb_o1[i])));
+            link[i][j] = 11u * rot + 3u * id + 16u * (2u * ks + ko);
         }
     }
     unsigned best = ~0u;
@@ -2909,7 +2968,7 @@ __host__ __device__ __forceinline__ unsigned joint_cost(
         for (unsigned i = 0u; i < 4u; ++i) {
             const unsigned j = (r + ((r & 4u) ? (4u - i) : i)) & 3u;
             const unsigned w = (i == 0u) ? 35u : (i == 1u) ? 31u : (i == 2u) ? 34u : 24u;
-            c += w * arc[(j + ((r & 4u) ? 3u : 0u)) & 3u] + link[i][j];
+            c += w * unsigned(arc[(j + ((r & 4u) ? 3u : 0u)) & 3u]) + link[i][j];
         }
         const unsigned key = (c << 3) | r;
         if (key < best) best = key;
@@ -2917,35 +2976,279 @@ __host__ __device__ __forceinline__ unsigned joint_cost(
     return best;
 }
 
-__global__ void __launch_bounds__(256)
-joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
-               uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
+// Exact shortest-augmenting-path 16x16 Hungarian solver on lanes 0..15 of warp 0 (49a5e251 + hoisted my_match).
+__device__ __forceinline__ void joint_assign_16(const unsigned cost[16][17], unsigned pick[16], unsigned tid) {
+    if (tid >= 16u) return;
+    constexpr unsigned kMask = 0xffffu;
+    const int j = int(tid);
+    int owner = -1;
+    int price = 0;
+    #pragma unroll 1
+    for (int row = 0; row < 16; ++row) {
+        const int my_match = (owner >= 0) ? (int(cost[owner][j] >> 3) + price) : 0;
+        bool settled = false;
+        int dist = int(cost[row][j] >> 3) + price;
+        int prev_col = -1;
+        int settled_d = 0;
+        #pragma unroll 1
+        for (int step = 0; step < 16; ++step) {
+            const uint32_t key = settled
+                ? 0xffffffffu
+                : ((uint32_t(dist) << 5) | ((owner >= 0 ? 1u : 0u) << 4) | uint32_t(j));
+            const uint32_t best = __reduce_min_sync(kMask, key);
+            const int cur = int(best & 15u);
+            const int cur_d = int(best >> 5);
+            const int cur_owner = __shfl_sync(kMask, owner, cur);
+            if (j == cur) { settled = true; settled_d = cur_d; }
+            if (cur_owner < 0) {
+                if (settled) price += (cur_d - settled_d);
+                int c_walk = cur;
+                #pragma unroll 1
+                while (c_walk >= 0) {
+                    const int p_col = __shfl_sync(kMask, prev_col, c_walk);
+                    const int new_owner = (p_col >= 0) ? __shfl_sync(kMask, owner, p_col) : row;
+                    if (j == c_walk) owner = new_owner;
+                    c_walk = p_col;
+                }
+                break;
+            }
+            const int base_m = __shfl_sync(kMask, my_match, cur);
+            if (!settled) {
+                const int cand = cur_d + (int(cost[cur_owner][j] >> 3) + price - base_m);
+                if (cand < dist) { dist = cand; prev_col = cur; }
+            }
+        }
+    }
+    pick[owner] = uint32_t(j);
+}
+
+template<bool XColor>
+__device__ __forceinline__ void joint_exchange_body(
+        const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
+        uint16_t* __restrict__ perm, unsigned color_or_set, unsigned pass) {
     __shared__ uint16_t quad[16][4];
+    __shared__ uint16_t nb_l[16][4], nb_r[16][4], nb_s[16][4], nb_o0[16][4], nb_o1[16][4];
+    __shared__ uint8_t  s_arc[16][4], s_same_o[16];
     __shared__ unsigned cost[16][17], pick[16];
     const unsigned layer = blockIdx.y, tid = threadIdx.x, i = tid >> 4, j = tid & 15u;
-    const unsigned q = joint_slot(blockIdx.x * 16u + i, color, pass);
+    const unsigned q = XColor
+        ? joint_slot_xcolor(blockIdx.x * 16u + i, color_or_set)
+        : joint_slot(blockIdx.x * 16u + i, color_or_set, pass);
     uint16_t* p = perm + layer * 4096u;
-    if (j < 4u) quad[i][j] = p[q * 4u + j];
-    __syncthreads();
-    cost[i][j] = joint_cost(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
-                            p, q, quad[j], layer == 2u);
-    __syncthreads();
-    if (j == 0u) {
-        unsigned winner = i;
-        int best = 0;
-        #pragma unroll
-        for (unsigned k = 0u; k < 16u; ++k) {
-            const int diff = int(cost[i][k] >> 3) + int(cost[k][i] >> 3)
-                           - int(cost[i][i] >> 3) - int(cost[k][k] >> 3);
-            if (diff < best) { best = diff; winner = k; }
-        }
-        pick[i] = winner;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const uint8_t* cols = column_dist + (size_t(layer) << 24);
+    if (j < 4u) {
+        quad[i][j] = p[q * 4u + j];
+        const unsigned left  = (q & ~63u) | ((q + 62u) & 63u);
+        const unsigned right = (q & ~63u) | ((q + 2u) & 63u);
+        const unsigned same  = q ^ 1u;
+        unsigned o0, o1;
+        joint_k_others(q, layer == 2u, o0, o1);
+        nb_l[i][j]  = p[left * 4u + j];
+        nb_r[i][j]  = p[right * 4u + j];
+        nb_s[i][j]  = p[same * 4u + j];
+        nb_o0[i][j] = p[o0 * 4u + j];
+        nb_o1[i][j] = p[o1 * 4u + j];
+        if (j == 0u) s_same_o[i] = uint8_t(o0 == o1 ? 1u : 0u);
     }
     __syncthreads();
     if (j < 4u) {
-        const unsigned k = (pick[pick[i]] == i) ? pick[i] : i;
+        s_arc[i][j] = __ldg(rows + size_t(quad[i][j]) * 4096u + quad[i][(j + 1u) & 3u]);
+    }
+    __syncthreads();
+    cost[i][j] = joint_cost_fast(rows, cols, nb_l[i], nb_r[i], nb_s[i], nb_o0[i], nb_o1[i],
+                                 s_same_o[i] != 0u, quad[j], s_arc[j]);
+    __syncthreads();
+    joint_assign_16(cost, pick, tid);
+    __syncthreads();
+    if (j < 4u) {
+        const unsigned k = pick[i];
         const unsigned r = cost[i][k] & 7u;
         p[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
+               uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
+    joint_exchange_body<false>(dist, column_dist, perm, color, pass);
+}
+
+__global__ void __launch_bounds__(256)
+joint_exchange_xcolor(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
+                      uint16_t* __restrict__ perm, unsigned set_id) {
+    joint_exchange_body<true>(dist, column_dist, perm, set_id, 0u);
+}
+
+// Exact 8! = 40,320 intra-quad Split8 refinement over independent adjacent quad pairs (q0, q1)
+// along each 32-quad row cycle (optimizes the 75% intra-quad transitions on P1..P3 + P4 rows).
+// 4 colors x 2 parities guarantees strictly zero shared neighbors across all concurrent CTAs.
+__constant__ uint8_t c_split8_masks[70] = {
+    0x0fu,0x17u,0x1bu,0x1du,0x1eu,0x27u,0x2bu,0x2du,0x2eu,0x33u,
+    0x35u,0x36u,0x39u,0x3au,0x3cu,0x47u,0x4bu,0x4du,0x4eu,0x53u,
+    0x55u,0x56u,0x59u,0x5au,0x5cu,0x63u,0x65u,0x66u,0x69u,0x6au,
+    0x6cu,0x71u,0x72u,0x74u,0x78u,0x87u,0x8bu,0x8du,0x8eu,0x93u,
+    0x95u,0x96u,0x99u,0x9au,0x9cu,0xa3u,0xa5u,0xa6u,0xa9u,0xaau,
+    0xacu,0xb1u,0xb2u,0xb4u,0xb8u,0xc3u,0xc5u,0xc6u,0xc9u,0xcau,
+    0xccu,0xd1u,0xd2u,0xd4u,0xd8u,0xe1u,0xe2u,0xe4u,0xe8u,0xf0u
+};
+__constant__ uint8_t c_perm4[24][4] = {
+    {0,1,2,3},{0,1,3,2},{0,2,1,3},{0,2,3,1},{0,3,1,2},{0,3,2,1},
+    {1,0,2,3},{1,0,3,2},{1,2,0,3},{1,2,3,0},{1,3,0,2},{1,3,2,0},
+    {2,0,1,3},{2,0,3,1},{2,1,0,3},{2,1,3,0},{2,3,0,1},{2,3,1,0},
+    {3,0,1,2},{3,0,2,1},{3,1,0,2},{3,1,2,0},{3,2,0,1},{3,2,1,0}
+};
+
+__global__ void __launch_bounds__(256)
+split8_exchange_kernel(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
+                       uint16_t* __restrict__ perm, unsigned phase_id) {
+    // Grid: (128, 4) -> 16 tiles x 8 independent pairs per tile, across all 4 layers P1..P4.
+    // phase_id in 0..7: parity = phase_id & 1, color4 = phase_id >> 1 (0..3).
+    // Even colors (0,1): pairs at step 4*k + 2*color4; odd colors (2,3): pairs at step 4*k + 2*(color4-2) + 1.
+    const unsigned layer = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned tile = blockIdx.x >> 3u;
+    const unsigned pair_in_tile = blockIdx.x & 7u;
+    const unsigned parity = phase_id & 1u;
+    const unsigned color4 = phase_id >> 1u;
+    const unsigned step0 = ((pair_in_tile * 4u) + ((color4 & 1u) * 2u) + (color4 >> 1u)) & 31u;
+    const unsigned q0 = (tile << 6u) | (step0 << 1u) | parity;
+    const unsigned q1 = (tile << 6u) | (((step0 + 1u) & 31u) << 1u) | parity;
+    const unsigned qL = (tile << 6u) | (((step0 + 31u) & 31u) << 1u) | parity;
+    const unsigned qR = (tile << 6u) | (((step0 + 2u) & 31u) << 1u) | parity;
+
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const bool has_cols = (layer < 3u);
+    const uint8_t* cols = has_cols ? (column_dist + (size_t(layer) << 24)) : nullptr;
+
+    __shared__ uint16_t sv[8];
+    __shared__ uint16_t nbL[4], nbR[4], nbS0[4], nbS1[4], nbO00[4], nbO01[4], nbO10[4], nbO11[4];
+    __shared__ uint8_t  dr[8][8];
+    __shared__ uint16_t ext0[8][4], ext1[8][4];
+    __shared__ uint64_t wbest[8];
+
+    if (tid < 8u) {
+        sv[tid] = p[(tid < 4u ? q0 : q1) * 4u + (tid & 3u)];
+    } else if (tid < 12u) {
+        const unsigned j = tid - 8u;
+        nbL[j] = p[qL * 4u + j];
+        nbR[j] = p[qR * 4u + j];
+        if (has_cols) {
+            nbS0[j] = p[(q0 ^ 1u) * 4u + j];
+            nbS1[j] = p[(q1 ^ 1u) * 4u + j];
+            unsigned o00, o01, o10, o11;
+            joint_k_others(q0, layer == 2u, o00, o01);
+            joint_k_others(q1, layer == 2u, o10, o11);
+            nbO00[j] = p[o00 * 4u + j];
+            nbO01[j] = p[o01 * 4u + j];
+            nbO10[j] = p[o10 * 4u + j];
+            nbO11[j] = p[o11 * 4u + j];
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64u) {
+        const unsigned a = tid >> 3u, b = tid & 7u;
+        dr[a][b] = (a == b) ? 0u : __ldg(rows + size_t(sv[a]) * 4096u + sv[b]);
+    } else if (tid < 96u) {
+        const unsigned idx = tid - 64u;
+        const unsigned a = idx >> 2u, i = idx & 3u;
+        const size_t z = size_t(sv[a]) * 4096u;
+        const uint8_t* rrow = rows + z;
+        unsigned c0 = 11u * unsigned(__ldg(rrow + nbL[(i + 3u) & 3u])) + 3u * unsigned(__ldg(rrow + nbL[i]));
+        unsigned c1 = 11u * unsigned(__ldg(rrow + nbR[(i + 1u) & 3u])) + 3u * unsigned(__ldg(rrow + nbR[i]));
+        if (has_cols) {
+            const uint8_t* crow = cols + z;
+            c0 += 16u * (2u * unsigned(__ldg(crow + nbS0[i])) + unsigned(__ldg(crow + nbO00[i])) + unsigned(__ldg(crow + nbO01[i])));
+            c1 += 16u * (2u * unsigned(__ldg(crow + nbS1[i])) + unsigned(__ldg(crow + nbO10[i])) + unsigned(__ldg(crow + nbO11[i])));
+        }
+        ext0[a][i] = uint16_t(c0);
+        ext1[a][i] = uint16_t(c1);
+    }
+    __syncthreads();
+
+    // Exact exhaustive search over all 70 x 24 = 1680 (split, perm_q0) states,
+    // and all 24 perm_q1 orderings inside each -> 100% exact over all 8! = 40,320 permutations!
+    // Uses packed 32-bit register masks (0 bytes stack frame, 0 LDL/STL).
+    auto get_b = [](uint32_t pk, unsigned idx) -> unsigned {
+        return (pk >> (idx << 3u)) & 0xffu;
+    };
+    uint64_t best = ~0ull;
+    for (unsigned st = tid; st < 1680u; st += 256u) {
+        const unsigned sp = st / 24u;
+        const unsigned p0 = st - sp * 24u;
+        const unsigned m = unsigned(c_split8_masks[sp]);
+        uint32_t s0_pk = 0u, s1_pk = 0u;
+        unsigned sh0 = 0u, sh1 = 0u;
+        #pragma unroll
+        for (unsigned k = 0u; k < 8u; ++k) {
+            if ((m >> k) & 1u) { s0_pk |= (k << sh0); sh0 += 8u; }
+            else               { s1_pk |= (k << sh1); sh1 += 8u; }
+        }
+        const unsigned a0 = get_b(s0_pk, c_perm4[p0][0]);
+        const unsigned a1 = get_b(s0_pk, c_perm4[p0][1]);
+        const unsigned a2 = get_b(s0_pk, c_perm4[p0][2]);
+        const unsigned a3 = get_b(s0_pk, c_perm4[p0][3]);
+
+        // Cost of q0 internal 4-cycle + q0 external boundary (L + K_q0).
+        const unsigned base0 =
+            35u * unsigned(dr[a0][a1]) + 31u * unsigned(dr[a1][a2]) +
+            34u * unsigned(dr[a2][a3]) + 24u * unsigned(dr[a3][a0]) +
+            unsigned(ext0[a0][0]) + unsigned(ext0[a1][1]) +
+            unsigned(ext0[a2][2]) + unsigned(ext0[a3][3]);
+
+        unsigned best1 = ~0u;
+        #pragma unroll 1
+        for (unsigned p1 = 0u; p1 < 24u; ++p1) {
+            const unsigned b0 = get_b(s1_pk, c_perm4[p1][0]);
+            const unsigned b1 = get_b(s1_pk, c_perm4[p1][1]);
+            const unsigned b2 = get_b(s1_pk, c_perm4[p1][2]);
+            const unsigned b3 = get_b(s1_pk, c_perm4[p1][3]);
+            const unsigned c1 =
+                35u * unsigned(dr[b0][b1]) + 31u * unsigned(dr[b1][b2]) +
+                34u * unsigned(dr[b2][b3]) + 24u * unsigned(dr[b3][b0]) +
+                11u * (unsigned(dr[a3][b0]) + unsigned(dr[a0][b1]) + unsigned(dr[a1][b2]) + unsigned(dr[a2][b3])) +
+                 3u * (unsigned(dr[a0][b0]) + unsigned(dr[a1][b1]) + unsigned(dr[a2][b2]) + unsigned(dr[a3][b3])) +
+                unsigned(ext1[b0][0]) + unsigned(ext1[b1][1]) + unsigned(ext1[b2][2]) + unsigned(ext1[b3][3]);
+            const unsigned key1 = (c1 << 5u) | p1;
+            if (key1 < best1) best1 = key1;
+        }
+        const unsigned tot = base0 + (best1 >> 5u);
+        const uint64_t cand = (uint64_t(tot) << 16u) | uint64_t(st * 24u + (best1 & 31u));
+        if (cand < best) best = cand;
+    }
+
+    // Warp + block reduction for minimum uint64_t key.
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t other = __shfl_down_sync(0xffffffffu, best, off);
+        if (other < best) best = other;
+    }
+    if ((tid & 31u) == 0u) wbest[tid >> 5u] = best;
+    __syncthreads();
+    if (tid == 0u) {
+        uint64_t gbest = wbest[0];
+        #pragma unroll
+        for (unsigned w = 1u; w < 8u; ++w) if (wbest[w] < gbest) gbest = wbest[w];
+        const unsigned code = unsigned(gbest & 0xffffu);
+        const unsigned p1 = code % 24u;
+        const unsigned st = code / 24u;
+        const unsigned sp = st / 24u;
+        const unsigned p0 = st - sp * 24u;
+        const unsigned m = unsigned(c_split8_masks[sp]);
+        uint32_t s0_pk = 0u, s1_pk = 0u;
+        unsigned sh0 = 0u, sh1 = 0u;
+        #pragma unroll
+        for (unsigned k = 0u; k < 8u; ++k) {
+            if ((m >> k) & 1u) { s0_pk |= (k << sh0); sh0 += 8u; }
+            else               { s1_pk |= (k << sh1); sh1 += 8u; }
+        }
+        #pragma unroll
+        for (unsigned j = 0u; j < 4u; ++j) {
+            p[q0 * 4u + j] = sv[get_b(s0_pk, c_perm4[p0][j])];
+            p[q1 * 4u + j] = sv[get_b(s1_pk, c_perm4[p1][j])];
+        }
     }
 }
 

@@ -197,7 +197,11 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 }
 
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+#if __CUDACC_VER_MAJOR__ >= 13
+    return __byte_perm(__byte_perm(a, b, 0x3270), __byte_perm(c, d, 0x3270), 0x5713);
+#else
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
+#endif
 }
 
 } // namespace detail
@@ -207,6 +211,8 @@ struct DigestInput {
     uint64_t first;
     uint32_t valid_b;
     uint32_t padded_b;
+    uint32_t packed_u;
+    uint32_t regular_u;
 };
 
 struct DeferredDigest {
@@ -214,6 +220,7 @@ struct DeferredDigest {
     uint32_t* partials;
     const uint32_t* bias;
     uint8_t* result;
+    const uint32_t* head8;
 };
 
 constexpr int kRunUnits = 32;
@@ -291,10 +298,10 @@ embed_panel_v4_body(
     uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {})
 {
     using namespace detail;
-    static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2));
+    static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2 || OnlineChunks == 4));
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4 || TPOW_EMB_RING == 8);
-    // Eight slots decouple the next three source tiles from the two
+    // Eight slots decouple the next three source tiles from the
     // sweeps of the current three and the periodic deferred completion.
     constexpr int kXSlots = OnlineChunks ? 8 : TPOW_EMB_RING;
     constexpr int BM = 128, BN = 256, NC = 16 / CN;
@@ -312,7 +319,9 @@ embed_panel_v4_body(
     const int gid = (tid & 31) >> 2, t = tid & 3;
     auto* cached = reinterpret_cast<uint32_t*>(smem + BIAS_OFF);
     for (int j = tid; j < NC * BN; j += 384) {
-        const uint32_t bv = b0_adj[(j / BN * CN + col) * BN + ((j & 240) | ((j & 12) >> 1) | ((j & 2) << 2) | (j & 1))];
+        const int p_idx = j / BN;
+        const int src_p = (OnlineChunks == 4) ? (((p_idx & ~1) * 2) + col * 2 + (p_idx & 1)) : (p_idx * CN + col);
+        const uint32_t bv = b0_adj[src_p * BN + ((j & 240) | ((j & 12) >> 1) | ((j & 2) << 2) | (j & 1))];
         cached[j ^ 1] = bv;
     }
     if (tid == 0) {
@@ -325,8 +334,10 @@ embed_panel_v4_body(
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(weights), "r"(NC * B) : "memory");
         #pragma unroll
-        for (int p = 0; p < NC; ++p)
-            tma_load_cta(base + W_OFF + p * B, tmap_w0, 0, (p * CN + col) * BN, weights, 0x14F0000000000000ULL);
+        for (int p = 0; p < NC; ++p) {
+            const int src_p = (OnlineChunks == 4) ? (((p & ~1) * 2) + col * 2 + (p & 1)) : (p * CN + col);
+            tma_load_cta(base + W_OFF + p * B, tmap_w0, 0, src_p * BN, weights, 0x14F0000000000000ULL);
+        }
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
@@ -413,7 +424,7 @@ embed_panel_v4_body(
                 wait_parity(full_bar + slot * 8, phase);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             }
-            if constexpr (OnlineChunks) {
+            if constexpr (OnlineChunks == 2) {
                 // Each physical half needs 2 rows x 16 reader returns.
                 if (seq>=chunks && lane==0) {
                     if (tid==0) {
@@ -430,8 +441,11 @@ embed_panel_v4_body(
             }
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
+            const unsigned phys_p0 = (OnlineChunks == 4)
+                ? unsigned(chunk * 8 + col * 4)
+                : unsigned(col * 2 + chunk * (32 / chunks));
             int8_t* dst0 = y_panel
-                + tpow_schedule::act_offset_64(unsigned(col*2 + chunk*(32/chunks)), unsigned(r0 & ~63))
+                + tpow_schedule::act_offset_64(phys_p0, unsigned(r0 & ~63))
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
@@ -456,6 +470,21 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
+                if constexpr (OnlineChunks == 4) {
+                    // Overlap first-panel IGMMA execution with half-buffer reuse wait (14dd1b34 + b3054aa3).
+                    if (p == 0 && turn >= 1 && (chunk & 1) == 0 && lane == 0) {
+                        if (tid == 0) {
+                            const uint32_t* credit = consumed + 2 * (2 * (turn - 1) + (chunk >> 1)) + first;
+                            unsigned count;
+                            do {
+                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                             : "=r"(count) : "l"(credit) : "memory");
+                                if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                            } while (count != 32);
+                        }
+                        asm volatile("barrier.sync 5, 256;" ::: "memory");
+                    }
+                }
                 cute::warpgroup_wait<0>();
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
@@ -490,12 +519,18 @@ embed_panel_v4_body(
 #endif
                 }
                 b_tile += 256;
-                dst0 += 4u * tpow_schedule::kActStride;
+                dst0 += ((OnlineChunks == 4) ? 2u : 4u) * tpow_schedule::kActStride;
             }
             if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
-                    if constexpr (OnlineChunks) {
+                    if constexpr (OnlineChunks == 4) {
+                        if (lane==rows-1) {
+                            const int pos = col ^ (turn & 1);
+                            asm volatile("st.release.gpu.global.u32 [%0], 1;"
+                                         :: "l"(produced + 2 * (2 * seq + pos) + first) : "memory");
+                        }
+                    } else if constexpr (OnlineChunks == 2) {
                         if (lane==rows-1)
                             asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                          :: "l"(produced+2*seq+first) : "memory");

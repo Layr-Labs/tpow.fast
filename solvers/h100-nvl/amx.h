@@ -52,10 +52,10 @@
 #define TPOW_LATE_JOIN 1
 #endif
 #ifndef TPOW_VNNI_TARGET_MILLI
-#define TPOW_VNNI_TARGET_MILLI (TPOW_VNNI_PACK16 ? 1988 : 1950)
+#define TPOW_VNNI_TARGET_MILLI (TPOW_VNNI_PACK16 ? 1995 : 1950)
 #endif
 #ifndef TPOW_VNNI_CAP_MILLI
-#define TPOW_VNNI_CAP_MILLI (TPOW_VNNI_PACK16 ? 1997 : 1980)
+#define TPOW_VNNI_CAP_MILLI (TPOW_VNNI_PACK16 ? 1999 : 1980)
 #endif
 #ifndef TPOW_VNNI_RES_US
 #define TPOW_VNNI_RES_US 200
@@ -109,6 +109,8 @@ void launch(const Model* model);
 void launch_cpu(Model* model, const uint8_t* seed);
 unsigned completed();
 void observe(uint64_t n, uint64_t gpu_progress, unsigned batch, unsigned grid);
+unsigned lock_tail(uint64_t left, unsigned snap_mod, uint64_t est_rem_ns);
+unsigned finish_locked();
 unsigned join();
 const uint8_t* suffix(unsigned count);
 
