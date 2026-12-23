@@ -1,0 +1,137 @@
+diff --color -ruN -x memory a/h100-nvl/tpow_solver.cu b/h100-nvl/tpow_solver.cu
+--- a/h100-nvl/tpow_solver.cu	2026-12-22 04:20:31
++++ b/h100-nvl/tpow_solver.cu	2026-12-22 04:22:16
+@@ -738,6 +738,14 @@
+     }
+ };
+ 
++// Pipe kernels split each 32 KiB weight copy into equal bulk copies. Same bytes, issuers and barriers.
++#ifndef TPOW_W_SPLIT_MAIN
++#define TPOW_W_SPLIT_MAIN 2  // 4x4 and 4x2 multicasts
++#endif
++#ifndef TPOW_W_SPLIT_SIDE
++#define TPOW_W_SPLIT_SIDE 4  // 1x2 unicasts
++#endif
++
+ // Alternate the two 32 KiB weight issuers in each column by slot (adapted from PR #852).
+ // The low row bit continues to select the panel within the stage.
+ constexpr bool kAlternateWeight = __CUDACC_VER_MAJOR__ >= 13;
+@@ -1930,6 +1938,7 @@
+         ? (((cta_meta & 2u) != 0u) ? (total_steps - 32u) : (total_steps + 1u))
+         : total_steps;
+     auto issue_step = [&](unsigned it, unsigned t) {
++        constexpr unsigned kSplitWMain = TPOW_W_SPLIT_MAIN, kSplitWSide = (Front || TPOW_W_SPLIT_SIDE <= 2) ? TPOW_W_SPLIT_SIDE : 2;
+         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
+                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
+         const unsigned x_dst_off_c = (c_c / kPerPanel) * kPanelBytes + (c_c % kPerPanel) * kXSliceBytes;
+@@ -2018,17 +2027,19 @@
+             if constexpr (M == 1) {
+                 #pragma unroll
+                 for (unsigned p = 0; p < 2; ++p) {
+-                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+-                                 "[%0], [%1], 32768, [%2], %3;"
+-                                 :: "r"(dst + p * kPanelBytes + kXBytes),
+-                                    "l"(mw + ((tx.panel + p) * 4096 + col) * 128), "r"(bar), "l"(pol_el) : "memory");
++                    _Pragma("unroll") for (unsigned hh = 0; hh < kSplitWSide; ++hh)
++                        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
++                                 "[%0], [%1], %4, [%2], %3;"
++                                 :: "r"(dst + p * kPanelBytes + kXBytes + hh * (32768u / kSplitWSide)),
++                                     "l"(mw + ((tx.panel + p) * 4096 + col) * 128 + hh * (32768u / kSplitWSide)), "r"(bar), "l"(pol_el), "n"(32768u / kSplitWSide) : "memory");
+                 }
+             } else if ((kAlternateWeight && kRouted) || kAltMid ? (((r_c ^ (2u * s)) & 2u) == 0u) : r_c < 2u) {
+-                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+-                             "[%0], [%1], 32768, [%2], %3, %4;"
+-                             :: "r"(dst + w_dst_off_c),
+-                                "l"(mw + ((tx.panel + ((kAlternateWeight && kRouted) || kAltMid ? (r_c & 1u) : r_c)) * 4096 + col) * 128), "r"(bar),
+-                                "h"(w_mcast_c), "l"(pol_el) : "memory");
++                _Pragma("unroll") for (unsigned hh = 0; hh < kSplitWMain; ++hh)
++                    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
++                             "[%0], [%1], %5, [%2], %3, %4;"
++                             :: "r"(dst + w_dst_off_c + hh * (32768u / kSplitWMain)),
++                                 "l"(mw + ((tx.panel + ((kAlternateWeight && kRouted) || kAltMid ? (r_c & 1u) : r_c)) * 4096 + col) * 128 + hh * (32768u / kSplitWMain)), "r"(bar),
++                                "h"(w_mcast_c), "l"(pol_el), "n"(32768u / kSplitWMain) : "memory");
+             }
+         }
+     };
+@@ -2414,6 +2425,7 @@
+                 ? (((Regular >= 0) ? (Regular == 0) : (!SwapAB || ((cta_meta & 2u) != 0u))) ? (total_steps - 33u * moved) : total_steps)
+                 : total_steps;
+             auto issue_l3 = [&](unsigned it, unsigned t) {
++                constexpr unsigned kSplitWMain = TPOW_W_SPLIT_MAIN, kSplitWSide = TPOW_W_SPLIT_SIDE;
+                 const bool is_sup = (Regular >= 0) ? (Regular == 0)
+                     : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false);
+                 const unsigned rq = (cta_meta >> 2) & 3u, fc = (cta_meta >> 4) & 15u;
+@@ -2487,21 +2499,23 @@
+                     if constexpr (M == 1) {
+                         #pragma unroll
+                         for (unsigned p = 0; p < 2; ++p) {
+-                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+-                                         "[%0], [%1], 32768, [%2], %3;"
+-                                         :: "r"(dst + p * kPanelBytes + kXBytes),
+-                                            "l"(c_pipe.w3 + ((tx.panel + p) * 4096 + col) * 128), "r"(bar), "l"(pol_el) : "memory");
++                            _Pragma("unroll") for (unsigned hh = 0; hh < kSplitWSide; ++hh)
++                                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
++                                         "[%0], [%1], %4, [%2], %3;"
++                                         :: "r"(dst + p * kPanelBytes + kXBytes + hh * (32768u / kSplitWSide)),
++                                             "l"(c_pipe.w3 + ((tx.panel + p) * 4096 + col) * 128 + hh * (32768u / kSplitWSide)), "r"(bar), "l"(pol_el), "n"(32768u / kSplitWSide) : "memory");
+                         }
+                     } else {
+                         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
+                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
+                         if ((kAlternateWeight && kRouted) || kAltMid ? (((r_c ^ (2u * s)) & 2u) == 0u) : r_c < 2u) {
+-                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+-                                         "[%0], [%1], 32768, [%2], %3, %4;"
+-                                         :: "r"(dst + (r_c & 1u) * kPanelBytes + kXBytes),
+-                                            "l"(c_pipe.w3 + ((tx.panel + ((kAlternateWeight && kRouted) || kAltMid ? (r_c & 1u) : r_c)) * 4096 + col) * 128), "r"(bar),
++                            _Pragma("unroll") for (unsigned hh = 0; hh < kSplitWMain; ++hh)
++                                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
++                                         "[%0], [%1], %5, [%2], %3, %4;"
++                                         :: "r"(dst + (r_c & 1u) * kPanelBytes + kXBytes + hh * (32768u / kSplitWMain)),
++                                             "l"(c_pipe.w3 + ((tx.panel + ((kAlternateWeight && kRouted) || kAltMid ? (r_c & 1u) : r_c)) * 4096 + col) * 128 + hh * (32768u / kSplitWMain)), "r"(bar),
+                                             "h"((kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u)))),
+-                                            "l"(pol_el) : "memory");
++                                            "l"(pol_el), "n"(32768u / kSplitWMain) : "memory");
+                         }
+                     }
+                 }
+@@ -2667,6 +2681,7 @@
+                 asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el_h));
+             }
+             auto issue_l4 = [&](unsigned it, unsigned t) {
++                constexpr unsigned kSplitWMain = TPOW_W_SPLIT_MAIN, kSplitWSide = TPOW_W_SPLIT_SIDE;
+                 const bool is_sup = (M == 1) ? (SwapAB ? true : ((cta_meta & 2u) != 0u)) : false;
+                 const unsigned rq = (cta_meta >> 2) & 3u, fc = (cta_meta >> 4) & 15u;
+                 unsigned col_t, bank_t, x_row_t;
+@@ -2747,21 +2762,23 @@
+                     if constexpr (M == 1) {
+                         #pragma unroll
+                         for (unsigned p = 0; p < 2; ++p) {
+-                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+-                                         "[%0], [%1], 32768, [%2], %3;"
+-                                         :: "r"(dst + p * kPanelBytes + kXBytes),
+-                                            "l"(c_pipe.w4 + ((tx.panel + p) * 4096 + col) * 128), "r"(bar), "l"(pol_el) : "memory");
++                            _Pragma("unroll") for (unsigned hh = 0; hh < kSplitWSide; ++hh)
++                                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
++                                         "[%0], [%1], %4, [%2], %3;"
++                                         :: "r"(dst + p * kPanelBytes + kXBytes + hh * (32768u / kSplitWSide)),
++                                             "l"(c_pipe.w4 + ((tx.panel + p) * 4096 + col) * 128 + hh * (32768u / kSplitWSide)), "r"(bar), "l"(pol_el), "n"(32768u / kSplitWSide) : "memory");
+                         }
+                     } else {
+                         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
+                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
+                         if (kAlternateWeight && kRouted ? (((r_c ^ (2u * s)) & 2u) == 0u) : r_c < 2u) {
+-                            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+-                                         "[%0], [%1], 32768, [%2], %3, %4;"
+-                                         :: "r"(dst + (r_c & 1u) * kPanelBytes + kXBytes),
+-                                            "l"(c_pipe.w4 + ((tx.panel + (kAlternateWeight && kRouted ? (r_c & 1u) : r_c)) * 4096 + col) * 128), "r"(bar),
++                            _Pragma("unroll") for (unsigned hh = 0; hh < kSplitWMain; ++hh)
++                                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
++                                         "[%0], [%1], %5, [%2], %3, %4;"
++                                         :: "r"(dst + (r_c & 1u) * kPanelBytes + kXBytes + hh * (32768u / kSplitWMain)),
++                                             "l"(c_pipe.w4 + ((tx.panel + (kAlternateWeight && kRouted ? (r_c & 1u) : r_c)) * 4096 + col) * 128 + hh * (32768u / kSplitWMain)), "r"(bar),
+                                             "h"((kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u)))),
+-                                            "l"(pol_el) : "memory");
++                                            "l"(pol_el), "n"(32768u / kSplitWMain) : "memory");
+                         }
+                     }
+                 }
