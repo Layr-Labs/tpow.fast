@@ -2519,7 +2519,7 @@ void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
                            : (cap < 65536u ? 30u : kVnniClaimMax));
 #endif
 #if TPOW_LATE_JOIN
-    if (vnni_mode && !cpuOnly && cap > 16380u) cap = 16380u;
+    if (vnni_mode && !cpuOnly && cap > vnni_suffix_cap) cap = vnni_suffix_cap;
 #endif
     capacity=cpu_start && wall_start ? cap : 0;
     end_unit=end;

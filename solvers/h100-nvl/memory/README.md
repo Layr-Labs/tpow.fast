@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Two contiguous side panels and single mapped intermediate groups
+
+The four regular side pairs put X before W on CUDA 13. A cyclic cut now needs two copies. Front and back weights use a 256 word inner dimension with a 1 MiB pitch. Layer 3 computes an origin on entry to each regular visit. Six bundles of 55 grids leave 12,544 units at full length, so a shared VNNI cap of 12,240 permits one more deferred finish. The cap bounds optional work. The GPU covers all remaining units.
+
+Host checks covered the two cut intervals, dense signed products, placement and partial bundles. CUDA 13.4 compiled the routed kernels without stack traffic. No local GPU timing.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

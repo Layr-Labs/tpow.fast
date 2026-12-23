@@ -86,6 +86,10 @@ constexpr Plan defaults{};
 static_assert(defaults.valid());
 constexpr int width = 4096;
 constexpr int max_units = 65536;
+// Limit optional VNNI work in whole 90-unit claims. Both the CPU
+// allocator and the GPU's one-bundle lookahead use this bound.
+constexpr unsigned vnni_suffix_cap = TPOW_LATE_JOIN ? 12240u : unsigned(max_units);
+static_assert(!TPOW_LATE_JOIN || vnni_suffix_cap % 90u == 0u);
 constexpr int weights = width * (64 + 4 * width + 32);
 constexpr int biases = 5 * width + 32;
 
