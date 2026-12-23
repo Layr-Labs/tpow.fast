@@ -196,8 +196,9 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #endif
 }
 
+// Adapted from toufic0710 PR#1237 (b4601822): retain 3 source bytes in-place to cut register bit-flips.
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
+    return __byte_perm(__byte_perm(a, b, 0x3270), __byte_perm(c, d, 0x3270), 0x5713);
 }
 
 } // namespace detail
@@ -214,6 +215,8 @@ struct DeferredDigest {
     uint32_t* partials;
     const uint32_t* bias;
     uint8_t* result;
+    const uint32_t* packed;   // requantised rows of units below packed_units
+    uint32_t packed_units;
 };
 
 constexpr int kRunUnits = 32;

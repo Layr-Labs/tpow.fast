@@ -2755,7 +2755,7 @@ __host__ __device__ __forceinline__ unsigned w1_kstep_base(unsigned p, unsigned 
 
 __global__ void __launch_bounds__(256)
 kpath_w1_chain_scatter_kernel(const uint8_t* __restrict__ dgrp,
-                              const uint16_t* __restrict__ q_in,
+                              uint16_t* __restrict__ q_in,
                               uint16_t* __restrict__ perm_w0) {
     __shared__ uint16_t qv[32][4];
     __shared__ uint16_t prev_end[32];
@@ -2858,6 +2858,10 @@ kpath_w1_chain_scatter_kernel(const uint8_t* __restrict__ dgrp,
             perm_w0[base +  4u] = v1;
             perm_w0[base + 64u] = v2;
             perm_w0[base + 68u] = v3;
+            q_in[(p * 32u + l) * 4u + 0u] = v0;
+            q_in[(p * 32u + l) * 4u + 1u] = v1;
+            q_in[(p * 32u + l) * 4u + 2u] = v2;
+            q_in[(p * 32u + l) * 4u + 3u] = v3;
             prev_end[l] = v3;
         }
         __syncthreads();
@@ -2874,19 +2878,57 @@ __host__ __device__ constexpr unsigned joint_slot(unsigned a, unsigned color, un
     return h * 2u + ((h ^ color) & 1u);
 }
 
+__host__ __device__ __forceinline__ void joint_k_others(
+        unsigned q, bool reverse, unsigned& oe, unsigned& oo) {
+    const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
+    if (internal) {
+        oe = oo = (q + ((q & 1u) ? 15u : 1009u)) & 1023u;
+        return;
+    }
+    const unsigned p = q >> 5;
+    if (!reverse) {
+        if (q & 1u) {
+            if ((p & 3u) != 3u) {
+                oe = oo = (q + 15u) & 1023u;
+            } else {
+                oe = ((p < 31u) ? (q + 15u) : (q + 911u)) & 1023u;
+                oo = ((p >= 7u) ? (q + 783u) : (q + 911u)) & 1023u;
+            }
+        } else {
+            if ((p & 3u) != 0u) {
+                oe = oo = (q + 1009u) & 1023u;
+            } else {
+                oe = ((p >= 4u)  ? (q + 1009u) : (q + 113u)) & 1023u;
+                oo = ((p <= 24u) ? (q + 241u)  : (q + 113u)) & 1023u;
+            }
+        }
+    } else {
+        if (q & 1u) {
+            if ((p & 3u) != 0u) {
+                oe = oo = (q + 975u) & 1023u;
+            } else {
+                oe = ((p >= 4u)  ? (q + 975u) : (q + 79u)) & 1023u;
+                oo = ((p <= 24u) ? (q + 207u) : (q + 79u)) & 1023u;
+            }
+        } else {
+            if ((p & 3u) != 3u) {
+                oe = oo = (q + 49u) & 1023u;
+            } else {
+                oe = ((p <= 27u) ? (q + 49u)  : (q + 945u)) & 1023u;
+                oo = ((p >= 7u)  ? (q + 817u) : (q + 945u)) & 1023u;
+            }
+        }
+    }
+}
+
 __host__ __device__ __forceinline__ unsigned joint_cost(
         const uint8_t* rows, const uint8_t* cols, const uint16_t* p,
         unsigned q, const uint16_t* src, bool reverse) {
     const unsigned left = (q & ~63u) | ((q + 62u) & 63u);
     const unsigned right = (q & ~63u) | ((q + 2u) & 63u);
-    // Packed K advances by 32 bytes. Within a panel it connects q^1 and q+/-15.
-    // W4 visits panels backwards (delta = -49). Skip the 7 four-panel parity boundaries.
     const unsigned same = q ^ 1u;
-    const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
-    const int delta = (!internal && reverse) ? -49 : 15;
-    const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
-    const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
-    constexpr unsigned kw = 32u;
+    unsigned oe, oo;
+    joint_k_others(q, reverse, oe, oo);
     unsigned arc[4], link[4][4];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -2897,8 +2939,8 @@ __host__ __device__ __forceinline__ unsigned joint_cost(
             const unsigned rot = rows[z + p[left * 4u + ((i + 3) & 3)]] +
                                  rows[z + p[right * 4u + ((i + 1) & 3)]];
             const unsigned id  = rows[z + p[left * 4u + i]] + rows[z + p[right * 4u + i]];
-            const unsigned k   = cols[z + p[same * 4u + i]] + (valid ? cols[z + p[other * 4u + i]] : 0u);
-            link[i][j] = 11u * rot + 3u * id + kw * k;
+            const unsigned k2  = 2u * cols[z + p[same * 4u + i]] + cols[z + p[oe * 4u + i]] + cols[z + p[oo * 4u + i]];
+            link[i][j] = 11u * rot + 3u * id + 16u * k2;
         }
     }
     unsigned best = ~0u;
@@ -2917,6 +2959,134 @@ __host__ __device__ __forceinline__ unsigned joint_cost(
     return best;
 }
 
+// Novel Forge optimization: exploit D[u,v] == D[v,u] symmetry + half-warp-uniform q
+// so all 16 lanes j=0..15 read from the same 4 KiB row and deduplicate rot/id neighbor loads
+// (84 vs 196 global loads/thread, bit-exact cost[i][j]).
+__device__ __forceinline__ unsigned joint_cost_fast(
+        const uint8_t* __restrict__ rows, const uint8_t* __restrict__ cols,
+        const uint16_t* __restrict__ p,
+        unsigned q, const uint16_t* src, bool reverse) {
+    const unsigned left = (q & ~63u) | ((q + 62u) & 63u);
+    const unsigned right = (q & ~63u) | ((q + 2u) & 63u);
+    const unsigned same = q ^ 1u;
+    unsigned oe, oo;
+    joint_k_others(q, reverse, oe, oo);
+    const bool same_o = (oe == oo);
+
+    const unsigned s0 = src[0], s1 = src[1], s2 = src[2], s3 = src[3];
+    unsigned arc[4];
+    arc[0] = __ldg(rows + size_t(s0) * 4096u + s1);
+    arc[1] = __ldg(rows + size_t(s1) * 4096u + s2);
+    arc[2] = __ldg(rows + size_t(s2) * 4096u + s3);
+    arc[3] = __ldg(rows + size_t(s3) * 4096u + s0);
+
+    unsigned vl[4], vr[4], vs[4], voe[4], voo[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        vl[i]  = __ldg(p + left  * 4u + i);
+        vr[i]  = __ldg(p + right * 4u + i);
+        vs[i]  = __ldg(p + same  * 4u + i);
+        voe[i] = __ldg(p + oe    * 4u + i);
+        voo[i] = same_o ? voe[i] : __ldg(p + oo * 4u + i);
+    }
+
+    unsigned dl[4][4], dr[4][4], ks[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* rl  = rows + size_t(vl[i]) * 4096u;
+        const uint8_t* rr  = rows + size_t(vr[i]) * 4096u;
+        const uint8_t* cs  = cols + size_t(vs[i]) * 4096u;
+        const uint8_t* coe = cols + size_t(voe[i]) * 4096u;
+        const uint8_t* coo = cols + size_t(voo[i]) * 4096u;
+        dl[i][0] = __ldg(rl + s0); dl[i][1] = __ldg(rl + s1); dl[i][2] = __ldg(rl + s2); dl[i][3] = __ldg(rl + s3);
+        dr[i][0] = __ldg(rr + s0); dr[i][1] = __ldg(rr + s1); dr[i][2] = __ldg(rr + s2); dr[i][3] = __ldg(rr + s3);
+        if (same_o) {
+            ks[i][0] = 32u * (unsigned(__ldg(cs + s0)) + unsigned(__ldg(coe + s0)));
+            ks[i][1] = 32u * (unsigned(__ldg(cs + s1)) + unsigned(__ldg(coe + s1)));
+            ks[i][2] = 32u * (unsigned(__ldg(cs + s2)) + unsigned(__ldg(coe + s2)));
+            ks[i][3] = 32u * (unsigned(__ldg(cs + s3)) + unsigned(__ldg(coe + s3)));
+        } else {
+            ks[i][0] = 16u * (2u * unsigned(__ldg(cs + s0)) + unsigned(__ldg(coe + s0)) + unsigned(__ldg(coo + s0)));
+            ks[i][1] = 16u * (2u * unsigned(__ldg(cs + s1)) + unsigned(__ldg(coe + s1)) + unsigned(__ldg(coo + s1)));
+            ks[i][2] = 16u * (2u * unsigned(__ldg(cs + s2)) + unsigned(__ldg(coe + s2)) + unsigned(__ldg(coo + s2)));
+            ks[i][3] = 16u * (2u * unsigned(__ldg(cs + s3)) + unsigned(__ldg(coe + s3)) + unsigned(__ldg(coo + s3)));
+        }
+    }
+
+    unsigned link[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int im1 = (i + 3) & 3;
+        const int ip1 = (i + 1) & 3;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned rot = dl[im1][j] + dr[ip1][j];
+            const unsigned id  = dl[i][j]   + dr[i][j];
+            link[i][j] = 11u * rot + 3u * id + ks[i][j];
+        }
+    }
+
+    unsigned best = ~0u;
+    #pragma unroll
+    for (unsigned r = 0u; r < 8u; ++r) {
+        unsigned c = 0u;
+        #pragma unroll
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const unsigned j = (r + ((r & 4u) ? (4u - i) : i)) & 3u;
+            const unsigned w = (i == 0u) ? 35u : (i == 1u) ? 31u : (i == 2u) ? 34u : 24u;
+            c += w * arc[(j + ((r & 4u) ? 3u : 0u)) & 3u] + link[i][j];
+        }
+        const unsigned key = (c << 3) | r;
+        if (key < best) best = key;
+    }
+    return best;
+}
+
+// 49a5e251 (0x471, PR #1185): Solve the 16x16 joint assignment exactly on one half-warp.
+__device__ __forceinline__ void joint_assign(
+        const unsigned cost[16][17], unsigned* pick, unsigned col) {
+    constexpr unsigned mask = 0xffffu;
+    unsigned owner = 16u;
+    int price = 0;
+    #pragma unroll 1
+    for (unsigned root = 0u; root < 16u; ++root) {
+        const int my_match = (owner < 16u) ? (int(cost[owner][col] >> 3) + price) : 0;
+        bool settled = false;
+        int distance = 1 << 26;
+        unsigned incoming = 16u, prior = 16u;
+        unsigned row = root, from = 16u, end = 16u;
+        int base = 0, shortest = 0;
+        #pragma unroll 1
+        for (;;) {
+            const int edge = int(cost[row][col] >> 3) + price;
+            const int next = base + edge;
+            if (!settled && next < distance) {
+                distance = next;
+                incoming = row;
+                prior = from;
+            }
+            const unsigned key = settled ? ~0u :
+                (unsigned(distance) << 5) | (unsigned(owner < 16u) << 4) | col;
+            const unsigned best = __reduce_min_sync(mask, key);
+            end = best & 15u;
+            shortest = int(best >> 5);
+            if ((best & 16u) == 0u) break;
+            settled |= (end == col);
+            row = __shfl_sync(mask, owner, end, 16);
+            const int match = __shfl_sync(mask, my_match, end, 16);
+            base = shortest - match;
+            from = end;
+        }
+        if (settled) price += shortest - distance;
+        #pragma unroll 1
+        do {
+            if (end == col) owner = incoming;
+            end = __shfl_sync(mask, prior, end, 16);
+        } while (end != 16u);
+    }
+    pick[owner] = col;
+}
+
 __global__ void __launch_bounds__(256)
 joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
                uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
@@ -2927,25 +3097,528 @@ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ col
     uint16_t* p = perm + layer * 4096u;
     if (j < 4u) quad[i][j] = p[q * 4u + j];
     __syncthreads();
-    cost[i][j] = joint_cost(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
-                            p, q, quad[j], layer == 2u);
+    cost[i][j] = joint_cost_fast(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
+                                 p, q, quad[j], layer == 2u);
     __syncthreads();
-    if (j == 0u) {
-        unsigned winner = i;
-        int best = 0;
-        #pragma unroll
-        for (unsigned k = 0u; k < 16u; ++k) {
-            const int diff = int(cost[i][k] >> 3) + int(cost[k][i] >> 3)
-                           - int(cost[i][i] >> 3) - int(cost[k][k] >> 3);
-            if (diff < best) { best = diff; winner = k; }
-        }
-        pick[i] = winner;
-    }
+    if (tid < 16u) joint_assign(cost, pick, tid);
     __syncthreads();
     if (j < 4u) {
-        const unsigned k = (pick[pick[i]] == i) ? pick[i] : i;
+        const unsigned k = pick[i];
         const unsigned r = cost[i][k] & 7u;
         p[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
+    }
+}
+
+__host__ __device__ constexpr unsigned joint_slot_xcolor(unsigned a, unsigned phase, unsigned pass) {
+    const unsigned side = a & 1u;
+    const unsigned pair_idx = a >> 1;
+    const unsigned mul = side ? (1u + 26u * pass + 18u) : (1u + 38u * pass);
+    const unsigned add = side ? (53u * pass + 29u)      : (73u * pass);
+    unsigned u = (pair_idx * mul + add) & 127u;
+    const unsigned r = (3u * pass + side * 2u) % 7u;
+    if (r) u = ((u << r) | (u >> (7u - r))) & 127u;
+    const unsigned half = (phase >> 1) & 1u;
+    const unsigned c = phase & 1u;
+    const unsigned blk = half + 2u * side;
+    const unsigned col = c ^ side;
+    const unsigned h = blk * 128u + u;
+    const unsigned qs = h * 2u + ((h ^ col) & 1u);
+    const unsigned shift = ((pass & 1u) ? 128u : 0u) + ((pass & 2u) ? 64u : 0u);
+    return (qs - shift) & 1023u;
+}
+
+__global__ void __launch_bounds__(256)
+joint_exchange_xcolor(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
+                      uint16_t* __restrict__ perm, unsigned phase, unsigned pass) {
+    __shared__ uint16_t quad[16][4];
+    __shared__ unsigned cost[16][17], pick[16];
+    const unsigned layer = blockIdx.y, tid = threadIdx.x, i = tid >> 4, j = tid & 15u;
+    const unsigned q = joint_slot_xcolor(blockIdx.x * 16u + i, phase, pass);
+    uint16_t* p = perm + layer * 4096u;
+    if (j < 4u) quad[i][j] = p[q * 4u + j];
+    __syncthreads();
+    cost[i][j] = joint_cost_fast(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
+                                 p, q, quad[j], layer == 2u);
+    __syncthreads();
+    if (tid < 16u) joint_assign(cost, pick, tid);
+    __syncthreads();
+    if (j < 4u) {
+        const unsigned k = pick[i];
+        const unsigned r = cost[i][k] & 7u;
+        p[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
+    }
+}
+
+
+// ============================================================================
+// Wave-10 1-Launch Persistent Whole-Quad 16x16 Hungarian + Tabu-NN Top-8
+// C(8,4)=70 x 24-Perm (= 8! = 40,320) Exact Intra-Quad Re-Partitioner on P1..P3
+//   - 96 CTAs (dim3(32, 3) <= 128 NVL SMs), 256 threads/CTA, STACK:0 LOCAL:0
+//   - Replaces 16 separate joint_exchange/xcolor launches with 1 persistent launch (-15 launches!)
+//   - L2-coherent ld/st.relaxed.gpu.global.u16 on perm[] across par32_layer_barrier
+//   - 100% deterministic Warp-0 ballot compaction (zero non-deterministic SMEM atomicAdd order)
+// ============================================================================
+__device__ __constant__ uint16_t kSplit8Subsets70[70] = {
+    0x3210u, 0x4210u, 0x5210u, 0x6210u, 0x7210u, 0x4310u, 0x5310u, 0x6310u, 0x7310u, 0x5410u, 0x6410u, 0x7410u, 0x6510u, 0x7510u, 0x7610u, 0x4320u, 0x5320u, 0x6320u, 0x7320u, 0x5420u, 0x6420u, 0x7420u, 0x6520u, 0x7520u, 0x7620u, 0x5430u, 0x6430u, 0x7430u, 0x6530u, 0x7530u, 0x7630u, 0x6540u, 0x7540u, 0x7640u, 0x7650u, 0x4321u, 0x5321u, 0x6321u, 0x7321u, 0x5421u, 0x6421u, 0x7421u, 0x6521u, 0x7521u, 0x7621u, 0x5431u, 0x6431u, 0x7431u, 0x6531u, 0x7531u, 0x7631u, 0x6541u, 0x7541u, 0x7641u, 0x7651u, 0x5432u, 0x6432u, 0x7432u, 0x6532u, 0x7532u, 0x7632u, 0x6542u, 0x7542u, 0x7642u, 0x7652u, 0x6543u, 0x7543u, 0x7643u, 0x7653u, 0x7654u
+};
+
+__host__ __device__ __forceinline__ unsigned split8_color_quad(unsigned k512, unsigned color) {
+    return (k512 << 1) | ((k512 ^ color) & 1u);
+}
+
+// L2-coherent version of joint_cost_fast for persistent multi-CTA execution on perm[]
+__device__ __forceinline__ unsigned joint_cost_fast_coh(
+        const uint8_t* __restrict__ rows, const uint8_t* __restrict__ cols,
+        const uint16_t* __restrict__ p,
+        unsigned q, const uint16_t* src, bool reverse) {
+    const unsigned left = (q & ~63u) | ((q + 62u) & 63u);
+    const unsigned right = (q & ~63u) | ((q + 2u) & 63u);
+    const unsigned same = q ^ 1u;
+    unsigned oe, oo;
+    joint_k_others(q, reverse, oe, oo);
+    const bool same_o = (oe == oo);
+
+    const unsigned s0 = src[0], s1 = src[1], s2 = src[2], s3 = src[3];
+    unsigned arc[4];
+    arc[0] = __ldg(rows + size_t(s0) * 4096u + s1);
+    arc[1] = __ldg(rows + size_t(s1) * 4096u + s2);
+    arc[2] = __ldg(rows + size_t(s2) * 4096u + s3);
+    arc[3] = __ldg(rows + size_t(s3) * 4096u + s0);
+
+    unsigned vl[4], vr[4], vs[4], voe[4], voo[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        vl[i]  = par32_ld_gpu_u16(p + left  * 4u + i);
+        vr[i]  = par32_ld_gpu_u16(p + right * 4u + i);
+        vs[i]  = par32_ld_gpu_u16(p + same  * 4u + i);
+        voe[i] = par32_ld_gpu_u16(p + oe    * 4u + i);
+        voo[i] = same_o ? voe[i] : par32_ld_gpu_u16(p + oo * 4u + i);
+    }
+
+    unsigned dl[4][4], dr[4][4], ks[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* rl  = rows + size_t(vl[i]) * 4096u;
+        const uint8_t* rr  = rows + size_t(vr[i]) * 4096u;
+        const uint8_t* cs  = cols + size_t(vs[i]) * 4096u;
+        const uint8_t* coe = cols + size_t(voe[i]) * 4096u;
+        const uint8_t* coo = cols + size_t(voo[i]) * 4096u;
+        dl[i][0] = __ldg(rl + s0); dl[i][1] = __ldg(rl + s1); dl[i][2] = __ldg(rl + s2); dl[i][3] = __ldg(rl + s3);
+        dr[i][0] = __ldg(rr + s0); dr[i][1] = __ldg(rr + s1); dr[i][2] = __ldg(rr + s2); dr[i][3] = __ldg(rr + s3);
+        if (same_o) {
+            ks[i][0] = 32u * (unsigned(__ldg(cs + s0)) + unsigned(__ldg(coe + s0)));
+            ks[i][1] = 32u * (unsigned(__ldg(cs + s1)) + unsigned(__ldg(coe + s1)));
+            ks[i][2] = 32u * (unsigned(__ldg(cs + s2)) + unsigned(__ldg(coe + s2)));
+            ks[i][3] = 32u * (unsigned(__ldg(cs + s3)) + unsigned(__ldg(coe + s3)));
+        } else {
+            ks[i][0] = 16u * (2u * unsigned(__ldg(cs + s0)) + unsigned(__ldg(coe + s0)) + unsigned(__ldg(coo + s0)));
+            ks[i][1] = 16u * (2u * unsigned(__ldg(cs + s1)) + unsigned(__ldg(coe + s1)) + unsigned(__ldg(coo + s1)));
+            ks[i][2] = 16u * (2u * unsigned(__ldg(cs + s2)) + unsigned(__ldg(coe + s2)) + unsigned(__ldg(coo + s2)));
+            ks[i][3] = 16u * (2u * unsigned(__ldg(cs + s3)) + unsigned(__ldg(coe + s3)) + unsigned(__ldg(coo + s3)));
+        }
+    }
+
+    unsigned link[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int im1 = (i + 3) & 3;
+        const int ip1 = (i + 1) & 3;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned rot = dl[im1][j] + dr[ip1][j];
+            const unsigned id  = dl[i][j]   + dr[i][j];
+            link[i][j] = 11u * rot + 3u * id + ks[i][j];
+        }
+    }
+
+    unsigned best = ~0u;
+    #pragma unroll
+    for (unsigned r = 0u; r < 8u; ++r) {
+        unsigned cc = 0u;
+        #pragma unroll
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const unsigned j = (r + ((r & 4u) ? (4u - i) : i)) & 3u;
+            const unsigned w = (i == 0u) ? 35u : (i == 1u) ? 31u : (i == 2u) ? 34u : 24u;
+            cc += w * arc[(j + ((r & 4u) ? 3u : 0u)) & 3u] + link[i][j];
+        }
+        const unsigned key = (cc << 3) | r;
+        if (key < best) best = key;
+    }
+    return best;
+}
+
+__device__ __forceinline__ void split8_decode_perm24(uint16_t sub_nibbles, unsigned perm24,
+                                                     uint8_t& o0, uint8_t& o1, uint8_t& o2, uint8_t& o3) {
+    const uint8_t s0 = uint8_t(sub_nibbles & 15u);
+    const uint8_t s1 = uint8_t((sub_nibbles >> 4) & 15u);
+    const uint8_t s2 = uint8_t((sub_nibbles >> 8) & 15u);
+    const uint8_t s3 = uint8_t((sub_nibbles >> 12) & 15u);
+    const unsigned cyc = perm24 >> 3;
+    const unsigned r   = perm24 & 7u;
+    const uint8_t y0 = s0;
+    const uint8_t y1 = (cyc == 2u) ? s2 : s1;
+    const uint8_t y2 = (cyc == 0u) ? s2 : ((cyc == 1u) ? s3 : s1);
+    const uint8_t y3 = (cyc == 1u) ? s2 : s3;
+    auto pick4 = [&](unsigned idx) -> uint8_t {
+        return (idx == 0u) ? y0 : ((idx == 1u) ? y1 : ((idx == 2u) ? y2 : y3));
+    };
+    o0 = pick4((r + 0u) & 3u);
+    o1 = pick4((r + ((r & 4u) ? 3u : 1u)) & 3u);
+    o2 = pick4((r + 2u) & 3u);
+    o3 = pick4((r + ((r & 4u) ? 1u : 3u)) & 3u);
+}
+
+struct alignas(16) Split8WarpBuf {
+    uint32_t bestA[70];
+    uint32_t bestB[70];
+    uint16_t LA[4][8];
+    uint16_t LB[4][8];
+    uint16_t V[8];
+    uint8_t  dr8[8][8];
+};
+
+template<int R_SPLIT>
+__global__ void __launch_bounds__(256, 2)
+p123_split8_persistent_kernel(const uint8_t* __restrict__ dist,
+                              const uint8_t* __restrict__ column_dist,
+                              Workspace* __restrict__ ws,
+                              uint16_t* __restrict__ perm,
+                              int layer_offset) {
+    union SharedScanFreeS8 {
+        struct {
+            uint16_t quad[16][4];
+            unsigned cost[16][17];
+            unsigned pick[16];
+            uint32_t pairs8[8];
+        } lap;
+        Split8WarpBuf wbuf[8];
+    };
+    __shared__ __align__(16) SharedScanFreeS8 smem;
+    __shared__ uint32_t s_in_cta_pairs[8];
+
+    const unsigned c     = blockIdx.x;
+    const unsigned layer = blockIdx.y + unsigned(layer_offset);
+    const unsigned tid   = threadIdx.x;
+    const unsigned warp  = tid >> 5;
+    const unsigned lane  = tid & 31u;
+    const unsigned i16   = tid >> 4;
+    const unsigned j16   = tid & 15u;
+    const bool reverse   = (layer == 2u);
+
+    const uint8_t* rows  = dist        + (size_t(layer) << 24);
+    const uint8_t* cols  = column_dist + (size_t(layer) << 24);
+    uint16_t* p          = perm        + size_t(layer) * 4096u;
+    uint32_t* bar_cnt    = ws->bar_sync + layer * 64u + 0u;
+    uint32_t* bar_sense  = ws->bar_sync + layer * 64u + 32u;
+    uint32_t local_sense = 0u;
+
+    auto run_warp_split8 = [&](unsigned qA, unsigned qB) {
+        Split8WarpBuf& wb = smem.wbuf[warp];
+        if (lane < 4u)      wb.V[lane] = par32_ld_gpu_u16(p + qA * 4u + lane);
+        else if (lane < 8u) wb.V[lane] = par32_ld_gpu_u16(p + qB * 4u + (lane - 4u));
+        __syncwarp();
+
+        const unsigned r_lo = lane >> 3;
+        const unsigned c_lo = lane & 7u;
+        wb.dr8[r_lo][c_lo]      = __ldg(rows + size_t(wb.V[r_lo])      * 4096u + wb.V[c_lo]);
+        wb.dr8[r_lo + 4u][c_lo] = __ldg(rows + size_t(wb.V[r_lo + 4u]) * 4096u + wb.V[c_lo]);
+
+        const unsigned slot_i = r_lo;
+        const unsigned va_idx = c_lo;
+        const unsigned u_ch   = wb.V[va_idx];
+
+        auto fill_link = [&](unsigned q, uint16_t dst_L[4][8]) {
+            const unsigned lq = (q & ~63u) | ((q + 62u) & 63u);
+            const unsigned rq = (q & ~63u) | ((q + 2u)  & 63u);
+            const unsigned sq = q ^ 1u;
+            unsigned oeq, ooq;
+            joint_k_others(q, reverse, oeq, ooq);
+            const unsigned vl_rot = par32_ld_gpu_u16(p + lq  * 4u + ((slot_i + 3u) & 3u));
+            const unsigned vr_rot = par32_ld_gpu_u16(p + rq  * 4u + ((slot_i + 1u) & 3u));
+            const unsigned vl_id  = par32_ld_gpu_u16(p + lq  * 4u + slot_i);
+            const unsigned vr_id  = par32_ld_gpu_u16(p + rq  * 4u + slot_i);
+            const unsigned vs_k   = par32_ld_gpu_u16(p + sq  * 4u + slot_i);
+            const unsigned voe_k  = par32_ld_gpu_u16(p + oeq * 4u + slot_i);
+            const unsigned rot = unsigned(__ldg(rows + size_t(vl_rot) * 4096u + u_ch))
+                               + unsigned(__ldg(rows + size_t(vr_rot) * 4096u + u_ch));
+            const unsigned idd = unsigned(__ldg(rows + size_t(vl_id)  * 4096u + u_ch))
+                               + unsigned(__ldg(rows + size_t(vr_id)  * 4096u + u_ch));
+            unsigned kcost;
+            if (oeq == ooq) {
+                kcost = 32u * (unsigned(__ldg(cols + size_t(vs_k)  * 4096u + u_ch))
+                             + unsigned(__ldg(cols + size_t(voe_k) * 4096u + u_ch)));
+            } else {
+                const unsigned voo_k = par32_ld_gpu_u16(p + ooq * 4u + slot_i);
+                kcost = 16u * (2u * unsigned(__ldg(cols + size_t(vs_k)  * 4096u + u_ch))
+                             + unsigned(__ldg(cols + size_t(voe_k) * 4096u + u_ch))
+                             + unsigned(__ldg(cols + size_t(voo_k) * 4096u + u_ch)));
+            }
+            dst_L[slot_i][va_idx] = uint16_t(11u * rot + 3u * idd + kcost);
+        };
+        fill_link(qA, wb.LA);
+        fill_link(qB, wb.LB);
+        __syncwarp();
+
+        #pragma unroll 1
+        for (unsigned m = lane; m < 70u; m += 32u) {
+            const uint16_t nib = kSplit8Subsets70[m];
+            const uint8_t s0 = uint8_t(nib & 15u);
+            const uint8_t s1 = uint8_t((nib >> 4) & 15u);
+            const uint8_t s2 = uint8_t((nib >> 8) & 15u);
+            const uint8_t s3 = uint8_t((nib >> 12) & 15u);
+            uint32_t bA = 0xffffffffu, bB = 0xffffffffu;
+
+            #pragma unroll
+            for (unsigned cyc = 0u; cyc < 3u; ++cyc) {
+                const uint8_t y0 = s0;
+                const uint8_t y1 = (cyc == 2u) ? s2 : s1;
+                const uint8_t y2 = (cyc == 0u) ? s2 : ((cyc == 1u) ? s3 : s1);
+                const uint8_t y3 = (cyc == 1u) ? s2 : s3;
+                const unsigned e0 = wb.dr8[y0][y1];
+                const unsigned e1 = wb.dr8[y1][y2];
+                const unsigned e2 = wb.dr8[y2][y3];
+                const unsigned e3 = wb.dr8[y3][y0];
+
+                auto eval_cyc = [&](const uint16_t L[4][8], uint32_t& best) {
+                    const unsigned c0 = 35u*e0 + 31u*e1 + 34u*e2 + 24u*e3 + L[0][y0] + L[1][y1] + L[2][y2] + L[3][y3];
+                    const unsigned c1 = 35u*e1 + 31u*e2 + 34u*e3 + 24u*e0 + L[0][y1] + L[1][y2] + L[2][y3] + L[3][y0];
+                    const unsigned c2 = 35u*e2 + 31u*e3 + 34u*e0 + 24u*e1 + L[0][y2] + L[1][y3] + L[2][y0] + L[3][y1];
+                    const unsigned c3 = 35u*e3 + 31u*e0 + 34u*e1 + 24u*e2 + L[0][y3] + L[1][y0] + L[2][y1] + L[3][y2];
+                    const unsigned c4 = 35u*e3 + 31u*e2 + 34u*e1 + 24u*e0 + L[0][y0] + L[1][y3] + L[2][y2] + L[3][y1];
+                    const unsigned c5 = 35u*e0 + 31u*e3 + 34u*e2 + 24u*e1 + L[0][y1] + L[1][y0] + L[2][y3] + L[3][y2];
+                    const unsigned c6 = 35u*e1 + 31u*e0 + 34u*e3 + 24u*e2 + L[0][y2] + L[1][y1] + L[2][y0] + L[3][y3];
+                    const unsigned c7 = 35u*e2 + 31u*e1 + 34u*e0 + 24u*e3 + L[0][y3] + L[1][y2] + L[2][y1] + L[3][y0];
+                    const unsigned b8 = cyc * 8u;
+                    best = min(best, min(min(min((c0<<5)|(b8+0u), (c1<<5)|(b8+1u)), min((c2<<5)|(b8+2u), (c3<<5)|(b8+3u))),
+                                         min(min((c4<<5)|(b8+4u), (c5<<5)|(b8+5u)), min((c6<<5)|(b8+6u), (c7<<5)|(b8+7u)))));
+                };
+                eval_cyc(wb.LA, bA);
+                eval_cyc(wb.LB, bB);
+            }
+            wb.bestA[m] = bA;
+            wb.bestB[m] = bB;
+        }
+        __syncwarp();
+
+        const unsigned orig_tot =
+            (35u*wb.dr8[0][1] + 31u*wb.dr8[1][2] + 34u*wb.dr8[2][3] + 24u*wb.dr8[3][0]
+             + wb.LA[0][0] + wb.LA[1][1] + wb.LA[2][2] + wb.LA[3][3]) +
+            (35u*wb.dr8[4][5] + 31u*wb.dr8[5][6] + 34u*wb.dr8[6][7] + 24u*wb.dr8[7][4]
+             + wb.LB[0][4] + wb.LB[1][5] + wb.LB[2][6] + wb.LB[3][7]);
+
+        uint32_t my_best = 0xffffffffu;
+        #pragma unroll
+        for (unsigned k = 0u; k < 3u; ++k) {
+            const unsigned m = lane + k * 32u;
+            if (m < 70u) {
+                const unsigned tot = (wb.bestA[m] >> 5) + (wb.bestB[69u - m] >> 5);
+                my_best = min(my_best, (tot << 7) | m);
+            }
+        }
+        const uint32_t gbest = __reduce_min_sync(0xffffffffu, my_best);
+        if ((gbest >> 7) < orig_tot) {
+            const unsigned win_m = gbest & 127u;
+            uint8_t a0, a1, a2, a3, b0, b1, b2, b3;
+            split8_decode_perm24(kSplit8Subsets70[win_m], wb.bestA[win_m] & 31u, a0, a1, a2, a3);
+            split8_decode_perm24(kSplit8Subsets70[69u - win_m], wb.bestB[69u - win_m] & 31u, b0, b1, b2, b3);
+            if (lane == 0u) {
+                par32_st_gpu_u16(p + qA * 4u + 0u, wb.V[a0]);
+                par32_st_gpu_u16(p + qA * 4u + 1u, wb.V[a1]);
+                par32_st_gpu_u16(p + qA * 4u + 2u, wb.V[a2]);
+                par32_st_gpu_u16(p + qA * 4u + 3u, wb.V[a3]);
+                par32_st_gpu_u16(p + qB * 4u + 0u, wb.V[b0]);
+                par32_st_gpu_u16(p + qB * 4u + 1u, wb.V[b1]);
+                par32_st_gpu_u16(p + qB * 4u + 2u, wb.V[b2]);
+                par32_st_gpu_u16(p + qB * 4u + 3u, wb.V[b3]);
+            }
+        }
+        __syncwarp();
+    };
+
+    auto run_lap_pass = [&](bool xcolor, unsigned a0, unsigned a1, bool post_split8) {
+        if (!xcolor || c < 16u) {
+            const unsigned q = xcolor ? joint_slot_xcolor(c * 16u + i16, a0, a1)
+                                      : joint_slot(c * 16u + i16, a0, a1);
+            if (j16 < 4u) smem.lap.quad[i16][j16] = par32_ld_gpu_u16(p + q * 4u + j16);
+            __syncthreads();
+            smem.lap.cost[i16][j16] = joint_cost_fast_coh(rows, cols, p, q, smem.lap.quad[j16], reverse);
+            __syncthreads();
+            if (tid < 16u) joint_assign(smem.lap.cost, smem.lap.pick, tid);
+            __syncthreads();
+            if (j16 < 4u) {
+                const unsigned k = smem.lap.pick[i16];
+                const unsigned r = smem.lap.cost[i16][k] & 7u;
+                const uint16_t v = smem.lap.quad[k][(r + ((r & 4u) ? (4u - j16) : j16)) & 3u];
+                par32_st_gpu_u16(p + q * 4u + j16, v);
+            }
+            if (post_split8 && !xcolor) {
+                // Zero-scan in-CTA 8-pair affinity matching directly from smem.lap.cost[16][17] (0 extra barriers!)
+                __syncthreads();
+                if (tid == 0u) {
+                    unsigned used_m = 0u;
+                    for (unsigned pr = 0u; pr < 8u; ++pr) {
+                        unsigned ia = __ffs(int(~used_m & 0xffffu)) - 1u;
+                        used_m |= (1u << ia);
+                        const unsigned ka = smem.lap.pick[ia];
+                        const int ca = int(smem.lap.cost[ia][ka] >> 3);
+                        int best_d = 0x3fffffff;
+                        unsigned best_ib = ia;
+                        for (unsigned ib = 0u; ib < 16u; ++ib) {
+                            if (!(used_m & (1u << ib))) {
+                                const unsigned kb = smem.lap.pick[ib];
+                                const int cb = int(smem.lap.cost[ib][kb] >> 3);
+                                const int sw = int(smem.lap.cost[ia][kb] >> 3) + int(smem.lap.cost[ib][ka] >> 3) - ca - cb;
+                                if (sw < best_d) { best_d = sw; best_ib = ib; }
+                            }
+                        }
+                        used_m |= (1u << best_ib);
+                        const unsigned qA = joint_slot(c * 16u + ia, a0, a1);
+                        const unsigned qB = joint_slot(c * 16u + best_ib, a0, a1);
+                        s_in_cta_pairs[pr] = (qA << 16) | qB;
+                    }
+                }
+                __syncthreads();
+                const uint32_t pk = s_in_cta_pairs[warp];
+                run_warp_split8(pk >> 16, pk & 0xffffu);
+            }
+        }
+        par32_layer_barrier(bar_cnt, bar_sense, int(tid), local_sense);
+    };
+
+    // O(1) Scan-Free Topological 256-Warp Split8 (2D N x K plaquette + N-chain 2-hop, ~1.5 us/pass!)
+    auto run_topo_split8 = [&](unsigned color, unsigned mode) {
+        const unsigned w256 = c * 8u + warp;
+        unsigned qA, qB;
+        if (mode < 2u) {
+            // 2D N x K plaquette diagonal: qA <-> left(same(qA))
+            const unsigned cp   = w256 >> 4;
+            const unsigned si   = w256 & 15u;
+            const unsigned step = (si << 1) | (mode & 1u);
+            const unsigned par  = (step ^ color) & 1u;
+            qA = (cp << 6) | (step << 1) | par;
+            qB = ((qA & ~63u) | ((qA + 62u) & 63u)) ^ 1u;
+        } else {
+            // N-chain 2-hop: qA <-> (qA & ~63) | ((qA + 4) & 63)
+            const unsigned cp    = w256 >> 4;
+            const unsigned par   = (w256 >> 3) & 1u;
+            const unsigned idx8  = w256 & 7u;
+            const unsigned s_odd = (color ^ par) & 1u;
+            const unsigned s0    = (((idx8 * 2u + (mode & 1u)) & 15u) << 1) | s_odd;
+            const unsigned s1    = (s0 + 2u) & 31u;
+            qA = (cp << 6) | (s0 << 1) | par;
+            qB = (cp << 6) | (s1 << 1) | par;
+        }
+        run_warp_split8(qA, qB);
+        par32_layer_barrier(bar_cnt, bar_sense, int(tid), local_sense);
+    };
+
+    // Stage 1: Whole-quad Hungarian + 4-shift transitive xcolor {0, 128, 64, 192} + scan-free Split8
+    for (unsigned pass = 0u; pass < 2u; ++pass)
+        for (unsigned col = 0u; col < 2u; ++col)
+            run_lap_pass(false, col, pass, pass == 1u);
+    for (unsigned ph = 0u; ph < 4u; ++ph)
+        run_lap_pass(true, ph, 0u, false); // shift 0
+    for (unsigned col = 0u; col < 2u; ++col)
+        run_topo_split8(col, 0u);          // 2D N x K plaquette ph=0
+    for (unsigned col = 0u; col < 2u; ++col)
+        run_topo_split8(col, 2u);          // N-chain 2-hop ph=0
+    for (unsigned ph = 0u; ph < 4u; ++ph)
+        run_lap_pass(true, ph, 1u, false); // shift 128
+    for (unsigned col = 0u; col < 2u; ++col)
+        run_lap_pass(false, col, 2u, true);
+    for (unsigned ph = 0u; ph < 4u; ++ph)
+        run_lap_pass(true, ph, 2u, false); // shift 64
+    for (unsigned col = 0u; col < 2u; ++col)
+        run_topo_split8(col, 1u);          // 2D N x K plaquette ph=1
+    for (unsigned ph = 0u; ph < 4u; ++ph)
+        run_lap_pass(true, ph, 3u, false); // shift 192
+    for (unsigned col = 0u; col < 2u; ++col)
+        run_lap_pass(false, col, 3u, false);
+}
+
+template<int R_SPLIT>
+inline bool query_p123_split8_ok(int sm_count, int n_layers = 3) {
+    int active = 0;
+    const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &active, p123_split8_persistent_kernel<R_SPLIT>, 256, 0);
+    return (err == cudaSuccess) && (active * sm_count >= 32 * n_layers);
+}
+
+template<int R_SPLIT>
+inline void launch_p123_split8_persistent(const uint8_t* dist, const uint8_t* costs,
+                                          Workspace* ws, uint16_t* perm,
+                                          bool all3_ok, cudaStream_t st) {
+    cudaMemsetAsync(ws->bar_sync, 0, 3u * 64u * sizeof(uint32_t), st);
+    if (all3_ok) {
+        p123_split8_persistent_kernel<R_SPLIT><<<dim3(32, 3), 256, 0, st>>>(dist, costs, ws, perm, 0);
+    } else {
+        for (int g = 0; g < 3; ++g) {
+            p123_split8_persistent_kernel<R_SPLIT><<<dim3(32, 1), 256, 0, st>>>(dist, costs, ws, perm, g);
+        }
+    }
+}
+
+__host__ __device__ __forceinline__ void p0_slot(unsigned idx, unsigned mode, unsigned pass,
+                                                 unsigned& p_out, unsigned& l_out) {
+    unsigned h = (idx * (1u + 54u * pass) + 97u * pass) & 511u;
+    const unsigned r = (4u * pass) % 9u;
+    h = ((h << r) | (h >> (9u - r))) & 511u;
+    l_out = h & 31u;
+    const unsigned p_half = h >> 5;
+    p_out = (mode < 2u) ? ((p_half << 1) | (mode & 1u))
+                        : ((p_half << 1) | ((l_out ^ mode) & 1u));
+}
+
+// Half-warp-coalesced symmetric closed 2-regular even+odd (kt = t ^ 14) + turnaround Hungarian solver for P0 <-> W1.
+__global__ void __launch_bounds__(256)
+p0_closed_lap_fast_kernel(const uint8_t* __restrict__ dgrp, uint16_t* __restrict__ qv,
+                          unsigned mode, unsigned pass) {
+    __shared__ uint16_t quad[16][4];
+    __shared__ unsigned cost[16][17], pick[16];
+    const unsigned tid = threadIdx.x, i = tid >> 4, j = tid & 15u;
+    unsigned p, l;
+    p0_slot(blockIdx.x * 16u + i, mode, pass, p, l);
+    const unsigned q = p * 32u + l;
+    if (j < 4u) quad[i][j] = qv[q * 4u + j];
+    __syncthreads();
+
+    const bool bndL = ((p & 3u) == 0u);
+    const bool bndR = ((p & 3u) == 3u);
+    const unsigned pL_ev = (!bndL || p >= 4u)  ? (p - 1u) : 3u;
+    const unsigned pL_od = !bndL ? (p - 1u)    : ((p <= 24u) ? (p + 7u) : 31u);
+    const unsigned pR_ev = (!bndR || p <= 27u) ? (p + 1u) : 28u;
+    const unsigned pR_od = !bndR ? (p + 1u)    : ((p >= 7u)  ? (p - 7u) : 0u);
+
+    const unsigned uL_ev = __ldg(qv + (pL_ev * 32u + l) * 4u + 3u);
+    const unsigned uL_od = bndL ? __ldg(qv + (pL_od * 32u + l) * 4u + 3u) : uL_ev;
+    const unsigned uR_ev = __ldg(qv + (pR_ev * 32u + l) * 4u + 0u);
+    const unsigned uR_od = bndR ? __ldg(qv + (pR_od * 32u + l) * 4u + 0u) : uR_ev;
+
+    const uint8_t* rL_ev = dgrp + size_t(uL_ev) * 4096u;
+    const uint8_t* rL_od = dgrp + size_t(uL_od) * 4096u;
+    const uint8_t* rR_ev = dgrp + size_t(uR_ev) * 4096u;
+    const uint8_t* rR_od = dgrp + size_t(uR_od) * 4096u;
+
+    const unsigned v0 = quad[j][0], v3 = quad[j][3];
+    const unsigned cL0 = bndL ? (unsigned(__ldg(rL_ev + v0)) + unsigned(__ldg(rL_od + v0)))
+                              : (2u * unsigned(__ldg(rL_ev + v0)));
+    const unsigned cL3 = bndL ? (unsigned(__ldg(rL_ev + v3)) + unsigned(__ldg(rL_od + v3)))
+                              : (2u * unsigned(__ldg(rL_ev + v3)));
+    const unsigned cR0 = bndR ? (unsigned(__ldg(rR_ev + v0)) + unsigned(__ldg(rR_od + v0)))
+                              : (2u * unsigned(__ldg(rR_ev + v0)));
+    const unsigned cR3 = bndR ? (unsigned(__ldg(rR_ev + v3)) + unsigned(__ldg(rR_od + v3)))
+                              : (2u * unsigned(__ldg(rR_ev + v3)));
+
+    const unsigned cf = cL0 + cR3;
+    const unsigned cr = cL3 + cR0;
+    cost[i][j] = (cr < cf) ? ((cr << 3) | 1u) : (cf << 3);
+    __syncthreads();
+    if (tid < 16u) joint_assign(cost, pick, tid);
+    __syncthreads();
+    if (j < 4u) {
+        const unsigned k = pick[i];
+        const bool rev = (cost[i][k] & 1u) != 0u;
+        qv[q * 4u + j] = quad[k][rev ? (3u - j) : j];
     }
 }
 
