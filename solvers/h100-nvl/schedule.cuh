@@ -26,6 +26,9 @@
 #ifndef TPOW_USE_SAT
 #define TPOW_USE_SAT 0
 #endif
+#ifndef TPOW_KOFFSET
+#define TPOW_KOFFSET 0x002a8000u
+#endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
 #endif
@@ -42,7 +45,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -154,6 +157,84 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
 constexpr unsigned kY1Prefix = 10u;
+
+// The 64 X1 entries address separate slots of eight 2 MiB pages.
+// Change only the host table. Preserve each pair, the page and its
+// measured placement bit. Spread simultaneous rows over separate slots.
+#ifndef TPOW_X1_STAGGER
+#define TPOW_X1_STAGGER 0
+#endif
+constexpr unsigned x1_slot(unsigned i) {
+    return TPOW_X1_STAGGER ? i ^ ((i >> 4u) << 1u) : i;
+}
+constexpr unsigned x1_start(unsigned j, unsigned near_a) {
+    const unsigned origin = (j >> 3u) * 512u + (j & 7u) * 32u + 4u;
+    return origin + (((near_a ^ j ^ (j >> 2u)) & 1u) << 3u);
+}
+
+// In the fused opening, a regular CTA writes one 256-channel band.
+// The first four loads come from a single cluster, including on odd visits.
+#ifndef TPOW_Y1_HEAD
+#define TPOW_Y1_HEAD 4
+#endif
+constexpr unsigned kY1Head = TPOW_Y1_HEAD;
+static_assert(kY1Head == 0u || kY1Head == 4u || kY1Head == 8u);
+SCHED_HD constexpr unsigned y1_writer_slot(unsigned row, unsigned col, unsigned visit) {
+    if constexpr (!kY1Head) return row;
+    const unsigned order = col ^ ((visit & 1u) ? 14u : 0u);
+    return row + 4u * unsigned(order >= kY1Head);
+}
+constexpr unsigned kY1First = kY1Head ? 3u * kY1Head : 48u;
+constexpr unsigned kY1Rest = 48u - kY1First;
+
+// Active weight senders receive a self credit. Other issuers must
+// participate in the local join before they can reuse their stage.
+#ifndef TPOW_FRONT_COLLECTOR
+#define TPOW_FRONT_COLLECTOR 0
+#endif
+SCHED_HD constexpr unsigned front_collector(unsigned row, unsigned slot) {
+    static_assert(TPOW_FRONT_COLLECTOR == 0 || TPOW_FRONT_COLLECTOR == 4 || TPOW_FRONT_COLLECTOR == 8);
+    return ((row >> 1u) == slot) ? TPOW_FRONT_COLLECTOR * 32u : 0u;
+}
+// Dense seven-peer route from the shared opening and closing layout.
+SCHED_HD constexpr unsigned front_row(unsigned id) {
+    return (0xe44e4ee4u >> ((id & 15u) * 2u)) & 3u;
+}
+SCHED_HD constexpr unsigned front_col(unsigned id) {
+    return (0x0f5aa5f0u >> ((id & 15u) * 2u)) & 3u;
+}
+SCHED_HD constexpr unsigned front_peer(unsigned rank, unsigned row, unsigned tid) {
+    const unsigned codes = (row & 2u) ? 0x10ca6feu : 0xfeca610u;
+    return (rank & 15u) ^ ((codes >> (4u * (tid & 7u))) & 15u);
+}
+// The last 96 rows of one panel are free once WG1 and WG2 retire.
+// Step zero starts in the upper panel, step one in the lower. Each
+// selected column collects four votes at the same private CTA offset.
+SCHED_HD constexpr unsigned l4_early_col(unsigned step) {
+    return step ? 1u : 3u;
+}
+SCHED_HD constexpr unsigned l4_ready_offset(unsigned step) {
+    return step ? 16u : 24u;
+}
+constexpr unsigned long long l4_return_lanes(unsigned step) {
+    unsigned long long codes = 0;
+    for (unsigned rank = 0; rank < 16; ++rank) {
+        const unsigned row = front_row(rank);
+        unsigned i = 0;
+        for (; i < 7; ++i) {
+            unsigned dst = front_peer(rank, row, i);
+            if (front_row(dst) == row && front_col(dst) == l4_early_col(step)) break;
+        }
+        codes |= static_cast<unsigned long long>(i) << (4 * rank);
+    }
+    return codes;
+}
+static_assert(l4_return_lanes(1) == 0x3322004444552233ull);
+
+SCHED_HD constexpr bool front_sends(unsigned lane, unsigned slot) {
+    return lane - 2u * slot < 5u;
+}
+
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;
