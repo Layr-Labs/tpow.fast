@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## Layer four handoff
+
+Keep W5 in two groups and multicast the next 8 KiB input. Both host vector sets passed. CUDA 13.4 and 12.8 builds passed. H100 timing pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
