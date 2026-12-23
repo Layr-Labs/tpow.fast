@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -217,6 +217,28 @@ constexpr unsigned kWBytes = 256 * 128;
 constexpr unsigned kPanelBytes = kXBytes + kWBytes;
 constexpr unsigned kStageBytes = 2 * kPanelBytes;
 constexpr unsigned kBiasBytes = 256 * 4;
+// PR 1237 identified the benefit of conserving source bytes during PRMT.
+// These site-specific masks also cover second-source aliasing and final
+// destinations that overwrite a temporary. Bit positions follow store or
+// RS operand order, not the order of the scheduled PRMT instructions.
+struct ByteSelectors { unsigned left, right, merge; };
+struct ByteMasks { unsigned left_b, left_out, right_b, right_out; };
+template<int Layer>
+SCHED_HD constexpr ByteSelectors pack_selectors(unsigned i) {
+    static_assert(Layer >= 1 && Layer <= 4);
+    constexpr ByteMasks m =
+        Layer == 1 ? ByteMasks{0x00008800u, 0x00100242u, 0x40880040u, 0x00001001u} :
+        Layer == 2 ? ByteMasks{0x00000840u, 0x0e000200u, 0x21800000u, 0x0001200cu} :
+        Layer == 3 ? ByteMasks{0x80008800u, 0x60000200u, 0x200000c0u, 0x90001002u} :
+                     ByteMasks{0x88000000u, 0x00000020u, 0x44000004u, 0x00000018u};
+    unsigned bit = 1u << i; // exactly 32 packed words per lane
+    unsigned left = (m.left_b & bit) ? 0x7653u : (m.left_out & bit) ? 0x3273u : 0x3270u;
+    unsigned right = (m.right_b & bit) ? 0x7354u : (m.right_out & bit) ? 0x7310u : 0x3270u;
+    unsigned lo = (m.left_b & bit) ? 0x30u : (m.left_out & bit) ? 0x10u : 0x13u;
+    unsigned hi = ((m.right_b | m.right_out) & bit) ? 0x7600u : 0x5700u;
+    return {left, right, hi | lo};
+}
+
 struct Transfer {
     unsigned panel, bytes;
     bool x, w, bias;
