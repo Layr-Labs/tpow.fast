@@ -1,5 +1,12 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Clean `e4b5f3b4` + 384 KiB `S.part` L2 Ring Retention + `pack_top` `0x3270`/`0x5713` + `L2`/`L3` Mid/Side `LoadMask`
+
+- Base: `e4b5f3b4` (PR #1457, all-time #1 last-3 mean `1,310.765`, `t3 = 1,312.30`, `1,416.69 MHz`, `365.79 W`, preserving `TPOW_L34_BIAS_PAIRS=9`, `TPOW_X_TMA_L2P=128`, `parc4_perm.cuh`, `amx.cpp`, and front `L2::evict_first`).
+- Novel L2 fix: switched `head_epilogue_wg_opt` `REDG.E.ADD.64` on `Routed && TPOW_JIT_ZERO` (384 KiB 4-strip L2-resident `S.part` ring) from legacy `L2::evict_first` to `L2::evict_normal` (0 extra regs; `L3` still evicts on `atom.exch.b128` 3 visits later).
+- Clean PR #1237 (`b4601822`) `pack_top` `0x3270`/`0x5713` on CUDA 13+ across `tpow_solver.cu` (`L1..L4` + `head`) and `embed_panel_v4.cuh` (`L0` + `reduce_digest`), 0 extra regs.
+- Extended `e4b5f3b4` `LoadMask=7` to all `L2` clusters (`Front && Role != 1`, covering Mid 4x2 + Side 1x2) and `LoadMask=3` to `L3` Mid (`M == 4`), cutting shared-memory `LDS.128` traffic with 0 extra regs.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
