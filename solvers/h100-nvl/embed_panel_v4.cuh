@@ -496,9 +496,18 @@ embed_panel_v4_body(
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
-                        if (lane==rows-1)
+                        if (lane==rows-1) {
+#if __CUDACC_VER_MAJOR__ >= 13
+                            // Distinguish the two writers. Even K steps consume
+                            // only this sweep's first column, odd steps the other.
+                            static_assert(CN == 2 && OnlineChunks == 2);
+                            asm volatile("red.release.gpu.global.add.u32 [%0], %1;"
+                                         :: "l"(produced+2*seq+first), "r"(1u << col) : "memory");
+#else
                             asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                          :: "l"(produced+2*seq+first) : "memory");
+#endif
+                        }
                     }
                     if (chunk==chunks-1) {
                         asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
