@@ -1,5 +1,13 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Zero-spill low-power union on `8fb7b4d1` (`1,310.756 TOPS`)
+
+- Base: `8fb7b4d1` (PR #1448, `1,310.756` median / `1,310.674` last-3 mean, `1,415.47 MHz`, `365.48 W`) + `b2db84ad`/`5e12d8e2` (`TPOW_L34_BIAS_PAIRS=8`, `TPOW_X_TMA_L2P=64`).
+- Added PR #1237 (`b4601822`) zero-toggle `pack_top` (`0x3270`/`0x5713` on CUDA 13+) across `tpow_solver.cu` (`L1..L4` + `head`) and `embed_panel_v4.cuh` (`L0` + `reduce_digest`), 0 extra registers.
+- Added PR #1425 (`169a062c`, `1,419.73 MHz`, `365.82 W`) `TPOW_FRONT_LINE` (`c_front_line[2][16]`) 1-load opening 5D TMA phase table.
+- Added PR #1442 (`ac1b38c8`, `365.41 W`) explicit `Front && __CUDACC_VER_MAJOR__ >= 13` `cta_meta` specialization in the 1x2 opening side kernel.
+- Kept `parc4_perm.cuh`, `amx.cpp`, and front `Y1`/`X1` `L2::evict_first` policies untouched (verified regressions in `f41fb0b2`, `5acd1b5c`, and `ee557b63`).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
