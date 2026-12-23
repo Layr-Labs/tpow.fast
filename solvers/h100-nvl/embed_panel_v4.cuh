@@ -214,6 +214,8 @@ struct DeferredDigest {
     uint32_t* partials;
     const uint32_t* bias;
     uint8_t* result;
+    const uint32_t* packed;   // requantised rows of units below packed_units
+    uint32_t packed_units;
 };
 
 constexpr int kRunUnits = 32;
@@ -413,21 +415,26 @@ embed_panel_v4_body(
                 wait_parity(full_bar + slot * 8, phase);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             }
-            if constexpr (OnlineChunks) {
-                // Each physical half needs 2 rows x 16 reader returns.
-                if (seq>=chunks && lane==0) {
-                    if (tid==0) {
-                        const uint32_t* credit=consumed+2*(seq-chunks)+first;
-                        unsigned count;
-                        do {
-                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(count) : "l"(credit) : "memory");
-                            if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
-                        } while (count != 32);
+            auto acquire_half = [&]() {
+                if constexpr (OnlineChunks) {
+                    // Each physical half needs 2 rows x 16 reader returns.
+                    if (seq>=chunks && lane==0) {
+                        if (tid==0) {
+                            const uint32_t* credit=consumed+2*(seq-chunks)+first;
+                            unsigned count;
+                            do {
+                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                             : "=r"(count) : "l"(credit) : "memory");
+                                if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                            } while (count != 32);
+                        }
+                        asm volatile("barrier.sync 5, 256;" ::: "memory");
                     }
-                    asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
-            }
+            };
+#if __CUDACC_VER_MAJOR__ < 13
+            acquire_half();
+#endif
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
             int8_t* dst0 = y_panel
@@ -456,6 +463,13 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
+#if __CUDACC_VER_MAJOR__ >= 13
+                // The shared input and weight are independent of the old
+                // global output. Join the writers only before the first store.
+                if constexpr (OnlineChunks) {
+                    if (p == 0) acquire_half();
+                }
+#endif
                 cute::warpgroup_wait<0>();
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
