@@ -1,5 +1,19 @@
 # H100 NVL: solver notes
 
+## Limit producer assistance to passes with no previous work, 2026-12-23
+
+PR 1324 slowed down when the input producers already had
+outputs to process. Keep PR 1237's original path whenever a
+previous batch is present. For an eligible opening pass of T
+visits, move floor(T / 127) visits to the four producers in
+a separate entry point. A pair shares 128 rows and the two
+blocks take complementary columns in both hidden layers.
+The first two visits of each group make one extra input.
+Seven input slots and four weight slots leave three 32 KiB
+stages for the additional products. Closing visits are unchanged.
+Host tests cover source generations, ownership, traffic,
+readiness, arithmetic and calls with a previous batch.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

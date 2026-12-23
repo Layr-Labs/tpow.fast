@@ -277,8 +277,8 @@ constexpr int embed_panel_v4_smem_bytes() {
     return kXSlots * 128 * 64 + (16 / CN) * 256 * 64 + 256 + (16 / CN) * 1024;
 }
 
-// Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0>
+struct NoAssist { static constexpr bool active = false; };
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, class Helper = NoAssist>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -288,20 +288,30 @@ embed_panel_v4_body(
     int M_rows,
     int M_tiles,
     int x0_row_base,
-    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {})
+    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {}, Helper assist = {})
 {
     using namespace detail;
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2));
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4 || TPOW_EMB_RING == 8);
-    // Eight slots decouple the next three source tiles from the two
-    // sweeps of the current three and the periodic deferred completion.
-    constexpr int kXSlots = OnlineChunks ? 8 : TPOW_EMB_RING;
+    constexpr bool extra = Helper::active;
+    static_assert(!extra || OnlineChunks == 2);
+    constexpr int kXSlots = extra ? 7 : OnlineChunks ? 8 : TPOW_EMB_RING;
     constexpr int BM = 128, BN = 256, NC = 16 / CN;
     constexpr uint32_t A = BM * 64, B = BN * 64;
     constexpr uint32_t W_OFF = kXSlots * A;
-    constexpr uint32_t BAR = W_OFF + NC * B, BIAS_OFF = BAR + 256;
-    static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
+    constexpr bool rotate = extra;
+    constexpr int WSlots = rotate ? NC / 2 : NC;
+    constexpr uint32_t BAR = W_OFF + WSlots * B, BIAS_OFF = BAR + 256;
+    // Only the no-previous-work entry uses these stages. The regular
+    // entry instead reserves its original scratch immediately after B0.
+    constexpr unsigned aux = (BIAS_OFF + NC * 1024u + 1023u) & ~1023u;
+    if constexpr (extra) {
+        static_assert(aux + Helper::stages * 32768u + 512u <= Helper::smem_limit);
+    } else {
+        static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() +
+                      (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
+    }
     const int first = OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
     const int stride = OnlineChunks ? 2 : gridDim.x / CN;
     if (first >= M_tiles) return;
@@ -323,9 +333,15 @@ embed_panel_v4_body(
         }
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(weights) : "memory");
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(weights), "r"(NC * B) : "memory");
+        if constexpr (extra) {
+            #pragma unroll
+            for (int p = 0; p < Helper::stages; ++p)
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(weights + 8u + p * 8u) : "memory");
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        }
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(weights), "r"(WSlots * B) : "memory");
         #pragma unroll
-        for (int p = 0; p < NC; ++p)
+        for (int p = 0; p < WSlots; ++p)
             tma_load_cta(base + W_OFF + p * B, tmap_w0, 0, (p * CN + col) * BN, weights, 0x14F0000000000000ULL);
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -344,10 +360,19 @@ embed_panel_v4_body(
 #if TPOW_EMB_FASTPRG
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
+        // One issuer for the marker acquire, proxy fences and all
+        // subsequent auxiliary loads, including across column changes.
+        bool leader = false;
+        if constexpr (extra) {
+            unsigned elected;
+            asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
+            leader = tid < 288 && elected;
+        }
         for (int step = 0; step < n_steps; ++step) {
-            const int mt = OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
-            const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
-            const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
+            int mt = OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
+            if constexpr (extra) mt = assist.source(step, first);
+            const unsigned slot = unsigned(step) % kXSlots;
+            const unsigned phase = (unsigned(step) / kXSlots) & 1u;
 #if TPOW_EMB_FASTPRG
             if (step >= kXSlots) wait_parity(empty_bar + slot * 8, phase ^ 1u);
             const unsigned local = unsigned(x0_row_base + mt * BM) * 2u + q;
@@ -382,13 +407,14 @@ embed_panel_v4_body(
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
                              :: "r"(full_bar + slot * 8) : "memory");
             }
-            if constexpr (OnlineChunks) {
+            if constexpr (OnlineChunks && !extra) {
                 if (prev.input) {
                     const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
                     auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
                     reduce_digest(prev, run, unsigned(step % kRunPeriod), sy, unsigned(tid - 256));
                 }
             }
+            if constexpr (extra) assist.run(step, first, col, base + aux, weights + 8u, leader);
         }
     } else {
         wait_parity(weights, 0);
@@ -402,14 +428,35 @@ embed_panel_v4_body(
         // Keep each 128-row source live across both sweeps.
         #pragma unroll 1
         for (int serial=0; serial<n_steps*chunks; ++serial) {
-            const int turn=serial/(rows*chunks), lane=serial%rows;
-            const int step=turn*rows+lane;
-            const int chunk=serial/rows%chunks;
-            const int seq=serial/rows;
+            int turn=serial/(rows*chunks), lane=serial%rows;
+            int step=turn*rows+lane, chunk=serial/rows%chunks;
+            unsigned group = 0u;
+            bool first_extra = false;
+            if constexpr (extra) {
+                const auto a = assist.sweep(serial);
+                turn = a.turn; lane = a.lane; step = a.step; chunk = a.chunk; group = a.group;
+                first_extra = lane == 3 && unsigned(turn) == group * Helper::period;
+            }
+            const int seq=extra ? turn*chunks+chunk : serial/rows;
             const int wp=(chunk ^ ((turn&1) ? chunks-1 : 0)) * (NC/chunks);
-            const unsigned slot = unsigned(step) & unsigned(kXSlots-1);
-            const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
-            if (chunk==0) {
+            // Change W0 halves once per turn after all four slots
+            // have been retired by the first sweep's last barrier.
+            if constexpr (rotate) {
+                if (chunk == 1 && lane == 0) {
+                    if (tid == 0) {
+                        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                                     :: "r"(weights), "r"(4u * B) : "memory");
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            tma_load_cta(base + W_OFF + j * B, tmap_w0, 0,
+                                         ((wp + j) * CN + col) * BN, weights, 0x14F0000000000000ULL);
+                    }
+                    wait_parity(weights, (turn + 1u) & 1u);
+                }
+            }
+            const unsigned slot = unsigned(step) % kXSlots;
+            const unsigned phase = (unsigned(step) / kXSlots) & 1u;
+            if (chunk==0 || first_extra) {
                 wait_parity(full_bar + slot * 8, phase);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             }
@@ -428,13 +475,22 @@ embed_panel_v4_body(
                     asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
             }
-            const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
+            int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
+            int8_t* output = y_panel;
+            int panel0 = col*2 + chunk*(32/chunks);
+            if constexpr (extra) {
+                if (lane == 3) {
+                    output = assist.output();
+                    tile_out = assist.tile(group, first);
+                    panel0 = col * 2 + wp * 4;
+                }
+            }
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
-            int8_t* dst0 = y_panel
-                + tpow_schedule::act_offset_64(unsigned(col*2 + chunk*(32/chunks)), unsigned(r0 & ~63))
+            int8_t* dst0 = output
+                + tpow_schedule::act_offset_64(unsigned(panel0), unsigned(r0 & ~63))
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
-            uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
+            uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + (rotate ? 0 : wp)*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
             int p_lim = NC/chunks;
             asm("" : "+r"(p_lim));
@@ -500,7 +556,12 @@ embed_panel_v4_body(
                             asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                          :: "l"(produced+2*seq+first) : "memory");
                     }
-                    if (chunk==chunks-1) {
+                    // The initial extra half retains its X0 across
+                    // the next turn. Delay both acknowledgments.
+                    if (chunk==chunks-1 && !first_extra) {
+                        if constexpr (extra) {
+                            if (lane == 3) assist.publish(first);
+                        }
                         asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
                                      :: "r"(empty_bar+slot*8) : "memory");
                         asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
