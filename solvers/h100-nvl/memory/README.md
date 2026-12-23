@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## Two warp groups per 224 by 256 tile
+
+The first two layers retain five weight panels and use full word stores. Signed host replay and both vector sets passed. Built for sm_90a with CUDA 13.4 and 12.8. H100 NVL timing pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
