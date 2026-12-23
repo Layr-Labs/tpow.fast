@@ -9,6 +9,19 @@
 
 namespace tpow_parc4 {
 
+#ifndef TPOW_BOOTH_BMMA
+#define TPOW_BOOTH_BMMA 2  // 0: Raw8; 1: Booth8 (+0ms); 2: Hybrid16 (Raw8+Booth8 fused in-register, +0.15ms)
+#endif
+
+// Exact 6-op 32-bit SWAR Radix-4 Modified Booth 2-bit digit sign/nonzero encoding per byte:
+// digit == 0 -> 00, digit in {+1,+2} -> 01, digit in {-1,-2} -> 10 (hamming 0 same, 1 on/off, 2 sign-flip).
+__host__ __device__ __forceinline__ uint32_t booth8_swar(uint32_t x) {
+    const uint32_t even = x & 0x55555555u;
+    const uint32_t odd  = (x >> 1) & 0x55555555u;
+    const uint32_t prev = ((x & 0x7F7F7F7Fu) << 1) & 0x55555555u;
+    return ((~odd) & (even | prev)) | ((odd & ~(even & prev)) << 1);
+}
+
 constexpr int kBmma128AndSmem = (2 * 2 * 128 * 36 * sizeof(uint32_t)) + 2 * 128 * sizeof(uint16_t);
 
 struct alignas(128) Workspace {
@@ -121,6 +134,61 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
                              : "=r"(b0[nj]), "=r"(b1[nj]), "=r"(b0[nj+1]), "=r"(b1[nj+1])
                              : "r"(addr) : "memory");
             }
+#if TPOW_BOOTH_BMMA == 2
+            uint32_t a0[2], a1[2], a2[2], a3[2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int ar = wy * 32 + mi * 16 + (lane & 15);
+                const int ac = k * 8 + (lane >> 4) * 4;
+                const uint32_t addr = uint32_t(__cvta_generic_to_shared(&sA[st][ar][ac]));
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a0[mi]), "=r"(a1[mi]), "=r"(a2[mi]), "=r"(a3[mi])
+                             : "r"(addr) : "memory");
+                #pragma unroll
+                for (int nj = 0; nj < 8; ++nj) {
+                    int* d = acc[mi][nj];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                    asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                                 : "r"(a0[mi]), "r"(a1[mi]), "r"(a2[mi]), "r"(a3[mi]), "r"(b0[nj]), "r"(b1[nj]));
+#else
+                    (void)d;
+#endif
+                }
+            }
+            #pragma unroll
+            for (int nj = 0; nj < 8; ++nj) {
+                b0[nj] = booth8_swar(b0[nj]);
+                b1[nj] = booth8_swar(b1[nj]);
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const uint32_t ba0 = booth8_swar(a0[mi]);
+                const uint32_t ba1 = booth8_swar(a1[mi]);
+                const uint32_t ba2 = booth8_swar(a2[mi]);
+                const uint32_t ba3 = booth8_swar(a3[mi]);
+                #pragma unroll
+                for (int nj = 0; nj < 8; ++nj) {
+                    int* d = acc[mi][nj];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                    asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                                 : "r"(ba0), "r"(ba1), "r"(ba2), "r"(ba3), "r"(b0[nj]), "r"(b1[nj]));
+#else
+                    (void)d; (void)ba0; (void)ba1; (void)ba2; (void)ba3;
+#endif
+                }
+            }
+#else
+#if TPOW_BOOTH_BMMA == 1
+            #pragma unroll
+            for (int nj = 0; nj < 8; ++nj) {
+                b0[nj] = booth8_swar(b0[nj]);
+                b1[nj] = booth8_swar(b1[nj]);
+            }
+#endif
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 const int ar = wy * 32 + mi * 16 + (lane & 15);
@@ -130,6 +198,10 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
                 asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
                              : "r"(addr) : "memory");
+#if TPOW_BOOTH_BMMA == 1
+                a0 = booth8_swar(a0); a1 = booth8_swar(a1);
+                a2 = booth8_swar(a2); a3 = booth8_swar(a3);
+#endif
                 #pragma unroll
                 for (int nj = 0; nj < 8; ++nj) {
                     int* d = acc[mi][nj];
@@ -143,6 +215,7 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
 #endif
                 }
             }
+#endif
         }
         if (p + 1 < 32) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -159,7 +232,15 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
     __syncthreads();
 
     auto q8 = [](int v) -> uint8_t {
+#if TPOW_BOOTH_BMMA == 2
+        // Hybrid16 (Raw8 + Booth8): mean=31485, std=175 -> q=160 at mean, 0 at -7.3 sigma, 255 at +4.4 sigma
+        int q = (v - 30208) >> 3;
+#elif TPOW_BOOTH_BMMA == 1
+        // Booth8: mean=15100, std=104.6 -> q=160 at mean, 0 at -6.1 sigma, 255 at +3.7 sigma
+        int q = (v - 14464) >> 2;
+#else
         int q = (v - 15744) >> 2;
+#endif
         return uint8_t(q < 0 ? 0 : (q > 255 ? 255 : q));
     };
     // The barrier following the population loads retires all stage
@@ -2733,7 +2814,13 @@ column_rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst, uint16_t* 
             const unsigned cd = __byte_perm(c, d, 0x40u + unsigned(j) * 0x11u);
             const unsigned x  = __byte_perm(ab, cd, 0x5410u);
             out[size_t(col + unsigned(j)) * 1024u + (base >> 2) + lane] = x;
+#if TPOW_BOOTH_BMMA == 2
+            sum[j] += __popc(x) + __popc(booth8_swar(x));
+#elif TPOW_BOOTH_BMMA == 1
+            sum[j] += __popc(booth8_swar(x));
+#else
             sum[j] += __popc(x);
+#endif
         }
     }
     #pragma unroll
