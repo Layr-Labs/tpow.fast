@@ -1,5 +1,21 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · L1..L5 U8xS8 activation shift and L12/L34 pipeline tuning (M2-P2 v2)
+
+Base: `d5bbaeea` (commit `68731d5`, `1,306.368` TOPS on `h100-nvl` 400 W; `+50 bips` promotion bar `>= 1,312.900` TOPS).
+
+### What changed (all macro-gated in `solvers/h100-nvl/tpow_solver.cu`)
+1. **L1..L5 `U8 x S8` unsigned activations (`TPOW_HIDDEN_U8S8=1`, `TPOW_L5_U8S8=1`)**:
+   - `L0` adds `0x80000000u` to `S.layers[0].b` (when `!TPOW_W0_PERM_ACTIVE` in `prg_fill_small_all_kernel`/`prg_fill_w0_b0_kernel`/`prg_fill_kernel`, and in `w0_apply_perm_kernel` when `TPOW_W0_PERM_ACTIVE=1`) so `x1` is emitted as `x1 ^ 0x80` (`u8`).
+   - `L1..L4` use `MMA_64x256x32_S32U8S8_SS_TN` (`kOffset = 0x01550000u`); `prg_fill_w14_popc_kernel` records signed `int8` row sums in `S.row_sum` without mutating `S.raw_b`, and `repack_hidden_sw128_4_kernel` folds `-row_sum * 128 * Q_MUL + out_shift` (`out_shift = 0x80000000u`) into `S.layers[1..4].b`.
+   - `L5` uses `MMA_64x32x32_S32U8S8_RS_TN` (`mma16832` `.u8.s8.`) with `kHeadStart = kHeadStartOdd = 0x82c000u` (`kHeadLimit = 256 * 255 * 128`), and `b5_u8s8_fold_kernel` folds `-row_sum(W5) * 128 * Q_MUL` once per seed into `S.layers[5].b`.
+2. **L12/L34 pipeline tuning**: `TPOW_SIDE_BIAS_KEEP=1` (persists Front Side `M==1` bias pairs in registers across all 65 visits), `TPOW_PIPE_MOVED_ADD=2` (`kPipeMovedL34=6`, eliminating `L4_Sup12` tail overhang), and `TPOW_PIPE_RING_ALIGN2M=1` (`2 MiB`-aligned `S.pipe_ring` via `S.pipe_ring_alloc`).
+
+### Modal H100 SXM (`nvcc 13.4.92`, `700 W` proxy, `25 MiB`/uGPU L2) experiment ledger
+- **M1 Baseline (`68731d5`)**: `1,716.301` TOPS, `1,666.78` MHz, `631.97` W, `2.7158` TOPS/W, `1.968` CPU cores (CUPTI `L12 = 2,596.9 ms`, `L34 = 2,621.6 ms`).
+- **M2-P1 & Ablations A/B (reverted negative flags)**: M2-P1 regressed `-20.05` TOPS; A/B isolated `TPOW_EMB_ACC_OFFSET=0x00555555u` (`-37.0` TOPS, `+94.5 ms` L12) and `TPOW_BACK_NVL5D=1` + `TPOW_Y3_EN_PURE=1` thrashing on `25 MiB`/uGPU SXM L2. Ablation B (`EMB_ACC_OFFSET=0u`, `BACK_NVL5D=0`, `L34_BIAS_PAIRS=10`, `Y3_EN_PURE=0`, `SIDE_BIAS_KEEP=1`, `MOVED_ADD=2`, `PIPE_RING_ALIGN2M=1`) measured `1,715.003` TOPS at `0.011` CPU cores and `624.97` W (`2.7441` TOPS/W, `+1.04%`).
+- **M2-P2 v2 (kept candidate)**: **`1,727.103` TOPS** (`+10.802` TOPS / `+0.63%` vs M1), `1,675.42` MHz (`+8.64` MHz), `626.26` W (`-5.71` W), `2.7578` TOPS/W (`+1.55%`), `1.954` CPU cores. Compiler: `nvcc 13.4.92`, `0` stack/spills, max `168` regs in pipelined kernels. Correctness: `512/512` conformance + `7,182/7,182` trial audits (`0` failures).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
