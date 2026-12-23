@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 48
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
