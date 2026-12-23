@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## Placement
+
+Check buffer reuse.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
