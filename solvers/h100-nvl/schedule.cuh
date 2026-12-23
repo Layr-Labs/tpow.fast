@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -154,6 +154,21 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
 constexpr unsigned kY1Prefix = 10u;
+// In the fused opening, a regular CTA writes one 256-channel band.
+// The first four loads come from a single cluster, including on odd visits.
+#ifndef TPOW_Y1_HEAD
+#define TPOW_Y1_HEAD 4
+#endif
+constexpr unsigned kY1Head = TPOW_Y1_HEAD;
+static_assert(kY1Head == 0u || kY1Head == 4u || kY1Head == 8u);
+SCHED_HD constexpr unsigned y1_writer_slot(unsigned row, unsigned col, unsigned visit) {
+    if constexpr (!kY1Head) return row;
+    const unsigned order = col ^ ((visit & 1u) ? 14u : 0u);
+    return row + 4u * unsigned(order >= kY1Head);
+}
+constexpr unsigned kY1First = kY1Head ? 3u * kY1Head : 48u;
+constexpr unsigned kY1Rest = 48u - kY1First;
+
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;
