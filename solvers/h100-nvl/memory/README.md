@@ -1,5 +1,12 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Zero-spill cross-lineage union on `e5e7421e`
+
+- Base: `e5e7421e` (PR #1416, `1,309.034` median / `1,308.585` last-3 mean, `0.92719 T/MHz`), reverting the regressing `Split8` / `amx.cpp` changes tested in `fcb3dbf3` (`1,307.885`, `+0.42 W`).
+- Added PR #1237 (`b4601822`) zero-toggle `pack_top` (`0x3270`/`0x5713` on CUDA 13+) across `tpow_solver.cu` (`L1..L4` + head) and `embed_panel_v4.cuh` (`L0` + `reduce_digest`), 0 extra registers.
+- Added PR #1264 (`7a8e87fe`) joint successor-column scoring (`d4_slot`/`d4_k_source`, `k_tail[4096]`, `TPOW_D4_K_WEIGHT=16`, `TPOW_D4_POST_PASSES=0`) in `parc4_perm.cuh` and `make_model_back_perm_direct`, eliminating all 16 `joint_exchange` launches while keeping 0 device-code changes in `L1..L4`/`embed`.
+- Aligned front L2 cache hierarchy with `L3`/`L4`: `L2::evict_normal` on `Y1` (4.5 MiB ring, `Front && Role == 1`) and online `X1` (3 MiB ring, `OnlineChunks > 0`), keeping `W1`/`W2` at `evict_last` and 60.75 GiB `Y2` at `evict_first` (0 extra registers).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
