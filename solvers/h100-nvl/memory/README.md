@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Orthogonal Cross-Silo Super-Union (`e5e7421e` GPU Pipeline + `618825f9` `Split8`/`P0<->W1` + `amx.cpp` VNNI + `online_start` H2D)
+
+Base: `e5e7421e` (PR #1416, `l3 = 1,308.585 TOPS`, `0.92719 T/MHz`) atop `b3054aa3` (PR #1410, `1,310.109 TOPS`) and promoted `d5bbaeea` (`68731d5a`, `1,306.368 TOPS`), merged with orthogonal non-mainloop energy and host co-solver optimizations from `618825f9` (PR #1359, `R32-W12`) / `5e049300` (PR #1293):
+
+1. **GPU Mainloop & Memory Hierarchy (100% verbatim from `e5e7421e` / `b3054aa3`):** `39`-grid VMM-homed `Y2`, `4`-slot `S.part` L2 ring with 1-insn `atom.relaxed.gpu.global.exch.b128`, `4`-sweep single-writer `512`-ch `embed_panel_v4` with separate producer returns, balanced `56 KiB` L4 step 15, `TPOW_LINEAR_BACK_MAP`, `TPOW_L34_BIAS_PAIRS=9`, cyclic side reads, and early `BAR10` gate (`165/159/166/167/155` regs on CUDA 13.4, `0` spills).
+2. **Weight/Activation Switching Energy (`parc4_perm.cuh` + `make_model` from `618825f9`, `0` mainloop edits):** 1-launch persistent `96`-CTA `p123_split8_persistent_kernel` (`C(8,4)=70x24` intra-quad `Split8` + `4`-shift transitive cross-color `{0, 128, 64, 192}`, `-15` launches, `-8.26 J` below `68731d5a`), global `4,096`-ch closed 2-regular `P0<->W1` `p0_closed_lap_fast_kernel` + fused `w0_scatter_and_apply_perm_kernel` with `S.side` `W2..W4` column-distance overlap.
+3. **Host AVX-512 VNNI Co-Solver (`amx.cpp` from `618825f9`, untouched `amx.h` `1988/1997`):** `6x64` NT-stream VNNI panel packing + `-75%` syscall amortization (`cpu <= 1.985`).
+4. **`online_start` Bundle-0 `S.h2d` overlap (`tpow_run`):** Overlaps Bundle-0 H2D `EmbedInput`/`DigestInput` staging behind `make_model`.
+5. **Prior dead-end logged (`5133c912`):** Reverting `TPOW_USE_SAT=1` + `TPOW_PIPE_L3_SPIN_NS=512u` on `d5bbaeea` scored `1,303.921 TOPS` (`0.92596 T/MHz`) — abandoned permanently.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
