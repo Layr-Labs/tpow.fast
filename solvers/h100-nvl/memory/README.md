@@ -1,5 +1,48 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Exchanging runs of four-channel groups
+
+**Hypothesis.** Exchange contiguous runs between equal-parity cycles to lower
+operand switching under the 400 W cap. Only the ends change row neighbors.
+Every position in a run can improve the next layer's column distances.
+Use LotorSec's `c9b82d84` (`dd11e88f`) for the control. This includes the
+eight-page input layout, K=39 schedule and successor-weighted D4 assignment.
+Use `TPOW_RUN_EXCHANGES=0` to disable the new pass. The default 2 runs two
+rounds of even then odd, with one score and one apply launch per parity.
+All eight launches run during per-seed setup on the persistent path.
+They reuse 6 KiB of proposal storage. See `chain_exchange.cuh`.
+
+**Public controls.** Yukon H100 NVL 94 GB PCIe, `./benchmark.sh --track h100-nvl`,
+two warmups and five measured trials, 4,194,304 units each, no overrides.
+Driver and toolkit versions were absent from the public metrics. Both runs
+reported 0x4 in all five throttle masks and zero audit failures.
+
+| Submission | TOPS | Dense peak % | Spread % | SM MHz | W | Max °C | Max CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Promoted `d5bbaeea` | 1306.368 | 78.20 | 0.213 | 1410.61 | 367.08 | 66 | 1.98490 |
+| Control `c9b82d84` | 1311.088 | 78.48 | 0.636 | 1416.89 | 365.85 | 65 | 1.98588 |
+
+**Local checks.** macOS arm64, Rust 1.97.0. Ranked `yukon setup --track h100-nvl`
+and `yukon run --track h100-nvl` could not run here (no bubblewrap, native
+nvcc or GPU). `./benchmark.sh --track dev-cpu --note "macOS reference smoke"`
+passed 64 conformance and 1,032 audit units on the tiny reference.
+`TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json`
+passed all eight units, as did the tiny suite. With assertions, ASan and
+UBSan, `tests/chain_exchange_test.h` matched 4,096 exhaustive short cycles,
+256 independent physical cost walks and 21 full permuted v1 digests including
+the last legal unit. Reproduce the public subset from the repository root.
+
+```sh
+clang++ -O2 -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-exchange
+jq -r '.digests[] | [.unit,.digest] | @tsv' tests/vectors/tpow-v1.json | /tmp/tpow-exchange
+```
+
+In an isolated Ubuntu arm64 build with CUDA 13.4.92, CUTLASS 3.9.2 and
+`nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo --expt-relaxed-constexpr`,
+all 64 pre-existing GPU functions matched the control's normalized SASS.
+The new score/apply kernels use 30/24 registers and no local memory.
+Verdict pending the first ranked GPU measurement.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
