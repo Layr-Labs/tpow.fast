@@ -2922,6 +2922,7 @@ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ col
                uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
     __shared__ uint16_t quad[16][4];
     __shared__ unsigned cost[16][17], pick[16];
+    __shared__ int s_u[17], s_p[17], s_way[17];
     const unsigned layer = blockIdx.y, tid = threadIdx.x, i = tid >> 4, j = tid & 15u;
     const unsigned q = joint_slot(blockIdx.x * 16u + i, color, pass);
     uint16_t* p = perm + layer * 4096u;
@@ -2930,20 +2931,66 @@ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ col
     cost[i][j] = joint_cost(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
                             p, q, quad[j], layer == 2u);
     __syncthreads();
-    if (j == 0u) {
-        unsigned winner = i;
-        int best = 0;
-        #pragma unroll
-        for (unsigned k = 0u; k < 16u; ++k) {
-            const int diff = int(cost[i][k] >> 3) + int(cost[k][i] >> 3)
-                           - int(cost[i][i] >> 3) - int(cost[k][k] >> 3);
-            if (diff < best) { best = diff; winner = k; }
+    // Exact 16-thread half-warp Hungarian assignment on cost[16][17] >> 3 (0 extra global reads, <= 16 steps/row).
+    if (tid < 16u) {
+        const unsigned mask = 0xffffu;
+        const int col = int(tid) + 1;
+        s_u[col] = 0;
+        s_p[col] = 0;
+        s_way[col] = 0;
+        if (tid == 0u) { s_u[0] = 0; s_p[0] = 0; s_way[0] = 0; }
+        int v_j = 0;
+        __syncwarp(mask);
+        #pragma unroll 1
+        for (int row = 1; row <= 16; ++row) {
+            if (tid == 0u) s_p[0] = row;
+            int j0 = 0;
+            int minv_j = 0x3fffffff;
+            bool used_j = false;
+            __syncwarp(mask);
+            #pragma unroll 1
+            do {
+                const int i0 = s_p[j0];
+                const int u_i0 = s_u[i0];
+                if (!used_j) {
+                    const int cur = int(cost[i0 - 1][tid] >> 3u) - u_i0 - v_j;
+                    if (cur < minv_j) { minv_j = cur; s_way[col] = j0; }
+                }
+                uint64_t best = used_j
+                    ? ~0ull
+                    : ((uint64_t(uint32_t(minv_j + 0x40000000)) << 5u) | uint64_t(unsigned(col)));
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    const uint64_t o = __shfl_xor_sync(mask, best, off, 16);
+                    if (o < best) best = o;
+                }
+                const int delta = int(uint32_t(best >> 5u)) - 0x40000000;
+                const int j1 = int(best & 31u);
+                if (tid == 0u) s_u[s_p[0]] += delta;
+                if (used_j) {
+                    s_u[s_p[col]] += delta;
+                    v_j -= delta;
+                } else {
+                    minv_j -= delta;
+                }
+                if (col == j1) used_j = true;
+                j0 = j1;
+                __syncwarp(mask);
+            } while (s_p[j0] != 0);
+            if (tid == 0u) {
+                do {
+                    const int j1 = s_way[j0];
+                    s_p[j0] = s_p[j1];
+                    j0 = j1;
+                } while (j0 != 0);
+            }
+            __syncwarp(mask);
         }
-        pick[i] = winner;
+        pick[s_p[col] - 1] = tid;
     }
     __syncthreads();
     if (j < 4u) {
-        const unsigned k = (pick[pick[i]] == i) ? pick[i] : i;
+        const unsigned k = pick[i];
         const unsigned r = cost[i][k] & 7u;
         p[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
     }
