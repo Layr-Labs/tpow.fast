@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -154,6 +154,20 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
 constexpr unsigned kY1Prefix = 10u;
+
+// Front Y1 uses a single monotone word per row. The first two reads
+// visit columns 0,1 or 14,15. Give all four columns more weight than
+// every other column combined, even when the final CTA publishes as
+// three separate warpgroups. Keep the visit size a power of two.
+constexpr unsigned kY1Heavy = 81u;
+constexpr unsigned kY1Edges = 4u * 3u * kY1Heavy;
+constexpr unsigned kY1Full = kY1Edges + 12u * 3u;
+constexpr unsigned kY1Closed = kY1Full + 16u;
+static_assert(kY1Edges - kY1Heavy + 12u * 3u < kY1Edges);
+static_assert(kY1Closed == 1024u && kY1Prefix >= 4u);
+SCHED_HD constexpr unsigned y1_credit(unsigned col) {
+    return (col < 2u || col >= 14u) ? kY1Heavy : 1u;
+}
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;
