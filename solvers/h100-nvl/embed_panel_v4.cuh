@@ -30,6 +30,30 @@
 #endif
 
 namespace tpow_embed_v4 {
+#if TPOW_SPLIT_INPUT
+// Six independent 4 KiB segments per panel, one in each plane.
+// Each plane has 512 sectors. Bit zero selects the L2 half.
+struct InputPlanes {
+    int8_t* base;
+    unsigned pitch, phase;
+    unsigned middle[4];
+};
+__device__ __constant__ InputPlanes input_planes;
+__host__ __device__ __forceinline__ unsigned input_index(unsigned row, unsigned pair_panel, unsigned phase) {
+    // Select the copy opposite the Y1 row assigned to the input half.
+    // The row and low pair bits cancel in the address parity.
+    const unsigned bank = 1u ^ (row >> 1u) ^ ((pair_panel >> 1u) & 1u);
+    const unsigned tag = (1u ^ phase ^ (pair_panel >> 3u)) & 1u;
+    return (row << 6u) | (bank << 5u) | pair_panel | tag;
+}
+__host__ __device__ __forceinline__ unsigned middle_index(unsigned row, unsigned pair, unsigned it, unsigned tags) {
+    const unsigned s = pair + 6u * ((it & 1u) ^ 1u);
+    return (row << 6u) | (s << 1u) | ((tags >> s) & 1u);
+}
+__host__ __device__ __forceinline__ unsigned input_plane(unsigned segment, unsigned pitch) {
+    return segment * pitch;
+}
+#endif
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
 struct EmbedInput {
     tpow::PrgMidstate mid;
@@ -214,6 +238,8 @@ struct DeferredDigest {
     uint32_t* partials;
     const uint32_t* bias;
     uint8_t* result;
+    const uint32_t* packed;   // requantised rows of units below packed_units
+    uint32_t packed_units;
 };
 
 constexpr int kRunUnits = 32;
@@ -433,6 +459,21 @@ embed_panel_v4_body(
             int8_t* dst0 = y_panel
                 + tpow_schedule::act_offset_64(unsigned(col*2 + chunk*(32/chunks)), unsigned(r0 & ~63))
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#if TPOW_SPLIT_INPUT
+            unsigned sector[2]{}, sign = 0u;
+            if constexpr (OnlineChunks) {
+                const unsigned block = 2u * unsigned(lane) + unsigned(wg);
+                const unsigned row = 2u * unsigned(first) + block / 3u;
+                const unsigned even = 2u * unsigned(col) + 16u * unsigned(chunk);
+                const unsigned slot0 = input_index(row, even, input_planes.phase);
+                const unsigned s0 = (block % 3u) * 2u;
+                sign = slot0 & 1u;
+                sector[0] = input_plane(s0, input_planes.pitch);
+                sector[1] = input_plane(s0 + 1u, input_planes.pitch);
+                dst0 = input_planes.base + ((slot0 & ~1u) << 12u)
+                     + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            }
+#endif
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
@@ -463,6 +504,12 @@ embed_panel_v4_body(
                 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
+#if TPOW_SPLIT_INPUT
+                    if constexpr (OnlineChunks) {
+                        const unsigned pick = sign ^ (unsigned(p) >> 1u);
+                        base_r0 = dst0 + sector[g & 1] + ((pick + (g >> 1) * 256u) << 12u);
+                    }
+#endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
@@ -490,7 +537,11 @@ embed_panel_v4_body(
 #endif
                 }
                 b_tile += 256;
-                dst0 += 4u * tpow_schedule::kActStride;
+#if TPOW_SPLIT_INPUT
+                if constexpr (OnlineChunks) dst0 += 4u * 4096u;
+                else
+#endif
+                    dst0 += 4u * tpow_schedule::kActStride;
             }
             if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
