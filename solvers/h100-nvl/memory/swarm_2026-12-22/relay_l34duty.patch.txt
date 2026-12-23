@@ -1,0 +1,73 @@
+diff --color -ruN --exclude=memory ../base/solvers/h100-nvl/tpow_solver.cu hh4/tpow_solver.cu
+--- a/solvers/h100-nvl/tpow_solver.cu	2026-12-22 01:04:52
++++ b/solvers/h100-nvl/tpow_solver.cu	2026-12-22 04:39:44
+@@ -270,6 +270,12 @@
+ #ifndef TPOW_L34_PEEL_L3
+ #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
+ #endif
++#ifndef TPOW_L4_HEAD_HOLD
++// Routed L4 tile boundary. The tensor core interleaves the queued wgmmas of the three warpgroups, so WG2's
++// short head batch used to finish only with WG0's whole t=15 batch, and the next t=0 came too late.
++// 1: WG0 submits half of t=15, waits until WG2's head has completed (named barrier 5), then submits the rest.
++#define TPOW_L4_HEAD_HOLD 1
++#endif
+ #ifndef TPOW_L34_BSM_HOIST
+ #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
+ #endif
+@@ -1146,6 +1152,9 @@
+     #pragma unroll
+     for (auto& x : h) cute::warpgroup_fence_operand(x);
+ 
++    if constexpr (Routed && TPOW_L4_HEAD_HOLD != 0) {
++        if (wg == 2) asm volatile("barrier.arrive 5, 256;" ::: "memory");
++    }
+     // Stage 1 (bsm) is completely consumed; release immediately before global REDG.E.ADD!
+     release_stage<M, N, Routed, LivePair>(release + 16u, 1);
+ 
+@@ -2786,6 +2795,7 @@
+                 const unsigned bank_cur = is_sup_c ? (iter & 1u) : 0u;
+                 const auto* tile_bias = cached + bank_cur * 256;
+                 constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 8 : 6) : 4;
++                constexpr bool kHeadHold = kRouted && TPOW_L4_HEAD_HOLD != 0;
+                 constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
+                 uint2 first_bias[kFirstBiasPairsL4];
+ 
+@@ -2825,6 +2835,10 @@
+                                     advance_ss(da, db, 2, 512); \
+                                 } \
+                                 mma(da, db, c, true, std::make_index_sequence<128>{}); \
++                                if (kHeadHold && t == 15u && (j & 1)) { \
++                                    cute::warpgroup_commit_batch(); \
++                                    if (i == 0 && j == 3 && wg == 0) asm volatile("barrier.sync 5, 256;" ::: "memory"); \
++                                } \
+                             } \
+                         } else { \
+                             for (int j = 0; j < 4; ++j) { \
+@@ -2833,7 +2847,7 @@
+                                     std::make_index_sequence<128>{}); \
+                             } \
+                         } \
+-                        if (!batch8_step || i == 1) cute::warpgroup_commit_batch(); \
++                        if (!(kHeadHold && t == 15u) && (!batch8_step || i == 1)) cute::warpgroup_commit_batch(); \
+                         if constexpr (kHeadUblkDefer) { \
+                             if (i == 0 && t == 0 && iter > 0 && wg == 1 && (tid & 127) < 32) { \
+                                 if (elected) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory"); \
+@@ -2875,14 +2889,16 @@
+                     if (wg == 2) { \
+                         if (!(t & 1)) skip_wg2 = true; \
+                         else { \
+-                            if (batch8_step) cute::warpgroup_wait<1>(); \
++                            if (kHeadHold && t == 15u) cute::warpgroup_wait<4>(); \
++                            else if (batch8_step) cute::warpgroup_wait<1>(); \
+                             else             cute::warpgroup_wait<2>(); \
+                             release_stage<M, N, kRouted, kLivePairL34>(release + 8u * (t & 2u), 0); \
+                         } \
+                     } \
+                     if (!skip_wg2) { \
+                         if (t == 15 && wg == 2) { \
+-                            cute::warpgroup_wait<1>(); \
++                            if (kHeadHold) cute::warpgroup_wait<2>(); /* two of the four t=15 batches: panel 1 is consumed */ \
++                            else           cute::warpgroup_wait<1>(); \
+                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
+                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
+                             const unsigned col_w5 = is_sup_c ? (2u * (iter & 7u) + fc_w5) : fc_w5; \
