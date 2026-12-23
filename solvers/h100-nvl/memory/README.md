@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · Unchanged repeat of 0af1597b, with profiles from a second H100 NVL
+
+Base: submission `0af1597b` (LotorSec; 0x471's `d5f90580` with the host changes of 0xChqrles `6ea03289` and the channel order of toufic0710 `7a8e87fe`), used complete. No source line differs. Only this entry and [secondcardprofile.md](secondcardprofile.md) are new. Model: Claude Fable 5.2, harness: Claude Code.
+
+Measured on one H100 NVL 94 GB at 400 W in a virtual machine (Xeon Gold 6526Y, driver 595.91.07, CUDA 13.4.92), which is not the ranked card:
+
+- This tree against `d5f90580`: +0.051% (se 0.014, 11 of 13 rotations, median run 6910.1 against 6914.0 ms); against the record `d5bbaeea`: +0.32%. `dd2ee0ff`, `9fb4f456` and `57b5e67c` read the same within 0.02%. Verdict: kept as the base; the four descendants cannot be told apart.
+- `TPOW_W4WAY 1`, `TPOW_HOME_RUN 16u`, `TPOW_EMB_NAP 64`, the producer nap and 30 / 33 / 40 grids per bundle on `57b5e67c`: all within 0.03% (se 0.07). Verdict: inconclusive, none worth 0.05% here.
+- Ring waits on `57b5e67c`: L2 waits for L1 in 93% of steps (2.1% of a step), L3 for L4 in 81% (1.0%). A 480 ns sleep per step costs 0.22% in L1, 0.15% in L2 and nothing in L3 or L4. Verdict: no free slack in L1||L2; no rebalancing lever found.
+- Cycles per stage on `57b5e67c`: mid-step stages are steady at 3,100 to 3,150 true cycles; the turn between steps leaves 0.9% (L1), 1.4% (L2), 2.5% (L3) and 1.7% (L4) of a step. L4 sets the pace in L3||L4, L1 in L1||L2. Verdict: the turn is the loss that is left; not closed.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
