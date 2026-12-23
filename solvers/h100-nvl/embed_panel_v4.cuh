@@ -214,6 +214,8 @@ struct DeferredDigest {
     uint32_t* partials;
     const uint32_t* bias;
     uint8_t* result;
+    const uint32_t* packed;   // requantised rows of units below packed_units
+    uint32_t packed_units;
 };
 
 constexpr int kRunUnits = 32;
@@ -291,10 +293,10 @@ embed_panel_v4_body(
     uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {})
 {
     using namespace detail;
-    static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2));
+    static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2 || OnlineChunks == 8));
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4 || TPOW_EMB_RING == 8);
-    // Eight slots decouple the next three source tiles from the two
+    // Eight slots decouple the next three source tiles from all
     // sweeps of the current three and the periodic deferred completion.
     constexpr int kXSlots = OnlineChunks ? 8 : TPOW_EMB_RING;
     constexpr int BM = 128, BN = 256, NC = 16 / CN;
@@ -396,10 +398,9 @@ embed_panel_v4_body(
         constexpr int chunks = OnlineChunks ? OnlineChunks : 1;
         constexpr int rows = OnlineChunks ? 3 : 1;
         static_assert(!OnlineChunks || kXSlots >= 3);
-        // For each 384-row half strip, fill channels 0..2047 for all three
-        // tiles, then 2048..4095. Physical halves follow consumption order.
-        // On odd turns swap weight and bias halves, matching L1's XOR.
-        // Keep each 128-row source live across both sweeps.
+        // Fill each group of channels over three tiles. On odd turns
+        // reverse the groups of weights and biases to match the L1 order.
+        // Keep each source until the final sweep.
         #pragma unroll 1
         for (int serial=0; serial<n_steps*chunks; ++serial) {
             const int turn=serial/(rows*chunks), lane=serial%rows;
@@ -413,21 +414,26 @@ embed_panel_v4_body(
                 wait_parity(full_bar + slot * 8, phase);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             }
-            if constexpr (OnlineChunks) {
-                // Each physical half needs 2 rows x 16 reader returns.
-                if (seq>=chunks && lane==0) {
-                    if (tid==0) {
-                        const uint32_t* credit=consumed+2*(seq-chunks)+first;
-                        unsigned count;
-                        do {
-                            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                         : "=r"(count) : "l"(credit) : "memory");
-                            if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
-                        } while (count != 32);
+            auto acquire_output = [&]() {
+                if constexpr (OnlineChunks) {
+                    // Each output region needs 2 rows x 16 reader returns.
+                    if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
+                        if (tid==0) {
+                            const uint32_t* credit=consumed+2*((seq-chunks)/(chunks/2))+first;
+                            unsigned count;
+                            do {
+                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                             : "=r"(count) : "l"(credit) : "memory");
+                                if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                            } while (count != 32);
+                        }
+                        asm volatile("barrier.sync 5, 256;" ::: "memory");
                     }
-                    asm volatile("barrier.sync 5, 256;" ::: "memory");
                 }
-            }
+            };
+#if __CUDACC_VER_MAJOR__ < 13
+            acquire_output();
+#endif
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
             int8_t* dst0 = y_panel
@@ -437,7 +443,8 @@ embed_panel_v4_body(
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
             int p_lim = NC/chunks;
-            asm("" : "+r"(p_lim));
+            // Each CTA sends one 256-channel panel per row on the eight-sweep path.
+            if constexpr (OnlineChunks != 8) asm("" : "+r"(p_lim));
             #pragma unroll 1
             for (int p = 0; p < p_lim; ++p) {
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
@@ -456,6 +463,13 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
+#if __CUDACC_VER_MAJOR__ >= 13
+                // The shared input and weight are independent of the old
+                // global output. Join the writers only before the first store.
+                if constexpr (OnlineChunks) {
+                    if (p == 0) acquire_output();
+                }
+#endif
                 cute::warpgroup_wait<0>();
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
@@ -492,13 +506,16 @@ embed_panel_v4_body(
                 b_tile += 256;
                 dst0 += 4u * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
+            // The input slot is returned only after its final sweep.
+            constexpr int publish_every = OnlineChunks == 8 ? 2 : 1;
+            const bool publish = lane==rows-1 && (chunk+1)%publish_every==0;
+            if (publish || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
-                        if (lane==rows-1)
+                        if (publish)
                             asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                         :: "l"(produced+2*seq+first) : "memory");
+                                         :: "l"(produced+2*(seq/publish_every)+first) : "memory");
                     }
                     if (chunk==chunks-1) {
                         asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
