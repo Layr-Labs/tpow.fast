@@ -440,8 +440,46 @@ alignas(64) Atomic<bool> stop, closing, approaching;
 #if TPOW_LATE_JOIN
 alignas(64) Atomic<unsigned> drain_stage;
 alignas(64) Atomic<uint64_t> eta_end_ns;
+alignas(64) Atomic<uint64_t> vnni_ns_per_unit;
 #endif
-unsigned vnni_claim0 = 24u;
+unsigned vnni_claim0 = 30u;
+#if T8_NATIVE && TPOW_VNNI_SUFFIX
+unsigned vnni_claim_max = 90u;
+bool vnni_same_l3 = false;
+size_t vnni_l3_bytes = 32ull << 20;
+unsigned vnni_nta_w0 = 48u;
+unsigned vnni_nta_w1 = 72u;
+bool vnni_use_pipe = false;
+bool vnni_use_coop = false;
+static constexpr unsigned kVnniPipeChunk = 15u; // 15u = 240 rows = 8x30 exact (zero padding in 30x16!)
+static constexpr unsigned kVnniPipeSlots = 2u;  // 2x0.9375 MiB = 1.875 MiB ping-pong ring (minimal L3 & EOF bubble)
+static constexpr size_t kVnniPipeSlotBytes = size_t(kVnniPipeChunk * 16u) * width; // 983,040 B (0.9375 MiB)
+struct alignas(64) VnniPipeMeta {
+    uint64_t first;
+    unsigned delta;
+    unsigned count;
+    bool pi_rev;
+};
+alignas(64) VnniPipeMeta vnni_pipe_meta[kVnniPipeSlots];
+alignas(64) uint32_t vnni_pipe_rc[kVnniPipeSlots][kVnniPipeChunk * 16u];
+#endif
+alignas(64) Atomic<unsigned> vnni_pipe_prod_seq;
+alignas(64) Atomic<unsigned> vnni_pipe_cons_seq;
+alignas(64) Atomic<bool> vnni_pipe_eof;
+alignas(64) Atomic<bool> tail_locked;
+alignas(64) bool claim_mtx = false;
+struct ClaimLock {
+    ClaimLock() {
+        while (__atomic_exchange_n(&claim_mtx, true, __ATOMIC_ACQUIRE)) {
+#if T8_NATIVE
+            _mm_pause();
+#endif
+        }
+    }
+    ~ClaimLock() {
+        __atomic_store_n(&claim_mtx, false, __ATOMIC_RELEASE);
+    }
+};
 alignas(64) Atomic<unsigned> next;
 Atomic<unsigned> ready[max_units / grain];
 alignas(64) uint8_t results[max_units*16];
@@ -459,13 +497,21 @@ bool budget() {
         const uint64_t wall=now(CLOCK_MONOTONIC);
         if (deadline && wall>=deadline) return cancel();
         if (unlimited) return true;
+        const bool locked = tail_locked.load();
         int delay=policy::pause_ns(wall_start,cpu_start,wall,now(CLOCK_PROCESS_CPUTIME_ID),vnni_mode);
-        if (delay<0) return cancel();
+        if (delay<0) {
+            if (locked) {
+                const timespec ts={0, 40000};
+                if (nanosleep(&ts,nullptr)!=0 && stop.load()) return false;
+                continue;
+            }
+            return cancel();
+        }
         if (!delay) return true;
-        if (closing.load()) return false;
-        if (vnni_mode && approaching.load() && delay > 20000) delay = 20000;
+        if (!locked && closing.load()) return false;
+        if (vnni_mode && (approaching.load() || locked) && delay > 20000) delay = 20000;
         const timespec ts={0,delay};
-        if (nanosleep(&ts,nullptr)!=0) return cancel();
+        if (nanosleep(&ts,nullptr)!=0) return locked ? !stop.load() : cancel();
     }
     return false;
 }
@@ -1056,11 +1102,19 @@ void transpose16x16_u8(const uint32_t* src16x16, uint8_t* dst_base, size_t k4_st
 
 [[maybe_unused]] VNNI_ISA __attribute__((noinline)) void vnni_zeroupper() { _mm256_zeroupper(); }
 
-// Contiguous 16-col panel packer (nr_layer=16 across ALL L0..L5):
-// - Both workers pack L5 (2x 64 KiB panels) in parallel; L5..L2 use _mm512_stream_si512 (512B contiguous bursts,
-//   zero RFO DRAM read, zero L3 pollution) while L1 (16 MiB) + L0 (256 KiB) stay warm in 32 MiB CCD L3!
+// Contiguous 16-col panel packer (nr_layer=16 across ALL L0..L5, 512B contiguous bursts, 0 rsum):
+// - In Split-CCD L0..L2 || L3..L5 mode (n_workers == 2):
+//     Worker 0 packs L2 -> L1 -> L0 directly into CCD 0's L3 (first vnni_nta_w0 panels of L2 streamed NT)
+//     Worker 1 packs L4 -> L3 -> L5 directly into CCD 1's L3 (first vnni_nta_w1 panels of L4 streamed NT)
+//   No post-pack barrier needed: Worker 0 starts chunk 0 immediately after L0!
+// - Otherwise: both workers stripe-pack L5..L0 in parallel, keeping L1+L0 L3-warm.
 bool pack_vnni_worker(Model* dst, const tpow::SeedWords& sw, unsigned worker_id, unsigned n_workers) {
-    for (int l = 5; l >= 0; --l) {
+    const bool split_pack = vnni_use_pipe && (n_workers == 2u);
+    const int w0_layers[3] = {2, 1, 0};
+    const int w1_layers[3] = {4, 3, 5};
+    const int n_steps = split_pack ? 3 : 6;
+    for (int si = 0; si < n_steps; ++si) {
+        const int l = split_pack ? ((worker_id == 0u) ? w0_layers[si] : w1_layers[si]) : (5 - si);
         const unsigned in = in_width(l), out = out_width(l);
         const unsigned stripes = in / 32u, k64_blocks = in / 64u;
         constexpr unsigned nr_layer = 16u; // 30x16/24x16/16x16 layout: 256 x 64 KiB (L1..L4), 256 x 1 KiB (L0), 2 x 64 KiB (L5)
@@ -1075,13 +1129,18 @@ bool pack_vnni_worker(Model* dst, const tpow::SeedWords& sw, unsigned worker_id,
 #else
         const auto mw_sha = sha_ni ? amx_sha::make_prg_sha_mid(mw_raw) : amx_sha::PrgShaMid{};
 #endif
-        for (unsigned p = worker_id; p < n_panels; p += n_workers) {
-            if (closing.load() || stop.load()) return false;
+        const unsigned p_begin = split_pack ? 0u : worker_id;
+        const unsigned p_step  = split_pack ? 1u : n_workers;
+        for (unsigned p = p_begin; p < n_panels; p += p_step) {
+            if (stop.load() || (!tail_locked.load() && closing.load())) return false;
             const unsigned j0 = p * nr_layer;
             uint8_t* panel_w = dst_w + size_t(j0) * in;
 #if TPOW_VNNI_PACK16
-            if (l >= 2) pack_vnni_panel_fast512<true>(fm_w, j0, stripes, k64_blocks, panel_w);
-            else        pack_vnni_panel_fast512<false>(fm_w, j0, stripes, k64_blocks, panel_w);
+            const bool stream_panel = split_pack
+                ? ((l == 2 && p < vnni_nta_w0) || (l == 4 && p < vnni_nta_w1))
+                : (l >= 2);
+            if (stream_panel) pack_vnni_panel_fast512<true>(fm_w, j0, stripes, k64_blocks, panel_w);
+            else              pack_vnni_panel_fast512<false>(fm_w, j0, stripes, k64_blocks, panel_w);
 #else
             alignas(64) uint32_t tmp[16][16];
             for (unsigned k64 = 0; k64 < k64_blocks; ++k64) {
@@ -1342,11 +1401,51 @@ void accum_rowcorr_stripe(uint64_t k64_cnt, const uint8_t* y_stripe, uint32_t* r
     "vpbroadcastd (%[qm]), %%zmm30\n\t" \
     "vmovdqu32 0(%[bias]), %%zmm31\n\t"
 
-#define VNNI_EPI16_ROW(R, STRIDE, I) \
-    "vpmulld %%zmm30, %%zmm" #I ", %%zmm" #I "\n\t" \
-    "vpaddd  %%zmm31, %%zmm" #I ", %%zmm" #I "\n\t" \
-    "vpsrld  $24, %%zmm" #I ", %%zmm" #I "\n\t" \
-    "vpmovdb %%zmm" #I ", " #R "*" #STRIDE "(%[y])\n\t"
+// Zero-microcoded-vpmovdb 3-phase epilogue:
+// Phase 1: all vpmulld (frees zmm30); Phase 2: all vpaddd (frees zmm31);
+// Phase 3: paired vpsrld + reg-to-reg vpmovdb zmm->xmm30/31 + fast EVEX disp8*16 vmovdqu32 store!
+#define VNNI_EPI16_MUL2(I0, I1) \
+    "vpmulld %%zmm30, %%zmm" #I0 ", %%zmm" #I0 "\n\t" \
+    "vpmulld %%zmm30, %%zmm" #I1 ", %%zmm" #I1 "\n\t"
+
+#define VNNI_EPI16_ADD2(I0, I1) \
+    "vpaddd  %%zmm31, %%zmm" #I0 ", %%zmm" #I0 "\n\t" \
+    "vpaddd  %%zmm31, %%zmm" #I1 ", %%zmm" #I1 "\n\t"
+
+#define VNNI_EPI16_ST2(R0, R1, STRIDE, I0, I1) \
+    "vpsrld    $24, %%zmm" #I0 ", %%zmm" #I0 "\n\t" \
+    "vpsrld    $24, %%zmm" #I1 ", %%zmm" #I1 "\n\t" \
+    "vpmovdb   %%zmm" #I0 ", %%xmm30\n\t" \
+    "vpmovdb   %%zmm" #I1 ", %%xmm31\n\t" \
+    "vmovdqu32 %%xmm30, " #R0 "*" #STRIDE "(%[y])\n\t" \
+    "vmovdqu32 %%xmm31, " #R1 "*" #STRIDE "(%[y])\n\t"
+
+#define VNNI_EPI_16_MUL \
+    VNNI_EPI16_MUL2(0,1)  VNNI_EPI16_MUL2(2,3)  VNNI_EPI16_MUL2(4,5)  VNNI_EPI16_MUL2(6,7) \
+    VNNI_EPI16_MUL2(8,9)  VNNI_EPI16_MUL2(10,11) VNNI_EPI16_MUL2(12,13) VNNI_EPI16_MUL2(14,15)
+#define VNNI_EPI_16_ADD \
+    VNNI_EPI16_ADD2(0,1)  VNNI_EPI16_ADD2(2,3)  VNNI_EPI16_ADD2(4,5)  VNNI_EPI16_ADD2(6,7) \
+    VNNI_EPI16_ADD2(8,9)  VNNI_EPI16_ADD2(10,11) VNNI_EPI16_ADD2(12,13) VNNI_EPI16_ADD2(14,15)
+#define VNNI_EPI_16_ST(STRIDE) \
+    VNNI_EPI16_ST2(0,1,STRIDE,0,1)   VNNI_EPI16_ST2(2,3,STRIDE,2,3) \
+    VNNI_EPI16_ST2(4,5,STRIDE,4,5)   VNNI_EPI16_ST2(6,7,STRIDE,6,7) \
+    VNNI_EPI16_ST2(8,9,STRIDE,8,9)   VNNI_EPI16_ST2(10,11,STRIDE,10,11) \
+    VNNI_EPI16_ST2(12,13,STRIDE,12,13) VNNI_EPI16_ST2(14,15,STRIDE,14,15)
+
+#define VNNI_EPI_24_MUL VNNI_EPI_16_MUL \
+    VNNI_EPI16_MUL2(16,17) VNNI_EPI16_MUL2(18,19) VNNI_EPI16_MUL2(20,21) VNNI_EPI16_MUL2(22,23)
+#define VNNI_EPI_24_ADD VNNI_EPI_16_ADD \
+    VNNI_EPI16_ADD2(16,17) VNNI_EPI16_ADD2(18,19) VNNI_EPI16_ADD2(20,21) VNNI_EPI16_ADD2(22,23)
+#define VNNI_EPI_24_ST(STRIDE) VNNI_EPI_16_ST(STRIDE) \
+    VNNI_EPI16_ST2(16,17,STRIDE,16,17) VNNI_EPI16_ST2(18,19,STRIDE,18,19) \
+    VNNI_EPI16_ST2(20,21,STRIDE,20,21) VNNI_EPI16_ST2(22,23,STRIDE,22,23)
+
+#define VNNI_EPI_30_MUL VNNI_EPI_24_MUL \
+    VNNI_EPI16_MUL2(24,25) VNNI_EPI16_MUL2(26,27) VNNI_EPI16_MUL2(28,29)
+#define VNNI_EPI_30_ADD VNNI_EPI_24_ADD \
+    VNNI_EPI16_ADD2(24,25) VNNI_EPI16_ADD2(26,27) VNNI_EPI16_ADD2(28,29)
+#define VNNI_EPI_30_ST(STRIDE) VNNI_EPI_24_ST(STRIDE) \
+    VNNI_EPI16_ST2(24,25,STRIDE,24,25) VNNI_EPI16_ST2(26,27,STRIDE,26,27) VNNI_EPI16_ST2(28,29,STRIDE,28,29)
 
 #define VNNI_Mx16_STEP2_PIPE(FMA_MAC, WOFF0, QOFF0) \
     "vmovdqa64 " #WOFF0 "+0(%[wp]), %%zmm31\n\t" \
@@ -1411,15 +1510,7 @@ void accum_rowcorr_stripe(uint64_t k64_cnt, const uint8_t* y_stripe, uint32_t* r
     "vpdpbusd  448+" #QOFF "(%[ap0])%{1to16%}, %%" #WREG ", %%zmm15\n\t"
 
 #define VNNI_EPI_16x16_ALL(STRIDE) \
-    VNNI_EPI16_PROLOGUE \
-    VNNI_EPI16_ROW(0,  STRIDE, 0)  VNNI_EPI16_ROW(1,  STRIDE, 1) \
-    VNNI_EPI16_ROW(2,  STRIDE, 2)  VNNI_EPI16_ROW(3,  STRIDE, 3) \
-    VNNI_EPI16_ROW(4,  STRIDE, 4)  VNNI_EPI16_ROW(5,  STRIDE, 5) \
-    VNNI_EPI16_ROW(6,  STRIDE, 6)  VNNI_EPI16_ROW(7,  STRIDE, 7) \
-    VNNI_EPI16_ROW(8,  STRIDE, 8)  VNNI_EPI16_ROW(9,  STRIDE, 9) \
-    VNNI_EPI16_ROW(10, STRIDE, 10) VNNI_EPI16_ROW(11, STRIDE, 11) \
-    VNNI_EPI16_ROW(12, STRIDE, 12) VNNI_EPI16_ROW(13, STRIDE, 13) \
-    VNNI_EPI16_ROW(14, STRIDE, 14) VNNI_EPI16_ROW(15, STRIDE, 15)
+    VNNI_EPI16_PROLOGUE VNNI_EPI_16_MUL VNNI_EPI_16_ADD VNNI_EPI_16_ST(STRIDE)
 
 // Wave #62 L2-hot pi-outer / p-inner L0: 256 KiB W0 + 1.0 KiB X0_pi + 64 KiB Y0_pi = 321 KiB << 1 MiB L2!
 // Writes Y0_pi 100% sequentially (zero 64 KiB/120 KiB strided DTLB misses), leaving Y0_pi L2-hot for immediate rowcorr.
@@ -1578,11 +1669,7 @@ void panel_head_16x16(uint64_t pi_cnt, const uint8_t* a_base, const uint8_t* wp_
     "vpdpbusd  -64+" #QOFF "(%[ap1])%{1to16%}, %%" #WREG ", %%zmm23\n\t"
 
 #define VNNI_EPI_24x16_ALL(STRIDE) \
-    VNNI_EPI_16x16_ALL(STRIDE) \
-    VNNI_EPI16_ROW(16, STRIDE, 16) VNNI_EPI16_ROW(17, STRIDE, 17) \
-    VNNI_EPI16_ROW(18, STRIDE, 18) VNNI_EPI16_ROW(19, STRIDE, 19) \
-    VNNI_EPI16_ROW(20, STRIDE, 20) VNNI_EPI16_ROW(21, STRIDE, 21) \
-    VNNI_EPI16_ROW(22, STRIDE, 22) VNNI_EPI16_ROW(23, STRIDE, 23)
+    VNNI_EPI16_PROLOGUE VNNI_EPI_24_MUL VNNI_EPI_24_ADD VNNI_EPI_24_ST(STRIDE)
 
 VNNI_ISA __attribute__((noinline))
 void panel_l0_24x16_pi(const uint8_t* a_pi, const uint8_t* w0,
@@ -1743,10 +1830,7 @@ void panel_head_24x16(uint64_t pi_cnt, const uint8_t* a_base, const uint8_t* wp_
     "vpdpbusd  320+" #QOFF "(%[ap1])%{1to16%}, %%" #WREG ", %%zmm29\n\t"
 
 #define VNNI_EPI_30x16_ALL(STRIDE) \
-    VNNI_EPI_24x16_ALL(STRIDE) \
-    VNNI_EPI16_ROW(24, STRIDE, 24) VNNI_EPI16_ROW(25, STRIDE, 25) \
-    VNNI_EPI16_ROW(26, STRIDE, 26) VNNI_EPI16_ROW(27, STRIDE, 27) \
-    VNNI_EPI16_ROW(28, STRIDE, 28) VNNI_EPI16_ROW(29, STRIDE, 29)
+    VNNI_EPI16_PROLOGUE VNNI_EPI_30_MUL VNNI_EPI_30_ADD VNNI_EPI_30_ST(STRIDE)
 
 VNNI_ISA __attribute__((noinline))
 void panel_l0_30x16_pi(const uint8_t* a_pi, const uint8_t* w0,
@@ -1904,7 +1988,18 @@ void panel_head_30x16(uint64_t pi_cnt, const uint8_t* a_base, const uint8_t* wp_
 #undef VNNI_Mx16_STEP2_PIPE
 #undef VNNI_Mx16_STEP2_LAST
 #undef VNNI_EPI16_PROLOGUE
-#undef VNNI_EPI16_ROW
+#undef VNNI_EPI16_MUL2
+#undef VNNI_EPI16_ADD2
+#undef VNNI_EPI16_ST2
+#undef VNNI_EPI_16_MUL
+#undef VNNI_EPI_16_ADD
+#undef VNNI_EPI_16_ST
+#undef VNNI_EPI_24_MUL
+#undef VNNI_EPI_24_ADD
+#undef VNNI_EPI_24_ST
+#undef VNNI_EPI_30_MUL
+#undef VNNI_EPI_30_ADD
+#undef VNNI_EPI_30_ST
 #undef VNNI_CLOBBER_ALL_ZMM
 
 // Exact 8-way/16-way L2-calibrated W-stationary stripe tiling for 30x16 {1to16} AVX-512 VNNI:
@@ -1918,313 +2013,531 @@ constexpr size_t kVnniPageBytes = size_t(96u * 16u) * width; // 6,291,456 B (6.0
 static_assert(2u * kVnniPageBytes <= sizeof(Scratch::vnni_buf));
 static_assert(12u <= max_job);
 
+inline Job atomic_claim_capped(unsigned desired) {
+    ClaimLock lk;
+    const unsigned cap_now = __atomic_load_n(&capacity, __ATOMIC_RELAXED);
+    const unsigned before = next.load();
+    if (before >= cap_now || !desired) return {};
+    const unsigned n = (desired > cap_now - before) ? (cap_now - before) : desired;
+    next.store(before + n);
+    return {before + n, n};
+}
+
+inline bool run_vnni_l0(uint64_t first, unsigned rem, uint8_t* xbuf, uint8_t* y0_page,
+                        uint32_t* rc_x0, uint32_t* rc_y0) {
+#if TPOW_VNNI_PACK16
+    gen_x0_fast512(inputs_fast512, first, rem, xbuf);
+#else
+    if (sha_ni) {
+        amx_sha::gen_x0_xor80(inputs_sha, first, rem, xbuf);
+        xor80_inplace(xbuf, size_t(rem) * 1024u);
+    } else {
+        for (unsigned i = 0; i < rem * 32u; ++i)
+            prg_block_scalar(inputs, first * 32ull + i, xbuf + size_t(i) * 32u);
+    }
+#endif
+    compute_rowcorr_k64(rem * 16u, xbuf, rc_x0);
+    const uint8_t* w0_base = reinterpret_cast<const uint8_t*>(model->w);
+    const uint32_t* b0_base = model->b;
+    const bool use_30 = ((rem % 15u) == 0u);
+    const bool use_24 = !use_30 && ((rem % 3u) == 0u);
+    if (use_30) {
+        const unsigned n_pi = (rem / 15u) * 8u;
+        for (unsigned pi = 0; pi < n_pi; ++pi) {
+            if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+            uint8_t* y_pi = y0_page + size_t(pi) * 122880u;
+            panel_l0_30x16_pi(xbuf + size_t(pi) * 1920u, w0_base, b0_base, y_pi, rc_x0 + size_t(pi) * 30u);
+            accum_rowcorr_stripe<30u, 3>(64ull, y_pi, rc_y0 + size_t(pi) * 30u);
+        }
+    } else if (use_24) {
+        const unsigned n_pi = (rem / 3u) * 2u;
+        for (unsigned pi = 0; pi < n_pi; ++pi) {
+            if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+            uint8_t* y_pi = y0_page + size_t(pi) * 98304u;
+            panel_l0_24x16_pi(xbuf + size_t(pi) * 1536u, w0_base, b0_base, y_pi, rc_x0 + size_t(pi) * 24u);
+            accum_rowcorr_stripe<24u, 3>(64ull, y_pi, rc_y0 + size_t(pi) * 24u);
+        }
+    } else {
+        const unsigned n_pi = rem;
+        for (unsigned pi = 0; pi < n_pi; ++pi) {
+            if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+            uint8_t* y_pi = y0_page + size_t(pi) * 65536u;
+            panel_l0_16x16_pi(xbuf + size_t(pi) * 1024u, w0_base, b0_base, y_pi, rc_x0 + size_t(pi) * 16u);
+            accum_rowcorr_stripe<16u, 3>(64ull, y_pi, rc_y0 + size_t(pi) * 16u);
+        }
+    }
+    return true;
+}
+
+inline bool run_vnni_hidden_layer(int l, unsigned rem, const uint8_t* src_page, uint8_t* dst_page,
+                                  const uint32_t* rc_in, uint32_t* rc_out, bool& pi_rev,
+                                  int next_l_for_pf, unsigned nta_lim, unsigned next_nta_lim) {
+    constexpr unsigned n_panels = width / 16u; // 256 panels of 64 KiB
+    const unsigned stripe = vnni_tile.stripe;
+    const uint8_t* w_layer  = reinterpret_cast<const uint8_t*>(model->w + start(l));
+    const uint32_t* b_layer = model->b + size_t(l) * width;
+    const bool use_30 = ((rem % 15u) == 0u);
+    const bool use_24 = !use_30 && ((rem % 3u) == 0u);
+    const unsigned n_pi = use_30 ? ((rem / 15u) * 8u) : (use_24 ? ((rem / 3u) * 2u) : rem);
+    const unsigned pf_taps = (n_pi >= 4u) ? 4u : n_pi;
+    const unsigned pf_start = n_pi - pf_taps;
+    unsigned stripe_idx = 0u;
+    for (unsigned js = 0; js < n_panels; js += stripe, ++stripe_idx) {
+        if ((stripe_idx & 3u) == 0u && !budget()) return false;
+        const unsigned hi = (js + stripe < n_panels) ? (js + stripe) : n_panels;
+        const unsigned cnt = hi - js;
+        const uint64_t k64_cnt = uint64_t(cnt >> 2);
+        const bool is_first = (js == 0u);
+        const bool is_last  = (hi == n_panels);
+        if (js < nta_lim) {
+            for (unsigned p = js; p < hi; ++p) {
+                const char* wp = reinterpret_cast<const char*>(w_layer + size_t(p) * 65536u);
+                for (size_t off = 0; off < 65536u; off += 4096u) _mm_prefetch(wp + off, _MM_HINT_NTA);
+            }
+        }
+        const uint8_t* pf_base = nullptr;
+        if (hi < n_panels) {
+            if (hi >= nta_lim) pf_base = w_layer + size_t(hi) * 65536u;
+        } else if (next_l_for_pf >= 1 && next_l_for_pf <= 4 && next_nta_lim == 0u) {
+            pf_base = reinterpret_cast<const uint8_t*>(model->w + start(next_l_for_pf));
+        }
+        if (use_30) {
+            const size_t y_stripe_off = size_t(js >> 2) * 1920u;
+            for (unsigned pi_i = 0; pi_i < n_pi; ++pi_i) {
+                if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+                const unsigned pi = pi_rev ? (n_pi - 1u - pi_i) : pi_i;
+                const bool p_rev = ((pi_i & 1u) != 0u);
+                const int p_start = p_rev ? int(hi - 1u) : int(js);
+                const int p_step  = p_rev ? -1 : 1;
+                const uint8_t* a_pi = src_page + size_t(pi) * 122880u;
+                uint8_t*       y_pi = dst_page + size_t(pi) * 122880u;
+                const uint32_t* rc_pi = rc_in + size_t(pi) * 30u;
+                uint32_t* rco_pi = rc_out + size_t(pi) * 30u;
+                if (pf_base && pi_i >= pf_start) {
+                    const uint8_t* pfn = pf_base + size_t(pi_i - pf_start) * 16384u;
+                    panel_hidden_30x16_stripe<1>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, pfn, rc_pi);
+                } else {
+                    panel_hidden_30x16_stripe<0>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, nullptr, rc_pi);
+                }
+                if (is_first && is_last)      accum_rowcorr_stripe<30u, 3>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+                else if (is_first)            accum_rowcorr_stripe<30u, 0>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+                else if (is_last)             accum_rowcorr_stripe<30u, 2>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+                else                          accum_rowcorr_stripe<30u, 1>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+            }
+        } else if (use_24) {
+            const size_t y_stripe_off = size_t(js >> 2) * 1536u;
+            for (unsigned pi_i = 0; pi_i < n_pi; ++pi_i) {
+                if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+                const unsigned pi = pi_rev ? (n_pi - 1u - pi_i) : pi_i;
+                const bool p_rev = ((pi_i & 1u) != 0u);
+                const int p_start = p_rev ? int(hi - 1u) : int(js);
+                const int p_step  = p_rev ? -1 : 1;
+                const uint8_t* a_pi = src_page + size_t(pi) * 98304u;
+                uint8_t*       y_pi = dst_page + size_t(pi) * 98304u;
+                const uint32_t* rc_pi = rc_in + size_t(pi) * 24u;
+                uint32_t* rco_pi = rc_out + size_t(pi) * 24u;
+                if (pf_base && pi_i >= pf_start) {
+                    const uint8_t* pfn = pf_base + size_t(pi_i - pf_start) * 16384u;
+                    panel_hidden_24x16_stripe<1>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, pfn, rc_pi);
+                } else {
+                    panel_hidden_24x16_stripe<0>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, nullptr, rc_pi);
+                }
+                if (is_first && is_last)      accum_rowcorr_stripe<24u, 3>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+                else if (is_first)            accum_rowcorr_stripe<24u, 0>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+                else if (is_last)             accum_rowcorr_stripe<24u, 2>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+                else                          accum_rowcorr_stripe<24u, 1>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+            }
+        } else {
+            const size_t y_stripe_off = size_t(js >> 2) * 1024u;
+            for (unsigned pi_i = 0; pi_i < n_pi; ++pi_i) {
+                if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+                const unsigned pi = pi_rev ? (n_pi - 1u - pi_i) : pi_i;
+                const bool p_rev = ((pi_i & 1u) != 0u);
+                const int p_start = p_rev ? int(hi - 1u) : int(js);
+                const int p_step  = p_rev ? -1 : 1;
+                const uint8_t* a_pi = src_page + size_t(pi) * 65536u;
+                uint8_t*       y_pi = dst_page + size_t(pi) * 65536u;
+                const uint32_t* rc_pi = rc_in + size_t(pi) * 16u;
+                uint32_t* rco_pi = rc_out + size_t(pi) * 16u;
+                if (pf_base && pi_i >= pf_start) {
+                    const uint8_t* pfn = pf_base + size_t(pi_i - pf_start) * 16384u;
+                    panel_hidden_16x16_stripe<1>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, pfn, rc_pi);
+                } else {
+                    panel_hidden_16x16_stripe<0>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, nullptr, rc_pi);
+                }
+                if (is_first && is_last)      accum_rowcorr_stripe<16u, 3>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+                else if (is_first)            accum_rowcorr_stripe<16u, 0>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+                else if (is_last)             accum_rowcorr_stripe<16u, 2>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+                else                          accum_rowcorr_stripe<16u, 1>(k64_cnt, y_pi + y_stripe_off, rco_pi);
+            }
+        }
+        pi_rev = !pi_rev;
+    }
+    return true;
+}
+
+inline bool run_vnni_head_digest(Args& arg, uint64_t first, unsigned rem,
+                                 const uint8_t* y4_page, const uint32_t* rc_y4,
+                                 bool pi_rev, uint8_t* output) {
+    auto& s = arg.batch;
+    const uint8_t* w5 = reinterpret_cast<const uint8_t*>(model->w + start(5));
+    const uint32_t* b5 = model->b + 5u * width;
+    const bool use_30 = ((rem % 15u) == 0u);
+    const bool use_24 = !use_30 && ((rem % 3u) == 0u);
+    if (use_30) {
+        constexpr unsigned kHeadSub30 = 15u;
+        static_assert(kHeadSub30 <= (max_job > 15u ? max_job : 15u));
+        const unsigned n_sub = rem / kHeadSub30;
+        for (unsigned si = 0; si < n_sub; ++si) {
+            if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+            const unsigned sb = pi_rev ? (n_sub - 1u - si) : si;
+            const unsigned off = sb * kHeadSub30;
+            const uint8_t* a_sub = y4_page + size_t(off) * 65536u;
+            const uint32_t* rc_sub = rc_y4 + size_t(off) * 16u;
+            uint8_t* h_dst = reinterpret_cast<uint8_t*>(s.head);
+            for (unsigned pi = 0u; pi < 8u; ++pi) {
+                const uint8_t* a_p = a_sub + size_t(pi) * 122880u;
+                const uint32_t* rc_p = rc_sub + size_t(pi) * 30u;
+                uint8_t* h_p = h_dst + size_t(pi) * 960u;
+                if ((pi & 1u) == 0u) {
+                    panel_head_30x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
+                    panel_head_30x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
+                } else {
+                    panel_head_30x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
+                    panel_head_30x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
+                }
+            }
+            if (sha_ni) {
+                amx_sha::digest_batch_sha2(digest_sha, digest, first + off, kHeadSub30, s.head, output + off * 16u);
+            } else {
+                for (unsigned i = 0; i < kHeadSub30; ++i)
+                    tpow::unit_digest_512_mid(digest, first + off + i, s.head + i * 128u, output + (off + i) * 16u);
+            }
+        }
+    } else if (use_24) {
+        constexpr unsigned kHeadSub24 = 9u;
+        static_assert(kHeadSub24 <= max_job && (kHeadSub24 % 3u) == 0u);
+        const unsigned n_sub = (rem + kHeadSub24 - 1u) / kHeadSub24;
+        for (unsigned si = 0; si < n_sub; ++si) {
+            if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+            const unsigned sb = pi_rev ? (n_sub - 1u - si) : si;
+            const unsigned off = sb * kHeadSub24;
+            const unsigned nu = (rem - off < kHeadSub24) ? (rem - off) : kHeadSub24;
+            const uint8_t* a_sub = y4_page + size_t(off) * 65536u;
+            const uint32_t* rc_sub = rc_y4 + size_t(off) * 16u;
+            uint8_t* h_dst = reinterpret_cast<uint8_t*>(s.head);
+            const unsigned n_pi_h = (nu / 3u) * 2u;
+            for (unsigned pi = 0u; pi < n_pi_h; ++pi) {
+                const uint8_t* a_p = a_sub + size_t(pi) * 98304u;
+                const uint32_t* rc_p = rc_sub + size_t(pi) * 24u;
+                uint8_t* h_p = h_dst + size_t(pi) * 768u;
+                if ((pi & 1u) == 0u) {
+                    panel_head_24x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
+                    panel_head_24x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
+                } else {
+                    panel_head_24x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
+                    panel_head_24x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
+                }
+            }
+            if (sha_ni) {
+                amx_sha::digest_batch_sha2(digest_sha, digest, first + off, nu, s.head, output + off * 16u);
+            } else {
+                for (unsigned i = 0; i < nu; ++i)
+                    tpow::unit_digest_512_mid(digest, first + off + i, s.head + i * 128u, output + (off + i) * 16u);
+            }
+        }
+    } else {
+        constexpr unsigned kHeadSub16 = 8u;
+        static_assert(kHeadSub16 <= max_job);
+        const unsigned n_sub = (rem + kHeadSub16 - 1u) / kHeadSub16;
+        for (unsigned si = 0; si < n_sub; ++si) {
+            if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+            const unsigned sb = pi_rev ? (n_sub - 1u - si) : si;
+            const unsigned off = sb * kHeadSub16;
+            const unsigned nu = (rem - off < kHeadSub16) ? (rem - off) : kHeadSub16;
+            const uint8_t* a_sub = y4_page + size_t(off) * 65536u;
+            const uint32_t* rc_sub = rc_y4 + size_t(off) * 16u;
+            uint8_t* h_dst = reinterpret_cast<uint8_t*>(s.head);
+            for (unsigned pi = 0u; pi < nu; ++pi) {
+                const uint8_t* a_p = a_sub + size_t(pi) * 65536u;
+                const uint32_t* rc_p = rc_sub + size_t(pi) * 16u;
+                uint8_t* h_p = h_dst + size_t(pi) * 512u;
+                if ((pi & 1u) == 0u) {
+                    panel_head_16x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
+                    panel_head_16x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
+                } else {
+                    panel_head_16x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
+                    panel_head_16x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
+                }
+            }
+            if (sha_ni) {
+                amx_sha::digest_batch_sha2(digest_sha, digest, first + off, nu, s.head, output + off * 16u);
+            } else {
+                for (unsigned i = 0; i < nu; ++i)
+                    tpow::unit_digest_512_mid(digest, first + off + i, s.head + i * 128u, output + (off + i) * 16u);
+            }
+        }
+    }
+    return true;
+}
+
 bool calculate_vnni(Args& arg, uint64_t first, unsigned units, uint8_t* output) {
     auto& s = arg.batch;
     uint8_t* base_arena = s.vnni_buf;
     uint8_t* page[2] = { base_arena, base_arena + kVnniPageBytes };
     uint32_t* rc_buf[2] = { s.row_corr, s.row_corr_next };
-    const unsigned stripe = vnni_tile.stripe;
 
     for (unsigned u0 = 0; u0 < units; u0 += kVnniClaimMax) {
-        if (closing.load() || stop.load()) return false;
+        if (stop.load() || (!tail_locked.load() && closing.load())) return false;
         const unsigned rem = (units - u0 < kVnniClaimMax) ? (units - u0) : kVnniClaimMax;
-
-        uint8_t* xbuf = page[1];
-#if TPOW_VNNI_PACK16
-        gen_x0_fast512(inputs_fast512, first + u0, rem, xbuf);
-#else
-        if (sha_ni) {
-            amx_sha::gen_x0_xor80(inputs_sha, first + u0, rem, xbuf);
-            xor80_inplace(xbuf, size_t(rem) * 1024u);
-        } else {
-            for (unsigned i = 0; i < rem * 32u; ++i)
-                prg_block_scalar(inputs, (first + u0) * 32ull + i, xbuf + size_t(i) * 32u);
+        if (!run_vnni_l0(first + u0, rem, page[1], page[0], rc_buf[0], rc_buf[1])) return false;
+        bool pi_rev = true;
+        for (int l = 1; l <= 4; ++l) {
+            if (!run_vnni_hidden_layer(l, rem, page[(l - 1) & 1], page[l & 1],
+                                       rc_buf[l & 1], rc_buf[(l + 1) & 1], pi_rev,
+                                       (l < 4) ? (l + 1) : 0, 0u, 0u)) return false;
         }
-#endif
-        compute_rowcorr_k64(rem * 16u, xbuf, rc_buf[0]);
-        constexpr unsigned n_panels = width / 16u; // 256 panels of 16 cols
-        const uint8_t* w0_base = reinterpret_cast<const uint8_t*>(model->w);
-        const uint32_t* b0_base = model->b;
-        const bool use_30 = ((rem % 15u) == 0u);
-        const bool use_24 = !use_30 && ((rem % 3u) == 0u);
-        if (use_30) {
-            const unsigned n_pi30 = (rem / 15u) * 8u; // 8x30 = 240 rows per 15 units
-            // Wave #62 L2-hot pi-outer L0 + immediate L2-hot Y0 rowcorr (0 L3 reads, 0 DTLB thrash!)
-            for (unsigned pi = 0; pi < n_pi30; ++pi) {
-                if (closing.load() || stop.load()) return false;
-                uint8_t* y_pi = page[0] + size_t(pi) * 122880u;
-                panel_l0_30x16_pi(xbuf + size_t(pi) * 1920u, w0_base, b0_base, y_pi, rc_buf[0] + size_t(pi) * 30u);
-                accum_rowcorr_stripe<30u, 3>(64ull, y_pi, rc_buf[1] + size_t(pi) * 30u);
-            }
-            bool pi_rev = true;
-            for (int l = 1; l <= 4; ++l) {
-                const uint8_t* src_page = page[(l - 1) & 1];
-                uint8_t*       dst_page = page[l & 1];
-                const uint32_t* rc_in   = rc_buf[l & 1];
-                uint32_t*       rc_out  = rc_buf[(l + 1) & 1];
-                const uint8_t* w_layer  = reinterpret_cast<const uint8_t*>(model->w + start(l));
-                const uint32_t* b_layer = model->b + size_t(l) * width;
-                unsigned stripe_idx = 0u;
-                for (unsigned js = 0; js < n_panels; js += stripe, ++stripe_idx) {
-                    if ((stripe_idx & 1u) == 0u && !budget()) return false;
-                    const unsigned hi = (js + stripe < n_panels) ? (js + stripe) : n_panels;
-                    const unsigned cnt = hi - js;
-                    const uint64_t k64_cnt = uint64_t(cnt >> 2);
-                    const size_t y_stripe_off = size_t(js >> 2) * 1920u;
-                    const bool is_first = (js == 0u);
-                    const bool is_last  = (hi == n_panels);
-                    const uint8_t* pf_base = nullptr;
-                    if (hi < n_panels) {
-                        pf_base = w_layer + size_t(hi) * 65536u;
-                    } else if (l < 4) {
-                        pf_base = reinterpret_cast<const uint8_t*>(model->w + start(l + 1));
-                    }
-                    const unsigned pf_taps = (n_pi30 >= 4u) ? 4u : n_pi30;
-                    const unsigned pf_start = n_pi30 - pf_taps;
-                    for (unsigned pi_i = 0; pi_i < n_pi30; ++pi_i) {
-                        if (closing.load() || stop.load()) return false;
-                        const unsigned pi = pi_rev ? (n_pi30 - 1u - pi_i) : pi_i;
-                        const bool p_rev = ((pi_i & 1u) != 0u);
-                        const int p_start = p_rev ? int(hi - 1u) : int(js);
-                        const int p_step  = p_rev ? -1 : 1;
-                        const uint8_t* a_pi = src_page + size_t(pi) * 122880u;
-                        uint8_t*       y_pi = dst_page + size_t(pi) * 122880u;
-                        const uint32_t* rc_pi = rc_in + size_t(pi) * 30u;
-                        uint32_t* rco_pi = rc_out + size_t(pi) * 30u;
-                        if (pf_base && pi_i >= pf_start) {
-                            const uint8_t* pfn = pf_base + size_t(pi_i - pf_start) * 16384u;
-                            panel_hidden_30x16_stripe<1>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, pfn, rc_pi);
-                        } else {
-                            panel_hidden_30x16_stripe<0>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, nullptr, rc_pi);
-                        }
-                        // Wave #62 L1D-hot stripe-fused rowcorr (y_pi + y_stripe_off = 5.625 KiB just written!)
-                        if (is_first && is_last)      accum_rowcorr_stripe<30u, 3>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                        else if (is_first)            accum_rowcorr_stripe<30u, 0>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                        else if (is_last)             accum_rowcorr_stripe<30u, 2>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                        else                          accum_rowcorr_stripe<30u, 1>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                    }
-                    pi_rev = !pi_rev;
-                }
-            }
-            constexpr unsigned kHeadSub30 = 15u; // 15 units = 8 x 30-row pi = 7.5 KiB in s.head (L1-hot)
-            static_assert(kHeadSub30 <= (max_job > 15u ? max_job : 15u));
-            const unsigned n_sub = rem / kHeadSub30;
-            const uint8_t* w5 = reinterpret_cast<const uint8_t*>(model->w + start(5));
-            const uint32_t* b5 = model->b + 5u * width;
-            for (unsigned si = 0; si < n_sub; ++si) {
-                if (closing.load() || stop.load()) return false;
-                const unsigned sb = pi_rev ? (n_sub - 1u - si) : si;
-                const unsigned off = sb * kHeadSub30;
-                const uint8_t* a_sub = page[0] + size_t(off) * 65536u;
-                const uint32_t* rc_sub = rc_buf[1] + size_t(off) * 16u;
-                uint8_t* h_dst = reinterpret_cast<uint8_t*>(s.head);
-                for (unsigned pi = 0u; pi < 8u; ++pi) {
-                    const uint8_t* a_p = a_sub + size_t(pi) * 122880u;
-                    const uint32_t* rc_p = rc_sub + size_t(pi) * 30u;
-                    uint8_t* h_p = h_dst + size_t(pi) * 960u;
-                    if ((pi & 1u) == 0u) {
-                        panel_head_30x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
-                        panel_head_30x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
-                    } else {
-                        panel_head_30x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
-                        panel_head_30x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
-                    }
-                }
-                if (sha_ni) {
-                    amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, kHeadSub30,
-                                               s.head, output + (u0 + off) * 16u);
-                } else {
-                    for (unsigned i = 0; i < kHeadSub30; ++i)
-                        tpow::unit_digest_512_mid(digest, first + u0 + off + i,
-                                                  s.head + i * 128u, output + (u0 + off + i) * 16u);
-                }
-            }
-        } else if (use_24) {
-            const unsigned n_pi24 = (rem / 3u) * 2u; // 2x24 = 48 rows per 3 units
-            for (unsigned pi = 0; pi < n_pi24; ++pi) {
-                if (closing.load() || stop.load()) return false;
-                uint8_t* y_pi = page[0] + size_t(pi) * 98304u;
-                panel_l0_24x16_pi(xbuf + size_t(pi) * 1536u, w0_base, b0_base, y_pi, rc_buf[0] + size_t(pi) * 24u);
-                accum_rowcorr_stripe<24u, 3>(64ull, y_pi, rc_buf[1] + size_t(pi) * 24u);
-            }
-            bool pi_rev = true;
-            for (int l = 1; l <= 4; ++l) {
-                const uint8_t* src_page = page[(l - 1) & 1];
-                uint8_t*       dst_page = page[l & 1];
-                const uint32_t* rc_in   = rc_buf[l & 1];
-                uint32_t*       rc_out  = rc_buf[(l + 1) & 1];
-                const uint8_t* w_layer  = reinterpret_cast<const uint8_t*>(model->w + start(l));
-                const uint32_t* b_layer = model->b + size_t(l) * width;
-                unsigned stripe_idx = 0u;
-                for (unsigned js = 0; js < n_panels; js += stripe, ++stripe_idx) {
-                    if ((stripe_idx & 1u) == 0u && !budget()) return false;
-                    const unsigned hi = (js + stripe < n_panels) ? (js + stripe) : n_panels;
-                    const unsigned cnt = hi - js;
-                    const uint64_t k64_cnt = uint64_t(cnt >> 2);
-                    const size_t y_stripe_off = size_t(js >> 2) * 1536u;
-                    const bool is_first = (js == 0u);
-                    const bool is_last  = (hi == n_panels);
-                    const uint8_t* pf_base = nullptr;
-                    if (hi < n_panels) {
-                        pf_base = w_layer + size_t(hi) * 65536u;
-                    } else if (l < 4) {
-                        pf_base = reinterpret_cast<const uint8_t*>(model->w + start(l + 1));
-                    }
-                    const unsigned pf_taps = (n_pi24 >= 4u) ? 4u : n_pi24;
-                    const unsigned pf_start = n_pi24 - pf_taps;
-                    for (unsigned pi_i = 0; pi_i < n_pi24; ++pi_i) {
-                        if (closing.load() || stop.load()) return false;
-                        const unsigned pi = pi_rev ? (n_pi24 - 1u - pi_i) : pi_i;
-                        const bool p_rev = ((pi_i & 1u) != 0u);
-                        const int p_start = p_rev ? int(hi - 1u) : int(js);
-                        const int p_step  = p_rev ? -1 : 1;
-                        const uint8_t* a_pi = src_page + size_t(pi) * 98304u;
-                        uint8_t*       y_pi = dst_page + size_t(pi) * 98304u;
-                        const uint32_t* rc_pi = rc_in + size_t(pi) * 24u;
-                        uint32_t* rco_pi = rc_out + size_t(pi) * 24u;
-                        if (pf_base && pi_i >= pf_start) {
-                            const uint8_t* pfn = pf_base + size_t(pi_i - pf_start) * 16384u;
-                            panel_hidden_24x16_stripe<1>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, pfn, rc_pi);
-                        } else {
-                            panel_hidden_24x16_stripe<0>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, nullptr, rc_pi);
-                        }
-                        if (is_first && is_last)      accum_rowcorr_stripe<24u, 3>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                        else if (is_first)            accum_rowcorr_stripe<24u, 0>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                        else if (is_last)             accum_rowcorr_stripe<24u, 2>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                        else                          accum_rowcorr_stripe<24u, 1>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                    }
-                    pi_rev = !pi_rev;
-                }
-            }
-            constexpr unsigned kHeadSub24 = 9u; // 9 units = 6 x 24-row pi = 4.5 KiB in s.head (L1-hot)
-            static_assert(kHeadSub24 <= max_job && (kHeadSub24 % 3u) == 0u);
-            const unsigned n_sub = (rem + kHeadSub24 - 1u) / kHeadSub24;
-            const uint8_t* w5 = reinterpret_cast<const uint8_t*>(model->w + start(5));
-            const uint32_t* b5 = model->b + 5u * width;
-            for (unsigned si = 0; si < n_sub; ++si) {
-                if (closing.load() || stop.load()) return false;
-                const unsigned sb = pi_rev ? (n_sub - 1u - si) : si;
-                const unsigned off = sb * kHeadSub24;
-                const unsigned nu = (rem - off < kHeadSub24) ? (rem - off) : kHeadSub24;
-                const uint8_t* a_sub = page[0] + size_t(off) * 65536u;
-                const uint32_t* rc_sub = rc_buf[1] + size_t(off) * 16u;
-                uint8_t* h_dst = reinterpret_cast<uint8_t*>(s.head);
-                const unsigned n_pi_h = (nu / 3u) * 2u;
-                for (unsigned pi = 0u; pi < n_pi_h; ++pi) {
-                    const uint8_t* a_p = a_sub + size_t(pi) * 98304u;
-                    const uint32_t* rc_p = rc_sub + size_t(pi) * 24u;
-                    uint8_t* h_p = h_dst + size_t(pi) * 768u;
-                    if ((pi & 1u) == 0u) {
-                        panel_head_24x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
-                        panel_head_24x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
-                    } else {
-                        panel_head_24x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
-                        panel_head_24x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
-                    }
-                }
-                if (sha_ni) {
-                    amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, nu,
-                                               s.head, output + (u0 + off) * 16u);
-                } else {
-                    for (unsigned i = 0; i < nu; ++i)
-                        tpow::unit_digest_512_mid(digest, first + u0 + off + i,
-                                                  s.head + i * 128u, output + (u0 + off + i) * 16u);
-                }
-            }
-        } else {
-            const unsigned n_pi16 = rem; // 1x16 = 16 rows per unit
-            for (unsigned pi = 0; pi < n_pi16; ++pi) {
-                if (closing.load() || stop.load()) return false;
-                uint8_t* y_pi = page[0] + size_t(pi) * 65536u;
-                panel_l0_16x16_pi(xbuf + size_t(pi) * 1024u, w0_base, b0_base, y_pi, rc_buf[0] + size_t(pi) * 16u);
-                accum_rowcorr_stripe<16u, 3>(64ull, y_pi, rc_buf[1] + size_t(pi) * 16u);
-            }
-            bool pi_rev = true;
-            for (int l = 1; l <= 4; ++l) {
-                const uint8_t* src_page = page[(l - 1) & 1];
-                uint8_t*       dst_page = page[l & 1];
-                const uint32_t* rc_in   = rc_buf[l & 1];
-                uint32_t*       rc_out  = rc_buf[(l + 1) & 1];
-                const uint8_t* w_layer  = reinterpret_cast<const uint8_t*>(model->w + start(l));
-                const uint32_t* b_layer = model->b + size_t(l) * width;
-                unsigned stripe_idx = 0u;
-                for (unsigned js = 0; js < n_panels; js += stripe, ++stripe_idx) {
-                    if ((stripe_idx & 1u) == 0u && !budget()) return false;
-                    const unsigned hi = (js + stripe < n_panels) ? (js + stripe) : n_panels;
-                    const unsigned cnt = hi - js;
-                    const uint64_t k64_cnt = uint64_t(cnt >> 2);
-                    const size_t y_stripe_off = size_t(js >> 2) * 1024u;
-                    const bool is_first = (js == 0u);
-                    const bool is_last  = (hi == n_panels);
-                    const uint8_t* pf_base = nullptr;
-                    if (hi < n_panels) {
-                        pf_base = w_layer + size_t(hi) * 65536u;
-                    } else if (l < 4) {
-                        pf_base = reinterpret_cast<const uint8_t*>(model->w + start(l + 1));
-                    }
-                    const unsigned pf_taps = (n_pi16 >= 4u) ? 4u : n_pi16;
-                    const unsigned pf_start = n_pi16 - pf_taps;
-                    for (unsigned pi_i = 0; pi_i < n_pi16; ++pi_i) {
-                        if (closing.load() || stop.load()) return false;
-                        const unsigned pi = pi_rev ? (n_pi16 - 1u - pi_i) : pi_i;
-                        const bool p_rev = ((pi_i & 1u) != 0u);
-                        const int p_start = p_rev ? int(hi - 1u) : int(js);
-                        const int p_step  = p_rev ? -1 : 1;
-                        const uint8_t* a_pi = src_page + size_t(pi) * 65536u;
-                        uint8_t*       y_pi = dst_page + size_t(pi) * 65536u;
-                        const uint32_t* rc_pi = rc_in + size_t(pi) * 16u;
-                        uint32_t* rco_pi = rc_out + size_t(pi) * 16u;
-                        if (pf_base && pi_i >= pf_start) {
-                            const uint8_t* pfn = pf_base + size_t(pi_i - pf_start) * 16384u;
-                            panel_hidden_16x16_stripe<1>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, pfn, rc_pi);
-                        } else {
-                            panel_hidden_16x16_stripe<0>(p_start, p_step, cnt, a_pi, w_layer, b_layer, y_pi, nullptr, rc_pi);
-                        }
-                        if (is_first && is_last)      accum_rowcorr_stripe<16u, 3>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                        else if (is_first)            accum_rowcorr_stripe<16u, 0>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                        else if (is_last)             accum_rowcorr_stripe<16u, 2>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                        else                          accum_rowcorr_stripe<16u, 1>(k64_cnt, y_pi + y_stripe_off, rco_pi);
-                    }
-                    pi_rev = !pi_rev;
-                }
-            }
-            constexpr unsigned kHeadSub16 = 8u;
-            static_assert(kHeadSub16 <= max_job);
-            const unsigned n_sub = (rem + kHeadSub16 - 1u) / kHeadSub16;
-            const uint8_t* w5 = reinterpret_cast<const uint8_t*>(model->w + start(5));
-            const uint32_t* b5 = model->b + 5u * width;
-            for (unsigned si = 0; si < n_sub; ++si) {
-                if (closing.load() || stop.load()) return false;
-                const unsigned sb = pi_rev ? (n_sub - 1u - si) : si;
-                const unsigned off = sb * kHeadSub16;
-                const unsigned nu = (rem - off < kHeadSub16) ? (rem - off) : kHeadSub16;
-                const uint8_t* a_sub = page[0] + size_t(off) * 65536u;
-                const uint32_t* rc_sub = rc_buf[1] + size_t(off) * 16u;
-                uint8_t* h_dst = reinterpret_cast<uint8_t*>(s.head);
-                for (unsigned pi = 0u; pi < nu; ++pi) {
-                    const uint8_t* a_p = a_sub + size_t(pi) * 65536u;
-                    const uint32_t* rc_p = rc_sub + size_t(pi) * 16u;
-                    uint8_t* h_p = h_dst + size_t(pi) * 512u;
-                    if ((pi & 1u) == 0u) {
-                        panel_head_16x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
-                        panel_head_16x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
-                    } else {
-                        panel_head_16x16(1ull, a_p, w5 + 65536u, b5 + 16, h_p + 16u, rc_p);
-                        panel_head_16x16(1ull, a_p, w5,          b5,      h_p,       rc_p);
-                    }
-                }
-                if (sha_ni) {
-                    amx_sha::digest_batch_sha2(digest_sha, digest, first + u0 + off, nu,
-                                               s.head, output + (u0 + off) * 16u);
-                } else {
-                    for (unsigned i = 0; i < nu; ++i)
-                        tpow::unit_digest_512_mid(digest, first + u0 + off + i,
-                                                  s.head + i * 128u, output + (u0 + off + i) * 16u);
-                }
-            }
-        }
+        if (!run_vnni_head_digest(arg, first + u0, rem, page[0], rc_buf[1], pi_rev, output + u0 * 16u)) return false;
     }
     return true;
+}
+
+inline uint8_t* pipe_ring_slot_ptr(unsigned seq) {
+    // 2 x 0.9375 MiB = 1.875 MiB ping-pong SPSC ring inside args[1].batch.vnni_buf after 2 local pages!
+    static_assert(2u * kVnniPipeSlotBytes + kVnniPipeSlots * kVnniPipeSlotBytes <= sizeof(Scratch::vnni_buf));
+    return args[1].batch.vnni_buf + 2u * kVnniPipeSlotBytes + (seq & (kVnniPipeSlots - 1u)) * kVnniPipeSlotBytes;
+}
+
+bool calculate_vnni_stage0(Args& arg, uint64_t first, unsigned rem, unsigned seq, bool& out_pi_rev) {
+    uint8_t* y0_page = arg.batch.vnni_buf;
+    uint8_t* y1_page = arg.batch.vnni_buf + kVnniPipeSlotBytes;
+    uint8_t* xbuf    = arg.batch.vnni_buf + 2u * kVnniPipeSlotBytes;
+    uint32_t* rc0    = arg.batch.row_corr;
+    uint32_t* rc1    = arg.batch.row_corr_next;
+
+    if (!run_vnni_l0(first, rem, xbuf, y0_page, rc0, rc1)) return false;
+    bool pi_rev = true;
+    if (!run_vnni_hidden_layer(1, rem, y0_page, y1_page, rc1, rc0, pi_rev, 2, 0u, vnni_nta_w0)) return false;
+
+    // Wait for ping-pong slot; sleep after brief spin so zero CPU quota is burned!
+    unsigned spins = 0u;
+    while ((seq - vnni_pipe_cons_seq.load()) >= kVnniPipeSlots) {
+        if (stop.load() || (!tail_locked.load() && closing.load())) return false;
+        if (spins < 256u) {
+            ++spins;
+            _mm_pause();
+        } else {
+            const timespec ts = {0, 50000};
+            (void)nanosleep(&ts, nullptr);
+            if (!budget()) return false;
+        }
+    }
+    const unsigned slot = seq & (kVnniPipeSlots - 1u);
+    uint8_t* dst_y2 = pipe_ring_slot_ptr(seq);
+    if (!run_vnni_hidden_layer(2, rem, y1_page, dst_y2, rc0, vnni_pipe_rc[slot], pi_rev, 1, vnni_nta_w0, 0u)) return false;
+    out_pi_rev = pi_rev;
+    return true;
+}
+
+bool calculate_vnni_stage1(Args& arg, const VnniPipeMeta& m, const uint8_t* src_y2,
+                           const uint32_t* src_rc, unsigned seq_to_release, uint8_t* output) {
+    uint8_t* y3_page = arg.batch.vnni_buf;
+    uint8_t* y4_page = arg.batch.vnni_buf + kVnniPipeSlotBytes;
+    uint32_t* rc3    = arg.batch.row_corr;
+    uint32_t* rc4    = arg.batch.row_corr_next;
+    bool pi_rev = m.pi_rev;
+
+    if (!run_vnni_hidden_layer(3, m.count, src_y2, y3_page, src_rc, rc3, pi_rev, 4, 0u, vnni_nta_w1)) return false;
+    vnni_pipe_cons_seq.store(seq_to_release + 1u);
+
+    if (!run_vnni_hidden_layer(4, m.count, y3_page, y4_page, rc3, rc4, pi_rev, 3, vnni_nta_w1, 0u)) return false;
+    return run_vnni_head_digest(arg, m.first, m.count, y4_page, rc4, pi_rev, output);
+}
+
+Job claim_pipe_chunk() {
+    while (next.load() < __atomic_load_n(&capacity, __ATOMIC_ACQUIRE) &&
+           !stop.load() && (tail_locked.load() || !closing.load()) && budget()) {
+        if (unlimited && capacity == 37u) {
+            // check_cpu exercises ALL THREE microkernels + 2-slot ring wrap: 15u (30x16), 15u (30x16), 6u (24x16), 1u (16x16)!
+            const unsigned cur = next.load();
+            const unsigned want = (cur < 30u) ? 15u : ((cur < 36u) ? (36u - cur) : 1u);
+            const Job j = atomic_claim_capped(want);
+            if (j.count) return j;
+            break;
+        }
+        const unsigned cur_est = next.load();
+        const unsigned cap_est = __atomic_load_n(&capacity, __ATOMIC_RELAXED);
+        const unsigned rem_est = (cap_est > cur_est) ? (cap_est - cur_est) : 0u;
+        unsigned n = tail_locked.load()
+            ? ((rem_est <= 18u) ? ((rem_est >= 6u) ? 6u : ((rem_est >= 3u) ? 3u : rem_est)) : kVnniPipeChunk)
+            : kVnniPipeChunk;
+#if TPOW_LATE_JOIN
+        if (!tail_locked.load()) {
+            const uint64_t eta = eta_end_ns.load();
+            if (eta != ~0ull) {
+                const uint64_t wall = now(CLOCK_MONOTONIC);
+                if (wall >= eta) n = 1u;
+                else {
+                    const uint64_t rem_ns = eta - wall;
+                    if (rem_ns <= 15000000ull)       n = 1u;
+                    else if (rem_ns <= 40000000ull)  n = 3u;
+                    else if (rem_ns <= 120000000ull) n = 6u;
+                    else                             n = kVnniPipeChunk;
+                }
+            } else if (drain_stage.load() >= 2u) {
+                n = 3u;
+            } else if (drain_stage.load() == 1u) {
+                n = 6u;
+            }
+        }
+#endif
+        if (n > kVnniPipeChunk) n = kVnniPipeChunk;
+        const Job j = atomic_claim_capped(n);
+        if (j.count) return j;
+        break;
+    }
+    return {};
+}
+
+void consume_vnni_pipe(Args& arg) {
+    if (arg.id == 0u) {
+        unsigned seq = 0u;
+        while (!stop.load()) {
+            const Job job = claim_pipe_chunk();
+            if (!job.count) {
+                vnni_pipe_eof.store(true);
+                return;
+            }
+            bool pi_rev = true;
+            if (!calculate_vnni_stage0(arg, end_unit - job.delta, job.count, seq, pi_rev)) {
+                vnni_pipe_eof.store(true);
+                return;
+            }
+            vnni_pipe_meta[seq & (kVnniPipeSlots - 1u)] = {end_unit - job.delta, job.delta, job.count, pi_rev};
+            vnni_pipe_prod_seq.store(seq + 1u);
+            ++seq;
+        }
+        vnni_pipe_eof.store(true);
+    } else {
+        unsigned seq = 0u;
+        uint64_t last_done_ns = now(CLOCK_MONOTONIC);
+        while (!stop.load()) {
+            unsigned spins = 0u;
+            while (vnni_pipe_prod_seq.load() <= seq) {
+                if (stop.load()) return;
+                if (vnni_pipe_eof.load() && vnni_pipe_prod_seq.load() <= seq) return;
+                if (!tail_locked.load() && closing.load()) { stop.store(true); return; }
+                if (spins < 256u) {
+                    ++spins;
+                    _mm_pause();
+                } else {
+                    const timespec ts = {0, 50000};
+                    (void)nanosleep(&ts, nullptr);
+                    if (!budget()) { stop.store(true); return; }
+                }
+            }
+            const unsigned slot = seq & (kVnniPipeSlots - 1u);
+            const VnniPipeMeta meta = vnni_pipe_meta[slot];
+            const uint8_t* slot_buf = pipe_ring_slot_ptr(seq);
+            uint8_t* dst = results + (max_units - meta.delta) * 16u;
+            if (!calculate_vnni_stage1(arg, meta, slot_buf, vnni_pipe_rc[slot], seq, dst)) {
+                stop.store(true);
+                return;
+            }
+            ready[(meta.delta - meta.count) / grain].store(meta.count);
+            const uint64_t t_now = now(CLOCK_MONOTONIC);
+            if (meta.count >= 6u && t_now > last_done_ns) {
+                const uint64_t per_u = (t_now - last_done_ns) / meta.count;
+                if (per_u > 50000ull && per_u < 100000000ull) {
+                    const uint64_t prev = vnni_ns_per_unit.load();
+                    vnni_ns_per_unit.store(prev ? ((prev * 3ull + per_u) >> 2) : per_u);
+                }
+            }
+            last_done_ns = t_now;
+            ++seq;
+        }
+    }
+}
+
+alignas(64) VnniPipeMeta vnni_coop_job;
+void consume_vnni_coop(Args& arg) {
+    constexpr unsigned kCoopMax = 150u; // 75u/worker = 40x30 rows exact in 30x16!
+    uint64_t last_done_ns = now(CLOCK_MONOTONIC);
+    while (!stop.load()) {
+        if (arg.id == 0u) {
+            Job j{};
+            while (next.load() < __atomic_load_n(&capacity, __ATOMIC_ACQUIRE) &&
+                   !stop.load() && (tail_locked.load() || !closing.load()) && budget()) {
+                unsigned n = kCoopMax;
+                if (unlimited && capacity == 37u) {
+                    // Exercise 30x16 (15+15), 16x16 (4), and 24x16 (3) across both workers!
+                    n = (next.load() < 30u) ? 30u : 7u;
+                } else if (tail_locked.load()) {
+                    const unsigned cur_est = next.load();
+                    const unsigned cap_est = __atomic_load_n(&capacity, __ATOMIC_RELAXED);
+                    const unsigned rem_est = (cap_est > cur_est) ? (cap_est - cur_est) : 0u;
+                    n = (rem_est >= 60u) ? 60u : ((rem_est >= 30u) ? 30u : ((rem_est >= 12u) ? 12u : ((rem_est >= 6u) ? 6u : rem_est)));
+                } else {
+                    const uint64_t eta = eta_end_ns.load();
+                    if (eta != ~0ull) {
+                        const uint64_t wall = now(CLOCK_MONOTONIC);
+                        const uint64_t rem_ns = (eta > wall) ? (eta - wall) : 0ull;
+                        n = (rem_ns <= 60000000ull) ? 6u : ((rem_ns <= 180000000ull) ? 30u : ((rem_ns <= 520000000ull) ? 60u : kCoopMax));
+                    } else if (approaching.load()) {
+                        n = 30u;
+                    }
+                }
+                j = atomic_claim_capped(n);
+                break;
+            }
+            vnni_coop_job = {j.count ? (end_unit - j.delta) : 0ull, j.delta, j.count, true};
+        }
+        if (!synchronize(arg)) return;
+        const VnniPipeMeta meta = vnni_coop_job;
+        if (!meta.count) return;
+
+        unsigned u_half0 = (meta.count + 1u) / 2u;
+        if (meta.count >= 30u && (meta.count % 30u) == 0u) u_half0 = meta.count / 2u;
+        else if (meta.count >= 6u && (meta.count % 6u) == 0u) u_half0 = meta.count / 2u;
+        const unsigned my_off = (arg.id == 0u) ? 0u : u_half0;
+        const unsigned my_rem = (arg.id == 0u) ? u_half0 : (meta.count - u_half0);
+        uint8_t* page[2] = { arg.batch.vnni_buf, arg.batch.vnni_buf + kVnniPageBytes };
+        uint32_t* rc_buf[2] = { arg.batch.row_corr, arg.batch.row_corr_next };
+        bool pi_rev = true;
+
+        if (my_rem > 0u) {
+            if (!run_vnni_l0(meta.first + my_off, my_rem, page[1], page[0], rc_buf[0], rc_buf[1])) { cancel(); return; }
+        }
+        for (int l = 1; l <= 4; ++l) {
+            if (!synchronize(arg)) return;
+            if (stop.load() || (!tail_locked.load() && (closing.load() || !budget()))) { cancel(); return; }
+            if (my_rem > 0u) {
+                if (!run_vnni_hidden_layer(l, my_rem, page[(l - 1) & 1], page[l & 1],
+                                           rc_buf[l & 1], rc_buf[(l + 1) & 1], pi_rev, 0, 0u, 0u)) {
+                    cancel(); return;
+                }
+            }
+        }
+        if (my_rem > 0u) {
+            uint8_t* out_ptr = results + (max_units - meta.delta + my_off) * 16u;
+            if (!run_vnni_head_digest(arg, meta.first + my_off, my_rem, page[0], rc_buf[1], pi_rev, out_ptr)) {
+                cancel(); return;
+            }
+        }
+        if (!synchronize(arg)) return;
+        if (arg.id == 0u) {
+            ready[(meta.delta - meta.count) / grain].store(meta.count);
+            const uint64_t t_now = now(CLOCK_MONOTONIC);
+            if (meta.count >= 30u && t_now > last_done_ns) {
+                const uint64_t per_u = (t_now - last_done_ns) / meta.count;
+                if (per_u > 50000ull && per_u < 100000000ull) {
+                    const uint64_t prev = vnni_ns_per_unit.load();
+                    vnni_ns_per_unit.store(prev ? ((prev * 3ull + per_u) >> 2) : per_u);
+                }
+            }
+            last_done_ns = t_now;
+        }
+    }
 }
 #undef VNNI_ISA
 #endif
@@ -2290,13 +2603,12 @@ bool calculate(Args& arg,uint64_t first,unsigned units,uint8_t* output) {
 
 Job claim(const Args& arg) {
     (void)arg;
-    unsigned before=next.load();
-    while (before<capacity && !closing.load() && budget()) {
+    while (next.load() < __atomic_load_n(&capacity, __ATOMIC_ACQUIRE) && (tail_locked.load() || !closing.load()) && budget()) {
 #if TPOW_LATE_JOIN
         unsigned n;
         if (vnni_mode) {
             if (unlimited && capacity == 37u) {
-                // check_cpu exercises ALL THREE microkernel paths: 30u (30x16), 6u (24x16), 1u (16x16)!
+                const unsigned before = next.load();
                 n = (before == 0u) ? 30u : ((before < 36u) ? (36u - before) : 1u);
             } else {
                 const uint64_t eta = eta_end_ns.load();
@@ -2324,21 +2636,44 @@ Job claim(const Args& arg) {
         unsigned n = vnni_mode ? (approaching.load() ? 3u : vnni_claim0)
                                : (plan.big*(approaching.load() ? 1 : plan.batch));
 #endif
-        if (n>capacity-before) n=capacity-before;
-        if (!n) break;
-        if (next.claim(before,before+n)) return {before+n,n};
+        {
+            ClaimLock lk;
+            const unsigned cap_now = __atomic_load_n(&capacity, __ATOMIC_RELAXED);
+            const unsigned cur = next.load();
+            if (cur >= cap_now || !n) break;
+            const unsigned rem_cap = cap_now - cur;
+            if (vnni_mode && tail_locked.load() && rem_cap <= 18u && n > 6u) n = 6u;
+            if (n > rem_cap) n = rem_cap;
+            next.store(cur + n);
+            return {cur + n, n};
+        }
     }
     return {};
 }
 
 void consume(Args& arg) {
-    while (!stop.load() && !closing.load()) {
+#if T8_NATIVE && TPOW_VNNI_SUFFIX
+    if (vnni_mode && plan.workers == 2) {
+        if (vnni_use_coop) { consume_vnni_coop(arg); return; }
+        if (vnni_use_pipe) { consume_vnni_pipe(arg); return; }
+    }
+#endif
+    while (!stop.load() && (tail_locked.load() || !closing.load())) {
         auto job=claim(arg);
         if (!job.count) break;
         auto* dst=results+(max_units-job.delta)*16;
 #if T8_NATIVE && TPOW_VNNI_SUFFIX
         if (vnni_mode) {
+            const uint64_t t0 = now(CLOCK_MONOTONIC);
             if (!calculate_vnni(arg, end_unit - job.delta, job.count, dst)) break;
+            if (job.count >= 15u) {
+                const uint64_t dt = now(CLOCK_MONOTONIC) - t0;
+                const uint64_t per_u = dt / job.count;
+                if (per_u > 100000ull && per_u < 100000000ull) {
+                    const uint64_t prev = vnni_ns_per_unit.load();
+                    vnni_ns_per_unit.store(prev ? ((prev * 3ull + per_u) >> 2) : per_u);
+                }
+            }
             ready[(job.delta - job.count) / grain].store(job.count);
             continue;
         }
@@ -2476,8 +2811,12 @@ void* worker(void* p) {
         if (&args[i]!=&arg && args[i].physical==arg.physical) { cancel(); return nullptr; }
 #if T8_NATIVE && TPOW_VNNI_SUFFIX
     if (do_cpu_pack) {
-        if (!pack_vnni_worker(mutable_model, cpu_seed, arg.id, unsigned(plan.workers))) return nullptr;
-        if (!synchronize(arg)) return nullptr;
+        if (!pack_vnni_worker(mutable_model, cpu_seed, arg.id, unsigned(plan.workers))) { cancel(); return nullptr; }
+        // In Split-CCD pipe mode, Worker 0 owns L0..L2 and Worker 1 owns L3..L5 exclusively:
+        // skip the post-pack barrier so Worker 0 begins chunk 0 immediately!
+        if (!(vnni_use_pipe && plan.workers == 2)) {
+            if (!synchronize(arg)) return nullptr;
+        }
     }
 #endif
 #ifdef TPOW_AMX_BENCH
@@ -2515,8 +2854,8 @@ void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
     cpu_start=now(CLOCK_PROCESS_CPUTIME_ID);
     wall_start=now(CLOCK_MONOTONIC);
 #if T8_NATIVE && TPOW_VNNI_SUFFIX
-    vnni_claim0 = (cpuOnly ? (cap <= 48u ? 30u : kVnniClaimMax)
-                           : (cap < 65536u ? 30u : kVnniClaimMax));
+    vnni_claim0 = (cpuOnly ? (cap <= 48u ? 30u : vnni_claim_max)
+                           : (cap < 65536u ? 30u : vnni_claim_max));
 #endif
 #if TPOW_LATE_JOIN
     if (vnni_mode && !cpuOnly && cap > 16380u) cap = 16380u;
@@ -2538,9 +2877,15 @@ void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
     }
 #endif
     next.store(0); stop.store(false); closing.store(false); approaching.store(false);
+    vnni_pipe_prod_seq.store(0u);
+    vnni_pipe_cons_seq.store(0u);
+    vnni_pipe_eof.store(false);
+    tail_locked.store(false);
+    __atomic_store_n(&claim_mtx, false, __ATOMIC_RELEASE);
 #if TPOW_LATE_JOIN
     drain_stage.store(0u);
     eta_end_ns.store(~0ull);
+    vnni_ns_per_unit.store(0ull);
 #endif
     for (unsigned i=0;i<capacity/grain;++i) ready[i].store(0);
     for (int i=0;i<plan.workers;++i) {
@@ -2615,6 +2960,57 @@ bool supported() {
     if (vnni_mode) {
         const unsigned l2_kb = detect_l2_kb(args[0].cpu);
         vnni_tile = (l2_kb >= 1536u) ? VnniTile{3u, 24u} : VnniTile{3u, 12u};
+        const int l3_0 = l3_domain(args[0].cpu);
+        const int l3_1 = (found >= 2) ? l3_domain(args[1].cpu) : -1;
+        const bool same_l3 = (l3_0 >= 0 && l3_1 >= 0 && l3_0 == l3_1);
+        vnni_same_l3 = same_l3;
+        vnni_claim_max = same_l3 ? 45u : 90u;
+        size_t l3_sz = 0;
+        {
+            char spath[160];
+            snprintf(spath, sizeof(spath), "/sys/devices/system/cpu/cpu%d/cache/index3/size", args[0].cpu);
+            if (FILE* sf = fopen(spath, "r")) {
+                unsigned long val = 0;
+                char unit = 'K';
+                if (fscanf(sf, "%lu%c", &val, &unit) >= 1 && val > 0) {
+                    l3_sz = (unit == 'M' || unit == 'm') ? (size_t(val) << 20) : (size_t(val) << 10);
+                }
+                fclose(sf);
+            }
+            if (!l3_sz) {
+                unsigned ca = 0, cb = 0, cc = 0, cd = 0;
+                unsigned max_ext = 0, eb = 0, ec = 0, ed = 0;
+                __get_cpuid(0x80000000u, &max_ext, &eb, &ec, &ed);
+                const unsigned leaf = (max_ext >= 0x8000001Du) ? 0x8000001Du : 0x04u;
+                for (unsigned sub = 0; sub < 8u; ++sub) {
+                    if (!__get_cpuid_count(leaf, sub, &ca, &cb, &cc, &cd) || (ca & 0x1fu) == 0u) break;
+                    if (((ca >> 5) & 7u) == 3u) {
+                        const size_t ways = ((cb >> 22) & 0x3ffu) + 1u;
+                        const size_t parts = ((cb >> 12) & 0x3ffu) + 1u;
+                        const size_t line = (cb & 0xfffu) + 1u;
+                        const size_t sets = size_t(cc) + 1u;
+                        l3_sz = ways * parts * line * sets;
+                        break;
+                    }
+                }
+            }
+        }
+        vnni_l3_bytes = l3_sz ? l3_sz : (32ull << 20);
+        const bool huge_l3 = (same_l3 && vnni_l3_bytes >= (76ull << 20)) || (!same_l3 && vnni_l3_bytes >= (38ull << 20));
+        if (huge_l3) {
+            vnni_nta_w0 = 0u;
+            vnni_nta_w1 = 0u;
+        } else if (!same_l3 && vnni_l3_bytes >= (28ull << 20)) {
+            // 32 MiB/CCD L3: W0 holds L0+L1+208/256 L2+acts (31.15 MiB < 32 MiB);
+            // W1 holds L5+L3+184/256 L4+acts+2-slot ring (31.38 MiB < 32 MiB).
+            vnni_nta_w0 = 48u;
+            vnni_nta_w1 = 72u;
+        } else {
+            vnni_nta_w0 = 96u;
+            vnni_nta_w1 = 96u;
+        }
+        vnni_use_coop = same_l3 && (vnni_l3_bytes < (48ull << 20));
+        vnni_use_pipe = !vnni_use_coop;
     }
 #endif
 #ifdef MADV_HUGEPAGE
@@ -2665,8 +3061,9 @@ void launch_cpu(Model* weights, const uint8_t* seed) {
         if (pthread_create(&pool[active],nullptr,worker,&args[active])) { cancel(); break; }
 }
 unsigned completed() {
+    const unsigned cap = __atomic_load_n(&capacity, __ATOMIC_ACQUIRE);
     unsigned n=0;
-    while (n<capacity) {
+    while (n<cap) {
         unsigned size=ready[n/grain].load();
         if (!size) break;
         n+=size;
@@ -2674,20 +3071,15 @@ unsigned completed() {
     return n;
 }
 void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
-    if (stop.load()) return;
+    if (stop.load() || tail_locked.load()) return;
     uint64_t nowWall=now(CLOCK_MONOTONIC);
     if (nowWall<wall_start || confirmed>n) { cancel(); return; }
     unsigned done=completed();
-    // Two full GPU batches remain queued or about to be queued at
-    // the penultimate observation. Step VNNI claims down 96 -> 18 -> 3 cleanly
-    // so full-speed 96u claims run through Bundle 8 and 3u only runs in the final ~110 ms.
     const uint64_t lead = vnni_mode ? (uint64_t(2) * batch + done + grid)
                                     : (uint64_t(2) * batch + done + grid + 2 * plan.big * plan.batch * threads);
 #if TPOW_LATE_JOIN
     if (vnni_mode) {
         const uint64_t rem = n - confirmed;
-        // Predict exact pre_tail_l4 join timestamp (subtract completed CPU suffix + ~2 grids of
-        // final-tail/pre-tail-L4 margin; caller passes effective GPU progress incl. deferred L12!).
         if (confirmed > 0u && nowWall > wall_start) {
             const uint64_t elapsed = nowWall - wall_start;
             const uint64_t margin = uint64_t(done) + 1ull * uint64_t(grid);
@@ -2696,17 +3088,21 @@ void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
             const uint64_t est_rem = uint64_t((static_cast<unsigned __int128>(elapsed) * rem_join) / confirmed);
             eta_end_ns.store(nowWall + est_rem);
         }
-        if (rem <= uint64_t(1) * batch + done + grid) {
+        const uint64_t eta = eta_end_ns.load();
+        if (eta != ~0ull) {
+            if (eta <= nowWall + 140000000ull) {
+                drain_stage.store(2u);
+                approaching.store(true);
+            } else if (eta <= nowWall + 360000000ull) {
+                if (drain_stage.load() < 1u) drain_stage.store(1u);
+                approaching.store(true);
+            }
+        } else if (rem <= uint64_t(2) * grid + done) {
             drain_stage.store(2u);
             approaching.store(true);
         } else if (rem <= lead) {
-            const uint64_t eta = eta_end_ns.load();
-            if (eta == ~0ull) {
-                if (drain_stage.load() < 1u) drain_stage.store(1u);
-                approaching.store(true);
-            } else if (eta <= nowWall + 900000000ull) {
-                approaching.store(true);
-            }
+            if (drain_stage.load() < 1u) drain_stage.store(1u);
+            approaching.store(true);
         }
         return;
     }
@@ -2716,9 +3112,107 @@ void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
 unsigned join() {
     // A packer can leave before reaching phase two. Wake any peer
     // waiting in synchronize() before the host joins the worker pool.
+    tail_locked.store(false);
     stop.store(true);
     closing.store(true);
     return wait_pool();
+}
+unsigned lock_tail(uint64_t safe_gpu_rem_ns, uint64_t gpu_left_units) {
+    if (!active || stop.load() || !vnni_mode) {
+        return join();
+    }
+    const uint64_t w = now(CLOCK_MONOTONIC);
+    const uint64_t p = now(CLOCK_PROCESS_CPUTIME_ID);
+    if (!wall_start || !cpu_start || w <= wall_start || p < cpu_start ||
+        safe_gpu_rem_ns < 8000000ull || gpu_left_units == 0ull) {
+        return join();
+    }
+    // Hard CPU-core ceiling check: never exceed 1.990 avg cores across (elapsed + safe_gpu_rem_ns)!
+    const policy::Wide end_elapsed = policy::Wide(w - wall_start) + policy::Wide(safe_gpu_rem_ns);
+    const policy::Wide max_cpu_ns = (end_elapsed * 1990u) / 1000u;
+    const policy::Wide cur_used = policy::Wide(p - cpu_start) + 3000000ull; // 3.0 ms margin for main thread drain+emit
+    if (cur_used >= max_cpu_ns) {
+        return join();
+    }
+    const uint64_t budget_wall_ns = uint64_t((max_cpu_ns - cur_used) / 2u);
+    const uint64_t wall_cap_ns = (safe_gpu_rem_ns > 56000000ull)
+        ? (safe_gpu_rem_ns - 14000000ull)
+        : ((safe_gpu_rem_ns * 75ull) / 100ull);
+    const uint64_t usable_ns = (budget_wall_ns < wall_cap_ns) ? budget_wall_ns : wall_cap_ns;
+
+    unsigned target = 0u;
+    bool abort_to_join = false;
+    {
+        ClaimLock lk;
+        const unsigned old_cap = __atomic_load_n(&capacity, __ATOMIC_RELAXED);
+        const unsigned cur_claimed = next.load();
+        unsigned comp = 0u;
+        while (comp < cur_claimed) {
+            const unsigned sz = ready[comp / grain].load();
+            if (!sz) break;
+            comp += sz;
+        }
+        if (comp == 0u) {
+            abort_to_join = true;
+        } else {
+            uint64_t ns_per_u = vnni_ns_per_unit.load();
+            if (!ns_per_u || ns_per_u < 200000ull) {
+                ns_per_u = (comp >= 15u && (w - wall_start) > 80000000ull)
+                    ? ((w - wall_start) / comp)
+                    : 1350000ull;
+            }
+            const unsigned in_flight = (cur_claimed > comp) ? (cur_claimed - comp) : 0u;
+            const uint64_t inflight_rem_ns = (uint64_t(in_flight) * ns_per_u * 60ull) / 100ull;
+            const unsigned max_cap = (gpu_left_units < uint64_t(old_cap)) ? unsigned(gpu_left_units) : old_cap;
+            if (cur_claimed > max_cap || inflight_rem_ns > wall_cap_ns) {
+                abort_to_join = true;
+            } else {
+                const unsigned extra_u = (usable_ns > inflight_rem_ns + 1500000ull)
+                    ? unsigned((usable_ns - inflight_rem_ns - 1500000ull) / ns_per_u)
+                    : 0u;
+                target = cur_claimed + extra_u;
+                if (target > max_cap) target = max_cap;
+
+                // GPU 48-unit visit wave alignment: snap target so (gpu_left_units - target) % 48 == 0!
+                const unsigned rem48 = unsigned(gpu_left_units % 48ull);
+                if (target >= rem48) {
+                    const unsigned aligned_down = ((target - rem48) / 48u) * 48u + rem48;
+                    const unsigned aligned_up   = aligned_down + 48u;
+                    const uint64_t up_rem_ns = inflight_rem_ns + uint64_t(aligned_up > cur_claimed ? aligned_up - cur_claimed : 0u) * ns_per_u;
+                    if (aligned_up <= max_cap && up_rem_ns <= usable_ns) {
+                        target = aligned_up;
+                    } else if (aligned_down >= cur_claimed) {
+                        target = aligned_down;
+                    } else {
+                        const uint64_t snap_cap_ns = (safe_gpu_rem_ns > 56000000ull)
+                            ? (safe_gpu_rem_ns - 9000000ull)
+                            : ((safe_gpu_rem_ns * 85ull) / 100ull);
+                        if (aligned_up <= max_cap && up_rem_ns <= snap_cap_ns &&
+                            up_rem_ns <= budget_wall_ns) {
+                            target = aligned_up;
+                        } else {
+                            target = cur_claimed;
+                        }
+                    }
+                }
+                if (target < cur_claimed) target = cur_claimed;
+                if (target == 0u) {
+                    abort_to_join = true;
+                } else {
+                    __atomic_store_n(&capacity, target, __ATOMIC_RELEASE);
+                    tail_locked.store(true);
+                }
+            }
+        }
+    }
+    if (abort_to_join) return join();
+    return target;
+}
+unsigned join_locked() {
+    if (!tail_locked.load()) return join();
+    const unsigned done = wait_pool();
+    tail_locked.store(false);
+    return done;
 }
 const uint8_t* suffix(unsigned n) { return results+(max_units-n)*16; }
 bool check(const Model* weights,const uint8_t* seed,const uint8_t* reference) {
@@ -2782,6 +3276,8 @@ void launch_cpu(Model*,const uint8_t*) {}
 unsigned completed() { return 0; }
 void observe(uint64_t,uint64_t,unsigned,unsigned) {}
 unsigned join() { return 0; }
+unsigned lock_tail(uint64_t, uint64_t) { return 0; }
+unsigned join_locked() { return 0; }
 const uint8_t* suffix(unsigned) { return nullptr; }
 #ifdef TPOW_AMX_BENCH
 int available() {return 0;}
