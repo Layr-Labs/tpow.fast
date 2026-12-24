@@ -1,0 +1,278 @@
+// Allocation, credit and value checks for the eight projection slots.
+// Compile as C++17 with assertions enabled.
+#ifdef NDEBUG
+#error "Run with assertions enabled"
+#endif
+#include "../schedule.cuh"
+#include "../tpow_device.cuh"
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+using namespace tpow_schedule;
+using Slots=HeadSlots;
+constexpr unsigned units=48u, vectors=128u;
+constexpr unsigned steps=264u*kLayerK;
+static_assert(kY3Head==0 && Slots::lag==5 && Slots::size==8);
+
+static void aligned_page() {
+    constexpr size_t page=size_t(2)<<20;
+    // The existing pool rounds its base up. The alignment reserve
+    // remains intact except on a separate, unaligned ring allocation.
+    for (unsigned gap=0;gap<page;gap++) {
+        assert(Slots::fits(gap,9*page)==(gap==0));
+        assert(Slots::fits(gap,10*page));
+        assert(!Slots::fits(gap,9*page-1));
+        assert(!Slots::fits(gap,0));
+    }
+    unsigned reads=0;
+    for (unsigned home=0;home<2;home++) {
+        std::array<unsigned,512> used{};
+        constexpr uint64_t base=0x5ff600000ull;
+        for (unsigned j=0;j<8;j++) {
+            auto slot=base+Slots::reserve_base(j,home);
+            for (unsigned u=0;u<48;u++) {
+                unsigned k=j*64u+(u&~1u);
+                k+=unsigned(__builtin_parity(k&0xabu))^home;
+                assert(k<512 && unsigned(__builtin_parity(k&0xabu))==home);
+                assert(used[k]++==(u&1u));
+                for (unsigned i=0;i<128;i++) {
+                    const uint64_t actual=(slot^Slots::reserve_delta(u))+16u*i;
+                    const uint64_t expected=base+8*page+4096u*k+(u&1u)*2048u+i*16u;
+                    assert(actual==expected && actual>=base+8*page && actual+16<=base+9*page);
+                    ++reads;
+                }
+            }
+        }
+        unsigned taken=0;
+        for (auto v:used) { assert(!v || v==2);taken+=v==2; }
+        assert(taken==192);
+    }
+    assert(reads==98304);
+    std::printf("Aligned page, %u vectors and %zu alignment gaps OK\n",reads,page);
+}
+
+static void pages() {
+    aligned_page();
+    unsigned reads=0;
+    for (unsigned mask=0;mask<256;++mask) {
+        // This aligned base also exercises crossing the low-word boundary.
+        constexpr uint64_t base=0x5ff600000ull;
+        std::array<unsigned,4096> used{};
+        for (unsigned j=0;j<64;++j) {
+            unsigned origin=x1_start(x1_slot(j),mask>>(j/8));
+            for (unsigned wg=0;wg<3;++wg)
+                for (unsigned g=0;g<4;++g) {
+                    unsigned sector=origin+6*wg+3*(g%2)+256*(g/2);
+                    assert(sector<4096 && !used[sector]);
+                    used[sector]=1;
+                }
+        }
+        // Every input read, including the deferred digest's next X1,
+        // stays in a sector reserved by an actual writer.
+        for (unsigned j=0;j<64;++j)
+            for (unsigned col=0;col<4;++col)
+                for (unsigned t=0;t<3;++t) {
+                    unsigned i=x1_start(x1_slot(j),mask>>(j/8));
+                    assert(used.at(i+256*(col/2)+9*(col%2)+3*t)==1);
+                }
+        for (unsigned s=0;s<8;++s) {
+            const unsigned page=Slots::page(s);
+            assert(page==4+s/2);
+            const auto slot=base+Slots::start(s,mask>>page);
+            for (unsigned u=0;u<units;++u) {
+                unsigned blk=u/2;
+                unsigned sector=page*512+(s%2)*256+(blk/3)*32;
+                sector+=(blk%3==0?0:blk%3==1?2:30);
+                if (unsigned(__builtin_parity(sector&0xab))!=((mask>>page)&1u)) ++sector;
+                assert(sector>=4*512 && sector<4096);
+                if (!(u&1)) {
+                    assert(!used[sector]);
+                    used[sector]=2;
+                } else assert(used[sector]==2);
+                for (unsigned i=0;i<vectors;++i) {
+                    auto offset=Slots::relative(u);
+                    const uint64_t addr=(slot^offset)+16*i;
+                    const uint64_t want=base+uint64_t(4096)*sector+2048*(u%2)+16*i;
+                    assert(addr==want && (addr&15u)==0);
+                    // Reconstruct from the line index in clear_part_kernel.
+                    unsigned line=s*768+16*u+i/8;
+                    unsigned n=line/16;
+                    assert(n/48==s && n%48==u && (line%16)*8+i%8==i);
+                    ++reads;
+                }
+            }
+        }
+        unsigned occupied=0;
+        for (auto v:used) occupied+=v==2;
+        assert(occupied==192);
+    }
+    assert(reads==12582912u);
+    std::printf("Projection slots, %u vectors across 256 placements OK\n",reads);
+}
+
+static void intervals() {
+    // At L3 visit v the acquire at t14 of v-1 saw all 16
+    // returns of v-2. Each return follows the reductions of v-5.
+    // The clear precedes this visit's Y3 release. The next
+    // reduction to this slot is three visits later.
+    unsigned active=0, tails=0;
+    for (unsigned v=1;v<=steps;++v) {
+        const unsigned packets=balanced_packets(v);
+        const unsigned r=v-packets;
+        const unsigned packed=packets?Slots::prefix(r):0;
+        if (!packets) {
+            assert(!Slots::tail(0,0) && !Slots::tail(v*units-1,0));
+            continue;
+        }
+        assert(r>Slots::lag && packed==units*(r-5));
+        assert(size_t(packed)*512<size_t(r)*units*2048);
+        assert(!Slots::tail(packed-1,packed) && !Slots::tail(r*units,packed));
+        for (unsigned u=packed;u<r*units;++u) {
+            assert(Slots::tail(u,packed));
+            const unsigned strip=u/units;
+            assert(strip<r && strip+8>=r && strip+5>=r);
+            ++tails;
+        }
+        for (unsigned i=0;i<units;++i) {
+            const unsigned n=v*units-i;
+            assert(n>r*units && !Slots::tail(n-1,packed));
+        }
+        ++active;
+    }
+    for (unsigned s=0;s<steps;++s) {
+        unsigned read=s+Slots::lag;
+        unsigned credit=read-2;
+        assert(credit>=s+1 && s+Slots::size>read);
+        assert((read-5)%8==s%8 && y3_regular_base(3,s)==y3_regular_base(3,s%8));
+    }
+    assert(tails==240*active);
+    std::printf("Projection slots, %u lengths, %u paired, %u tail units OK\n",
+                steps,active,tails);
+}
+
+// Count completed producer visits visible to each warp. Include only
+// the turn barriers used to justify the read. An arrive contributes
+// its predecessors to the sync and need not wait for anybody else.
+static void credits() {
+    static_assert(l4_projection_cut(17u)==5u && kY3Prefix==12u);
+    using Stamp=std::array<unsigned,12>;
+    Stamp clock[12]{}, previous15{};
+    auto merge=[](Stamp& dst,const Stamp& src) {
+        for (int p=0;p<12;++p) if (dst[p]<src[p]) dst[p]=src[p];
+    };
+    unsigned seen=0;
+    for (unsigned v=0;v<steps;++v) {
+        // WG2 consumes the previous visit's arrival from WG1 at t0.
+        if (v) for (int w=8;w<12;++w) merge(clock[w],previous15);
+        // Warp zero returns Y3 at t10. The next L3 t14 acquire
+        // transfers this to all of L3 at t15, before visit v+2.
+        if (v+2>=Slots::lag && v+2<steps) {
+            unsigned target=v+2-Slots::lag;
+            for (int p=0;p<12;++p) {
+                assert(clock[0][p]>=target+1);
+                ++seen;
+            }
+            // In this model the same barriers alone would not
+            // establish completion of a strip one visit newer.
+            assert(clock[0][4]<target+2);
+        }
+        // Both 9 and 10 join WG2 and WG0 before the reductions.
+        Stamp joins{};
+        for (int w=0;w<12;++w) if (w<4 || w>=8) merge(joins,clock[w]);
+        for (int w=0;w<4;++w) merge(clock[w],joins);
+        // 15 is after the WGMMA commit but before the REDG group.
+        for (int w=4;w<8;++w) merge(previous15,clock[w]);
+        for (int w=0;w<12;++w) clock[w][w]=v+1;
+    }
+    assert(seen==(steps-Slots::lag)*12u);
+    std::printf("Projection slots, %u warp completion checks OK\n",seen);
+}
+
+static unsigned select_bytes(unsigned a,unsigned b,unsigned ctrl) {
+    unsigned x=0;
+    for (unsigned i=0;i<4;++i) {
+        unsigned j=(ctrl>>(4*i))&7u;
+        x|=(((j<4?a:b)>>(8*(j&3)))&255u)<<(8*i);
+    }
+    return x;
+}
+
+static void sums() {
+    // Simulate 16 independent L4 producers, one vector reader
+    // per regular L3 unit, and four reuses of every position.
+    constexpr unsigned turns=32;
+    using Pair=std::array<uint64_t,256>;
+    std::vector<Pair> ring(8*units);
+    std::vector<unsigned> reference(turns*units*vectors),packed(reference.size());
+    unsigned state=37, seen=0;
+    auto random_word=[&](){state=1664525u*state+1013904223u;return state;};
+    unsigned bias[32];
+    for (auto& x:bias) x=random_word();
+    auto index=[](unsigned s,unsigned u,unsigned i) {return (s*units+u)*vectors+i;};
+    auto convert=[&](unsigned s,bool consume) {
+        for (unsigned row=0;row<4;++row) for (unsigned col=0;col<12;++col) {
+            unsigned unit=row*12+col;
+            auto& cur=ring[(s%8)*units+unit];
+            for (unsigned i=0;i<vectors;++i) {
+                unsigned v[4];
+                for (unsigned j=0;j<4;++j) {
+                    auto z=cur[2*i+j/2];
+                    unsigned p=unsigned(z>>(32*(j%2)));
+                    unsigned correction=16u*(j%2?0x2c000u:0x42c000u);
+                    unsigned a=bias[head_pair_col(i)+j]-correction;
+                    v[j]=p*tpow::Q_MUL+a*tpow::Q_MUL;
+                }
+                unsigned xy=select_bytes(v[0],v[1],0x3270);
+                unsigned zw=select_bytes(v[2],v[3],0x3270);
+                unsigned value=select_bytes(xy,zw,0x5713);
+                assert(value==reference[index(s,unit,head_pair_word(i))]);
+                packed[index(s,unit,i)]=value;
+                if (consume) cur[2*i]=cur[2*i+1]=0;
+            }
+        }
+    };
+    for (unsigned s=0;s<turns;++s) {
+        if (s>=Slots::lag) convert(s-Slots::lag,true);
+        for (unsigned unit=0;unit<units;++unit) {
+            auto& cur=ring[(s%8)*units+unit];
+            for (unsigned lane=0;lane<32;++lane) for (unsigned k=0;k<8;++k) {
+                const unsigned idx=32*k+lane;
+                auto& z=cur[idx];
+                assert(z==0);
+                int32_t x=0,y=0;
+                for (unsigned p=0;p<16;++p) {
+                    auto draw=[&](){
+                        return s==0?-4194304:s==1?4194304:int(random_word()%8388609)-4194304;
+                    };
+                    const int a=draw(),b=draw();
+                    x+=a;y+=b;
+                    z+=uint32_t(0x42c000u+a) | (uint64_t(0x2c000u+b)<<32);
+                    ++seen;
+                }
+                unsigned i=idx/2, c=8*(k/2)+2*(lane%4), r=lane/4+8*(k%2);
+                // Two adjacent lanes supply four bytes of one digest word.
+                assert(head_pair_col(i)+2*(lane%2)==c);
+                assert(head_pair_word(i)==r*8u+(k/2)*2u+(lane%4)/2u);
+                unsigned& dest=reference[index(s,unit,head_pair_word(i))];
+                dest|=(uint32_t(uint8_t(tpow::q(x,bias[c]))) |
+                     (uint32_t(uint8_t(tpow::q(y,bias[c+1])))<<8))<<(16*(lane%2));
+            }
+        }
+    }
+    for (unsigned s=turns-Slots::lag;s<turns;++s) convert(s,false);
+    std::array<unsigned,vectors> words{};
+    for (unsigned f=0;f<vectors;++f) {
+        unsigned g=(f&7u)|((f&24u)<<2)|((f&96u)>>2);
+        assert(++words.at(head_pair_word(g))==1);
+    }
+    for (unsigned u=0;u<turns*units;++u)
+        for (unsigned f=0;f<vectors;++f) {
+            unsigned g=(f&7u)|((f&24u)<<2)|((f&96u)>>2);
+            assert(packed[u*vectors+g]==reference[u*vectors+head_pair_word(g)]);
+        }
+    std::printf("Projection slots, %u paired additions, %zu words OK\n",seen,packed.size());
+}
+
+int main() { pages(); intervals(); credits(); sums(); }
