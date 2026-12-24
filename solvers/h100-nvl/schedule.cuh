@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -150,6 +150,17 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
     constexpr unsigned pitch = 32u - 2u * kY3Overlap;
     return ((row >> 1u) * (32u + pitch) + (visit & 1u) * pitch) * kActStride;
 }
+
+// Two producers fill one physical input half. The 32 L1 readers of
+// those rows return one credit each before the same half can be reused.
+struct X1Progress {
+    static constexpr unsigned writers=2, readers=32, span=writers+readers;
+    SCHED_HD static constexpr unsigned word(unsigned pair, unsigned half) {
+        return 32u * (2u*pair + half);
+    }
+    SCHED_HD static constexpr unsigned writable(unsigned visit) { return span*visit; }
+    SCHED_HD static constexpr unsigned readable(unsigned visit) { return writable(visit)+writers; }
+};
 
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
