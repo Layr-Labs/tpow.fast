@@ -1,5 +1,58 @@
 # H100 NVL: solver notes
 
+## 21fe093e with our order at the end of a tile and small parts of three other trees
+
+This tree is submission `21fe093e-b251-4571-be90-837f65444e28` (dadon, commit `e94b747e`), used complete, with small parts of others and of our own on top. Most of the code is dadon's; the parts on top come from akki-rock05, 0x471, 0xChqrles and us, and some take back a choice of that tree in favour of the form of our filing 1. Each is named below with its author. On one H100 NVL it reads **+0.127 % +- 0.021** over our commit `200f5cc7` ("filing 1"), 8 mirrored rounds. That is 1 block on 1 card, not repeated on a second one, and we claim no more than it says. 6 trees were read against filing 1 in this block and this one was picked among those that read best, so its value leans high. Output is bit-exact: no approximation, no case for a special seed or unit index.
+
+### What comes from others
+
+- **dadon** `21fe093e-b251-4571-be90-837f65444e28`: every file of the solver. It holds dadon's `7477d806-3a53-4672-97fc-7b5d6aff0902` (weights of layers 1 and 2 in plain 2D order, a channel search with 64 centred candidates that needs no memory of its own) and `fd873ea6-29b5-4b32-8e50-661f5f946556` before it. Its author lists the sources further back; we take that list over in the credits.
+- **Meganpark980320** `96bbd2ae-4c99-451d-bcc9-edc5dd21577a`: the near head ring, which dadon ported. The head sums of layer 4 (the int32 partial sums that layer 3 packs to bytes) stay in a ring of eight strips, 768 KiB. It lies on 4 KiB pieces whose L2 half is the one of the blocks that write it. Layer 3 reads a strip five visits after it was written, with a plain load, and stores zero in its place.
+- **LotorSec** `2bb6ce16-7b13-4d08-bea1-b6d1757ebf64`: the idea of a list of parts at the end of a tile, its pauses, its fixed multiplies and the wait for the next tile inside it.
+
+### Our two parts in layers 1 and 2
+
+| Part | Change | Why the output cannot change |
+|---|---|---|
+| Our order at the end of a tile in layers 1 and 2 | Both rows of four bias pairs are converted together, start values go into registers whose sums were just converted, short pauses stand between the parts, and the wait for the next step 0 stands inside the conversion. The square kernels keep eleven bias pairs in registers, the narrower ones eight, as in the tree where we measured the part | The list is checked at compile time: every part once, each load before its sums, each sum before its store and before its register is set again |
+| Start values one part earlier in layer 2's narrower groups | In the 4x2 group and in the pairs, a register gets its start value one part sooner | The same check: a start value may not come before the sum that uses the register |
+
+On earlier trees of ours the first part read +0.104 % +- 0.008 (four blocks) and the second +0.026 % +- 0.012 (three sets, inside running kernels). These readings do not carry over by themselves: `21fe093e` already has a list of its own at this place.
+
+### The other parts on top of `21fe093e`
+
+| Part | Change | Why the output cannot change | From |
+|---|---|---|---|
+| Links between groups of 512 channels in the channel order | The assignment that places groups of four channels also scores the step from one group of 512 channels to the next. The groups are visited upwards on one visit and downwards on the next, so an end has two neighbours, each with half the weight | The result is still a permutation of the channels, used for weights and activations alike | akki-rock05 `7b8d9311-1eec-4d79-8936-328500d25e0a` (also in Meganpark980320 `02fb3b6a`), put by us into the assignment of dadon `21fe093e-b251-4571-be90-837f65444e28` |
+| A part of the L2 cache kept for the weights | The host asks once for a persisting limit of 16 MiB and gives each pipeline launch an access window over the two weight matrices of its phase. If the driver refuses, the solver runs without it | A cache hint; no address and no guard depends on it | akki-rock05 `7b8d9311-1eec-4d79-8936-328500d25e0a` |
+| Page runs of 16 | `TPOW_HOME_RUN 16u`, was 64u: the homed buffer uses 32 MiB handles | Every virtual page still owns one physical page; only the grouping changes | layout 0xChqrles `7055ff16`; the length 16 is published by akki-rock05 in `9fb4f456`, we reached it separately |
+| Layer 1 looks at one input flag at a time | Eight single acquire loads per look, as in filing 1, not two loads of four words | The same flags with the same goal values are waited for; a build without the wait for the last sweep gives wrong digests (below) | takes back a part of LotorSec `cbe894b5` |
+| Layer 3's middle steps written out by four | Steps 4 to 11 of the square and the 4x2 groups stand four times in the loop, not twice | The same steps in the same order | ours |
+| An earlier wait at the end of a tile | In layer 2's narrower groups the wait for the next tile's step 0 stands before the last two stores of the conversion, not behind them | The wait still stands before the first use of the next tile's data; a build without it gives wrong digests (below) | ours; the idea of a wait inside the list: LotorSec `2bb6ce16-7b13-4d08-bea1-b6d1757ebf64` |
+| Layer 3's input line in one register | The square and middle kernels of layer 3 form the address of the input strips once per visit and change it for each step with a small constant, not from all its parts each time | The same addresses: on filing 1 the old and new form were compared for every strip, row, column and step, 7,907,328 values, none differs | 0x471 `9d481ea1-725e-4d5c-b6d6-8d49113f6df6` |
+| Layer 3's input leaves the L2 cache first | The square kernel of layer 3 reads its input strips with `evict_first`, as in filing 1, not `evict_unchanged` | A cache hint; address and data are the same | takes back a part of LotorSec `54ddee9d` |
+| Our order at the end of a tile in layer 3 | The list of layers 1 and 2 in layer 3's conversion, with the wait for the next step 0 inside it | The list is checked at compile time as in layers 1 and 2; a build without the wait gives wrong digests (below) | its use in layer 3: ours; the idea of a list: LotorSec `2bb6ce16-7b13-4d08-bea1-b6d1757ebf64` |
+
+The parts of others were rebuilt from their public source; the word "ours" stands only where nothing was taken but the idea named.
+
+### What this tree leaves out, and why
+
+We first built a larger union of these parts. In this block this tree reads +0.044 % +- 0.021 over that union. It leaves out:
+
+- **Early eviction of the stores of layers 1 and 2** (the form of filing 1). In `21fe093e` the policy operand of these stores is zero, and this tree keeps that. In this block the union without the priority reads +0.041 % +- 0.021 over the union with it, all else equal: within two errors, so the reading does not decide it. In an earlier block the priority alone on `21fe093e` read -0.062 % +- 0.025. We expected a gain from it and were wrong. What a zero operand does is not documented; a cache policy is a hint and cannot change the output.
+- **The second half of the next W2 panel** (akki-rock05 `bf48b971`, also Rian-T `1181e1d7`) **and the 64 ns pause in the input kernel** (Rian-T `8f092798`). Without the two the union reads +0.003 % +- 0.024 over the union with them, all else equal: within two errors, so the reading does not decide it. They were read together, so we cannot say which of them it is, and the reading holds for this tree only, not for the trees of their authors.
+
+Mean clock and power in the block: this tree 1378 MHz, 365.1 W, filing 1 1378 MHz, 364.9 W.
+
+| Reading | Difference | Trials |
+|---|---|---|
+| **this tree** over filing 1 | +0.127 % +- 0.021 | 8 |
+| this tree with the second W2 half, the input pause, early eviction of the stores of layers 1 and 2, separate memory blocks over filing 1 | +0.077 % +- 0.021 | 8 |
+| this tree with weight halves from every row, the W2 refresh taken out, sleeping ring writers, bias pairs kept over all tiles over filing 1 | +0.137 % +- 0.021 | 8 |
+| this tree with the second W2 half, the input pause, early eviction of the stores of layers 1 and 2 over filing 1 | +0.083 % +- 0.017 | 16 |
+| this tree without one flag at a time in layer 1 over filing 1 | +0.104 % +- 0.021 | 8 |
+| this tree with the second W2 half, the input pause over filing 1 | +0.124 % +- 0.021 | 8 |
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
