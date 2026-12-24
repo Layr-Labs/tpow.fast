@@ -352,8 +352,23 @@ static_assert(!TPOW_PAR32_PERSIST_ACTIVE || TPOW_PARC4_EMB_PAIRS == 0,
 #ifndef TPOW_L34_PEEL_L3
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
 #endif
+// L4 heads between the regular steps, reimplemented from the public description in LotorSec's
+// Yukon note f0ef965e ("The three heads of L4 go between the regular steps"); their code is not public.
+// Record-equal settings: INTERLEAVE 0, EARLY_QUARTER 0, RED_BLOCK 0, KEEP_BIAS_PAIRS 6.
+#ifndef TPOW_L4_HEAD_INTERLEAVE
+#define TPOW_L4_HEAD_INTERLEAVE 3  // bit 0: routed L4: WG1 splits step 15 after 6 multiplies and waits ("barrier 14") for WG2's head; bit 1: WG2 splits the next step 0 after 5 and waits ("barrier 15") for WG1's head (step 0 peeled). 3 = f0ef965e
+#endif
+#ifndef TPOW_L4_EARLY_QUARTER
+#define TPOW_L4_EARLY_QUARTER 1    // 1: routed L4: rows 96..191 of panel 0 of the next step 1 are sent once WG1/WG2 of the four receivers retired them in step 15 (own votes and ready barrier); WG1 runs panel 0 first in step 15, WG2 panel 0 first in step 1
+#endif
+#ifndef TPOW_L4_HEAD_RED_BLOCK
+#define TPOW_L4_HEAD_RED_BLOCK 1   // 1: routed L4 head: the eight 64-bit reductions in one block before the kOffset resets
+#endif
+#ifndef TPOW_L4_KEEP_BIAS_PAIRS
+#define TPOW_L4_KEEP_BIAS_PAIRS 5  // routed L4 head bias pairs kept in registers across visits (f0ef965e: 5)
+#endif
 #ifndef TPOW_BIAS_PERSIST
-#define TPOW_BIAS_PERSIST 1        // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
+#define TPOW_BIAS_PERSIST 1       // 1: persist constant M==4 first_bias pairs in regs across all 65 visits (skipping t==15 LDS.64 on iter>0)
 #endif
 #ifndef TPOW_L34_BSM_HOIST
 #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
@@ -989,7 +1004,17 @@ constexpr int kStages = 2;  // Return indices use t mod 4 for two physical stage
 // Alternate two empty barriers per physical stage so the phases never mix.
 constexpr int kBiasOffset = kStages * (kStageBytes + 16) + 32;
 constexpr int kHeadBarOffset = kBiasOffset + 2 * kBiasBytes;   // Shared W5 slice arrival
-constexpr int kSmem = kHeadBarOffset + 32;
+// TPOW_L4_EARLY_QUARTER: the ready barrier of the early quarter of the next step 1 sits after the
+// reset vector; its vote barrier is the free word after the five empty barriers (empty + 40).
+// TPOW_L4_HEAD_INTERLEAVE: two mbarriers (count 4) at kHeadBarOffset + 48 ("WG2's head is issued") and
+// + 56 ("WG1's head is issued"); f0ef965e names barriers 14 and 15. Named barriers between the multiplies of a
+// wg-dependent branch make ptxas serialise wgmma (C7519). Each mbarrier runs two phases per tile, so its wait
+// parity is the constant 0 (a parity from iter costs a register in the wgmma window and spills): the head's
+// group arrives with count 4, then each of the four warps of the waiting group arrives once it has passed.
+constexpr int kEarlyQuarterReadyOffset = kHeadBarOffset + 32;
+constexpr int kHeadOrderBarOffset = kHeadBarOffset + 48;
+constexpr int kSmem = kHeadBarOffset + 32 + ((TPOW_L4_EARLY_QUARTER || TPOW_L4_HEAD_INTERLEAVE) ? 32 : 0);
+static_assert(kBiasOffset >= kStages * kStageBytes + 64, "empty + 40 must stay free for the early-quarter votes");
 
 
 __device__ __forceinline__ void mma16832(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -1367,14 +1392,15 @@ __device__ __forceinline__ void post_retained_h4_t1(unsigned stage, unsigned til
     const unsigned ready = stage + kStageBytes;
     const unsigned empty = ready + 8u * kStages;
     const unsigned bar = ready + 8u;
+    constexpr unsigned slice = kXBytes / 2u;
     wait_empty(empty + 24u, 1u);
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                 :: "r"(bar), "r"(2u * kXBytes) : "memory");
+                 :: "r"(bar), "r"(2u * kXBytes - (TPOW_L4_EARLY_QUARTER ? slice : 0u)) : "memory");
     const unsigned rq = tile_row & 3u;
     const unsigned it = (tile_row >> 2u) + 1u;
     const unsigned panel = transfer<true>(fixed, it, 1u).panel ^ 30u;
     const unsigned col = PipeRoute44::col(blockIdx.x);
-    constexpr unsigned slice = kXBytes / 2u;
+    if (TPOW_L4_EARLY_QUARTER && col == 1u) return;   // slot 1 already went out early
     const unsigned delta = (col & 1u) * slice;
     const unsigned dst = stage + (col >> 1u) * kPanelBytes + delta;
     const uint16_t mask = PipeRoute44::x_mask(blockIdx.x);
@@ -1387,6 +1413,71 @@ __device__ __forceinline__ void post_retained_h4_t1(unsigned stage, unsigned til
 #else
     const int8_t* src = c_pipe.ring_main + y3_regular_base(rq, it)
                       + act_offset_tile(panel, rq & 1u) + (col >> 1u) * kActStride + delta;
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                 "[%0], [%1], %5, [%2], %3, %4;"
+                 :: "r"(dst), "l"(src), "r"(bar), "h"(mask), "l"(pol), "n"(slice) : "memory");
+#endif
+}
+
+// Wait for the first phase of a two-phase head-order mbarrier, then retire it with one arrive per warp.
+__device__ __forceinline__ void wait_head_order(unsigned bar) {
+    asm volatile("{ .reg .pred p, lead; \n"
+                 "l4ho_again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0, 10000000;\n"
+                 "@!p bra l4ho_again;\n"
+                 "setp.eq.u32 lead, %1, 0;\n"
+                 "@lead mbarrier.arrive.shared::cta.b64 _, [%0]; }"
+                 :: "r"(bar), "r"(threadIdx.x & 31u) : "memory");
+}
+
+// From LotorSec f0ef965e (description only): the upper rows 96..191 of panel 0 of the next step 1
+// (slot 1 of post_retained_h4_t1, sent by the column-1 rank of each logical row) do not overlap W5,
+// which lies in rows 128..191 of panel 1. Only WG1 and WG2 read them in step 15, so the column-1
+// rank sends them once WG1 and WG2 of its four receivers have voted on empty + 40 (count 8).
+// Each receiver expects the slice on its own ready barrier at kEarlyQuarterReadyOffset.
+__device__ __forceinline__ unsigned early_quarter_sender_rank(unsigned logical_row) {
+    return logical_row + ((logical_row < 2u) ? 10u : 2u);   // the rank with PipeRoute44::col == 1 in this row
+}
+
+// One lane of WG1 and one of WG2 in every receiver: their reads of rows 96..191 of panel 0 retired.
+__device__ __forceinline__ void vote_early_quarter(unsigned empty) {
+    const unsigned sender_vote = map_peer(empty + 40u, early_quarter_sender_rank(PipeRoute44::row(blockIdx.x)));
+    asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(sender_vote) : "memory");
+}
+
+// WG0's elected lane, after its step 15 is issued. Every rank expects the slice; the column-1 rank
+// waits for the eight votes of tile it and multicasts slot 1 of the next tile's step 1.
+__device__ __forceinline__ void post_early_quarter_h4_t1(unsigned stage, unsigned tile_row, unsigned base
+#if TPOW_X_TMA128
+                                                         , const CUtensorMap* x_ring
+#endif
+) {
+    static_assert(TPOW_KREUSE && !TPOW_Y3_EN_PURE && kStages == 2);
+    static_assert(kXBytes == 24576u && kPanelBytes == 57344u);
+    constexpr Tile fixed = {0, 0, 0u, 0u, false, true, false, true};
+    constexpr unsigned slice = kXBytes / 2u;
+    const unsigned ready = stage + kStageBytes;
+    const unsigned empty = ready + 8u * kStages;
+    const unsigned bar = base + kEarlyQuarterReadyOffset;
+    // Both barriers run two phases per tile so that every wait has the constant parity 0 (see wait_head_order).
+    // Ready: phase A = this expect plus 8 arrivals; phase B = one arrival from each of the 8 warps of WG1 and WG2.
+    asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;\n"
+                 "mbarrier.arrive.shared::cta.b64 _, [%0], 8;" :: "r"(bar), "r"(slice) : "memory");
+    if (PipeRoute44::col(blockIdx.x) != 1u) return;
+    const unsigned rq = tile_row & 3u;
+    const unsigned it = (tile_row >> 2u) + 1u;
+    // Votes: phase A = the 8 votes; phase B = these 8 arrivals of the sender.
+    wait_empty(empty + 40u, 0);
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0], 8;" :: "r"(empty + 40u) : "memory");
+    const unsigned panel = transfer<true>(fixed, it, 1u).panel ^ 30u;
+    const unsigned dst = stage + slice;   // panel 0, rows 96..191
+    const uint16_t mask = PipeRoute44::x_mask(blockIdx.x);
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#if TPOW_X_TMA128
+    const unsigned byte_off = y3_regular_base(rq, it) + act_offset_tile(panel, rq & 1u) + slice;
+    load_x_half_tma(x_ring, byte_off / kXLine, dst, bar, mask, pol);
+#else
+    const int8_t* src = c_pipe.ring_main + y3_regular_base(rq, it) + act_offset_tile(panel, rq & 1u) + slice;
     asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                  "[%0], [%1], %5, [%2], %3, %4;"
                  :: "r"(dst), "l"(src), "r"(bar), "h"(mask), "l"(pol), "n"(slice) : "memory");
@@ -1474,6 +1565,12 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     cute::warpgroup_commit_batch();
     if constexpr (Routed) {
         if (wg == 2) asm volatile("barrier.arrive 10, 256;" ::: "memory");
+#if TPOW_L4_HEAD_INTERLEAVE
+        // f0ef965e: WG1 holds the last two multiplies of its step 15 behind WG2's head ("barrier 14"),
+        // WG2 the last three of its next step 0 behind WG1's head ("barrier 15").
+        if ((TPOW_L4_HEAD_INTERLEAVE & 1) && tid == 256) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0], 4;" :: "r"(hbar + 48u) : "memory");
+        if ((TPOW_L4_HEAD_INTERLEAVE & 2) && tid == 128 && have_next) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0], 4;" :: "r"(hbar + 56u) : "memory");
+#endif
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
 
@@ -1513,9 +1610,24 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #endif
     constexpr int kPerRed = kSplit / 16;
     constexpr int kExtra = (kSplit >= 16) ? ((kSplit - 16) / 16) : 0;
+    constexpr bool kRedBlock = Routed && (TPOW_L4_HEAD_RED_BLOCK != 0);
+    if constexpr (kRedBlock) {
+        // f0ef965e: the eight additions of the head in one block, one cache-policy register pair.
+        #pragma unroll
+        for (int idx = 0; idx < 16; idx += 2) {
+            const uint64_t pair = (uint64_t(h[idx + 1]) << 32) | h[idx];
+#if TPOW_RED_EF
+            asm volatile("red.relaxed.gpu.global.add.L2::cache_hint.u64 [%0], %1, %2;"
+                         :: "l"(dst + idx * 32), "l"(pair), "l"(red_pol) : "memory");
+#else
+            asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;"
+                         :: "l"(dst + idx * 32), "l"(pair) : "memory");
+#endif
+        }
+    }
     #pragma unroll
     for (int idx = 0; idx < 16; ++idx) {
-        if ((idx & 1) == 0) {
+        if (!kRedBlock && (idx & 1) == 0) {
             const uint32_t lo = h[idx];
             const uint64_t pair = (uint64_t(h[idx + 1]) << 32) | lo;
 #if TPOW_RED_EF
@@ -2928,6 +3040,19 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset + 8u));
                 static_assert(kStages == 2 && kBiasOffset >= 2 * kStageBytes + 56);
                 asm volatile("mbarrier.init.shared::cta.b64 [%0], 4;" :: "r"(empty + 32u));
+#if TPOW_L4_HEAD_INTERLEAVE
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 4;" :: "r"(base + kHeadOrderBarOffset));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 4;" :: "r"(base + kHeadOrderBarOffset + 8u));
+                // Tile 0's step 0 has no WG1 head before it: complete that first phase here.
+                asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0], 4;" :: "r"(base + kHeadOrderBarOffset + 8u));
+#endif
+#if TPOW_L4_EARLY_QUARTER
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 8;" :: "r"(empty + 40u));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 8;" :: "r"(base + kEarlyQuarterReadyOffset));
+                // Tile 0's step 1 comes whole on the regular ready barrier. Completing this first phase here (and
+                // not from WG0 once step 1 has landed) avoids a cycle: WG0's t=0 slot return waits for WG2's t=1.
+                asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0], 8;" :: "r"(base + kEarlyQuarterReadyOffset));
+#endif
             }
         }
         *reinterpret_cast<uint4*>(storage + kHeadBarOffset + 16) =
@@ -3453,9 +3578,15 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
             for (auto& v : next) v = kOffset;
             constexpr bool kHeadUblkDefer = TPOW_HEAD_OPT && TPOW_HEAD_WGMMA && !TPOW_HEAD_REDG &&
                                             TPOW_HEAD_UBLK_OPT && TPOW_HEAD_UBLK_DEFER;
+            // f0ef965e reimplementation (routed 4x4 L4 only; needs the split t15 packet and the adv. descriptors).
+            constexpr bool kL4HeadInterleave = kRouted && ((TPOW_L4_HEAD_INTERLEAVE & 1) != 0);
+            constexpr bool kL4SplitStep0 = kRouted && ((TPOW_L4_HEAD_INTERLEAVE & 2) != 0);
+            constexpr bool kL4EarlyQuarter = kRouted && (TPOW_L4_EARLY_QUARTER != 0);
+            static_assert(!(kL4HeadInterleave || kL4EarlyQuarter) || (TPOW_L34_ADVANCE_SS && TPOW_HEAD_REDG && TPOW_STAGGER_T == 15),
+                          "the L4 head interleave and early quarter assume the record's routed L4 path");
 
 #if TPOW_BIAS_PERSIST
-            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
+            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L4_KEEP_BIAS_PAIRS : 6) : 4;
             constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
             constexpr bool kPersistBiasL4 = (M == 4);
             uint2 first_bias[kFirstBiasPairsL4];
@@ -3470,7 +3601,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 const unsigned bank_cur = is_sup_c ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
 #if !TPOW_BIAS_PERSIST
-                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
+                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L4_KEEP_BIAS_PAIRS : 6) : 4;
                 constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
                 constexpr bool kPersistBiasL4 = false;
                 uint2 first_bias[kFirstBiasPairsL4];
@@ -3485,6 +3616,11 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
 #else
 #define TPOW_L4_H4HI_EXTRA_ARGS
 #endif
+#if TPOW_X_TMA128
+#define TPOW_L4_EQ_EXTRA_ARGS , x_ring
+#else
+#define TPOW_L4_EQ_EXTRA_ARGS
+#endif
                 // L4 stage macro and split final visit adapted from dadon 39498f23.
                 // Keep all 16 projection reductions local to this visit.
 #define TPOW_L4_STAGE_INLINE(T_VAR, BATCH8_EXPR, Phase) do { \
@@ -3497,7 +3633,14 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         } else { \
                             if (tid < 32 && elected && (!kRouted || t != 0u || iter == 0u)) issue_l4(iter, t + 1u); \
                         } \
-                        wait_stage(ready + 8 * s, (t / kStages) & 1); \
+                        if (kL4EarlyQuarter && (Phase) == 1u && wg != 0) { \
+                            wait_head_order(base + kEarlyQuarterReadyOffset); \
+                            /* tile 0 has no early quarter (its first phase is completed at init): all of step 1 */ \
+                            /* comes on the regular ready barrier, so WG2 waits for it before its first panel too */ \
+                            if (wg == 1 || iter == 0u) wait_stage(ready + 8 * s, (t / kStages) & 1); \
+                        } else { \
+                            wait_stage(ready + 8 * s, (t / kStages) & 1); \
+                        } \
                     } else { \
                         if constexpr ((Phase) == 15u) { \
                             if (!(tid < 32 && elected)) { \
@@ -3522,24 +3665,39 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     for (auto& v : c) cute::warpgroup_fence_operand(v); \
                     cute::warpgroup_arrive(); \
                     const bool batch8_step = (BATCH8_EXPR); \
-                    unsigned start_slab = (s * kStageBytes + kPanelBytes) / 16u; \
+                    const bool panel0_first = kL4EarlyQuarter && \
+                        (((Phase) == 15u && wg == 1) || ((Phase) == 1u && wg == 2)); \
+                    unsigned start_slab = (s * kStageBytes + (panel0_first ? 0u : kPanelBytes)) / 16u; \
                     uint64_t da = (2ull << 62 | 32ull << 32) | ax; \
                     uint64_t db = high | bw; \
                     if constexpr (kAdvL4) { \
                         advance_ss(da, db, start_slab, start_slab); \
                     } \
                     for (int i = 0; i < 2; ++i) { \
-                        unsigned slab = (s * kStageBytes + (i ^ 1) * kPanelBytes) / 16; \
+                        unsigned slab = (s * kStageBytes + (i ^ (panel0_first ? 0 : 1)) * kPanelBytes) / 16; \
                         if constexpr (kAdvL4) { \
                             for (int j = 0; j < 4; ++j) { \
                                 if (j == 0 && i == 1) { \
-                                    advance_ss(da, db, -3842, -5120); \
+                                    advance_ss(da, db, panel0_first ? 3326 : -3842, panel0_first ? 2048 : -5120); \
                                 } else if (j == 2) { \
                                     advance_ss(da, db, 254, 512); \
                                 } else if (j != 0) { \
                                     advance_ss(da, db, 2, 512); \
                                 } \
                                 mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                                if constexpr (kL4HeadInterleave && (Phase) == 15u) { \
+                                    /* commits stay unconditional: a commit in a wg-dependent branch serialises wgmma (C7519) */ \
+                                    if (i == 1 && j == 1) { \
+                                        cute::warpgroup_commit_batch(); \
+                                        if (wg == 1) wait_head_order(base + kHeadOrderBarOffset); \
+                                    } \
+                                } \
+                                if constexpr (kL4SplitStep0 && (Phase) == 0u) { \
+                                    if (i == 1 && j == 0) { \
+                                        cute::warpgroup_commit_batch(); \
+                                        if (wg == 2) wait_head_order(base + kHeadOrderBarOffset + 8u); \
+                                    } \
+                                } \
                             } \
                         } else { \
                             for (int j = 0; j < 4; ++j) { \
@@ -3550,6 +3708,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         } \
                         if (!batch8_step || i == 1) cute::warpgroup_commit_batch(); \
                         if constexpr ((Phase) == 15u) if (i == 0 && wg == 2) wait_stage(ready + 8u, 1u); \
+                        if constexpr ((Phase) == 1u && kL4EarlyQuarter) { \
+                            if (i == 0 && panel0_first) wait_stage(ready + 8 * s, (t / kStages) & 1); \
+                        } \
                         if constexpr (kHeadUblkDefer) { \
                             if (i == 0 && t == 0 && iter > 0 && wg == 1 && (tid & 127) < 32) { \
                                 if (elected) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory"); \
@@ -3560,6 +3721,11 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     } \
                     if constexpr ((Phase) == 14u) { \
                         if (wg == 0) asm volatile("barrier.arrive 4, 256;" ::: "memory"); \
+                    } \
+                    if constexpr ((Phase) == 15u && kL4EarlyQuarter) { \
+                        if (tid < 32 && elected && iter + 1u < my_steps_l4) \
+                            post_early_quarter_h4_t1(base + kStageBytes, 4u * iter + ((cta_meta >> 2) & 3u), base \
+                                                     TPOW_L4_EQ_EXTRA_ARGS); \
                     } \
                     if (t + 2u == kY3Prefix && !is_sup_c && tid < 32 && elected) { \
                         wait_stage(ready + 8u, ((kY3Prefix - 1u) / 2u) & 1u); \
@@ -3602,13 +3768,15 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (!(t & 1)) skip_wg2 = true; \
                         else { \
                             if (batch8_step) cute::warpgroup_wait<1>(); \
+                            else if constexpr (kL4HeadInterleave && (Phase) == 15u) cute::warpgroup_wait<3>(); \
                             else             cute::warpgroup_wait<2>(); \
                             release_stage<M, N, kRouted, kLivePairL34>(release + 8u * (t & 2u), 0); \
                         } \
                     } \
                     if (!skip_wg2) { \
                         if (t == 15 && wg == 2) { \
-                            cute::warpgroup_wait<1>(); \
+                            if constexpr (kL4HeadInterleave && (Phase) == 15u) cute::warpgroup_wait<2>(); \
+                            else cute::warpgroup_wait<1>(); \
                             asm volatile("barrier.sync 3, 128;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
@@ -3665,8 +3833,17 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                     TPOW_L4_H4HI_EXTRA_ARGS); \
                             } \
                         } \
+                        if constexpr ((Phase) == 15u && kL4EarlyQuarter) { \
+                            if (wg == 1 && iter + 1u < my_steps_l4) { \
+                                cute::warpgroup_wait<kL4HeadInterleave ? 2 : 1>(); \
+                                if (tid == 128u) vote_early_quarter(empty); \
+                            } \
+                        } \
                         cute::warpgroup_wait<0>(); \
                         for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                        if constexpr ((Phase) == 15u && kL4EarlyQuarter) { \
+                            if (wg == 2 && tid == 256u && iter + 1u < my_steps_l4) vote_early_quarter(empty); \
+                        } \
                         if constexpr ((Phase) == 13u) { \
                             if (wg == 0) return_h4_low(release); \
                             else release_stage<M, N, kRouted, kLivePairL34>(release, 1); \
@@ -3685,10 +3862,21 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 } while (0)
 
                 if constexpr (kRouted) {
+#if (TPOW_L4_HEAD_INTERLEAVE & 2) || TPOW_L4_EARLY_QUARTER
+                    // Steps 0 and 1 peeled (Phases 0 and 1): the 5 + 3 commit split of step 0 and the early
+                    // quarter of step 1 are placed at compile time (runtime t tests in the wgmma window spill).
+                    TPOW_L4_STAGE_INLINE(0u, (TPOW_WGMMA_BATCH8 == 2), 0u);
+                    TPOW_L4_STAGE_INLINE(1u, (TPOW_WGMMA_BATCH8 == 2), 1u);
+                    #pragma unroll 2
+                    for (unsigned tt = 2; tt < 12u; ++tt) {
+                        TPOW_L4_STAGE_INLINE(tt, (TPOW_WGMMA_BATCH8 == 2), 16u);
+                    }
+#else
                     #pragma unroll 2
                     for (unsigned tt = 0; tt < 12u; ++tt) {
                         TPOW_L4_STAGE_INLINE(tt, (TPOW_WGMMA_BATCH8 == 2), 16u);
                     }
+#endif
                     TPOW_L4_STAGE_INLINE(12u, (TPOW_WGMMA_BATCH8 == 2), 16u);
                     TPOW_L4_STAGE_INLINE(13u, false, 13u);
                     TPOW_L4_STAGE_INLINE(14u, (TPOW_WGMMA_BATCH8 == 2), 14u);
@@ -3701,6 +3889,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 }
 #undef TPOW_L4_STAGE_INLINE
 #undef TPOW_L4_H4HI_EXTRA_ARGS
+#undef TPOW_L4_EQ_EXTRA_ARGS
 
                 const unsigned part_row = is_sup_c
                     ? (split_row + (iter >> 3))
