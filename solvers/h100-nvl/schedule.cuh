@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -247,6 +247,20 @@ __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
 }
 #endif
+
+// The routed opening tile has phase zero. Two paired visits repeat
+// the transfer order. Store their exact X coordinates once per CTA.
+template<bool First>
+SCHED_HD constexpr unsigned front_pair_for_step(unsigned visit, unsigned t) {
+    const unsigned rotated = (TPOW_KREUSE && (visit & 1u)) ? (t ^ 14u) : t;
+    return rotated ^ ((First && (visit & 1u)) ? 12u : 0u);
+}
+SCHED_HD constexpr unsigned front_panel_sector(unsigned start, unsigned col) {
+    return start + (col >> 1u)*256u + (col & 1u)*9u;
+}
+SCHED_HD constexpr unsigned front_sector_slot(unsigned visit, unsigned t) {
+    return (visit & 1u)*16u + t;
+}
 
 } // namespace tpow_schedule
 #undef SCHED_HD

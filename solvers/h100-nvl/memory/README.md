@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Precompute the X1 and Y1 transfer addresses for both visit parities
+
+[Ordering argument and host test](front_sector_pair.md). In opening square blocks, initialize 32 final X1 or Y1 sector numbers once in the free shared bias bank. Both visit parities use their existing transfer order and read one scalar sector. The host test covers all 2,304 relevant page patterns and both roles. Ranked timing is pending.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
