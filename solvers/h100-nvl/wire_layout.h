@@ -12,6 +12,15 @@
 #define WIRE_HD
 #endif
 namespace wire {
+// At steps 28..31, flipping parity and advancing along the K walk
+// names a chain at step 0..3. The destination is fixed for all
+// four steps. Odd chains end the forward walk if bit one is set.
+WIRE_HD constexpr int closing_target(int chain, int group) {
+    if (group >= 3) return -1;
+    if ((chain & 1) == 0) return chain + 1;
+    if (group == 2) return chain - 1;
+    return (chain & 2) ? -1 : chain + 1;
+}
 static_assert(TPOW_X_SWIZZLE==128 || TPOW_X_SWIZZLE==64 || TPOW_X_SWIZZLE==32);
 static_assert(TPOW_W_SWIZZLE==128 || TPOW_W_SWIZZLE==64 || TPOW_W_SWIZZLE==32);
 // One 32 KiB tile remains a single linear multicast. Planes start on
@@ -69,6 +78,52 @@ WIRE_HD constexpr unsigned packed(unsigned k) {
 }
 WIRE_HD constexpr unsigned logical(unsigned k) {
     return (k&~63u)+(k&14)*4+((k>>3)&6)+(k&1);
+}
+
+// A state bit swaps two parallel P0 paths for the four K32 steps of a
+// 128-byte panel. The paired lanes across bit 4 stay fixed during a pass.
+// All prices below are differences relative to leaving the paths alone.
+// The maximum absolute sum of local differences is less than
+// 32*(8+2*12)*2*255 = 522240, below the sentinel of one million.
+constexpr int kSerialPrice = 12;
+struct PathChoice {
+    int price;
+    uint32_t mask;
+    WIRE_HD constexpr bool precedes(PathChoice b) const {
+        return price < b.price || (price == b.price && mask < b.mask);
+    }
+};
+WIRE_HD constexpr unsigned pair_lane(unsigned id, unsigned pass) {
+    const unsigned bit = 1u << (pass & 3u);
+    const unsigned lo = id & (bit-1u);
+    return lo + 2u*(id-lo) + 16u*(1u-(pass&1u));
+}
+WIRE_HD constexpr unsigned path_index(unsigned panel, unsigned step, unsigned lane) {
+    return logical(128u*panel + 32u*step + lane);
+}
+// Solve the interior two bits for fixed endpoints of one group of
+// four panels. The two visit orders agree inside the group.
+WIRE_HD constexpr PathChoice path_group(unsigned g, unsigned state,
+                                       int u0, int u1, int u2, int u3,
+                                       int e0, int e1, int e2, int turn) {
+    const unsigned a = state & 1u, b = state >> 1u;
+    PathChoice best{1000000, 0u};
+    for (unsigned i = 0; i < 4u; ++i) {
+        const unsigned x = i & 1u, y = i >> 1u;
+        int cost = (a ? u0 : 0) + (x ? u1 : 0) + (y ? u2 : 0) + (b ? u3 : 0)
+                 + (x != a ? e0 : 0) + (x != y ? e1 : 0) + (y != b ? e2 : 0)
+                 + (a != b ? turn : 0);
+        PathChoice z{cost, (a | (i << 1u) | (b << 3u)) << (4u*g)};
+        if (z.precedes(best)) best = z;
+    }
+    return best;
+}
+WIRE_HD constexpr PathChoice path_join(PathChoice left, PathChoice group, unsigned prev,
+                                      unsigned cur, int forward, int reverse) {
+    const int cost = left.price + group.price
+        + ((prev >> 1u) != (cur & 1u) ? forward : 0)
+        + ((cur >> 1u) != (prev & 1u) ? reverse : 0);
+    return {cost, left.mask | group.mask};
 }
 }
 #undef WIRE_HD
