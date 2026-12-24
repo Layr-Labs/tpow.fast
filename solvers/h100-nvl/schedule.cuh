@@ -246,6 +246,18 @@ __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
 #endif
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
 }
+// Warp-converged wait: vote.sync.all.pred forces WARPSYNC.ALL before a CTA barrier.sync,
+// preventing early/late lane phase corruption when TMA lands mid-warp.
+__device__ __forceinline__ void wait_stage_conv(unsigned bar, unsigned parity) {
+    asm volatile("{ .reg .pred p, a;\n"
+#if TPOW_READY_SLEEP
+                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 10000000;\n"
+#else
+                 "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+#endif
+                 "vote.sync.all.pred a, p, 0xffffffff;\n"
+                 "@!a bra again; }" :: "r"(bar), "r"(parity) : "memory");
+}
 #endif
 
 } // namespace tpow_schedule
