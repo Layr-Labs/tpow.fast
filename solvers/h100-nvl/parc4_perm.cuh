@@ -1917,6 +1917,39 @@ __device__ __forceinline__ uint8_t par32_ld_gpu_u8(const uint8_t* p) {
     return uint8_t(v);
 }
 
+#if TPOW_D4_K_WEIGHT > 0
+// Odd output chains lag four positions. Walking the physical K+32 wire
+// advances a quad by either parity or eight positions with opposite parity.
+// Both transitions advance the construction step by four modulo 32.
+__host__ __device__ constexpr int d4_slot(int chain, int step, int group) {
+    const int lag = TPOW_JOINT_K && group < 3 ? 4 * (chain & 1) : 0;
+    return (chain >> 1) * 64 + ((step + 32 - lag) & 31) * 2 + (chain & 1);
+}
+
+// Chain owning the earlier endpoint, or -1 at an unscored boundary.
+// W4 visits panels in reverse. Skip transitions between four-panel sets
+// as in PR #1134 since their order depends on the weight bank.
+__host__ __device__ constexpr int d4_k_source(int chain, int step, int group) {
+    if (!TPOW_JOINT_K || group >= 3 || step < 4) return -1;
+    if (chain & 1) return chain - 1;
+    const int q = d4_slot(chain, step, group);
+    const bool internal = (q & 16) != 0, reverse = group == 2;
+    if (!internal && ((q >> 5) & 3) == (reverse ? 3 : 0)) return -1;
+    const int prev = q + ((!internal && reverse) ? 49 : -15);
+    return 2 * (prev >> 6) + 1;
+}
+
+__host__ __device__ constexpr int d4_k_wrap_target(int chain, int step, int group) {
+    if (!TPOW_JOINT_K || group >= 3 || step < 28) return -1;
+    if ((chain & 1) == 0) return chain + 1;
+    const int q = d4_slot(chain, step, group);
+    const bool internal = (q & 16) == 0, reverse = group == 2;
+    if (!internal && ((q >> 5) & 3) == (reverse ? 0 : 3)) return -1;
+    const int nxt = (q + ((!internal && reverse) ? -49 : 15)) & 1023;
+    return 2 * (nxt >> 6);
+}
+
+#endif
 template<int W01 = 35, int W12 = 31, int W23 = 34, int W30 = 24,
          int WR1 = 11, int WID = 3, int ROUNDS = 11, int REF1 = 5, int REF2 = 8>
 __global__ void __launch_bounds__(256, 2)
@@ -2330,7 +2363,11 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
             par32_st_gpu_u16(ws->ch_first + gch0 * 4 + 1, q1);
             par32_st_gpu_u16(ws->ch_first + gch0 * 4 + 2, q2);
             par32_st_gpu_u16(ws->ch_first + gch0 * 4 + 3, q3);
+#if TPOW_D4_K_WEIGHT <= 0
             const int slot0 = (q >> 1) * 64 + (q & 1);
+#else
+            const int slot0 = d4_slot(q, 0, grp);
+#endif
             perm[g0 + 4 * slot0 + 0] = q0;
             perm[g0 + 4 * slot0 + 1] = q1;
             perm[g0 + 4 * slot0 + 2] = q2;
@@ -2351,27 +2388,65 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
     uint32_t* cands_ping    = reinterpret_cast<uint32_t*>(pkey_grp);  // dead after Phase 2: 2 x 256 u32
     uint32_t* close_mat     = reinterpret_cast<uint32_t*>(pabcd_grp); // dead after Phase 2: 32 x 32 u32
 
+#if TPOW_D4_K_WEIGHT <= 0
     auto store_pack4 = [&](int dst_q4, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+#else
+    auto store_tail = [&](uint32_t* tail, int dst_q4, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+#endif
         const uint32_t t01_lo = __byte_perm(w0, w1, 0x5140u);
         const uint32_t t23_lo = __byte_perm(w2, w3, 0x5140u);
         const uint32_t t01_hi = __byte_perm(w0, w1, 0x7362u);
         const uint32_t t23_hi = __byte_perm(w2, w3, 0x7362u);
+#if TPOW_D4_K_WEIGHT <= 0
         reinterpret_cast<uint4*>(smem.d4.eval.tail)[dst_q4] = make_uint4(
+#else
+        reinterpret_cast<uint4*>(tail)[dst_q4] = make_uint4(
+#endif
             __byte_perm(t01_lo, t23_lo, 0x5410u),
             __byte_perm(t01_lo, t23_lo, 0x7632u),
             __byte_perm(t01_hi, t23_hi, 0x5410u),
             __byte_perm(t01_hi, t23_hi, 0x7632u));
     };
 
+#if TPOW_D4_K_WEIGHT > 0
+    auto store_pack4 = [&](int dst, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+        store_tail(smem.d4.eval.tail, dst, v0, v1, v2, v3);
+    };
+
+#endif
     // Phase 3b published all 1024 immutable quads and costs.
     // The same thread owns these four candidates on all thirty steps.
     __shared__ uint64_t vertices[4][256];
+#if TPOW_D4_K_WEIGHT <= 0
     __shared__ uint4 costs[4][256];
+#else
+    // Keep four D4 price vectors per thread and reuse their former 16 KiB
+    // of SMEM for the K distances. Each CTA already computes all 32 winners.
+    // A local four-step history avoids adding any inter-CTA dependencies.
+    uint4 costs[4];
+    __shared__ __align__(16) uint32_t k_tail[4096];
+    __shared__ uint64_t k_history[4][32];
+#if TPOW_D4_FULLWRAP
+    __shared__ uint64_t k_first[4][32];
+#endif
+    if (tid < 32) {
+        const uint64_t h0 = par32_ld_gpu_u64(
+            reinterpret_cast<const uint64_t*>(ws->ch_first) + grp * 32 + tid);
+        k_history[0][tid] = h0;
+#if TPOW_D4_FULLWRAP
+        k_first[0][tid] = h0;
+#endif
+    }
+#endif
     #pragma unroll
     for (int m = 0; m < 4; ++m) {
         const int q = tid + m * 256;
         vertices[m][tid] = par32_ld_gpu_u64(reinterpret_cast<const uint64_t*>(qv_base) + q);
+#if TPOW_D4_K_WEIGHT <= 0
         costs[m][tid] = par32_ld_gpu_u4(reinterpret_cast<const uint4*>(pi_base) + q);
+#else
+        costs[m] = par32_ld_gpu_u4(reinterpret_cast<const uint4*>(pi_base) + q);
+#endif
         smem.d4.qused[q] = (q < 32) ? 1u : 0u;
     }
     uint16_t pr0 = par32_ld_gpu_u16(ws->ch_first + gch * 4 + 0);
@@ -2387,6 +2462,29 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
         #pragma unroll
         for (int m = 0; m < 4; ++m)
             used[m] = smem.d4.qused[tid + m * 256];
+#if TPOW_D4_K_WEIGHT > 0
+        // The previous iteration ended with a CTA barrier. Read phase s-4
+        // locally before the next auction replaces this history slot.
+        const int from = d4_k_source(c, s, grp);
+        if (from >= 0) {
+            const uint64_t parent = k_history[s & 3][from];
+            const uint8_t* cols = dgrp + size_t(4) * 4096u * 4096u;
+            auto col = [&](int j) {
+                const uint16_t k = uint16_t(parent >> (16 * j));
+                return __ldg(reinterpret_cast<const uint4*>(cols + size_t(k) * 4096u) + tid);
+            };
+            const uint4 a = col(0), b = col(1), d = col(2), e = col(3);
+            store_tail(k_tail, tid * 4 + 0, a.x, b.x, d.x, e.x);
+            store_tail(k_tail, tid * 4 + 1, a.y, b.y, d.y, e.y);
+            store_tail(k_tail, tid * 4 + 2, a.z, b.z, d.z, e.z);
+            store_tail(k_tail, tid * 4 + 3, a.w, b.w, d.w, e.w);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                reinterpret_cast<uint4*>(k_tail)[tid + 256 * j] = make_uint4(0u, 0u, 0u, 0u);
+        }
+
+#endif
         // Step 4a: All 32 CTAs evaluate 1024 quads against pr0..3
         const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(pr0) * 4096u) + tid);
         const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(pr1) * 4096u) + tid);
@@ -2407,18 +2505,50 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                 const uint16_t a0 = uint16_t(quad), a1 = uint16_t(quad >> 16);
                 const uint16_t a2 = uint16_t(quad >> 32), a3 = uint16_t(quad >> 48);
                 // Score rotations two apart as independent 16-bit lanes.
+#if TPOW_D4_K_WEIGHT <= 0
                 // Four links plus a penalty are at most 4*14*255 + 5618 < 65536.
+#else
+                // Include the column endpoint on the same D4 lane.
+                constexpr unsigned wk = TPOW_D4_K_WEIGHT;
+                static_assert(4u * (WR1 + WID + wk) * 255u + 5618u < 65536u);
+#endif
                 auto score_pair = [&](uint16_t ak, uint32_t& even, uint32_t& odd) {
                     const uint32_t pk = smem.d4.eval.tail[ak];
                     const uint32_t e = pk & 0x00ff00ffu;
                     const uint32_t o = (pk >> 8) & 0x00ff00ffu;
                     even = WR1 * __byte_perm(pk, 0u, 0x4143u) + WID * e;
                     odd  = WR1 * e + WID * o;
+#if TPOW_D4_K_WEIGHT > 0
+                    const uint32_t ck = k_tail[ak];
+                    even += wk * (ck & 0x00ff00ffu);
+                    odd  += wk * ((ck >> 8) & 0x00ff00ffu);
+#if TPOW_D4_FULLWRAP
+                    if (s >= 28) {
+                        const int to = d4_k_wrap_target(c, s, grp);
+                        if (to >= 0) {
+                            constexpr unsigned wkw = (wk > 18u) ? 18u : wk;
+                            static_assert(4u * (WR1 + WID + wk + wkw) * 255u + 5618u < 65536u);
+                            const uint64_t fpar = k_first[s - 28][to];
+                            const uint8_t* cols = dgrp + size_t(4) * 4096u * 4096u;
+                            const uint32_t w0 = __ldg(cols + size_t(uint16_t(fpar)) * 4096u + ak);
+                            const uint32_t w1 = __ldg(cols + size_t(uint16_t(fpar >> 16)) * 4096u + ak);
+                            const uint32_t w2 = __ldg(cols + size_t(uint16_t(fpar >> 32)) * 4096u + ak);
+                            const uint32_t w3 = __ldg(cols + size_t(uint16_t(fpar >> 48)) * 4096u + ak);
+                            even += wkw * (w0 | (w2 << 16));
+                            odd  += wkw * (w1 | (w3 << 16));
+                        }
+                    }
+#endif
+#endif
                 };
                 uint32_t e0, e1, e2, e3, o0, o1, o2, o3;
                 score_pair(a0, e0, o0); score_pair(a1, e1, o1);
                 score_pair(a2, e2, o2); score_pair(a3, e3, o3);
+#if TPOW_D4_K_WEIGHT <= 0
                 const uint4 pv = costs[m][tid];
+#else
+                const uint4 pv = costs[m];
+#endif
                 auto swap16 = [](uint32_t x) { return __byte_perm(x, 0u, 0x1032u); };
                 const uint32_t c02 = e0 + o1 + swap16(e2 + o3) + __byte_perm(pv.x, pv.y, 0x5410u);
                 const uint32_t c13 = e1 + o2 + swap16(e3 + o0) + __byte_perm(pv.x, pv.y, 0x7632u);
@@ -2497,7 +2627,23 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
             }
             __syncwarp();
             smem.d4.qused[win_q] = 1u;
+#if TPOW_D4_K_WEIGHT > 0
+            const uint64_t wquad = vertices[win_q >> 8][win_q & 255];
+            const int d4_step = (win_ori & 4) ? -1 : 1, d4_start = win_ori & 3;
+            auto pickq = [&](int idx) -> uint16_t { return uint16_t(wquad >> (16 * idx)); };
+            const uint16_t q0 = pickq(d4_start);
+            const uint16_t q1 = pickq((d4_start + d4_step) & 3);
+            const uint16_t q2 = pickq((d4_start + 2 * d4_step) & 3);
+            const uint16_t q3 = pickq((d4_start + 3 * d4_step) & 3);
+            const uint64_t kh_val = uint64_t(q0) | (uint64_t(q1) << 16) |
+                                    (uint64_t(q2) << 32) | (uint64_t(q3) << 48);
+            k_history[s & 3][lane] = kh_val;
+#if TPOW_D4_FULLWRAP
+            if (s <= 3) k_first[s][lane] = kh_val;
+#endif
+#endif
             if (lane == c) {
+#if TPOW_D4_K_WEIGHT <= 0
                 const uint64_t wquad = vertices[win_q >> 8][win_q & 255];
                 const int d4_step = (win_ori & 4) ? -1 : 1, d4_start = win_ori & 3;
                 auto pickq = [&](int idx) -> uint16_t { return uint16_t(wquad >> (16 * idx)); };
@@ -2505,8 +2651,13 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                 const uint16_t q1 = pickq((d4_start + d4_step) & 3);
                 const uint16_t q2 = pickq((d4_start + 2 * d4_step) & 3);
                 const uint16_t q3 = pickq((d4_start + 3 * d4_step) & 3);
+#endif
                 smem.d4.rq[0] = q0; smem.d4.rq[1] = q1; smem.d4.rq[2] = q2; smem.d4.rq[3] = q3;
+#if TPOW_D4_K_WEIGHT <= 0
                 const int slot = (c >> 1) * 64 + s * 2 + (c & 1);
+#else
+                const int slot = d4_slot(c, s, grp);
+#endif
                 perm[g0 + 4 * slot + 0] = q0;
                 perm[g0 + 4 * slot + 1] = q1;
                 perm[g0 + 4 * slot + 2] = q2;
@@ -2547,8 +2698,28 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
         }
         __syncthreads();
 
-        // Pass 5a: Coalesced uint4 load of pr0..3 into smem.d4.eval.tail
+        // Pass 5a: Coalesced uint4 load of pr0..3 into smem.d4.eval.tail (plus k_tail for s=31 if TPOW_D4_S31_K)
         {
+#if TPOW_D4_K_WEIGHT > 0 && TPOW_D4_S31_K
+            const int from31 = d4_k_source(c, 31, grp);
+            if (from31 >= 0) {
+                const uint64_t parent = k_history[31 & 3][from31];
+                const uint8_t* cols = dgrp + size_t(4) * 4096u * 4096u;
+                auto col31 = [&](int j) {
+                    const uint16_t k = uint16_t(parent >> (16 * j));
+                    return __ldg(reinterpret_cast<const uint4*>(cols + size_t(k) * 4096u) + tid);
+                };
+                const uint4 a = col31(0), b = col31(1), d = col31(2), e = col31(3);
+                store_tail(k_tail, tid * 4 + 0, a.x, b.x, d.x, e.x);
+                store_tail(k_tail, tid * 4 + 1, a.y, b.y, d.y, e.y);
+                store_tail(k_tail, tid * 4 + 2, a.z, b.z, d.z, e.z);
+                store_tail(k_tail, tid * 4 + 3, a.w, b.w, d.w, e.w);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    reinterpret_cast<uint4*>(k_tail)[tid + 256 * j] = make_uint4(0u, 0u, 0u, 0u);
+            }
+#endif
             const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(pr0) * 4096u) + tid);
             const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(pr1) * 4096u) + tid);
             const uint4 v2 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(pr2) * 4096u) + tid);
@@ -2575,11 +2746,22 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                 const uint32_t o = (pk >> 8) & 0x00ff00ffu;
                 even = WR1 * __byte_perm(pk, 0u, 0x4143u) + WID * e;
                 odd  = WR1 * e + WID * o;
+#if TPOW_D4_K_WEIGHT > 0 && TPOW_D4_S31_K
+                constexpr unsigned wk = TPOW_D4_K_WEIGHT;
+                static_assert(4u * (2u * (WR1 + WID) + wk) * 255u + 5618u < 65536u);
+                const uint32_t ck = k_tail[ak];
+                even += wk * (ck & 0x00ff00ffu);
+                odd  += wk * ((ck >> 8) & 0x00ff00ffu);
+#endif
             };
             uint32_t e0, e1, e2, e3, o0, o1, o2, o3;
             score_pr(a0, e0, o0); score_pr(a1, e1, o1);
             score_pr(a2, e2, o2); score_pr(a3, e3, o3);
+#if TPOW_D4_K_WEIGHT <= 0
             const uint4 pv = costs[my_q >> 8][my_q & 255];
+#else
+            const uint4 pv = par32_ld_gpu_u4(reinterpret_cast<const uint4*>(pi_base) + my_q);
+#endif
             c02 = e0 + o1 + swap16(e2 + o3) + __byte_perm(pv.x, pv.y, 0x5410u);
             c13 = e1 + o2 + swap16(e3 + o0) + __byte_perm(pv.x, pv.y, 0x7632u);
             c46 = e0 + o3 + swap16(e2 + o1) + __byte_perm(pv.z, pv.w, 0x5410u);
@@ -2619,9 +2801,40 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
             const uint32_t c1 = c13 & 65535u, c3 = c13 >> 16;
             const uint32_t c4 = c46 & 65535u, c6 = c46 >> 16;
             const uint32_t c5 = c57 & 65535u, c7 = c57 >> 16;
+#if TPOW_D4_K_WEIGHT > 0 && TPOW_D4_FULLWRAP
+            uint32_t k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u, k4 = 0u, k5 = 0u, k6 = 0u, k7 = 0u;
+            const int to31 = d4_k_wrap_target(c, 31, grp);
+            if (to31 >= 0) {
+                constexpr unsigned wk = TPOW_D4_K_WEIGHT;
+                const uint64_t fpar = k_first[3][to31];
+                const uint8_t* cols = dgrp + size_t(4) * 4096u * 4096u;
+                const uint16_t p0 = uint16_t(fpar), p1 = uint16_t(fpar >> 16), p2 = uint16_t(fpar >> 32), p3 = uint16_t(fpar >> 48);
+                auto dcol = [&](uint16_t pp, uint16_t qq) -> uint32_t { return __ldg(cols + size_t(pp) * 4096u + qq); };
+                const uint16_t av[4] = {a0, a1, a2, a3};
+                uint32_t d[4][4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t pp = (i==0)?p0:(i==1)?p1:(i==2)?p2:p3;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) d[i][j] = dcol(pp, av[j]);
+                }
+                k0 = wk * (d[0][0] + d[1][1] + d[2][2] + d[3][3]);
+                k1 = wk * (d[0][1] + d[1][2] + d[2][3] + d[3][0]);
+                k2 = wk * (d[0][2] + d[1][3] + d[2][0] + d[3][1]);
+                k3 = wk * (d[0][3] + d[1][0] + d[2][1] + d[3][2]);
+                k4 = wk * (d[0][0] + d[1][3] + d[2][2] + d[3][1]);
+                k5 = wk * (d[0][1] + d[1][0] + d[2][3] + d[3][2]);
+                k6 = wk * (d[0][2] + d[1][1] + d[2][0] + d[3][3]);
+                k7 = wk * (d[0][3] + d[1][2] + d[2][1] + d[3][0]);
+            }
+            const uint32_t shift = par32_ld_gpu_u16(pgrp + my_q);
+            const uint32_t mv = min(min(min(((c0+k0) << 3) | 0u, ((c1+k1) << 3) | 1u), min(((c2+k2) << 3) | 2u, ((c3+k3) << 3) | 3u)),
+                                    min(min(((c4+k4) << 3) | 4u, ((c5+k5) << 3) | 5u), min(((c6+k6) << 3) | 6u, ((c7+k7) << 3) | 7u))) - (shift << 3);
+#else
             const uint32_t shift = par32_ld_gpu_u16(pgrp + my_q);
             const uint32_t mv = min(min(min((c0 << 3) | 0u, (c1 << 3) | 1u), min((c2 << 3) | 2u, (c3 << 3) | 3u)),
                                     min(min((c4 << 3) | 4u, (c5 << 3) | 5u), min((c6 << 3) | 6u, (c7 << 3) | 7u))) - (shift << 3);
+#endif
             par32_st_gpu_u32(close_mat + c * 32 + tid, mv);
         }
     }
@@ -2666,7 +2879,11 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
             const uint16_t q1 = pickq((d4_start + d4_step) & 3);
             const uint16_t q2 = pickq((d4_start + 2 * d4_step) & 3);
             const uint16_t q3 = pickq((d4_start + 3 * d4_step) & 3);
+#if TPOW_D4_K_WEIGHT <= 0
             const int slot = (lane >> 1) * 64 + 31 * 2 + (lane & 1);
+#else
+            const int slot = d4_slot(lane, 31, grp);
+#endif
             perm[g0 + 4 * slot + 0] = q0;
             perm[g0 + 4 * slot + 1] = q1;
             perm[g0 + 4 * slot + 2] = q2;
@@ -2872,6 +3089,142 @@ __host__ __device__ constexpr unsigned joint_slot(unsigned a, unsigned color, un
     unsigned r = (4u * pass) % 9u;
     h = ((h << r) | (h >> (9u - r))) & 511u;
     return h * 2u + ((h ^ color) & 1u);
+}
+
+template<unsigned KW = 32u>
+__host__ __device__ __forceinline__ unsigned joint_cost_t(
+        const uint8_t* rows, const uint8_t* cols, const uint16_t* p,
+        unsigned q, const uint16_t* src, bool reverse) {
+    const unsigned left = (q & ~63u) | ((q + 62u) & 63u);
+    const unsigned right = (q & ~63u) | ((q + 2u) & 63u);
+    const unsigned same = q ^ 1u;
+    const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
+    const int delta = (!internal && reverse) ? -49 : 15;
+    const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
+    const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
+    constexpr unsigned kw = KW;
+    unsigned arc[4], link[4][4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned z = src[j] * 4096u;
+        arc[j] = rows[z + src[(j + 1) & 3]];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned rot = rows[z + p[left * 4u + ((i + 3) & 3)]] +
+                                 rows[z + p[right * 4u + ((i + 1) & 3)]];
+            const unsigned id  = rows[z + p[left * 4u + i]] + rows[z + p[right * 4u + i]];
+            const unsigned k   = cols[z + p[same * 4u + i]] + (valid ? cols[z + p[other * 4u + i]] : 0u);
+            link[i][j] = 11u * rot + 3u * id + kw * k;
+        }
+    }
+    unsigned best = ~0u;
+    #pragma unroll
+    for (unsigned r = 0u; r < 8u; ++r) {
+        unsigned c = 0u;
+        #pragma unroll
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const unsigned j = (r + ((r & 4u) ? (4u - i) : i)) & 3u;
+            const unsigned w = (i == 0u) ? 35u : (i == 1u) ? 31u : (i == 2u) ? 34u : 24u;
+            c += w * arc[(j + ((r & 4u) ? 3u : 0u)) & 3u] + link[i][j];
+        }
+        const unsigned key = (c << 3) | r;
+        if (key < best) best = key;
+    }
+    return best;
+}
+
+template<unsigned KW = 16u>
+__global__ void __launch_bounds__(256)
+joint_exchange_kw(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
+                  uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
+    __shared__ uint16_t quad[16][4];
+    __shared__ unsigned cost[16][17], pick[16];
+    const unsigned layer = blockIdx.y, tid = threadIdx.x, i = tid >> 4, j = tid & 15u;
+    const unsigned q = joint_slot(blockIdx.x * 16u + i, color, pass);
+    uint16_t* p = perm + layer * 4096u;
+    if (j < 4u) quad[i][j] = p[q * 4u + j];
+    __syncthreads();
+    cost[i][j] = joint_cost_t<KW>(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
+                                  p, q, quad[j], layer == 2u);
+    __syncthreads();
+    if (j == 0u) {
+        unsigned winner = i;
+        int best = 0;
+        #pragma unroll
+        for (unsigned k = 0u; k < 16u; ++k) {
+            const int diff = int(cost[i][k] >> 3) + int(cost[k][i] >> 3)
+                           - int(cost[i][i] >> 3) - int(cost[k][k] >> 3);
+            if (diff < best) { best = diff; winner = k; }
+        }
+        pick[i] = winner;
+    }
+    __syncthreads();
+    if (j < 4u) {
+        const unsigned k = (pick[pick[i]] == i) ? pick[i] : i;
+        const unsigned r = cost[i][k] & 7u;
+        p[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
+    }
+}
+
+template<unsigned KW = 16u>
+__global__ void __launch_bounds__(256)
+joint_exchange_lap16(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ column_dist,
+                     uint16_t* __restrict__ perm, unsigned color, unsigned pass) {
+    __shared__ uint16_t quad[16][4];
+    __shared__ unsigned cost[16][17], pick[16];
+    __shared__ int u[17], v[17], p_col[17], way[17], minv[17];
+    __shared__ uint8_t used[17];
+    const unsigned layer = blockIdx.y, tid = threadIdx.x, i = tid >> 4, j = tid & 15u;
+    const unsigned q = joint_slot(blockIdx.x * 16u + i, color, pass);
+    uint16_t* pm = perm + layer * 4096u;
+    if (j < 4u) quad[i][j] = pm[q * 4u + j];
+    __syncthreads();
+    cost[i][j] = joint_cost_t<KW>(dist + (size_t(layer) << 24), column_dist + (size_t(layer) << 24),
+                                  pm, q, quad[j], layer == 2u);
+    __syncthreads();
+    if (tid == 0u) {
+        #pragma unroll
+        for (int k = 0; k <= 16; ++k) { u[k] = 0; v[k] = 0; p_col[k] = 0; way[k] = 0; }
+        #pragma unroll 1
+        for (int row = 1; row <= 16; ++row) {
+            p_col[0] = row;
+            int j0 = 0;
+            #pragma unroll
+            for (int k = 0; k <= 16; ++k) { minv[k] = 0x3fffffff; used[k] = 0u; }
+            do {
+                used[j0] = 1u;
+                const int i0 = p_col[j0];
+                int delta = 0x3fffffff, j1 = 0;
+                #pragma unroll 1
+                for (int col = 1; col <= 16; ++col) {
+                    if (!used[col]) {
+                        const int cur = int(cost[i0 - 1][col - 1] >> 3) - u[i0] - v[col];
+                        if (cur < minv[col]) { minv[col] = cur; way[col] = j0; }
+                        if (minv[col] < delta) { delta = minv[col]; j1 = col; }
+                    }
+                }
+                #pragma unroll
+                for (int col = 0; col <= 16; ++col) {
+                    if (used[col]) { u[p_col[col]] += delta; v[col] -= delta; }
+                    else { minv[col] -= delta; }
+                }
+                j0 = j1;
+            } while (p_col[j0] != 0);
+            do {
+                const int j1 = way[j0];
+                p_col[j0] = p_col[j1];
+                j0 = j1;
+            } while (j0);
+        }
+        #pragma unroll
+        for (int col = 1; col <= 16; ++col) pick[p_col[col] - 1] = unsigned(col - 1);
+    }
+    __syncthreads();
+    if (j < 4u) {
+        const unsigned k = pick[i];
+        const unsigned r = cost[i][k] & 7u;
+        pm[q * 4u + j] = quad[k][(r + ((r & 4u) ? (4u - j) : j)) & 3u];
+    }
 }
 
 __host__ __device__ __forceinline__ unsigned joint_cost(
