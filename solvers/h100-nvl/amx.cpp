@@ -440,6 +440,7 @@ alignas(64) Atomic<bool> stop, closing, approaching;
 #if TPOW_LATE_JOIN
 alignas(64) Atomic<unsigned> drain_stage;
 alignas(64) Atomic<uint64_t> eta_end_ns;
+alignas(64) Atomic<uint64_t> vnni_unit_ns;
 #endif
 unsigned vnni_claim0 = 24u;
 alignas(64) Atomic<unsigned> next;
@@ -1914,7 +1915,7 @@ struct VnniTile { unsigned chunk_u, stripe; };
 VnniTile vnni_tile = {3u, 12u};
 
 constexpr unsigned kVnniClaimMax = 90u;
-constexpr size_t kVnniPageBytes = size_t(96u * 16u) * width; // 6,291,456 B (6.00 MiB)
+constexpr size_t kVnniPageBytes = size_t(96u * 16u) * width; // 6,291,456 B (6.00 MiB; n_pi30=48 amortizes 768 KiB W_l L2 stripe loads 48:1)
 static_assert(2u * kVnniPageBytes <= sizeof(Scratch::vnni_buf));
 static_assert(12u <= max_job);
 
@@ -2302,15 +2303,20 @@ Job claim(const Args& arg) {
                 const uint64_t eta = eta_end_ns.load();
                 if (eta != ~0ull) {
                     const uint64_t wall = now(CLOCK_MONOTONIC);
-                    if (wall >= eta) {
+                    const uint64_t u_ns = vnni_unit_ns.load();
+                    const uint64_t guard_ns = (u_ns >> 1) + 2500000ull;
+                    if (wall + u_ns >= eta) {
+                        if (drain_stage.load() >= 2u) return {};
                         n = 1u;
                     } else {
                         const uint64_t rem_ns = eta - wall;
-                        if (rem_ns <= 25000000ull)       n = 1u;
-                        else if (rem_ns <= 80000000ull)  n = 3u;
-                        else if (rem_ns <= 220000000ull) n = 15u;
-                        else if (rem_ns <= 480000000ull) n = 45u;
-                        else                             n = vnni_claim0;
+                        if (rem_ns >= uint64_t(vnni_claim0) * u_ns + guard_ns)          n = vnni_claim0;
+                        else if (vnni_claim0 > 45u && rem_ns >= 45ull * u_ns + guard_ns) n = 45u;
+                        else if (vnni_claim0 > 30u && rem_ns >= 30ull * u_ns + guard_ns) n = 30u;
+                        else if (rem_ns >= 15ull * u_ns + guard_ns)                      n = 15u;
+                        else if (rem_ns >= 6ull * u_ns + guard_ns)                       n = 6u;
+                        else if (rem_ns >= 3ull * u_ns + guard_ns)                       n = 3u;
+                        else                                                             n = 1u;
                     }
                 } else {
                     const unsigned ds = drain_stage.load();
@@ -2338,8 +2344,24 @@ void consume(Args& arg) {
         auto* dst=results+(max_units-job.delta)*16;
 #if T8_NATIVE && TPOW_VNNI_SUFFIX
         if (vnni_mode) {
+#if TPOW_LATE_JOIN
+            const uint64_t t0 = (!unlimited && job.count >= 3u) ? now(CLOCK_MONOTONIC) : 0ull;
+#endif
             if (!calculate_vnni(arg, end_unit - job.delta, job.count, dst)) break;
             ready[(job.delta - job.count) / grain].store(job.count);
+#if TPOW_LATE_JOIN
+            if (t0) {
+                const uint64_t t1 = now(CLOCK_MONOTONIC);
+                if (t1 > t0) {
+                    uint64_t sample = (t1 - t0) / uint64_t(job.count);
+                    if (sample < 1500000ull) sample = 1500000ull;
+                    if (sample > 15000000ull) sample = 15000000ull;
+                    const uint64_t prev = vnni_unit_ns.load();
+                    const uint64_t hi = (sample > prev) ? (sample - prev) : 0ull;
+                    vnni_unit_ns.store((3ull * prev + sample + hi) >> 2);
+                }
+            }
+#endif
             continue;
         }
 #endif
@@ -2541,6 +2563,7 @@ void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
 #if TPOW_LATE_JOIN
     drain_stage.store(0u);
     eta_end_ns.store(~0ull);
+    vnni_unit_ns.store(5000000ull);
 #endif
     for (unsigned i=0;i<capacity/grain;++i) ready[i].store(0);
     for (int i=0;i<plan.workers;++i) {
@@ -2625,7 +2648,7 @@ bool supported() {
     }
 #endif
 #if TPOW_VNNI_SUFFIX
-    // Pre-fault the 2 x 12 MiB VNNI ping-pong arenas during untimed tpow_init (0 minor faults in tpow_run)
+    // Pre-fault the 2 x 6 MiB VNNI ping-pong arenas during untimed tpow_init (0 minor faults in tpow_run)
     if (vnni_mode) {
         for (int i = 0; i < plan.workers; ++i) {
             volatile uint8_t* p = args[i].batch.vnni_buf;
@@ -2686,11 +2709,11 @@ void observe(uint64_t n,uint64_t confirmed,unsigned batch,unsigned grid) {
 #if TPOW_LATE_JOIN
     if (vnni_mode) {
         const uint64_t rem = n - confirmed;
-        // Predict exact pre_tail_l4 join timestamp (subtract completed CPU suffix + ~2 grids of
-        // final-tail/pre-tail-L4 margin; caller passes effective GPU progress incl. deferred L12!).
+        // Predict exact pre_tail_l4 join timestamp (subtract completed CPU suffix + 1 grid + 2% TPOW_TAIL_FUSE
+        // PreFinal early-sleep margin ~4560 units; caller passes effective GPU progress incl. deferred L12).
         if (confirmed > 0u && nowWall > wall_start) {
             const uint64_t elapsed = nowWall - wall_start;
-            const uint64_t margin = uint64_t(done) + 1ull * uint64_t(grid);
+            const uint64_t margin = uint64_t(done) + uint64_t(grid) + (uint64_t(grid) >> 2);
             const uint64_t join_target = (n > margin) ? (n - margin) : n;
             const uint64_t rem_join = (join_target > confirmed) ? (join_target - confirmed) : 0ull;
             const uint64_t est_rem = uint64_t((static_cast<unsigned __int128>(elapsed) * rem_join) / confirmed);

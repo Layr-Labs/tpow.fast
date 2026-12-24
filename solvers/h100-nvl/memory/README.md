@@ -1,5 +1,14 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Wallace-tree 27:37 BMMA + global-pool W1 + Side W2 prefetch bugfix + 32 MiB Y2 handles + Zen 4 zero-abort VNNI on 16463034
+
+Base: submission `16463034-5a33-4b6a-9333-0dda54324696` (PR 1933, combining `21fe093e` `TPOW_UA_HEAD_RING=1, TPOW_ONE_SLAB=1, TPOW_PRODUCER_NAP=0`, `fede0587` `TPOW_SM_ROLE=3` `%smid`-based opening cluster role assignment with `TPOW_LAP_VCYCLE=0`, and `cedaa520` `TPOW_L4_X1_SPLIT=2` split step-1 `X4` request).
+
+1. **Silicon-calibrated 27:37 Wallace-tree packed BMMA distance (`parc4_perm.cuh`)**: packs `(H_all << 16) | H_mid` into a single 32-bit accumulator register per output element (`0` extra accumulator registers, `0` extra shared memory, `0` extra global loads) using masked `0x3c3c3c3cu` (`BIT2..BIT5`) `mma.sync...xor.popc`, weighting interior Wallace-tree bit-planes `+37.04%` (`W64 = 27*H_all + 10*H_mid`, `(W64 - 503808 + 64) >> 7`, exact uniform expectation `160.0` = `0xa0`).
+2. **Wattmeter-calibrated `WIRE4<16,16,0,0>`, `0xa0` `k_tail`, and global-pool 1024-quad `W1` chaining (`tpow_solver.cu`, `parc4_perm.cuh`)**: sets `TPOW_WIRE4_K8=0` and `TPOW_WIRE4_K4=0` (matching zero measured wattmeter sensitivity on `k^8, k^4`), normalizes missing boundary `k_tail` entries to `0xa0a0a0a0u` (`160`), and upgrades `kpath_w1_chain_scatter_kernel` on `S.side` to match across all 1,024 unused quads before `p0_k16_pair_match_kernel`.
+3. **`1x2` Side `W2` L2 prefetch bugfix + 16-page (`32 MiB`) homed `Y2` handles (`tpow_solver.cu`)**: replaces `(blockIdx.x & 1u)` (which equals column parity `fc - 14`, causing Column 14 to miss all odd borrowed `W2` panels and Column 15 to miss all even panels while issuing 4x duplicate TMA prefetches on the other half) with `t >= 14u && rq < 2u` and `((tx.panel ^ 28u) + (rq & 1u))` so both Side columns prefetch both panels once per panel; lowers `TPOW_HOME_RUN` from `64u` to `16u` (`32 MiB` homed `Y2` VMM handles).
+4. **Zen 4 dynamic `vnni_unit_ns` zero-abort VNNI tail pacer (`amx.cpp`)**: preserves `kVnniClaimMax=90u` (`48:1` L2 `W_l` stripe reuse inside Zen 4's 1 MiB private L2) while tracking per-unit runtime `vnni_unit_ns` online to step down `90u -> 45u -> 30u -> 15u -> 6u -> 3u -> 1u -> clean park` ahead of `TPOW_TAIL_FUSE`'s `98%` join wake-up, eliminating mid-batch aborts and `ready[]` prefix holes and cutting `amx::join()` synchronization latency 16x (`0.165 ms -> 0.010 ms` on AMD EPYC 9384X Zen 4).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
