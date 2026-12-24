@@ -1231,6 +1231,23 @@ __device__ __forceinline__ unsigned role_by_sm() {
     return Clusters == 7u ? unsigned(c_ugpu_main_lcid[blockIdx.x / Size]) : unsigned(c_ugpu_side_role[blockIdx.x / Size]);
 }
 
+#ifndef TPOW_CLUSTER_STAGGER
+#define TPOW_CLUSTER_STAGGER 8192u
+#endif
+__device__ __forceinline__ void cluster_phase_stagger(unsigned lcid) {
+#if TPOW_CLUSTER_STAGGER > 0
+    const uint64_t delay =
+        (lcid < 4u ? uint64_t(lcid) : (6ull + uint64_t(lcid & 3u))) * uint64_t(TPOW_CLUSTER_STAGGER);
+    if (delay != 0ull) {
+        if (threadIdx.x == 0) {
+            const uint64_t t0 = clock64();
+            while (clock64() - t0 < delay) __nanosleep(500u);
+        }
+        __syncthreads();
+    }
+#endif
+}
+
 // Only the regular one-visit Y3 dependency admits cumulative epochs.
 constexpr unsigned kY3CounterStride = 32u;
 constexpr size_t kPipeY3SupWords = (size_t(kLayerK) * 32ull + 31ull) & ~31ull;
@@ -4674,6 +4691,7 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring,
     if (!start_pair<false>()) return;
     if constexpr (Front && M == 4 && N == 4) {
         const unsigned lcid = (TPOW_SM_ROLE & 1) ? role_by_sm<kMainBlocks / 16u, 16u>() : unsigned(c_ugpu_main_lcid[blockIdx.x >> 4]);
+        cluster_phase_stagger(lcid);
         if (lcid < 4u)
             hidden_pipe_l12_body<M, N, Front, 1>(total_steps, n_grids_ring, &maps
 #if TPOW_X_TMA128
@@ -6014,6 +6032,9 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned side
 #endif
 ) {
     if (!start_pair<true>()) return;
+    if constexpr (M == 4 && N == 4) {
+        cluster_phase_stagger(unsigned(c_ugpu_main_lcid[blockIdx.x >> 4]));
+    }
     if constexpr (M == 1 && SwapAB && __CUDACC_VER_MAJOR__ >= 13) {
         if (c_ugpu_side_role[blockIdx.x >> 1] < 4u)
             hidden_pipe_l34_body<M, N, SwapAB, 1>(part, total_steps, side_steps
