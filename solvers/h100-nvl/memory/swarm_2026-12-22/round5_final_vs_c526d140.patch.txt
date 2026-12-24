@@ -1,0 +1,80 @@
+diff --color -ruN a/solvers/h100-nvl/tpow_solver.cu b/solvers/h100-nvl/tpow_solver.cu
+--- a/solvers/h100-nvl/tpow_solver.cu	2026-12-22 11:28:29
++++ b/solvers/h100-nvl/tpow_solver.cu	2026-12-22 11:28:29
+@@ -276,6 +276,14 @@
+ #ifndef TPOW_L34_PEEL_L3
+ #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
+ #endif
++// L1||L2 tile boundary: keep the slow global atomics off the two warps that everything else waits for.
++// The leader warp of WG0 releases the slots and issues every transfer; WG2 is the first to start the next tile.
++#ifndef TPOW_L12_CRED_W1
++#define TPOW_L12_CRED_W1 1         // 1: warp 1 of WG0 returns the consumed-input credits (t=6/14); 0: the leader warp does
++#endif
++#ifndef TPOW_L12_PUB_W1
++#define TPOW_L12_PUB_W1 1          // 1: warp 1 of WG0, the last warpgroup to arrive, publishes Y1; 0: warp 8 (WG2)
++#endif
+ #ifndef TPOW_L34_BSM_HOIST
+ #define TPOW_L34_BSM_HOIST 1       // 1: hoist bsm_lo/kBsmHi UR base for 8x head RS-WGMMA descriptors (0 extra GPRs)
+ #endif
+@@ -2061,6 +2069,21 @@
+ #endif
+ }
+ 
++// Same barrier and value, but warp 1 of WG0 waits and publishes: WG0 is the last warpgroup to reach it.
++__device__ __forceinline__ void publish_y_w1(unsigned tid, uint32_t* word) {
++    asm volatile(
++        "{ .reg .pred pw, t0; "
++        "setp.eq.u32 pw, %0, 1; "
++        "@pw bra.uni pub_wait; "
++        "barrier.arrive 5, 384; "
++        "bra.uni pub_done; "
++        "pub_wait: barrier.sync 5, 384; "
++        "setp.eq.u32 t0, %1, 32; "
++        "@t0 red.release.gpu.global.add.u32 [%2], 3; "
++        "pub_done: }"
++        :: "r"(tid >> 5), "r"(tid), "l"(word) : "memory");
++}
++
+ __host__ __device__ constexpr unsigned supplemental_col(unsigned visit, unsigned lane) {
+     const unsigned flip = (visit & 8u) ? 7u : 0u;
+     return 2u * ((visit & 7u) ^ flip) + lane;
+@@ -2402,6 +2425,8 @@
+                     asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" \
+                                  :: "r"(ready + 8u) : "memory"); \
+                 } \
++            } \
++            if (t == 14u && (TPOW_L12_CRED_W1 ? tid - 32u < 32u : tid < 32u) && elected) { \
+                 wait_stage(ready + 8u, 1u); \
+                 const bool is_L1_r = (M == 4 && N == 2) ? false : ((Role >= 0 ? Role != 0 : (cta_meta & 1u) != 0u)); \
+                 if (!Front && !is_L1_r) { \
+@@ -2416,14 +2441,16 @@
+                 } \
+             } \
+             if constexpr (Front && M==4 && N==4) { \
+-                if ((Role >= 0 ? Role != 0 : (cta_meta & 1u) != 0u) && tid<32u && elected) { \
++                if ((Role >= 0 ? Role != 0 : (cta_meta & 1u) != 0u) && tid < (TPOW_L12_CRED_W1 ? 64u : 32u) && elected) { \
+                     constexpr unsigned chunks=2u, per=16u/chunks; \
+                     const unsigned q=iter*chunks + t/per, pair=(cta_meta>>3)&1u; \
+                     if ((t & (per-1u)) == per-2u) { \
+-                        if (t!=14u) wait_stage(ready+8u,1u); \
+-                        asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
+-                            :: "l"(c_pipe.sup_cons_done+2u*q+pair) : "memory"); \
+-                        if (q+1u < my_steps*chunks) \
++                        if (!TPOW_L12_CRED_W1 || tid >= 32u) { \
++                            if (t!=14u) wait_stage(ready+8u,1u); \
++                            asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
++                                :: "l"(c_pipe.sup_cons_done+2u*q+pair) : "memory"); \
++                        } \
++                        if (q+1u < my_steps*chunks && (!TPOW_L12_CRED_W1 || tid < 32u)) \
+                             pipe_wait_ge<2u,0u,true>(c_pipe.sup_prod_done+2u*(q+1u)+pair); \
+                     } \
+                 } \
+@@ -2439,7 +2466,7 @@
+                             } \
+                         } \
+                     } else if constexpr (Front) { \
+-                        publish_y_w8(tid, c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u)); \
++                        (TPOW_L12_PUB_W1 ? publish_y_w1 : publish_y_w8)(tid, c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u)); \
+                     } else { \
+                         asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory"); \
+                         if ((tid & 127u) == 0u) { \
