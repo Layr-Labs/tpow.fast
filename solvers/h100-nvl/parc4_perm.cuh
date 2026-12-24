@@ -7,8 +7,6 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-#include "lap_edges.cuh"
-
 // Wave 14 Astra K16 breakthroughs (default 0 = exact b68_stack parity).
 #ifndef TPOW_DIAG_PROPOSE
 #define TPOW_DIAG_PROPOSE 0
@@ -26,13 +24,6 @@ static_assert(!TPOW_DIAG_PROPOSE || (TPOW_D4_K_WEIGHT > 0 && TPOW_JOINT_K && TPO
               "K16 proposals require precomputed W2..W4 columns in mode 3");
 static_assert(!TPOW_DIAG_VERTEX || (TPOW_WIRE4_K8 == 0 && TPOW_WIRE4_K4 == 0),
               "This vertex objective excludes K8 and K4");
-
-#ifndef TPOW_PERM_OVERLAP
-#define TPOW_PERM_OVERLAP 0
-#endif
-#define TPOW_PERM_OVERLAP_ACTIVE (TPOW_PERM_OVERLAP && TPOW_PAR32_PARC4_ACTIVE && TPOW_JOINT_K && \
-                                  TPOW_D4_K_WEIGHT > 0 && TPOW_SIDE_TOPO == 2 && TPOW_QB8_WAVES == 1 && \
-                                  !(TPOW_TAIL_FUSE & 4) && TPOW_DIAG_PROPOSE == 0)
 
 namespace tpow_parc4 {
 
@@ -1982,23 +1973,13 @@ __host__ __device__ constexpr int d4_k_wrap_target(int chain, int step, int grou
 #endif
 
 #endif
-// PART 0: the whole search. PART 1: phases 0 to 3, which pack the quads and read row distances only. PART 2: phases 4 and
-// 5, which chain the quads and are the first to read the column distances. All state between the two is in Workspace.
-#if TPOW_PERM_OVERLAP_ACTIVE
-template<int W01 = 35, int W12 = 31, int W23 = 34, int W30 = 24,
-         int WR1 = 11, int WID = 3, int ROUNDS = 11, int REF1 = 5, int REF2 = 8, int PART = 0>
-#else
 template<int W01 = 35, int W12 = 31, int W23 = 34, int W30 = 24,
          int WR1 = 11, int WID = 3, int ROUNDS = 11, int REF1 = 5, int REF2 = 8>
-#endif
 __global__ void __launch_bounds__(256, 2)
 par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                                  Workspace* __restrict__ ws,
                                  uint16_t* __restrict__ perm,
                                  int grp_offset) {
-#if !TPOW_PERM_OVERLAP_ACTIVE
-    constexpr int PART = 0;
-#endif
     union SharedBuf {
         struct {
             uint32_t top[32][128];  // CTA-local lists, unit stride in compact
@@ -2041,13 +2022,10 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
     uint64_t* pkey_grp   = ws->prop_key   + size_t(g0);
     uint64_t* pabcd_grp  = ws->prop_abcd  + size_t(g0);
 
-    // PART 2 counts on words of its own, so it does not depend on how many barriers PART 1 passed.
-    static_assert(PART >= 0 && PART <= 2);
-    uint32_t* bar_cnt    = ws->bar_sync + grp * 64 + (PART == 2 ? 8 : 0);
-    uint32_t* bar_sense  = ws->bar_sync + grp * 64 + (PART == 2 ? 40 : 32);
+    uint32_t* bar_cnt    = ws->bar_sync + grp * 64 + 0;
+    uint32_t* bar_sense  = ws->bar_sync + grp * 64 + 32;
     uint32_t local_sense = 0u;
 
-    if constexpr (PART != 2) {
     // -------------------------------------------------------------------------
     // Phase 0: Clear used_flags[0..4095], quad_cnt[grp], and local smem.p1.used
     // -------------------------------------------------------------------------
@@ -2436,10 +2414,8 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
         }
     }
 
-    if constexpr (PART == 0) par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
-    } // PART != 2
+    par32_layer_barrier(bar_cnt, bar_sense, tid, local_sense);
 
-    if constexpr (PART != 1) {
     // -------------------------------------------------------------------------
     // Phase 4: Persistent 32-Chain Par32-D4 (s = 1..30, 1 barrier/step via
     // replicated 1-warp deterministic auction) + Parallel 32-CTA Phase 5 Close
@@ -2956,7 +2932,6 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
             perm[g0 + 4 * slot + 3] = q3;
         }
     }
-    } // PART != 1
 }
 
 template<int W01 = 35, int W12 = 31, int W23 = 34, int W30 = 24,
@@ -2988,27 +2963,6 @@ inline void launch_par32_parc4(const uint8_t* dist_u8, Workspace* ws, uint16_t* 
         }
     }
 }
-
-#if TPOW_PERM_OVERLAP_ACTIVE
-// One part of the search for all four layers. The caller clears bar_sync once before PART 1 and orders PART 2 behind it.
-template<int PART, int W01 = 35, int W12 = 31, int W23 = 34, int W30 = 24,
-         int WR1 = 11, int WID = 3, int ROUNDS = 11, int REF1 = 5, int REF2 = 8, int N_LAYERS = 4>
-inline void launch_par32_part(const uint8_t* dist_u8, Workspace* ws, uint16_t* perm, cudaStream_t st) {
-    par32_parc4_d4_persistent_kernel<W01, W12, W23, W30, WR1, WID, ROUNDS, REF1, REF2, PART>
-        <<<dim3(32, N_LAYERS), 256, 0, st>>>(dist_u8, ws, perm, 0);
-}
-
-template<int W01 = 35, int W12 = 31, int W23 = 34, int W30 = 24,
-         int WR1 = 11, int WID = 3, int ROUNDS = 11, int REF1 = 5, int REF2 = 8>
-inline bool query_par32_split_ok(int sm_count, int n_layers = 4) {
-    int one = 0, two = 0;
-    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-               &one, par32_parc4_d4_persistent_kernel<W01, W12, W23, W30, WR1, WID, ROUNDS, REF1, REF2, 1>, 256, 0) == cudaSuccess &&
-           cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-               &two, par32_parc4_d4_persistent_kernel<W01, W12, W23, W30, WR1, WID, ROUNDS, REF1, REF2, 2>, 256, 0) == cudaSuccess &&
-           (one < two ? one : two) * sm_count >= 32 * n_layers;
-}
-#endif
 
 // Build column rows of W_l (1 layer W1 or 3 layers W2..W4) for native BMMA.AND.POPC.
 // Each CTA owns 32 columns; each warp transposes 4 byte columns & accumulates exact 32768-bit popcounts.
@@ -3725,6 +3679,9 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
 }
 
 #if TPOW_LAP_ACTIVE
+#ifndef TPOW_LAP_SEAMS
+#define TPOW_LAP_SEAMS 1 // 1: the assignment also scores the links between groups of 512 channels
+#endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 0
 #endif
@@ -3746,6 +3703,26 @@ constexpr unsigned kLapLevels = 4u;      // epsilon 256, 64, 16, 4
 #endif
 constexpr unsigned kLapIterations = 40u; // cap per level
 
+struct LapNear { unsigned left, right, same, other; bool valid; };
+// The edges of joint_cost. The K+32 wire joins q^1 and q+/-15, or q+/-49 between the reversed panels of W4.
+__host__ __device__ constexpr LapNear lap_near(unsigned q, bool reverse) {
+    const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
+    const unsigned delta = (!internal && reverse) ? 0u - 49u : 15u;
+    return {(q & ~63u) | ((q + 62u) & 63u), (q & ~63u) | ((q + 2u) & 63u), q ^ 1u,
+            ((q & 1u) ? q + delta : q - delta) & 1023u,
+            internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u)};
+}
+#if TPOW_LAP_SEAMS
+// Where lap_near is not valid, q lies in the first or the last 32 bytes of a group of 512 channels. transfer<> visits the groups upwards on one visit and
+// downwards on the next, so such a quad has two neighbours, each on half of the visits: the facing end of the group above (up) and of the group below.
+// At a turn a group follows itself. Edges of akki-rock05 (commit b1ef6992, entry 7b8d9311).
+__host__ __device__ constexpr unsigned lap_seam(unsigned q, bool reverse, bool up) {
+    const unsigned g = q >> 7;
+    const unsigned h = up ? (g < 7u ? g + 1u : 7u) : (g > 0u ? g - 1u : 0u);
+    return (h << 7) | ((((q & 1u) != 0u) != reverse) ? 0u : 96u) | (q & 14u) | ((q & 1u) ? 0u : 17u);
+}
+#endif
+__host__ __device__ constexpr unsigned lap_quad_color(unsigned q) { return (q ^ (q >> 1)) & 1u; }
 // Slot number a of a color, and back to a physical position.
 __host__ __device__ constexpr unsigned lap_quad_slot(unsigned a, unsigned color) { return 2u * a + ((a ^ color) & 1u); }
 __host__ __device__ constexpr unsigned lap_row_slot(unsigned a, unsigned color) {
@@ -3762,24 +3739,23 @@ constexpr bool lap_colors_independent(bool reverse) {
         const unsigned c = lap_quad_color(q);
         if (lap_quad_color(n.left) == c || lap_quad_color(n.right) == c || lap_quad_color(n.same) == c) return false;
         if (n.valid && lap_quad_color(n.other) == c) return false;
-        // Every edge is seen from both ends, so a local change equals the global change.
-        if (lap_near(n.left, reverse).right != q || lap_near(n.same, reverse).same != q) return false;
-        if (n.valid && (lap_near(n.other, reverse).other != q || !lap_near(n.other, reverse).valid)) return false;
+#if TPOW_LAP_SEAMS
         if (!n.valid) {
             const unsigned up = lap_seam(q, reverse, true), down = lap_seam(q, reverse, false);
             if (lap_quad_color(up) == c || lap_quad_color(down) == c) return false;
-            // At a turn the edge leads to the other end of the same group, which sees it the same way.
+            // Both ends see the edge; at a turn the same edge is seen in the same direction.
             if (lap_seam(up, reverse, (up >> 7) == (q >> 7)) != q || lap_seam(down, reverse, (down >> 7) != (q >> 7)) != q) return false;
         }
+#endif
+        // Every edge is seen from both ends, so a local change equals the global change.
+        if (lap_near(n.left, reverse).right != q || lap_near(n.same, reverse).same != q) return false;
+        if (n.valid && (lap_near(n.other, reverse).other != q || !lap_near(n.other, reverse).valid)) return false;
         if (lap_quad_slot(q >> 1, c) != q) return false;
     }
     return true;
 }
 static_assert(lap_colors_independent(false) && lap_colors_independent(true));
 
-// Each of the two seam neighbors is met on every other visit. Together they weigh no more than one K+32 edge, so the
-// bounds below hold with and without them.
-constexpr unsigned kLapSeam = kLapKw / 2u;
 constexpr unsigned kLapLinkWeight = 2u * kLapRot + 2u * kLapId + 2u * kLapKw;
 constexpr unsigned kLapQuadMax = 255u * (lap_arc(0) + lap_arc(1) + lap_arc(2) + lap_arc(3) + 4u * kLapLinkWeight);
 constexpr unsigned kLapRowMax  = 255u * (lap_arc(0) + lap_arc(1) + kLapLinkWeight + TPOW_DIAG_VERTEX * TPOW_WIRE4_K16);
@@ -3869,8 +3845,7 @@ lap_quad_cost_kernel(const uint8_t* __restrict__ dist, const uint8_t* __restrict
     #pragma unroll 1
     for (unsigned k = 0u; k < 16u; ++k) {
         const unsigned slot = blockIdx.x * 16u + k;
-        const unsigned at = lap_quad_slot(slot, color);
-        const LapNear near = lap_near(at, layer == 2u);
+        const LapNear near = lap_near(lap_quad_slot(slot, color), layer == 2u);
         LapSum sum[4] = {};
         #pragma unroll
         for (unsigned j = 0u; j < 4u; ++j) {
@@ -3882,27 +3857,21 @@ lap_quad_cost_kernel(const uint8_t* __restrict__ dist, const uint8_t* __restrict
             lap_add(sum[j], r, kLapId);
         }
         if (layer < 3u) {
-#if TPOW_K_STEP_ORDER
-            const unsigned other = near.valid ? near.other : lap_seam(at, layer == 2u, true);
-            const unsigned kw_other = near.valid ? kLapKw : kLapSeam;
-            #pragma unroll
-            for (unsigned j = 0u; j < 4u; ++j) {
-                lap_add(sum[j], lap_row16(cols, p[4u * near.same + j], tid), kLapKw);
-                lap_add(sum[j], lap_row16(cols, p[4u * other + j], tid), kw_other);
-            }
-            if (!near.valid) {
-                const unsigned down = lap_seam(at, layer == 2u, false);
-                #pragma unroll
-                for (unsigned j = 0u; j < 4u; ++j) lap_add(sum[j], lap_row16(cols, p[4u * down + j], tid), kLapSeam);
-            }
-#else
             const unsigned kw_other = near.valid ? kLapKw : 0u;
             #pragma unroll
             for (unsigned j = 0u; j < 4u; ++j) {
                 lap_add(sum[j], lap_row16(cols, p[4u * near.same + j], tid), kLapKw);
                 if (near.valid) lap_add(sum[j], lap_row16(cols, p[4u * near.other + j], tid), kw_other);
-            }
+#if TPOW_LAP_SEAMS
+                // Two neighbours with half the weight each: the bounds of the sums stay.
+                else {
+                    static_assert(kLapKw % 2u == 0u);
+                    const unsigned at = lap_quad_slot(slot, color);
+                    lap_add(sum[j], lap_row16(cols, p[4u * lap_seam(at, layer == 2u, true) + j], tid), kLapKw / 2u);
+                    lap_add(sum[j], lap_row16(cols, p[4u * lap_seam(at, layer == 2u, false) + j], tid), kLapKw / 2u);
+                }
 #endif
+            }
         }
         #pragma unroll
         for (unsigned b = 0u; b < 16u; ++b) {
@@ -4108,14 +4077,7 @@ lap_vert_cost_kernel(const uint8_t* __restrict__ dist, const uint8_t* __restrict
             lap_add(sum, lap_row16(cols, p[at ^ 2u], tid), TPOW_WIRE4_K16);
 #endif
             lap_add(sum, lap_row16(cols, p[4u * near.same + i], tid), kLapKw);
-#if TPOW_K_STEP_ORDER
-            const unsigned other = near.valid ? near.other : lap_seam(q, layer == 2u, true);
-            lap_add(sum, lap_row16(cols, p[4u * other + i], tid), near.valid ? kLapKw : kLapSeam);
-            if (!near.valid)
-                lap_add(sum, lap_row16(cols, p[4u * lap_seam(q, layer == 2u, false) + i], tid), kLapSeam);
-#else
             if (near.valid) lap_add(sum, lap_row16(cols, p[4u * near.other + i], tid), kLapKw);
-#endif
         }
         #pragma unroll
         for (unsigned b = 0u; b < 16u; ++b)
@@ -4285,8 +4247,7 @@ lap_quad_cost_kernel(const uint8_t* __restrict__ dist, const uint8_t* __restrict
     #pragma unroll 1
     for (unsigned k = 0u; k < 16u; ++k) {
         const unsigned slot = blockIdx.x * 16u + k;
-        const unsigned at = lap_quad_slot(slot, color);
-        const LapNear near = lap_near(at, layer == 2u);
+        const LapNear near = lap_near(lap_quad_slot(slot, color), layer == 2u);
         LapSum sum[4] = {};
         #pragma unroll
         for (unsigned j = 0u; j < 4u; ++j) {
@@ -4298,27 +4259,12 @@ lap_quad_cost_kernel(const uint8_t* __restrict__ dist, const uint8_t* __restrict
             lap_add(sum[j], r, kLapId);
         }
         if (layer < 3u) {
-#if TPOW_K_STEP_ORDER
-            const unsigned other = near.valid ? near.other : lap_seam(at, layer == 2u, true);
-            const unsigned kw_other = near.valid ? kLapKw : kLapSeam;
-            #pragma unroll
-            for (unsigned j = 0u; j < 4u; ++j) {
-                lap_add(sum[j], lap_row16(cols, p[4u * near.same + j], tid), kLapKw);
-                lap_add(sum[j], lap_row16(cols, p[4u * other + j], tid), kw_other);
-            }
-            if (!near.valid) {
-                const unsigned down = lap_seam(at, layer == 2u, false);
-                #pragma unroll
-                for (unsigned j = 0u; j < 4u; ++j) lap_add(sum[j], lap_row16(cols, p[4u * down + j], tid), kLapSeam);
-            }
-#else
             const unsigned kw_other = near.valid ? kLapKw : 0u;
             #pragma unroll
             for (unsigned j = 0u; j < 4u; ++j) {
                 lap_add(sum[j], lap_row16(cols, p[4u * near.same + j], tid), kLapKw);
                 if (near.valid) lap_add(sum[j], lap_row16(cols, p[4u * near.other + j], tid), kw_other);
             }
-#endif
         }
         #pragma unroll
         for (unsigned b = 0u; b < 16u; ++b) {
@@ -4395,14 +4341,7 @@ lap_vert_cost_kernel(const uint8_t* __restrict__ dist, const uint8_t* __restrict
             lap_add(sum, lap_row16(cols, p[at ^ 2u], tid), TPOW_WIRE4_K16);
 #endif
             lap_add(sum, lap_row16(cols, p[4u * near.same + i], tid), kLapKw);
-#if TPOW_K_STEP_ORDER
-            const unsigned other = near.valid ? near.other : lap_seam(q, layer == 2u, true);
-            lap_add(sum, lap_row16(cols, p[4u * other + i], tid), near.valid ? kLapKw : kLapSeam);
-            if (!near.valid)
-                lap_add(sum, lap_row16(cols, p[4u * lap_seam(q, layer == 2u, false) + i], tid), kLapSeam);
-#else
             if (near.valid) lap_add(sum, lap_row16(cols, p[4u * near.other + i], tid), kLapKw);
-#endif
         }
         #pragma unroll
         for (unsigned b = 0u; b < 16u; ++b)
