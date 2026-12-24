@@ -7,6 +7,7 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#include "cuda_compat.cuh"
 #include <cute/arch/mma_sm90_gmma.hpp>
 
 #include <cstdint>
@@ -54,8 +55,7 @@ inline int make_tmap_sw64(CUtensorMap* out_tmap, const void* ptr,
                           CUtensorMapL2promotion l2p = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
-    cudaError_t err = cudaGetDriverEntryPointByVersion(
-        "cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status);
+    cudaError_t err = tpow_driver_entry("cuTensorMapEncodeTiled", &fn, &status);
     if (err != cudaSuccess || !fn || status != cudaDriverEntryPointSuccess) {
         std::fprintf(stderr, "embed_panel_v4: cuTensorMapEncodeTiled v12000 unavailable (%s)\n",
                      cudaGetErrorString(err));
@@ -168,7 +168,7 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
 __device__ __forceinline__ void tma_load_cta(
     uint32_t dst, const CUtensorMap* map, int32_t c0, int32_t c1, uint32_t bar, uint64_t hint) {
     asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "cp.async.bulk.tensor.2d." TPOW_LOCAL_SHARED ".global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
         "[%0], [%1, {%2, %3}], [%4], %5;"
         :: "r"(dst), "l"(map), "r"(c0), "r"(c1), "r"(bar), "l"(hint) : "memory");
 }
