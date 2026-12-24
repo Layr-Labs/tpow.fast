@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Split acknowledgments at the L4 wrap
+
+[Reader sets, prior work and standalone test](split_retirement.md). On [LotorSec PR 1638](https://github.com/Layr-Labs/tpow.fast/pull/1638), let group one speak for the two groups reading upper rows. Keep the full local join for the issuer and every original credit on the even slot. The host model covered 16,809,984 subsets of finished readers and rejected three unsafe variants. Registers and tensor instructions are unchanged in the local compile. GPU timing remains open.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
