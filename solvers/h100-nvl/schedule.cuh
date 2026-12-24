@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -154,6 +154,22 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
 constexpr unsigned kY1Prefix = 10u;
+// Register two independent X1 sweep clocks beside each existing Y1 counter.
+// Words 2 and 3 each have one writer. Word 1 stays zero.
+struct OpeningRow {
+    static constexpr unsigned stride = 32u;
+    SCHED_HD static constexpr unsigned word(unsigned row, unsigned column) {
+        return stride * row + 2u + column;
+    }
+    SCHED_HD static constexpr unsigned publish(unsigned turn, unsigned chunk) {
+        return 2u * turn + (chunk == 1u ? 1u : 2u);
+    }
+    SCHED_HD static constexpr unsigned middle(unsigned turn) { return 2u * turn + 2u; }
+    SCHED_HD static constexpr unsigned next(unsigned turn, unsigned count) {
+        return turn + 1u < count ? 2u * turn + 3u : 0u;
+    }
+    SCHED_HD static constexpr unsigned returned(unsigned turn) { return 64u * turn; }
+};
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;

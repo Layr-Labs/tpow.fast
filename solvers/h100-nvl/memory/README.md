@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Joint input and output readiness check
+
+[Implementation, dependencies and host test](joint_read.md). Starting with [LotorSec PR 1638](https://github.com/Layr-Labs/tpow.fast/pull/1638), place both input writers' progress beside the Y1 epoch. Step fourteen reads all three in one vector. The opening body compiles with 45 fewer instructions and the same register count. The host test covers 35,623,497 combinations and catches twelve intentionally cyclic schedules. GPU performance awaits the official run.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
