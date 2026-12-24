@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -154,6 +154,24 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
 constexpr unsigned kY1Prefix = 10u;
+
+// One Y1 word per logical row. Ten input bands are sufficient for
+// the overlapping portion. The old reader receipt now also acquires
+// the six tail bands. All sixteen receipts may precede that tail.
+struct Y1Receipt {
+    static constexpr unsigned tail = 21u, first = tail + 512u;
+    static constexpr unsigned prefix = 3u * kY1Prefix * first;
+    static constexpr unsigned full = prefix + 3u * (16u - kY1Prefix) * tail;
+    static constexpr unsigned span = full + 16u;
+    SCHED_HD static constexpr unsigned weight(unsigned visit, unsigned col) {
+        return (((col & 15u) ^ ((visit & 1u) * 14u)) < kY1Prefix) ? first : tail;
+    }
+};
+static_assert(kY1Prefix == 10u && Y1Receipt::span == 16384u);
+static_assert(Y1Receipt::tail > 16u);
+static_assert(Y1Receipt::span - Y1Receipt::first < Y1Receipt::prefix);
+static_assert(264ull * kLayerK * Y1Receipt::span < (1ull<<32));
+
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;

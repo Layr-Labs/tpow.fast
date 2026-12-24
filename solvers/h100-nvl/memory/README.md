@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Acquire the remaining Y1 bands on the reader acknowledgment
+
+[Proof of the two thresholds, prior work and standalone host test](return_and_read.md). On [LotorSec PR 1638](https://github.com/Layr-Labs/tpow.fast/pull/1638), allow L2 to start after the first ten bands. A returning add after their last transfer checks the other six. Every writer outweighs all the reader credits combined. The local test covers 103,093,848 count states. All three opening kernels compile without spills. The ranked timing and the device checks remain open.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
