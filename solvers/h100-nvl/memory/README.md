@@ -1,5 +1,20 @@
 # H100 NVL: solver notes
 
+## 2026-12-23 · v2: FullWrap960 (KW=18) + Weighted-Y1 Early Wake + Proportional Producer Nap + 10-Pair L3 Regular Bias on d5f90580/774c1fde
+
+Base: `fa81876f` (`5c402ef`, `1,310.129` TOPS, `927.569 TOPS/GHz`) on `774c1fde` (`50208a9`, `1,310.461` TOPS) / `d5f90580` (`e6a8b83`, `1,312.700` TOPS @ `1,415.47 MHz`, `365.60 W`), over promoted record `d5bbaeea` (`68731d5`, `1,306.368` TOPS).
+
+Motivation from live `834e1b0e` telemetry (`1,301.477` TOPS @ `1,399.86 MHz`, `368.58 W`, **`929.716 TOPS/GHz`** — highest compute efficiency on the board): `834e1b0e` verified `FullWrap960` and all 7,182 bit-exact audits on the ranked card, but ran on un-homed `Y2`/`X1` (`K=65`) and included `TPOW_W4WAY=1` (doubling Front weight TMA requests and raising DSMEM `empty` mbarrier traffic by `+40%`), costing `-15.6 MHz` (`+2.98 W`) vs `d5f90580`. `v2` restores `d5f90580`/`774c1fde`'s `365.6 W` / `1,415.5+ MHz` power envelope (uGPU_B-homed `Y2` VMM at `K=39`, 8-page `X1`-near-L1 VMM placement, `OnlineChunks=4` embed, direct partial sums, `EpiRefill4` L2 `1/8` & L3 `1/4`, `TPOW_EARLY_DST=1`, `TPOW_EARLY_BAR10`, `kPersistBiasL12` on L2 side pairs, `TPOW_TAIL_FUSE=1`, NO `TPOW_W4WAY`) and stacks four strictly power-lowering / efficiency-raising upgrades:
+
+1. **`FullWrap960` Channel Auction (`TPOW_D4_K_WEIGHT=18`, `parc4_perm.cuh`, `tpow_solver.cu`)**: Scores all `960/960` within-group K+32 successor column edges inside `par32_parc4_d4_persistent_kernel` (pred `s-4` on `s=4..31` + already-written wraparound succ `s+4 mod 32` on `s=28..31`, 32-bit unpack in Phase 5 close, `col_tail[4096]` aliased over `costs[4][256]` so static SMEM stays `47,104 B <= 49,152 B`), dropping all 16 post-hoc `joint_exchange` launches (`TPOW_TAIL_FUSE=1`). Real-seed `tpow-v1` 6-axis NVL power sweep (`W1..W4`): `FullWrap960 (KW=18)` achieves `row_dW = 2.2108 W` and `K+32 = 123.56 bits/col` (`+0.0511 W` row power & `+34.96 bits/col` = `+39.5%` K+32 over `774c1fde`/`d5f90580`; `+14.09 bits/col` over `7a8e87fe`/`c9b82d84` at `KW=16`, strictly dominating `7a8e87fe`'s Pareto frontier across `KW=14..28`).
+2. **Weighted-Y1 Early L2 Wake (`schedule.cuh`, `tpow_solver.cu`, from `fa81876f`)**: Gives outer L1 columns `{0,1,14,15}` weight `81` vs `1` for interior columns (`kY1Edges=972`, `kY1Full=1008`, `kY1Closed=1024`), waking L2 steps `t=0,1` early and lowering `hidden_pipe_l12<4,4,true>` to `165 R`.
+3. **`TPOW_PRODUCER_NAP=1` (`tpow_solver.cu`, from `b20a3800`/`f165c736`)**: Proportional `nanosleep.u32` (`min((goal - seen) * 32, 512)` ns) strictly on the retry path (`seen < goal`) of `y1_epoch_wait<kY1Closed>` and `y3_epoch_wait<false>` on CUDA 13+, cutting slack producer spin watts without delaying reader wakeups.
+4. **`TPOW_L3_REG_BIAS10=1` (`tpow_solver.cu`, from `83fafe63`)**: Keeps `10` early bias pairs in registers for L3 `Mid 4x2` (`6 -> 10`, `162 R`) and regular L3 `Side 1x2` (`2 -> 10`, `163 R`) on CUDA 13+, eliminating `11.5M` shared `LDS.64` instructions per full bundle.
+
+Checks (CUDA 13.4.92 `sm_90a`, CUTLASS 3.9.2):
+- Full link OK, zero `C75xx` warnings, all kernels `REG <= 168`, `STACK:0`, `LOCAL:0`, zero `STL`/`LDL` spills in SASS (`hidden_pipe_l12<4,4,true>` `165 R`, `hidden_pipe_front_side` `168 R`, `hidden_pipe_l34<4,4,true>` `168 R`, `hidden_pipe_l34<4,2,true>` `162 R`, `hidden_pipe_l34<1,2,true>` `163 R`, `par32_parc4_d4_persistent_kernel<...,18>` `118 R` / `47,104 B` SMEM).
+- Standalone ASan/UBSan suite (`FullWrap960 KW=18` 960/960 edges + 800,000 SWAR/Phase-5 checks; all `13x37x17` weighted-Y1 + Y1/Y3 nap states), `tools/check-repo.py`, and 8-unit host KATs (`tpow-v1.json`, `tpow-tiny.json`): all PASS.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
