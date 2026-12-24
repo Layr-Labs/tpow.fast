@@ -1,0 +1,177 @@
+// Test the production mapping, the fallback and an independent 3D load.
+// With TPOW_STRIPE_VMM the source of StripeAllocation is inserted below.
+#include "../schedule.cuh"
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+using tpow_schedule::FrontStripe;
+
+#ifdef TPOW_STRIPE_VMM
+using CUdeviceptr = uintptr_t;
+using CUmemGenericAllocationHandle = unsigned;
+struct Prop {
+    int type = 0, flags = 0;
+    struct { int type = 0, id = 0; } location;
+};
+using CUmemAllocationProp = Prop;
+using CUmemAccessDesc = Prop;
+enum { CUDA_SUCCESS, CU_MEM_ALLOCATION_TYPE_PINNED, CU_MEM_LOCATION_TYPE_DEVICE,
+       CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+static constexpr CUdeviceptr base = 1u << 28;
+static unsigned call, fault, num;
+static bool reserved, have[20], live[20];
+static unsigned mapping[19];
+static bool fail() { return ++call == fault; }
+static int cuMemAddressReserve(CUdeviceptr* va, size_t bytes, size_t page, unsigned, unsigned) {
+    assert(!reserved && page == (2u<<20) && bytes == page*19);
+    if (fail()) return 1;
+    reserved = true;
+    *va = base;
+    return CUDA_SUCCESS;
+}
+static int cuMemCreate(unsigned* v, size_t bytes, Prop* p, unsigned) {
+    assert(reserved && bytes == (2u<<20) && p->type == CU_MEM_ALLOCATION_TYPE_PINNED);
+    if (fail()) return 1;
+    assert(num < 19);
+    *v = ++num;
+    assert(!have[num]);
+    have[num] = true;
+    return CUDA_SUCCESS;
+}
+static unsigned slot(CUdeviceptr va, size_t bytes) {
+    assert(reserved && bytes == (2u<<20) && va >= base && (va-base) % bytes == 0);
+    const auto i = (va-base) / bytes;
+    assert(i < 19);
+    return unsigned(i);
+}
+static int cuMemMap(CUdeviceptr va, size_t bytes, size_t off, unsigned h, unsigned) {
+    const unsigned i = slot(va, bytes);
+    assert(!off && !mapping[i] && h >= 1 && h <= 19 && have[h] && !live[h]);
+    if (fail()) return 1;
+    mapping[i] = h;
+    live[h] = true;
+    return CUDA_SUCCESS;
+}
+static int cuMemSetAccess(CUdeviceptr va, size_t n, Prop* p, int c) {
+    assert(reserved && va == base && c == 1 && p->flags == CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
+    assert(n == (38u<<20) || n == (32u<<20));
+    for (unsigned i = 0; i < n/(2u<<20); ++i) assert(mapping[i] && live[mapping[i]]);
+    if (fail()) return 1;
+    return CUDA_SUCCESS;
+}
+static int cuMemUnmap(CUdeviceptr va, size_t bytes) {
+    const unsigned i = slot(va, bytes);
+    assert(mapping[i] && live[mapping[i]]);
+    if (fail()) return 1;
+    live[mapping[i]] = false;
+    mapping[i] = 0;
+    return CUDA_SUCCESS;
+}
+static int cuMemRelease(unsigned h) {
+    assert(h >= 1 && h <= 19 && have[h]);
+    have[h] = false;
+    return CUDA_SUCCESS;
+}
+static int cuMemAddressFree(CUdeviceptr va, size_t bytes) {
+    assert(va == base && bytes == (38u<<20) && reserved);
+    for (auto v : mapping) assert(!v);
+    reserved = false;
+    return CUDA_SUCCESS;
+}
+// INSERT_VMM
+static void lifecycle(unsigned stop) {
+    unsigned char home[19];
+    for (unsigned i = 0; i < 19; ++i) home[i] = i%2;
+    unsigned order[16];
+    FrontStripe::group(home,order);
+    call = num = 0;
+    fault = stop;
+    bool success;
+    {
+        StripeAllocation m;
+        success = m.prepare() && m.clear() && m.map(order,16);
+        if (success) m.va = 0;
+    }
+    assert(success == (stop == 0));
+    for (auto b : have) assert(!b);
+    if (success) {
+        for (unsigned i = 0; i < 16; ++i) {
+            assert(mapping[i] == 1u+order[i]);
+            assert(!cuMemUnmap(base + (i<<21),2u<<20));
+        }
+        cuMemAddressFree(base,38u<<20);
+    }
+    assert(!reserved);
+    for (auto b : live) assert(!b);
+}
+#endif
+
+int main() {
+    for (unsigned m = 0; m < (1u<<19); ++m) {
+        unsigned char order[19];
+        for (unsigned i = 0; i < 19; ++i) order[i] = (m>>i)&1u;
+        unsigned choice[16], seen = 0;
+        const unsigned homes = FrontStripe::group(order,choice);
+        for (unsigned i = 0; i < 16; ++i) {
+            assert(choice[i] < 19);
+            const unsigned v = 1u<<choice[i];
+            assert(!(seen&v));
+            seen |= v;
+            assert(order[choice[i]] == ((homes >> (i/4))&1u));
+        }
+    }
+
+    // The fallback may use any 16-bit phase. Each column and panel
+    // owns two adjacent sectors that the phase can only exchange.
+    for (unsigned bits = 0; bits < (1u<<16); ++bits)
+        for (unsigned p = 0; p < 32; ++p)
+            for (unsigned c = 0; c < 16; ++c) {
+                unsigned x = FrontStripe::sector(p,c,0,bits);
+                assert((x>>1) == 4*p+c%4);
+                assert((x^1u) == FrontStripe::sector(p,c,1,bits));
+            }
+
+    constexpr unsigned size = (32u<<20)/16u;
+    std::vector<unsigned> image(size);
+    for (unsigned group = 0; group < 16; ++group) {
+        const unsigned bits = FrontStripe::columns(group);
+        for (unsigned i = 0; i < size; ++i) {
+            const unsigned f = i>>20, p = (i>>15)&31u, c = (i>>11)&15u;
+            const unsigned sector = FrontStripe::sector(p,c,f,bits);
+            const unsigned z = FrontStripe::z(c) + ((i>>8)&7u);
+            const unsigned at = (z<<16u) | (sector<<8u) | (i&255u);
+            assert(at < size && !image[at]);
+            image[at] = i+1u;
+        }
+        // Every transfer returns eight consecutive 4 KiB sectors to
+        // shared memory, each an unmodified set of 32 128-byte rows.
+        for (unsigned f = 0; f < 2; ++f)
+            for (unsigned p = 0; p < 32; ++p)
+                for (unsigned c = 0; c < 16; ++c) {
+                    const unsigned z = FrontStripe::z(c);
+                    const unsigned y = FrontStripe::sector(p,c,f,bits)*32;
+                    assert(y+32 <= 8192 && z+8 <= 32);
+                    unsigned tag = ((f*32+p)*16+c)*2048;
+                    for (unsigned v = 0; v < 8; ++v) {
+                        unsigned start = (z+v)*1048576u + y*128u;
+                        assert((start>>23) == c/4);
+                        const unsigned near = (__builtin_parity(start&0xab000u)^
+                                               (group>>(start>>23)))&1u;
+                        assert(near == f);
+                        for (unsigned row = 0; row < 32; ++row)
+                            for (unsigned x = 0; x < 128; x += 16) {
+                                unsigned& observed = image[(start+row*128+x)/16];
+                                ++tag;
+                                assert(observed == tag);
+                                observed = 0;
+                            }
+                    }
+                }
+    }
+#ifdef TPOW_STRIPE_VMM
+    for (unsigned i = 0; i <= 76; ++i) lifecycle(i);
+    std::puts("VMM ownership and rollback at 76 construction operations OK");
+#endif
+    std::puts("524288 page patterns, 65536 phases and 33554432 W1/W2 vectors OK");
+}
