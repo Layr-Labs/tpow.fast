@@ -26,6 +26,9 @@
 #ifndef TPOW_USE_SAT
 #define TPOW_USE_SAT 0
 #endif
+#ifndef TPOW_KOFFSET
+#define TPOW_KOFFSET 0x002a8000u
+#endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1
 #endif
@@ -42,7 +45,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -145,6 +148,28 @@ SCHED_HD constexpr unsigned head_pair_word(unsigned f) {
 #endif
 constexpr unsigned kY3Overlap = TPOW_Y3_OVERLAP, kY3Prefix = TPOW_Y3_OVERLAP;
 static_assert(kY3Overlap >= 2u && kY3Overlap <= 12u && (kY3Overlap & 1u) == 0u);
+// A row counter can describe a first group, the complete row and its
+// credit return. The prefix writers' unit must exceed *all* remaining
+// writer credits, even on the final visit with three separate releases.
+#ifndef TPOW_Y3_HEAD
+#define TPOW_Y3_HEAD 0
+#endif
+constexpr unsigned kY3Head = TPOW_Y3_HEAD;
+static_assert(kY3Head == 0 || kY3Head == 2 || kY3Head == 4);
+static_assert(kY3Head <= kY3Prefix);
+constexpr unsigned kY3Weight = kY3Head == 2 ? 73u : kY3Head == 4 ? 37u : 1u;
+constexpr unsigned kY3Credit = kY3Head ? 2u : 1u;
+constexpr unsigned kY3Rest = 3u * (16u - kY3Head);
+constexpr unsigned kY3Full = kY3Rest + 3u * kY3Head * kY3Weight;
+constexpr unsigned kY3First = kY3Head ? kY3Full - kY3Rest : kY3Full;
+constexpr unsigned kY3Epoch = kY3Full + 16 * kY3Credit;
+static_assert(!kY3Head || (kY3Weight > kY3Rest && kY3Epoch == 512));
+SCHED_HD constexpr unsigned y3_increment(unsigned col, unsigned visit) {
+    // At L4 both operands reverse their pairs after the odd-visit XOR.
+    const unsigned step = col ^ ((visit & 1u) ? 1u : 15u);
+    return step < kY3Head ? kY3Weight : 1u;
+}
+
 SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
     static_assert(TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2 && TPOW_KREUSE);
     constexpr unsigned pitch = 32u - 2u * kY3Overlap;
@@ -153,7 +178,182 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
-constexpr unsigned kY1Prefix = 10u;
+#ifndef TPOW_Y1_OVERLAP
+#define TPOW_Y1_OVERLAP 10u
+#endif
+constexpr unsigned kY1Prefix = TPOW_Y1_OVERLAP;
+#ifndef TPOW_Y1_RETURN_WARP
+#define TPOW_Y1_RETURN_WARP -1
+#endif
+static_assert(kY1Prefix >= 4u && kY1Prefix <= 12u && (kY1Prefix & 1u) == 0u);
+
+// With four sweeps the two CTAs in an input pair finish a physical
+// half after sweeps 1 and 3. Publish one count of two for that half.
+#ifndef TPOW_X1_HALF
+#define TPOW_X1_HALF 1
+#endif
+SCHED_HD constexpr unsigned x1_half_word(unsigned seq, unsigned pair) {
+    return (seq & ~1u) + pair;
+}
+
+// Let the embedding run ahead while the readers finish a previous visit.
+// Only the online, page-local path uses this bank index.
+#ifndef TPOW_X1_BANKS
+#define TPOW_X1_BANKS 1
+#endif
+constexpr unsigned kX1Banks = TPOW_X1_BANKS;
+static_assert(kX1Banks == 1 || kX1Banks == 2);
+#ifndef TPOW_X1_FULL
+#define TPOW_X1_FULL 1
+#endif
+constexpr bool kX1Full = TPOW_X1_FULL && TPOW_X1_HALF && kX1Banks == 2;
+SCHED_HD constexpr unsigned x1_full_word(unsigned seq, unsigned pair) {
+    return 2u * (seq / 4u) + pair;
+}
+constexpr unsigned kX1OddPanel = (kX1Banks - 1u) * 128u;
+SCHED_HD constexpr unsigned x1_bank(unsigned visit) {
+    return (visit & (kX1Banks - 1u)) * 64u;
+}
+
+// Each set of 64 X1 entries uses eight independent 2 MiB pages.
+// Change only the host table. Preserve each pair, the page and its
+// measured placement bit. Spread simultaneous rows over separate slots.
+#ifndef TPOW_X1_STAGGER
+#define TPOW_X1_STAGGER 0
+#endif
+constexpr unsigned x1_slot(unsigned i) {
+    return TPOW_X1_STAGGER ? i ^ (((i >> 4u) & 3u) << 1u) : i;
+}
+constexpr unsigned x1_start(unsigned j, unsigned near_a) {
+    const unsigned origin = (j >> 3u) * 512u + (j & 7u) * 32u + 4u;
+    return origin + (((near_a ^ j ^ (j >> 2u)) & 1u) << 3u);
+}
+
+// A 192 x 256 group occupies q + 3*[0,5] and the same sectors
+// 256 positions further into a page. Eight fit in 32-sector slices.
+// One more crosses the slice boundary in the middle of the half-page.
+constexpr unsigned kY1Pitch = 32u - kY1Prefix;
+constexpr unsigned kY1Entries = 4u * kY1Pitch;
+constexpr unsigned kXPageCount = 8u * kX1Banks;
+constexpr unsigned kNearPages = kXPageCount + (kY1Entries - kXPageCount + 8u) / 9u;
+SCHED_HD constexpr unsigned y1_key(unsigned row, unsigned visit, unsigned pair) {
+    return row * kY1Pitch + ((visit & 1u) ^ 1u) * (16u - kY1Prefix) + pair;
+}
+// Number by column so each page has consecutive row groups. Use
+// the ninth position on every X1 page before filling new pages.
+constexpr unsigned y1_place(unsigned key) {
+    return 4u * (key % kY1Pitch) + key / kY1Pitch;
+}
+constexpr unsigned y1_frame(unsigned place) {
+    return place < kXPageCount ? place : kXPageCount + (place - kXPageCount) / 9u;
+}
+constexpr unsigned y1_origin(unsigned place, unsigned side) {
+    const unsigned page = y1_frame(place);
+    const unsigned slot = place < kXPageCount ? 8u : (place - kXPageCount) % 9u;
+    return slot == 8u ? 512u * page + (side ? 116u : 124u)
+                      : x1_start(8u * page + slot, side);
+}
+
+// Within each sixteen-word group put the two pairs used by a lane
+// next to one another. Keep the low bit for the usual register swap.
+SCHED_HD constexpr unsigned paired_bias_index(unsigned i) {
+    return (i & ~14u) | ((i & 6u) << 1) | ((i & 8u) >> 2);
+}
+SCHED_HD constexpr unsigned paired_bias_offset(unsigned j, unsigned lane) {
+    return (j >> 1) * 16 + lane * 4 + (j & 1u) * 2;
+}
+
+// In the fused opening, a regular CTA writes one 256-channel band.
+// The first four loads come from a single cluster, including on odd visits.
+#ifndef TPOW_Y1_HEAD
+#define TPOW_Y1_HEAD 4
+#endif
+constexpr unsigned kY1Head = TPOW_Y1_HEAD;
+static_assert(kY1Head == 0u || kY1Head == 4u || kY1Head == 8u);
+static_assert(kY1Head <= kY1Prefix);
+// A non-issuer must observe a transfer posted after acquiring the
+// remaining bands. Otherwise keep the ordered wait on the issuer.
+constexpr int kY1ReturnWarp = kY1Head < kY1Prefix ? TPOW_Y1_RETURN_WARP : -1;
+static_assert(kY1ReturnWarp == -1 || kY1ReturnWarp == 0 || kY1ReturnWarp == 1 || kY1ReturnWarp == 8);
+SCHED_HD constexpr unsigned y1_writer_slot(unsigned row, unsigned col, unsigned visit) {
+    if constexpr (!kY1Head) return row;
+    const unsigned order = col ^ ((visit & 1u) ? 14u : 0u);
+    return row + 4u * unsigned(order >= kY1Head);
+}
+constexpr unsigned kY1First = kY1Head ? 3u * kY1Head : 48u;
+constexpr unsigned kY1Rest = 48u - kY1First;
+
+// The first half of X1 visit v+1 and the returns for Y1 visit
+// v-1 are both needed at the last stage of L1 visit v. Pack the
+// three counts in one single-use word, independently for each pair.
+//   bits 0..1   two embedding publishers or none
+//   bits 2..6   sixteen readers of the low row
+//   bits 7..11  sixteen readers of the high row
+// No field can carry into another field, so testing its high bit
+// is equivalent to observing the complete count.
+#ifndef TPOW_Y1_X1_GATE
+#define TPOW_Y1_X1_GATE 0
+#endif
+static_assert(TPOW_Y1_X1_GATE >= 0 && TPOW_Y1_X1_GATE <= 2);
+SCHED_HD constexpr unsigned front_gate_word(unsigned visit, unsigned row) {
+    return 4u * (visit + 1u) + (row >> 1);
+}
+SCHED_HD constexpr unsigned front_gate_add(unsigned row) {
+    return (row & 1u) ? 128u : 4u;
+}
+SCHED_HD constexpr unsigned front_gate_mask(unsigned visit, unsigned steps, unsigned row) {
+    return (visit ? 16u * front_gate_add(row) : 0u) | (visit + 1u < steps ? 2u : 0u);
+}
+
+
+// Active weight senders receive a self credit. Other issuers must
+// participate in the local join before they can reuse their stage.
+#ifndef TPOW_FRONT_COLLECTOR
+#define TPOW_FRONT_COLLECTOR 0
+#endif
+SCHED_HD constexpr unsigned front_collector(unsigned row, unsigned slot) {
+    static_assert(TPOW_FRONT_COLLECTOR == 0 || TPOW_FRONT_COLLECTOR == 4 || TPOW_FRONT_COLLECTOR == 8);
+    return ((row >> 1u) == slot) ? TPOW_FRONT_COLLECTOR * 32u : 0u;
+}
+// Dense seven-peer route from the shared opening and closing layout.
+SCHED_HD constexpr unsigned front_row(unsigned id) {
+    return (0xe44e4ee4u >> ((id & 15u) * 2u)) & 3u;
+}
+SCHED_HD constexpr unsigned front_col(unsigned id) {
+    return (0x0f5aa5f0u >> ((id & 15u) * 2u)) & 3u;
+}
+SCHED_HD constexpr unsigned front_peer(unsigned rank, unsigned row, unsigned tid) {
+    const unsigned codes = (row & 2u) ? 0x10ca6feu : 0xfeca610u;
+    return (rank & 15u) ^ ((codes >> (4u * (tid & 7u))) & 15u);
+}
+// The last 96 rows of one panel are free once WG1 and WG2 retire.
+// Step zero starts in the upper panel, step one in the lower. Each
+// selected column collects four votes at the same private CTA offset.
+SCHED_HD constexpr unsigned l4_early_col(unsigned step) {
+    return step ? 1u : 3u;
+}
+SCHED_HD constexpr unsigned l4_ready_offset(unsigned step) {
+    return step ? 16u : 24u;
+}
+constexpr unsigned long long l4_return_lanes(unsigned step) {
+    unsigned long long codes = 0;
+    for (unsigned rank = 0; rank < 16; ++rank) {
+        const unsigned row = front_row(rank);
+        unsigned i = 0;
+        for (; i < 7; ++i) {
+            unsigned dst = front_peer(rank, row, i);
+            if (front_row(dst) == row && front_col(dst) == l4_early_col(step)) break;
+        }
+        codes |= static_cast<unsigned long long>(i) << (4 * rank);
+    }
+    return codes;
+}
+static_assert(l4_return_lanes(1) == 0x3322004444552233ull);
+
+SCHED_HD constexpr bool front_sends(unsigned lane, unsigned slot) {
+    return lane - 2u * slot < 5u;
+}
+
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;
