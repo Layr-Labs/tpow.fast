@@ -33,16 +33,16 @@
 #define TPOW_LAP_C64_ZVRAM 1
 #endif
 #ifndef TPOW_FULL_WRAP960
-#define TPOW_FULL_WRAP960 0
+#define TPOW_FULL_WRAP960 1
 #endif
 #ifndef TPOW_PAR32_ROUNDS
-#define TPOW_PAR32_ROUNDS 11
+#define TPOW_PAR32_ROUNDS 16
 #endif
 #ifndef TPOW_PAR32_REF1
-#define TPOW_PAR32_REF1 4
+#define TPOW_PAR32_REF1 6
 #endif
 #ifndef TPOW_PAR32_REF2
-#define TPOW_PAR32_REF2 7
+#define TPOW_PAR32_REF2 10
 #endif
 // Pack the quads of W1..W4 on S.side_mid while S.stream computes the column distances of W2..W4, which only the chaining
 // reads. Both are plain kernels that end before the chaining starts: no kernel waits for another one that still runs.
@@ -85,19 +85,19 @@
 #define TPOW_L3_ZERO_PART (TPOW_JIT_ZERO ? 0 : 1)
 #endif
 #ifndef TPOW_WIRE4_PASSES
-#define TPOW_WIRE4_PASSES 2
+#define TPOW_WIRE4_PASSES 6
 #endif
 #ifndef TPOW_P0_K16_MATCH
 #define TPOW_P0_K16_MATCH 1
 #endif
 #ifndef TPOW_LAP_VCYCLE
-#define TPOW_LAP_VCYCLE 0
+#define TPOW_LAP_VCYCLE 1
 #endif
 #ifndef TPOW_LAP_QUAD_SWEEPS
-#define TPOW_LAP_QUAD_SWEEPS 2
+#define TPOW_LAP_QUAD_SWEEPS 3
 #endif
 #ifndef TPOW_LAP_VERT_SWEEPS
-#define TPOW_LAP_VERT_SWEEPS 0
+#define TPOW_LAP_VERT_SWEEPS 2
 #endif
 #ifndef TPOW_LAP_KW
 #define TPOW_LAP_KW 12
@@ -495,10 +495,16 @@ static_assert(TPOW_NVL5D_L2P == 0 || TPOW_NVL5D_L2P == 64 || TPOW_NVL5D_L2P == 1
 #define TPOW_WIRE4_K16 16     // Intra-quartet physical k^16 (logical^2) diagonal column weight
 #endif
 #ifndef TPOW_WIRE4_K8
-#define TPOW_WIRE4_K8 4       // Physical k^8 (q^8) column weight
+#define TPOW_WIRE4_K8 0       // Physical k^8 (q^8) column weight (0.00 W measured on H100 NVL)
 #endif
 #ifndef TPOW_WIRE4_K4
-#define TPOW_WIRE4_K4 2       // Physical k^4 (q^4) column weight
+#define TPOW_WIRE4_K4 0       // Physical k^4 (q^4) column weight (0.00 W measured on H100 NVL)
+#endif
+#ifndef TPOW_L2_PERSIST
+#define TPOW_L2_PERSIST 1
+#endif
+#ifndef TPOW_L2_PERSIST_MB
+#define TPOW_L2_PERSIST_MB 16
 #endif
 #ifndef TPOW_WIRE4_W4
 #define TPOW_WIRE4_W4 1       // 1: also refine layer 3 (W4 rows-only) with 4-color S_4; 0: layers 0..2 only
@@ -925,8 +931,8 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #endif
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
-// Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 2
+// Balance the supplemental pairs against the regular groups, as in PR 1435 & PR 1956.
+#define TPOW_PIPE_MOVED_ADD 3
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -1081,7 +1087,7 @@ constexpr size_t kHomePage = size_t(2) << 20;
 // the same pattern are put side by side in sixes. The six 4 KiB blocks of a panel lie kHomeStride apart, one per handle, so
 // kHomeRun strip pairs share six handles.
 #ifndef TPOW_HOME_RUN
-#define TPOW_HOME_RUN 64u
+#define TPOW_HOME_RUN 16u
 #endif
 constexpr unsigned kHomeRun = TPOW_HOME_RUN, kHomeRunLog = __builtin_ctz(TPOW_HOME_RUN);
 static_assert((kHomeRun & (kHomeRun - 1u)) == 0u);
@@ -8047,6 +8053,10 @@ struct State {
     int8_t* pipe_ring = nullptr;
     uint32_t* pipe_sync = nullptr;
     uint32_t* pipe_y3_sync = nullptr;
+#if TPOW_L2_PERSIST
+    bool l2_pin = false;                           // the driver took the limit and both windows
+    cudaAccessPolicyWindow l2_front{}, l2_back{};  // W1+W2 and W3+W4, 32 MiB each
+#endif
     uint32_t* host_start[kBuffers] = {};
 #endif
 #if TPOW_EMBED_V4
@@ -8853,38 +8863,109 @@ int launch_hidden_layer(const int8_t* x, int8_t* y, int layer_idx, uint32_t* par
 inline unsigned pipe_packed_units(unsigned visits) {
     return packed_head_units(visits - pipe_side_packets(visits));
 }
+#if TPOW_L2_PERSIST
+int pipe_attrs(cudaLaunchAttribute (&a)[2], cudaEvent_t launched, const cudaAccessPolicyWindow& weights) {
+    int n = 0;
+    if (launched) {
+        a[n].id = cudaLaunchAttributeLaunchCompletionEvent;
+        a[n++].val.launchCompletionEvent.event = launched;
+    }
+    if (S.l2_pin) {
+        a[n].id = cudaLaunchAttributeAccessPolicyWindow;
+        a[n++].val.accessPolicyWindow = weights;
+    }
+    return n;
+}
+void init_l2_pin() {
+    constexpr size_t kPhaseBytes = 32ull << 20;  // two adjacent 16 MiB matrices
+#if defined(TPOW_LINEAR_FRONT_W) && TPOW_LINEAR_FRONT_W
+    int8_t* front = S.layers[1].w;
+#else
+    int8_t* front = S.raw_w;
+#endif
+    int8_t* back  = TPOW_BACK_NVL5D ? S.raw_w + kPhaseBytes : S.layers[3].w;
+    cudaDeviceProp prop{};
+    if (S.layers[2].w != S.layers[1].w + kPhaseBytes / 2u || S.layers[4].w != S.layers[3].w + kPhaseBytes / 2u ||
+        cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.persistingL2CacheMaxSize <= 0 || prop.accessPolicyMaxWindowSize <= 0) {
+        (void)cudaGetLastError();
+        return;
+    }
+    const size_t limit = std::min(size_t(TPOW_L2_PERSIST_MB) << 20, size_t(prop.persistingL2CacheMaxSize));
+    const size_t bytes = std::min(kPhaseBytes, size_t(prop.accessPolicyMaxWindowSize));
+    auto window = [bytes](int8_t* base) {
+        cudaAccessPolicyWindow w{};
+        w.base_ptr = base; w.num_bytes = bytes; w.hitRatio = 1.0f;
+        w.hitProp = cudaAccessPropertyPersisting; w.missProp = cudaAccessPropertyNormal;
+        return w;
+    };
+    S.l2_front = window(front);
+    S.l2_back = window(back);
+    cudaStreamAttrValue f{}, b{};
+    f.accessPolicyWindow = S.l2_front;
+    b.accessPolicyWindow = S.l2_back;
+    cudaStream_t probe = nullptr;
+    const bool ok = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, limit) == cudaSuccess && cudaStreamCreate(&probe) == cudaSuccess &&
+                    cudaStreamSetAttribute(probe, cudaStreamAttributeAccessPolicyWindow, &f) == cudaSuccess &&
+                    cudaStreamSetAttribute(probe, cudaStreamAttributeAccessPolicyWindow, &b) == cudaSuccess;
+    if (probe) (void)cudaStreamDestroy(probe);
+    if (!ok) {
+        (void)cudaGetLastError();
+        (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+        (void)cudaGetLastError();
+    }
+    S.l2_pin = ok;
+}
+#endif
 template<bool Front>
 int launch_pipe_l12(unsigned steps, unsigned n_grids_ring, int buf, bool consume_prev = false) {
     CK(cudaMemsetAsync(S.pipe_sync, 0, (kPipeSyncWords + kPipeStartWords) * sizeof(uint32_t), S.stream));
     CK(cudaEventRecord(S.input_ready, S.stream));
     CK(cudaStreamWaitEvent(S.side, S.input_ready, 0));
     CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
+#if TPOW_L2_PERSIST
+    cudaLaunchAttribute attr[2]{};
+#else
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeLaunchCompletionEvent;
     attr.val.launchCompletionEvent.event = S.launched;
+#endif
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = kMainBlocks;
     cfg.blockDim = 384;
     cfg.dynamicSmemBytes = kSmem;
     cfg.stream = S.stream;
+#if TPOW_L2_PERSIST
+    cfg.attrs = attr;
+    cfg.numAttrs = pipe_attrs(attr, S.launched, S.l2_front);
+#else
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
+#endif
     CK(cudaLaunchKernelEx(&cfg, hidden_pipe_l12<kMainM, kMainN, Front>, steps + (!Front && TPOW_PIPE_SUP_STEAL ? 1u : 0u), n_grids_ring, S.front_weights
 #if TPOW_X_TMA128
                           , S.x_ring
 #endif
     ));
     CK(cudaStreamWaitEvent(S.side_mid, S.launched, 0));
+#if TPOW_L2_PERSIST
+    cudaLaunchAttribute mattr[2]{};
+#else
     cudaLaunchAttribute mattr{};
     mattr.id = cudaLaunchAttributeLaunchCompletionEvent;
     mattr.val.launchCompletionEvent.event = S.mid_launched;
+#endif
     cudaLaunchConfig_t mcfg{};
     mcfg.gridDim = kMidBlocks;
     mcfg.blockDim = 384;
     mcfg.dynamicSmemBytes = kSmem;
     mcfg.stream = S.side_mid;
+#if TPOW_L2_PERSIST
+    mcfg.attrs = mattr;
+    mcfg.numAttrs = pipe_attrs(mattr, S.mid_launched, S.l2_front);
+#else
     mcfg.attrs = &mattr;
     mcfg.numAttrs = 1;
+#endif
     CK(cudaLaunchKernelEx(&mcfg, hidden_pipe_l12<kMidM, kMidN, Front>, steps + (!Front && TPOW_PIPE_SUP_STEAL ? 1u : 0u), n_grids_ring, S.front_weights
 #if TPOW_X_TMA128
                           , S.x_ring
@@ -8892,19 +8973,42 @@ int launch_pipe_l12(unsigned steps, unsigned n_grids_ring, int buf, bool consume
     ));
     CK(cudaEventRecord(S.mid_done, S.side_mid));
     CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
+#if TPOW_L2_PERSIST
+    cudaLaunchAttribute sattr[2]{};
+    cudaLaunchConfig_t scfg{};
+    scfg.gridDim = kSideBlocks;
+    scfg.blockDim = 384;
+    scfg.dynamicSmemBytes = kSmem;
+    scfg.stream = S.side;
+    scfg.numAttrs = pipe_attrs(sattr, nullptr, S.l2_front);
+    scfg.attrs = scfg.numAttrs ? sattr : nullptr;
+#endif
     if constexpr (Front) {
         const auto& e = S.embed_op[buf];
         tpow_embed_v4::DeferredDigest prev{};
         if (consume_prev)
             prev = {S.d_dig[buf ^ 1], S.part[0], S.layers[5].b, S.hdig[buf ^ 1], S.head8, pipe_packed_units(kPipeMaxSteps)};
+#if TPOW_L2_PERSIST
+        CK(cudaLaunchKernelEx(&scfg, hidden_pipe_front_side,
+            steps, n_grids_ring, e.input, e.tmap_w0, e.b0_adj, prev, S.front_weights));
+#else
         hidden_pipe_front_side<<<kSideBlocks, 384, kSmem, S.side>>>(
             steps, n_grids_ring, e.input, e.tmap_w0, e.b0_adj, prev, S.front_weights);
+#endif
     } else {
+#if TPOW_L2_PERSIST
+        CK(cudaLaunchKernelEx(&scfg, hidden_pipe_l12<kSideM, kSideN, false>, steps, n_grids_ring, S.front_weights
+#if TPOW_X_TMA128
+                                                                                     , S.x_ring
+#endif
+        ));
+#else
         hidden_pipe_l12<kSideM, kSideN, false><<<kSideBlocks, 384, kSmem, S.side>>>(steps, n_grids_ring, S.front_weights
 #if TPOW_X_TMA128
                                                                                      , S.x_ring
 #endif
         );
+#endif
     }
     CK(cudaGetLastError());
     CK(cudaEventRecord(S.side_done, S.side));
@@ -8974,16 +9078,25 @@ int launch_pipe_l34(unsigned visits, uint32_t* part) {
     CK(cudaEventRecord(S.input_ready, S.stream));
     CK(cudaStreamWaitEvent(S.side, S.input_ready, 0));
     CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
+#if TPOW_L2_PERSIST
+    cudaLaunchAttribute attr[2]{};
+#else
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeLaunchCompletionEvent;
     attr.val.launchCompletionEvent.event = S.launched;
+#endif
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = kMainBlocks;
     cfg.blockDim = 384;
     cfg.dynamicSmemBytes = kSmem;
     cfg.stream = S.stream;
+#if TPOW_L2_PERSIST
+    cfg.attrs = attr;
+    cfg.numAttrs = pipe_attrs(attr, S.launched, S.l2_back);
+#else
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
+#endif
     CK(cudaLaunchKernelEx(&cfg, hidden_pipe_l34<kMainM, kMainN, kSwap>, part, steps, side_steps
 #if TPOW_BACK_NVL5D
                           , S.back_weights
@@ -8995,16 +9108,25 @@ int launch_pipe_l34(unsigned visits, uint32_t* part) {
 #endif
     ));
     CK(cudaStreamWaitEvent(S.side_mid, S.launched, 0));
+#if TPOW_L2_PERSIST
+    cudaLaunchAttribute mattr[2]{};
+#else
     cudaLaunchAttribute mattr{};
     mattr.id = cudaLaunchAttributeLaunchCompletionEvent;
     mattr.val.launchCompletionEvent.event = S.mid_launched;
+#endif
     cudaLaunchConfig_t mcfg{};
     mcfg.gridDim = kMidBlocks;
     mcfg.blockDim = 384;
     mcfg.dynamicSmemBytes = kSmem;
     mcfg.stream = S.side_mid;
+#if TPOW_L2_PERSIST
+    mcfg.attrs = mattr;
+    mcfg.numAttrs = pipe_attrs(mattr, S.mid_launched, S.l2_back);
+#else
     mcfg.attrs = &mattr;
     mcfg.numAttrs = 1;
+#endif
     CK(cudaLaunchKernelEx(&mcfg, hidden_pipe_l34<kMidM, kMidN, kSwap>, part, steps, side_steps
 #if TPOW_BACK_NVL5D
                           , FrontWeightMaps{S.back_weights.both}
@@ -9017,6 +9139,26 @@ int launch_pipe_l34(unsigned visits, uint32_t* part) {
     ));
     CK(cudaEventRecord(S.mid_done, S.side_mid));
     CK(cudaStreamWaitEvent(S.side, S.mid_launched, 0));
+#if TPOW_L2_PERSIST
+    cudaLaunchAttribute sattr[2]{};
+    cudaLaunchConfig_t scfg{};
+    scfg.gridDim = kSideBlocks;
+    scfg.blockDim = 384;
+    scfg.dynamicSmemBytes = kSmem;
+    scfg.stream = S.side;
+    scfg.numAttrs = pipe_attrs(sattr, nullptr, S.l2_back);
+    scfg.attrs = scfg.numAttrs ? sattr : nullptr;
+    CK(cudaLaunchKernelEx(&scfg, hidden_pipe_l34<kSideM, kSideN, kSwap>, part, steps, side_steps
+#if TPOW_BACK_NVL5D
+                                                                                , FrontWeightMaps{S.back_weights.both}
+#elif TPOW_LINEAR_BACK_MAP
+                                                                                , S.back_map
+#endif
+#if TPOW_X_TMA128
+                                                                                , S.x_ring, S.x_pages
+#endif
+    ));
+#else
     hidden_pipe_l34<kSideM, kSideN, kSwap><<<kSideBlocks, 384, kSmem, S.side>>>(part, steps, side_steps
 #if TPOW_BACK_NVL5D
                                                                                 , FrontWeightMaps{S.back_weights.both}
@@ -9027,6 +9169,7 @@ int launch_pipe_l34(unsigned visits, uint32_t* part) {
                                                                                 , S.x_ring, S.x_pages
 #endif
     );
+#endif
     CK(cudaGetLastError());
     CK(cudaEventRecord(S.side_done, S.side));
     CK(cudaStreamWaitEvent(S.stream, S.mid_done, 0));
@@ -10487,6 +10630,10 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
 #endif
     if (!S.act[0]) return -1;
+#endif
+
+#if TPOW_L2_PERSIST
+    if (S.use_ugpu_pipe) init_l2_pin();
 #endif
 
     // Warm up kernels and produce reference digests for host-tail verification with a disposable seed.
