@@ -7,6 +7,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+// The search also prices the row four steps earlier, over the closed ring of 32 steps (after sean-regents d1f7ef51).
+
 namespace tpow_parc4 {
 
 constexpr int kBmma128AndSmem = (2 * 2 * 128 * 36 * sizeof(uint32_t)) + 2 * 128 * sizeof(uint16_t);
@@ -1917,6 +1919,22 @@ __device__ __forceinline__ uint8_t par32_ld_gpu_u8(const uint8_t* p) {
     return uint8_t(v);
 }
 
+// Odd chains lag four positions, so the row four steps away (N4 = quad q^1) is already placed when an odd chain
+// picks (sean-regents d1f7ef51). Without N4 the last layer keeps a4's places, as in 7a8e87fe.
+__host__ __device__ constexpr int d4_slot(int chain, int step, int group) {
+    const int lag = (20 > 0 || group < 3) ? 4 * (chain & 1) : 0;
+    return (chain >> 1) * 64 + ((step + 32 - lag) & 31) * 2 + (chain & 1);
+}
+// Chain that holds the earlier end of the K+32 link, or -1 at a boundary that is not scored.
+__host__ __device__ constexpr int d4_k_source(int chain, int step, int group) {
+    if (group >= 3 || step < 4) return -1;
+    if (chain & 1) return chain - 1;
+    const int q = d4_slot(chain, step, group);
+    const bool internal = (q & 16) != 0, reverse = group == 2;
+    if (!internal && ((q >> 5) & 3) == (reverse ? 3 : 0)) return -1;
+    const int prev = q + ((!internal && reverse) ? 49 : -15);
+    return 2 * (prev >> 6) + 1;
+}
 template<int W01 = 35, int W12 = 31, int W23 = 34, int W30 = 24,
          int WR1 = 11, int WID = 3, int ROUNDS = 11, int REF1 = 5, int REF2 = 8>
 __global__ void __launch_bounds__(256, 2)
@@ -2330,7 +2348,7 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
             par32_st_gpu_u16(ws->ch_first + gch0 * 4 + 1, q1);
             par32_st_gpu_u16(ws->ch_first + gch0 * 4 + 2, q2);
             par32_st_gpu_u16(ws->ch_first + gch0 * 4 + 3, q3);
-            const int slot0 = (q >> 1) * 64 + (q & 1);
+            const int slot0 = d4_slot(q, 0, grp);
             perm[g0 + 4 * slot0 + 0] = q0;
             perm[g0 + 4 * slot0 + 1] = q1;
             perm[g0 + 4 * slot0 + 2] = q2;
@@ -2351,27 +2369,39 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
     uint32_t* cands_ping    = reinterpret_cast<uint32_t*>(pkey_grp);  // dead after Phase 2: 2 x 256 u32
     uint32_t* close_mat     = reinterpret_cast<uint32_t*>(pabcd_grp); // dead after Phase 2: 32 x 32 u32
 
-    auto store_pack4 = [&](int dst_q4, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    auto store_tail = [&](uint32_t* tail, int dst_q4, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
         const uint32_t t01_lo = __byte_perm(w0, w1, 0x5140u);
         const uint32_t t23_lo = __byte_perm(w2, w3, 0x5140u);
         const uint32_t t01_hi = __byte_perm(w0, w1, 0x7362u);
         const uint32_t t23_hi = __byte_perm(w2, w3, 0x7362u);
-        reinterpret_cast<uint4*>(smem.d4.eval.tail)[dst_q4] = make_uint4(
+        reinterpret_cast<uint4*>(tail)[dst_q4] = make_uint4(
             __byte_perm(t01_lo, t23_lo, 0x5410u),
             __byte_perm(t01_lo, t23_lo, 0x7632u),
             __byte_perm(t01_hi, t23_hi, 0x5410u),
             __byte_perm(t01_hi, t23_hi, 0x7632u));
     };
 
+    auto store_pack4 = [&](int dst, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+        store_tail(smem.d4.eval.tail, dst, v0, v1, v2, v3);
+    };
     // Phase 3b published all 1024 immutable quads and costs.
     // The same thread owns these four candidates on all thirty steps.
     __shared__ uint64_t vertices[4][256];
-    __shared__ uint4 costs[4][256];
+    // Each thread keeps its four price vectors; their 16 KiB of shared memory hold the extra distances.
+    // Every CTA works out all 32 winners, so the last four steps are known locally and no barrier is added.
+    uint4 costs[4];
+    __shared__ __align__(16) uint32_t k_tail[4096];
+    __shared__ uint64_t k_history[4][32];
+    if (tid < 32)
+        k_history[0][tid] = par32_ld_gpu_u64(reinterpret_cast<const uint64_t*>(ws->ch_first) + grp * 32 + tid);
+    __shared__ uint64_t k_first[4][32];   // the first four quads of every chain, kept for the closing links
+    if (tid < 32)
+        k_first[0][tid] = par32_ld_gpu_u64(reinterpret_cast<const uint64_t*>(ws->ch_first) + grp * 32 + tid);
     #pragma unroll
     for (int m = 0; m < 4; ++m) {
         const int q = tid + m * 256;
         vertices[m][tid] = par32_ld_gpu_u64(reinterpret_cast<const uint64_t*>(qv_base) + q);
-        costs[m][tid] = par32_ld_gpu_u4(reinterpret_cast<const uint4*>(pi_base) + q);
+        costs[m] = par32_ld_gpu_u4(reinterpret_cast<const uint4*>(pi_base) + q);
         smem.d4.qused[q] = (q < 32) ? 1u : 0u;
     }
     uint16_t pr0 = par32_ld_gpu_u16(ws->ch_first + gch * 4 + 0);
@@ -2387,6 +2417,36 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
         #pragma unroll
         for (int m = 0; m < 4; ++m)
             used[m] = smem.d4.qused[tid + m * 256];
+        // N4: distance to the row four steps earlier, the quad in slot q^1. K: distance of the successor's columns.
+        const uint8_t* cols = dgrp + size_t(4) * 4096u * 4096u;
+        uint64_t n4_mate = 0, k_mate = 0;
+        bool has_n4 = false, has_k = false;
+        if ((c & 1) && s >= 4) { n4_mate = k_history[s & 3][c - 1]; has_n4 = true; }
+        if (!(c & 1) && s >= 28) { n4_mate = k_first[s - 28][c + 1]; has_n4 = true; }
+        uint32_t wk_step = 0u;
+        if (has_n4 || has_k) {
+            auto ld4 = [&](const uint8_t* mat, uint64_t mate, int j) {
+                return __ldg(reinterpret_cast<const uint4*>(mat + size_t(uint16_t(mate >> (16 * j))) * 4096u) + tid);
+            };
+            if (has_n4 && has_k) {
+                const uint4 ca = ld4(cols, k_mate, 0), cb = ld4(cols, k_mate, 1), cd = ld4(cols, k_mate, 2), ce = ld4(cols, k_mate, 3);
+                const uint4 ra = ld4(dgrp, n4_mate, 0), rb = ld4(dgrp, n4_mate, 1), rd = ld4(dgrp, n4_mate, 2), re = ld4(dgrp, n4_mate, 3);
+                store_tail(k_tail, tid * 4 + 0, __vavgu4(ca.x, ra.x), __vavgu4(cb.x, rb.x), __vavgu4(cd.x, rd.x), __vavgu4(ce.x, re.x));
+                store_tail(k_tail, tid * 4 + 1, __vavgu4(ca.y, ra.y), __vavgu4(cb.y, rb.y), __vavgu4(cd.y, rd.y), __vavgu4(ce.y, re.y));
+                store_tail(k_tail, tid * 4 + 2, __vavgu4(ca.z, ra.z), __vavgu4(cb.z, rb.z), __vavgu4(cd.z, rd.z), __vavgu4(ce.z, re.z));
+                store_tail(k_tail, tid * 4 + 3, __vavgu4(ca.w, ra.w), __vavgu4(cb.w, rb.w), __vavgu4(cd.w, rd.w), __vavgu4(ce.w, re.w));
+                wk_step = 2u * uint32_t(20);
+            } else {
+                const uint8_t* mat = has_n4 ? dgrp : cols;
+                const uint64_t mate = has_n4 ? n4_mate : k_mate;
+                const uint4 ra = ld4(mat, mate, 0), rb = ld4(mat, mate, 1), rd = ld4(mat, mate, 2), re = ld4(mat, mate, 3);
+                store_tail(k_tail, tid * 4 + 0, ra.x, rb.x, rd.x, re.x);
+                store_tail(k_tail, tid * 4 + 1, ra.y, rb.y, rd.y, re.y);
+                store_tail(k_tail, tid * 4 + 2, ra.z, rb.z, rd.z, re.z);
+                store_tail(k_tail, tid * 4 + 3, ra.w, rb.w, rd.w, re.w);
+                wk_step = has_n4 ? uint32_t(20) : uint32_t(0);
+            }
+        }
         // Step 4a: All 32 CTAs evaluate 1024 quads against pr0..3
         const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(pr0) * 4096u) + tid);
         const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(pr1) * 4096u) + tid);
@@ -2412,22 +2472,30 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                     const uint32_t pk = smem.d4.eval.tail[ak];
                     const uint32_t e = pk & 0x00ff00ffu;
                     const uint32_t o = (pk >> 8) & 0x00ff00ffu;
+                    // (11 + 3 + wk_step) * 255 stays below 65536 for wk_step <= 240.
                     even = WR1 * __byte_perm(pk, 0u, 0x4143u) + WID * e;
                     odd  = WR1 * e + WID * o;
+                    if (wk_step) {
+                        const uint32_t ck = k_tail[ak];
+                        even += wk_step * (ck & 0x00ff00ffu);
+                        odd  += wk_step * ((ck >> 8) & 0x00ff00ffu);
+                    }
                 };
                 uint32_t e0, e1, e2, e3, o0, o1, o2, o3;
                 score_pair(a0, e0, o0); score_pair(a1, e1, o1);
                 score_pair(a2, e2, o2); score_pair(a3, e3, o3);
-                const uint4 pv = costs[m][tid];
-                auto swap16 = [](uint32_t x) { return __byte_perm(x, 0u, 0x1032u); };
-                const uint32_t c02 = e0 + o1 + swap16(e2 + o3) + __byte_perm(pv.x, pv.y, 0x5410u);
-                const uint32_t c13 = e1 + o2 + swap16(e3 + o0) + __byte_perm(pv.x, pv.y, 0x7632u);
-                const uint32_t c46 = e0 + o3 + swap16(e2 + o1) + __byte_perm(pv.z, pv.w, 0x5410u);
-                const uint32_t c57 = e1 + o0 + swap16(e3 + o2) + __byte_perm(pv.z, pv.w, 0x7632u);
-                const uint32_t c0 = c02 & 65535u, c2 = c02 >> 16;
-                const uint32_t c1 = c13 & 65535u, c3 = c13 >> 16;
-                const uint32_t c4 = c46 & 65535u, c6 = c46 >> 16;
-                const uint32_t c5 = c57 & 65535u, c7 = c57 >> 16;
+                // Overflow-free 32-bit accumulation across all 8 orientations (below 2^19, the room in the offer word).
+                const uint4 pv = costs[m];
+                auto lo16 = [](uint32_t x) { return x & 65535u; };
+                auto hi16 = [](uint32_t x) { return x >> 16; };
+                const uint32_t c0 = lo16(e0) + lo16(o1) + hi16(e2) + hi16(o3) + lo16(pv.x);
+                const uint32_t c2 = hi16(e0) + hi16(o1) + lo16(e2) + lo16(o3) + lo16(pv.y);
+                const uint32_t c1 = lo16(e1) + lo16(o2) + hi16(e3) + hi16(o0) + hi16(pv.x);
+                const uint32_t c3 = hi16(e1) + hi16(o2) + lo16(e3) + lo16(o0) + hi16(pv.y);
+                const uint32_t c4 = lo16(e0) + lo16(o3) + hi16(e2) + hi16(o1) + lo16(pv.z);
+                const uint32_t c6 = hi16(e0) + hi16(o3) + lo16(e2) + lo16(o1) + lo16(pv.w);
+                const uint32_t c5 = lo16(e1) + lo16(o0) + hi16(e3) + hi16(o2) + hi16(pv.z);
+                const uint32_t c7 = hi16(e1) + hi16(o0) + lo16(e3) + lo16(o2) + hi16(pv.w);
                 const uint32_t bv = min(min(min((c0 << 3) | 0u, (c1 << 3) | 1u), min((c2 << 3) | 2u, (c3 << 3) | 3u)),
                                         min(min((c4 << 3) | 4u, (c5 << 3) | 5u), min((c6 << 3) | 6u, (c7 << 3) | 7u)));
                 par32_ins_top4(((bv >> 3) << 13) | (uint32_t(q) << 3) | (bv & 7u), r0, r1, r2, r3);
@@ -2497,16 +2565,19 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
             }
             __syncwarp();
             smem.d4.qused[win_q] = 1u;
+            const uint64_t wquad = vertices[win_q >> 8][win_q & 255];
+            const int d4_step = (win_ori & 4) ? -1 : 1, d4_start = win_ori & 3;
+            auto pickq = [&](int idx) -> uint16_t { return uint16_t(wquad >> (16 * idx)); };
+            const uint16_t q0 = pickq(d4_start);
+            const uint16_t q1 = pickq((d4_start + d4_step) & 3);
+            const uint16_t q2 = pickq((d4_start + 2 * d4_step) & 3);
+            const uint16_t q3 = pickq((d4_start + 3 * d4_step) & 3);
+            const uint64_t placed = uint64_t(q0) | (uint64_t(q1) << 16) | (uint64_t(q2) << 32) | (uint64_t(q3) << 48);
+            k_history[s & 3][lane] = placed;
+            if (s < 4) k_first[s][lane] = placed;
             if (lane == c) {
-                const uint64_t wquad = vertices[win_q >> 8][win_q & 255];
-                const int d4_step = (win_ori & 4) ? -1 : 1, d4_start = win_ori & 3;
-                auto pickq = [&](int idx) -> uint16_t { return uint16_t(wquad >> (16 * idx)); };
-                const uint16_t q0 = pickq(d4_start);
-                const uint16_t q1 = pickq((d4_start + d4_step) & 3);
-                const uint16_t q2 = pickq((d4_start + 2 * d4_step) & 3);
-                const uint16_t q3 = pickq((d4_start + 3 * d4_step) & 3);
                 smem.d4.rq[0] = q0; smem.d4.rq[1] = q1; smem.d4.rq[2] = q2; smem.d4.rq[3] = q3;
-                const int slot = (c >> 1) * 64 + s * 2 + (c & 1);
+                const int slot = d4_slot(c, s, grp);
                 perm[g0 + 4 * slot + 0] = q0;
                 perm[g0 + 4 * slot + 1] = q1;
                 perm[g0 + 4 * slot + 2] = q2;
@@ -2579,11 +2650,42 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
             uint32_t e0, e1, e2, e3, o0, o1, o2, o3;
             score_pr(a0, e0, o0); score_pr(a1, e1, o1);
             score_pr(a2, e2, o2); score_pr(a3, e3, o3);
-            const uint4 pv = costs[my_q >> 8][my_q & 255];
+            const uint4 pv = par32_ld_gpu_u4(reinterpret_cast<const uint4*>(pi_base) + my_q);
             c02 = e0 + o1 + swap16(e2 + o3) + __byte_perm(pv.x, pv.y, 0x5410u);
             c13 = e1 + o2 + swap16(e3 + o0) + __byte_perm(pv.x, pv.y, 0x7632u);
             c46 = e0 + o3 + swap16(e2 + o1) + __byte_perm(pv.z, pv.w, 0x5410u);
             c57 = e1 + o0 + swap16(e3 + o2) + __byte_perm(pv.z, pv.w, 0x7632u);
+        }
+        __syncthreads();
+
+        // The last step closes the N4 ring: its mate is step 27 of the even chain or step 3 of the odd one.
+        // Sum per 16-bit half: 4 * (14 + 14 + N4) * 255 + 5618 < 65536 for N4 <= 30.
+        static_assert(20 <= 30);
+        {
+            const uint64_t mate = (c & 1) ? k_history[3][c - 1] : k_first[3][c + 1];
+            const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(uint16_t(mate)) * 4096u) + tid);
+            const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(uint16_t(mate >> 16)) * 4096u) + tid);
+            const uint4 v2 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(uint16_t(mate >> 32)) * 4096u) + tid);
+            const uint4 v3 = __ldg(reinterpret_cast<const uint4*>(dgrp + size_t(uint16_t(mate >> 48)) * 4096u) + tid);
+            store_pack4(tid * 4 + 0, v0.x, v1.x, v2.x, v3.x);
+            store_pack4(tid * 4 + 1, v0.y, v1.y, v2.y, v3.y);
+            store_pack4(tid * 4 + 2, v0.z, v1.z, v2.z, v3.z);
+            store_pack4(tid * 4 + 3, v0.w, v1.w, v2.w, v3.w);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            auto score_n4 = [&](uint16_t ak, uint32_t& even, uint32_t& odd) {
+                const uint32_t pk = smem.d4.eval.tail[ak];
+                even = uint32_t(20) * (pk & 0x00ff00ffu);
+                odd  = uint32_t(20) * ((pk >> 8) & 0x00ff00ffu);
+            };
+            uint32_t e0, e1, e2, e3, o0, o1, o2, o3;
+            score_n4(a0, e0, o0); score_n4(a1, e1, o1);
+            score_n4(a2, e2, o2); score_n4(a3, e3, o3);
+            c02 += e0 + o1 + swap16(e2 + o3);
+            c13 += e1 + o2 + swap16(e3 + o0);
+            c46 += e0 + o3 + swap16(e2 + o1);
+            c57 += e1 + o0 + swap16(e3 + o2);
         }
         __syncthreads();
 
@@ -2666,7 +2768,7 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
             const uint16_t q1 = pickq((d4_start + d4_step) & 3);
             const uint16_t q2 = pickq((d4_start + 2 * d4_step) & 3);
             const uint16_t q3 = pickq((d4_start + 3 * d4_step) & 3);
-            const int slot = (lane >> 1) * 64 + 31 * 2 + (lane & 1);
+            const int slot = d4_slot(lane, 31, grp);
             perm[g0 + 4 * slot + 0] = q0;
             perm[g0 + 4 * slot + 1] = q1;
             perm[g0 + 4 * slot + 2] = q2;
@@ -2897,8 +2999,9 @@ __host__ __device__ __forceinline__ unsigned joint_cost(
             const unsigned rot = rows[z + p[left * 4u + ((i + 3) & 3)]] +
                                  rows[z + p[right * 4u + ((i + 1) & 3)]];
             const unsigned id  = rows[z + p[left * 4u + i]] + rows[z + p[right * 4u + i]];
-            const unsigned k   = cols[z + p[same * 4u + i]] + (valid ? cols[z + p[other * 4u + i]] : 0u);
-            link[i][j] = 11u * rot + 3u * id + kw * k;
+            // Layer 4 has no successor here: cols is null and only rows count.
+            const unsigned k   = cols ? (cols[z + p[same * 4u + i]] + (valid ? cols[z + p[other * 4u + i]] : 0u)) : 0u;
+            link[i][j] = 11u * rot + 3u * id + unsigned(20) * rows[z + p[same * 4u + i]] + kw * k;
         }
     }
     unsigned best = ~0u;
