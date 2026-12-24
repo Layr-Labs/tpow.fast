@@ -33,16 +33,16 @@
 #define TPOW_LAP_C64_ZVRAM 1
 #endif
 #ifndef TPOW_FULL_WRAP960
-#define TPOW_FULL_WRAP960 0
+#define TPOW_FULL_WRAP960 1
 #endif
 #ifndef TPOW_PAR32_ROUNDS
-#define TPOW_PAR32_ROUNDS 11
+#define TPOW_PAR32_ROUNDS 16
 #endif
 #ifndef TPOW_PAR32_REF1
-#define TPOW_PAR32_REF1 4
+#define TPOW_PAR32_REF1 6
 #endif
 #ifndef TPOW_PAR32_REF2
-#define TPOW_PAR32_REF2 7
+#define TPOW_PAR32_REF2 10
 #endif
 // Pack the quads of W1..W4 on S.side_mid while S.stream computes the column distances of W2..W4, which only the chaining
 // reads. Both are plain kernels that end before the chaining starts: no kernel waits for another one that still runs.
@@ -85,19 +85,19 @@
 #define TPOW_L3_ZERO_PART (TPOW_JIT_ZERO ? 0 : 1)
 #endif
 #ifndef TPOW_WIRE4_PASSES
-#define TPOW_WIRE4_PASSES 2
+#define TPOW_WIRE4_PASSES 6
 #endif
 #ifndef TPOW_P0_K16_MATCH
 #define TPOW_P0_K16_MATCH 1
 #endif
 #ifndef TPOW_LAP_VCYCLE
-#define TPOW_LAP_VCYCLE 0
+#define TPOW_LAP_VCYCLE 1
 #endif
 #ifndef TPOW_LAP_QUAD_SWEEPS
-#define TPOW_LAP_QUAD_SWEEPS 2
+#define TPOW_LAP_QUAD_SWEEPS 3
 #endif
 #ifndef TPOW_LAP_VERT_SWEEPS
-#define TPOW_LAP_VERT_SWEEPS 0
+#define TPOW_LAP_VERT_SWEEPS 2
 #endif
 #ifndef TPOW_LAP_KW
 #define TPOW_LAP_KW 12
@@ -925,8 +925,8 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #endif
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
-// Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 2
+// Balance the supplemental pairs against the regular groups, as in PR 1435 & PR 1956.
+#define TPOW_PIPE_MOVED_ADD 3
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -1081,7 +1081,7 @@ constexpr size_t kHomePage = size_t(2) << 20;
 // the same pattern are put side by side in sixes. The six 4 KiB blocks of a panel lie kHomeStride apart, one per handle, so
 // kHomeRun strip pairs share six handles.
 #ifndef TPOW_HOME_RUN
-#define TPOW_HOME_RUN 64u
+#define TPOW_HOME_RUN 16u
 #endif
 constexpr unsigned kHomeRun = TPOW_HOME_RUN, kHomeRunLog = __builtin_ctz(TPOW_HOME_RUN);
 static_assert((kHomeRun & (kHomeRun - 1u)) == 0u);
