@@ -12,6 +12,15 @@
 #define WIRE_HD
 #endif
 namespace wire {
+// At steps 28..31, flipping parity and advancing along the K walk
+// names a chain at step 0..3. The destination is fixed for all
+// four steps. Odd chains end the forward walk if bit one is set.
+WIRE_HD constexpr int closing_target(int chain, int group) {
+    if (group >= 3) return -1;
+    if ((chain & 1) == 0) return chain + 1;
+    if (group == 2) return chain - 1;
+    return (chain & 2) ? -1 : chain + 1;
+}
 static_assert(TPOW_X_SWIZZLE==128 || TPOW_X_SWIZZLE==64 || TPOW_X_SWIZZLE==32);
 static_assert(TPOW_W_SWIZZLE==128 || TPOW_W_SWIZZLE==64 || TPOW_W_SWIZZLE==32);
 // One 32 KiB tile remains a single linear multicast. Planes start on
