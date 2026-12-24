@@ -1,3 +1,20 @@
+// Keep the default CUDA 13 configuration of zereraz PR 1964.
+// CUDA 12 uses the older input path, individual flag checks, the
+// in-loop bias reads and the full-size output layout.
+#if __CUDACC_VER_MAJOR__ < 13
+#define TPOW_L4_TURN 0
+#define TPOW_L4_X1_SPLIT 0
+#define TPOW_UA_HEAD_RING 0
+#define TPOW_L3_ZERO_PART 0
+#define TPOW_Y1_HOME 0
+#define TPOW_Y1_SLM 0
+#define TPOW_Y1_ROW 0
+#define TPOW_POLL_L1 0
+#define TPOW_SURG_L0_L1_PIPE 0
+#define TPOW_SM_ROLE 0
+#define TPOW_HOME_RUN 64u
+#define TPOW_SURG_L34_MAIN 0
+#endif
 // Producers that wait for free ring space sleep between two looks at the counter. From toufic0710 b20a3800, form of LotorSec f165c736.
 #ifndef TPOW_PRODUCER_NAP
 #define TPOW_PRODUCER_NAP 0
@@ -534,7 +551,7 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #define TPOW_SURG_L4_SUP 0    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
 #endif
 #ifndef TPOW_SURG_L34_MAIN
-#define TPOW_SURG_L34_MAIN 0  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
+#define TPOW_SURG_L34_MAIN 1  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
 #endif
 static_assert(0 <= TPOW_UA_HEAD_RING && TPOW_UA_HEAD_RING <= 1);
 static_assert(0 <= TPOW_L4_X1_SPLIT && TPOW_L4_X1_SPLIT <= 3);
@@ -925,8 +942,9 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #endif
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
-// Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 2
+// Send one more strip to the large groups, as in LotorSec PR 1951.
+// Use the L3 producer assignment of PR 1964.
+#define TPOW_PIPE_MOVED_ADD 3
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -1081,7 +1099,7 @@ constexpr size_t kHomePage = size_t(2) << 20;
 // the same pattern are put side by side in sixes. The six 4 KiB blocks of a panel lie kHomeStride apart, one per handle, so
 // kHomeRun strip pairs share six handles.
 #ifndef TPOW_HOME_RUN
-#define TPOW_HOME_RUN 64u
+#define TPOW_HOME_RUN 16u
 #endif
 constexpr unsigned kHomeRun = TPOW_HOME_RUN, kHomeRunLog = __builtin_ctz(TPOW_HOME_RUN);
 static_assert((kHomeRun & (kHomeRun - 1u)) == 0u);
@@ -2284,6 +2302,7 @@ struct FrontWeightMaps {
     CUtensorMap half;
 #endif
 };
+#define TPOW_CLOSING_4D (__CUDACC_VER_MAJOR__ >= 13 && TPOW_LINEAR_BACK_MAP && TPOW_PARC4 >= 2 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE && TPOW_UGPU_PIPE_ACTIVE && TPOW_FRONT_HOME && !TPOW_HOME_NOMAP)
 #if TPOW_LINEAR_BACK_MAP || TPOW_LINEAR_FRONT_W
 // Each 32 KiB block stays in the original panel-major layout. The
 // ring and the smaller transfer at the L4 turn keep their own paths.
@@ -2320,6 +2339,9 @@ __device__ __forceinline__ void load_linear_back(const CUtensorMap* map, unsigne
                      :: "r"(dst), "l"(map), "r"(0u), "r"(block * kBackRows), "r"(bar), "h"(mask), "l"(policy) : "memory");
     }
 }
+#if !TPOW_CLOSING_4D
+#define load_closing load_linear_back
+#endif
 #endif
 #if TPOW_BACK_NVL5D
 struct BackWeightMaps {
@@ -2367,6 +2389,71 @@ bool encode_x_tma128(CUtensorMap* out, int8_t* src, size_t bytes) {
 // One probed bit per strip pair: which parity of the page is home to uGPU_B.
 constexpr unsigned kHomePairs = (kPipeMaxSteps + 2u * kHomeRun - 1u) / (2u * kHomeRun) * kHomeRun;
 __constant__ unsigned c_home_bits[(kHomePairs + 31u) / 32u];
+#if TPOW_CLOSING_4D
+// Full W3/W4 copies only. Reuse 64 MiB of the distance buffer after
+// repacking (as in espitau PR 1995). Each panel gets one 2 MiB page.
+// Within a 256 KiB plane, the four starts 2,4,12,20 plus 0 or 32
+// each take four sectors at step three. Repeat in the following plane.
+// A shift of two planes changes the preferred L2 half.
+__device__ __constant__ unsigned c_plane_physical[32];
+__device__ __constant__ uint2 c_plane_location[1024];
+namespace ClosingPlanes {
+constexpr unsigned pages = 32;
+constexpr size_t page = 1u << 21;
+constexpr size_t bytes = pages * page;
+inline int8_t* base(uint8_t* dist) {
+    return reinterpret_cast<int8_t*>(dist + ((-reinterpret_cast<uintptr_t>(dist)) & (page-1)));
+}
+__host__ __device__ constexpr unsigned sector(unsigned col) {
+    const unsigned start = (0xa621u >> (4u * (col & 3u))) & 15u;
+    return start * 2u + ((col & 4u) << 3u);
+}
+__host__ __device__ constexpr unsigned planes(unsigned col, unsigned layer) {
+    return ((col & 8u) >> 1u) | (((col ^ (col >> 2u) ^ layer ^ 1u) & 1u) << 1u);
+}
+__device__ __forceinline__ unsigned plane(unsigned panel, unsigned col, unsigned layer) {
+    return c_plane_physical[panel] ^ planes(col, layer);
+}
+__host__ __device__ constexpr unsigned vector(unsigned s, unsigned p, unsigned lane) {
+    const unsigned z = s + 3u * ((lane >> 8u) & 3u);
+    return (((p + (lane >> 10u)) * 64u + z) << 8u) + (lane & 255u);
+}
+__global__ void __launch_bounds__(256)
+scatter(const uint4* __restrict__ w3, const uint4* __restrict__ w4, uint4* __restrict__ out) {
+    const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+    const unsigned panel = (i >> 15u) & 31u, col = (i >> 11u) & 15u;
+    const unsigned dst = vector(sector(col), plane(panel, col, i >> 20u), i & 2047u);
+    out[dst] = i < (1u << 20u) ? w3[i] : w4[i-(1u << 20u)];
+}
+bool encode(CUtensorMap* out, int8_t* ptr) {
+    void* fn = nullptr;
+    cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
+    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000,
+                                         cudaEnableDefault, &status) != cudaSuccess ||
+        !fn || status != cudaDriverEntryPointSuccess) return false;
+    const auto tiled = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
+    const cuuint64_t size[] = {256,2,64,256}, stride[] = {2048,4096,262144};
+    const cuuint32_t tile[] = {256,2,12,2}, step[] = {1,1,3,1};
+    return tiled(out, CU_TENSOR_MAP_DATA_TYPE_UINT64,4,ptr,size,stride,tile,step,
+                 CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_NONE,
+                 CU_TENSOR_MAP_L2_PROMOTION_L2_128B,CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+}  // namespace ClosingPlanes
+template<bool Second, bool Single>
+__device__ __forceinline__ void load_closing(const CUtensorMap* map, unsigned panel, unsigned col,
+                                            unsigned dst, unsigned bar, uint16_t mask, uint64_t policy) {
+    unsigned i = unsigned(Second)*512u + panel*16u + col;
+    asm volatile("" : "+r"(i));
+    const uint2 loc = c_plane_location[i];
+    const unsigned z = loc.x, w = loc.y;
+    static_assert(!Single, "side copies use the original linear descriptor");
+    {
+        asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                     "[%0], [%1, {%2, %3, %4, %5}], [%6], %7, %8;"
+                     :: "r"(dst), "l"(map), "r"(0u), "r"(0u), "r"(z), "r"(w), "r"(bar), "h"(mask), "l"(policy) : "memory");
+    }
+}
+#endif
 __device__ __forceinline__ unsigned home_group(unsigned strip) {
     return (strip >> (kHomeRunLog + 1u)) * unsigned(kHomeGroup / 128u) + ((strip >> 1) & (kHomeRun - 1u)) * unsigned(kHomePage / 128u);
 }
@@ -2701,7 +2788,7 @@ __device__ __forceinline__ void post_x1_early(unsigned base, unsigned meta, unsi
 // Lane of the first warp whose peer is column one of the same row, four bits per rank (routed_return_rank).
 constexpr uint64_t kX1Lane = 0x3322004444552233ull;
 __device__ __forceinline__ void vote_x1_early(unsigned release, unsigned wg) {
-    static_assert(kDenseReturn && TPOW_HOIST_MAPA);
+    static_assert(!TPOW_L4_TURN || (kDenseReturn && TPOW_HOIST_MAPA));
     if ((threadIdx.x & 127u) >= 32u) return;
     if (wg == 2u) asm volatile("barrier.arrive 13, 64;" ::: "memory");
     else if (wg == 1u) {
@@ -2717,7 +2804,7 @@ __device__ __forceinline__ void vote_x1_early(unsigned release, unsigned wg) {
 //   +8:  slices 0 & 2 (rows 0..95 of both panels, disjoint from W5 at +16384..24575) landed
 //   +16: local WG0 release_stage(1) done on col == 3 (closes row in {0,1} self-return gap on empty+24u).
 __device__ __forceinline__ void vote_x1_rows(unsigned release) {
-    static_assert(kDenseReturn && TPOW_HOIST_MAPA);
+    static_assert(!TPOW_L4_TURN || (kDenseReturn && TPOW_HOIST_MAPA));
     constexpr unsigned kX1RowBarRel = kHeadBiasOffset - (kStages * kStageBytes + 8u * kStages);
     static_assert(kX1RowBarRel == 1072u);
     const unsigned l = threadIdx.x & 127u;
@@ -3894,7 +3981,7 @@ static_assert(TPOW_POLL_L1 == 4 && kFrontChunks == 8u &&
     } \
 } while (0)
 #else
-#define IPC_FEED4()                         static_assert(chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4)); \
+#define IPC_FEED4()                         static_assert((__CUDACC_VER_MAJOR__ < 13 && TPOW_POLL_L1 == 0) || (chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4))); \
                         constexpr unsigned ahead = TPOW_POLL_L1 == 2 ? 1u : 3u; \
                         if ((q & ahead) == ahead && q+1u < my_steps*chunks && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(q + ahead), pair); \
                         if (iter == 0u && t == 0u && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(ahead - 1u), pair)
@@ -4291,6 +4378,11 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     constexpr int kAdd14 = kEarlyBias & 255, kAdd13 = kEarlyBias >> 8;
     static_assert((kAdd14 & kAdd13) == 0 && kAdd13 < 256);
     uint2 first_bias[kFirstBiasPairs];
+#else
+    // CUDA 12 uses the original conversion inside the loop.
+    constexpr int kRole4 = -1;
+    constexpr unsigned kBorrow = 0u;
+    constexpr int kEarlyBias = 0, kAdd14 = 0, kAdd13 = 0;
 #endif
 
     constexpr int kJoin = kRole4 < 0 || turn_len<kRole4 < 0 ? 0 : kRole4>() < 2 ? 0 : kRole4 == 0 ? TPOW_JOIN_L1 : kRole4 == 1 ? TPOW_JOIN_L2 : kRole4 == 2 ? TPOW_JOIN_MID : TPOW_JOIN_SIDE;
@@ -5110,7 +5202,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
                         if ((kAlternateWeight && kRouted) || kAltMid ? (((r_c ^ (2u * s)) & 2u) == 0u) : r_c < 2u) {
                             const uint16_t mask = kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u));
-                            load_linear_back<false, false>(back_map, tx.panel + ((kAlternateWeight && kRouted) || kAltMid ? (r_c & 1u) : r_c),
+                            load_closing<false, false>(back_map, tx.panel + ((kAlternateWeight && kRouted) || kAltMid ? (r_c & 1u) : r_c),
                                     col_t, dst + (r_c & 1u) * kPanelBytes + kXBytes, bar, mask, pol_el);
                         }
                     }
@@ -5193,6 +5285,12 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 uint2 first_bias[kFirstBiasPairsL3];
 #endif
 
+#if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
+#define TPOW_PACK_IN_RING() pack_head_line_ua(iter - kHeadLag, cta_meta, tid, base, l3_head_off, l3_head8_off)
+#else
+// The full-size head storage goes through the original pack path.
+#define TPOW_PACK_IN_RING() static_assert(!TPOW_UA_HEAD_RING)
+#endif
 #define TPOW_L3_STAGE_INLINE(t_) do { \
                     const unsigned t = (t_); \
                     int s = t % kStages; \
@@ -5261,7 +5359,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     if constexpr (TPOW_JIT_ZERO && kRouted) { \
                         if constexpr (TPOW_FRONT_HOME && TPOW_UA_HEAD_RING) { \
                             if (t == 3u && wg == 1 && iter >= kHeadLag) \
-                                pack_head_line_ua(iter - kHeadLag, cta_meta, tid, base, l3_head_off, l3_head8_off); \
+                                TPOW_PACK_IN_RING(); \
                         } else { \
                             if (t == 3u && wg == 1 && iter >= kHeadLag) finish_head_line(hv, iter - kHeadLag, cta_meta, tid, base); \
                             if (t == 1u && wg == 1 && iter >= kHeadLag) load_head_line(part, hv, iter - kHeadLag, cta_meta, tid); \
@@ -5331,6 +5429,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     for (unsigned tt = 0u; tt < 16u; ++tt) TPOW_L3_STAGE_INLINE(tt);
                 }
 #undef TPOW_L3_STAGE_INLINE
+#undef TPOW_PACK_IN_RING
 
                 const bool is_sup_e = (Regular >= 0) ? (Regular == 0) : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false);
                 const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
@@ -5533,7 +5632,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
                         if (kAlternateWeight && kRouted ? (((r_c ^ (2u * s)) & 2u) == 0u) : r_c < 2u) {
                             const uint16_t mask = kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u));
-                            load_linear_back<true, false>(back_map, tx.panel + (kAlternateWeight && kRouted ? (r_c & 1u) : r_c),
+                            load_closing<true, false>(back_map, tx.panel + (kAlternateWeight && kRouted ? (r_c & 1u) : r_c),
                                     col_t, dst + (r_c & 1u) * kPanelBytes + kXBytes, bar, mask, pol_el);
                         }
                     }
@@ -8100,6 +8199,9 @@ struct State {
     alignas(128) BackWeightMaps back_weights{};
 #elif TPOW_LINEAR_BACK_MAP
     alignas(128) CUtensorMap back_map{};
+#if TPOW_CLOSING_4D
+    alignas(128) CUtensorMap side_linear{};
+#endif
 #endif
 #if TPOW_X_TMA128
     alignas(128) CUtensorMap x_ring{}; alignas(128) XHomeMaps x_pages{};
@@ -8583,7 +8685,12 @@ int make_model_back_perm_direct(cudaStream_t st) {
             reinterpret_cast<uint4*>(S.raw_w));
         CK(cudaGetLastError());
 #endif
-#if TPOW_BACK_NVL5D
+#if TPOW_CLOSING_4D
+        static_assert(ClosingPlanes::bytes + ClosingPlanes::page - 1u <= 7ull * 4096 * 4096);
+        ClosingPlanes::scatter<<<8192,256,0,st>>>(reinterpret_cast<const uint4*>(S.layers[3].w),
+                reinterpret_cast<const uint4*>(S.layers[4].w),reinterpret_cast<uint4*>(ClosingPlanes::base(S.dist)));
+        CK(cudaGetLastError());
+#elif TPOW_BACK_NVL5D
         constexpr bool kSwap = (TPOW_PIPE_L34_SWAP != 0);
         pair_nvl_weights<true><<<8192, 256, 0, st>>>(
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 4 : 3].w),
@@ -8620,7 +8727,12 @@ int launch_repack_w1_direct(cudaStream_t st) {
             reinterpret_cast<uint4*>(S.raw_w));
         CK(cudaGetLastError());
 #endif
-#if TPOW_BACK_NVL5D
+#if TPOW_CLOSING_4D
+        static_assert(ClosingPlanes::bytes + ClosingPlanes::page - 1u <= 7ull * 4096 * 4096);
+        ClosingPlanes::scatter<<<8192,256,0,st>>>(reinterpret_cast<const uint4*>(S.layers[3].w),
+                reinterpret_cast<const uint4*>(S.layers[4].w),reinterpret_cast<uint4*>(ClosingPlanes::base(S.dist)));
+        CK(cudaGetLastError());
+#elif TPOW_BACK_NVL5D
         constexpr bool kSwap = (TPOW_PIPE_L34_SWAP != 0);
         pair_nvl_weights<true><<<8192, 256, 0, st>>>(
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 4 : 3].w),
@@ -8727,7 +8839,12 @@ int make_model_back_perm(cudaStream_t st, bool cluster2) {
             reinterpret_cast<uint4*>(S.raw_w));
         CK(cudaGetLastError());
 #endif
-#if TPOW_BACK_NVL5D
+#if TPOW_CLOSING_4D
+        static_assert(ClosingPlanes::bytes + ClosingPlanes::page - 1u <= 7ull * 4096 * 4096);
+        ClosingPlanes::scatter<<<8192,256,0,st>>>(reinterpret_cast<const uint4*>(S.layers[3].w),
+                reinterpret_cast<const uint4*>(S.layers[4].w),reinterpret_cast<uint4*>(ClosingPlanes::base(S.dist)));
+        CK(cudaGetLastError());
+#elif TPOW_BACK_NVL5D
         constexpr bool kSwap = (TPOW_PIPE_L34_SWAP != 0);
         pair_nvl_weights<true><<<8192, 256, 0, st>>>(
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 4 : 3].w),
@@ -9020,6 +9137,8 @@ int launch_pipe_l34(unsigned visits, uint32_t* part) {
     hidden_pipe_l34<kSideM, kSideN, kSwap><<<kSideBlocks, 384, kSmem, S.side>>>(part, steps, side_steps
 #if TPOW_BACK_NVL5D
                                                                                 , FrontWeightMaps{S.back_weights.both}
+#elif TPOW_CLOSING_4D
+                                                                                , S.side_linear
 #elif TPOW_LINEAR_BACK_MAP
                                                                                 , S.back_map
 #endif
@@ -10073,6 +10192,34 @@ void discover_ugpu_cluster_map() {
                     std::fprintf(stderr, "[home] after remap: %zu of %zu pages home as wanted\n", good, kActOwnPages);
 #endif
                     if (good * 10u < kActOwnPages * 9u) return;
+#if TPOW_CLOSING_4D
+                    static_assert(TPOW_HOME_MASK == 0x0ab000u);
+                    uint8_t phases[ClosingPlanes::pages]{};
+                    if (cudaMemsetAsync(d_tab + 512,0,sizeof(phases),S.stream)!=cudaSuccess) {
+                        (void)cudaGetLastError(); return;
+                    }
+                    sample_act_pages<<<n_probe_sms,32,131072,S.stream>>>(ClosingPlanes::base(S.dist),ClosingPlanes::pages,
+                            d_tab,d_tab+256,kMainBlocks,d_tab+512);
+                    if (cudaGetLastError()!=cudaSuccess || cudaStreamSynchronize(S.stream)!=cudaSuccess ||
+                        cudaMemcpy(phases,d_tab+512,sizeof(phases),cudaMemcpyDeviceToHost)!=cudaSuccess) {
+                        (void)cudaGetLastError(); return;
+                    }
+                    unsigned order_w[ClosingPlanes::pages];
+                    for (unsigned p=0; p<ClosingPlanes::pages; ++p)
+                        order_w[p] = p*8u + (((phases[p]&1u) ^ unsigned(TPOW_PIPE_L34_SWAP!=0)) << 1u);
+                    if (cudaMemcpyToSymbol(c_plane_physical,order_w,sizeof(order_w))!=cudaSuccess) {
+                        (void)cudaGetLastError(); return;
+                    }
+                    uint2 locations[1024];
+                    for (unsigned i=0; i<1024; ++i) {
+                        unsigned s = ClosingPlanes::sector(i&15u);
+                        unsigned w = order_w[(i>>4u)&31u] ^ ClosingPlanes::planes(i&15u,i>>9u);
+                        locations[i] = make_uint2(s, w);
+                    }
+                    if (cudaMemcpyToSymbol(c_plane_location,locations,sizeof(locations))!=cudaSuccess) {
+                        (void)cudaGetLastError(); return;
+                    }
+#endif
 #if TPOW_FRONT_HOME
                     // Reuse the activation placement measurements only for the
                     // mapping convention. Each X1 page gets a separate bit.
@@ -10416,6 +10563,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #if TPOW_BACK_NVL5D
                 encode_nvl_weights_5d(&S.back_weights.both, S.raw_w + (32ull << 20), 2u) &&
                 encode_nvl_weights_5d(&S.back_weights.half, S.raw_w + (32ull << 20), 1u) &&
+#elif TPOW_CLOSING_4D
+                ClosingPlanes::encode(&S.back_map, ClosingPlanes::base(S.dist)) &&
+                encode_linear_back(&S.side_linear, S.layers[3].w, S.layers[4].w) &&
 #elif TPOW_LINEAR_BACK_MAP
                 encode_linear_back(&S.back_map, S.layers[3].w, S.layers[4].w) &&
 #endif
