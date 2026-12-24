@@ -2864,6 +2864,265 @@ kpath_w1_chain_scatter_kernel(const uint8_t* __restrict__ dgrp,
     }
 }
 
+// Pairs the 32 whole paths anew, so that places l and l^16 differ in fewer bits; every step of 32 keeps its cost.
+// Adapted from dadon ef93dda6 (TPOW_P0_K16_MATCH); the kernel is unchanged.
+__global__ void __launch_bounds__(256)
+p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
+                         uint16_t* __restrict__ perm_w0) {
+    __shared__ uint16_t path[32][128];  // 8,192 B: path[l][p*4 + ds]
+    __shared__ uint16_t C[32][33];      // 2,112 B: exact symmetric 32x32 whole-path K16 cost
+    __shared__ uint8_t  pair_u[8][16];  //   128 B
+    __shared__ uint8_t  pair_v[8][16];  //   128 B
+    __shared__ uint32_t warp_cost[8];   //    32 B
+    __shared__ uint8_t  sigma[32];      //    32 B
+    __shared__ unsigned win_warp;
+
+    const unsigned tid  = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+
+    // 1. Gather all 32 length-128 K32 paths from perm_w0 into contiguous SMEM.
+    #pragma unroll
+    for (unsigned k = 0u; k < 16u; ++k) {
+        const unsigned idx = tid + k * 256u;
+        const unsigned l   = idx >> 7;
+        const unsigned t   = idx & 127u;
+        const unsigned p   = t >> 2;
+        const unsigned ds  = t & 3u;
+        const unsigned d   = ((ds & 2u) << 5) | ((ds & 1u) << 2); // {0, 4, 64, 68}
+        path[l][t] = perm_w0[w1_kstep_base(p, l) + d];
+    }
+    if (tid < 32u) C[tid][tid] = 0u;
+    __syncthreads();
+
+    // 2. Compute exact symmetric 32x32 cost matrix C[a][b] across 8 warps (62 pairs/warp).
+    unsigned pid = 0u;
+    #pragma unroll 1
+    for (unsigned a = 0u; a < 31u; ++a) {
+        #pragma unroll 1
+        for (unsigned b = a + 1u; b < 32u; ++b) {
+            if ((pid++ & 7u) == warp) {
+                uint32_t acc = 0u;
+                #pragma unroll
+                for (unsigned r = 0u; r < 4u; ++r) {
+                    const unsigned t = lane + r * 32u;
+                    acc += __ldg(dgrp + size_t(path[a][t]) * 4096u + path[b][t]);
+                }
+                const uint32_t tot = __reduce_add_sync(0xffffffffu, acc);
+                if (lane == 0u) {
+                    C[a][b] = uint16_t(tot);
+                    C[b][a] = uint16_t(tot);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // 3. 8-warp diverse multi-start MWPM + exact steepest-descent 2-opt & 3-opt.
+    //   warp 0: identity (k, k+16)  -> guarantees cost <= initial layout
+    //   warp 1: exact global-min greedy
+    //   warp 2: regret-greedy (max second_best - first_best)
+    //   warp 3: worst-first greedy (max min-edge)
+    //   warps 4..7: deterministic symmetric-perturbed greedy basins
+    uint8_t* u = pair_u[warp];
+    uint8_t* v = pair_v[warp];
+
+    if (warp == 0u) {
+        if (lane < 16u) {
+            u[lane] = uint8_t(lane);
+            v[lane] = uint8_t(lane + 16u);
+        }
+    } else if (warp == 2u || warp == 3u) {
+        uint32_t avail = 0xffffffffu;
+        #pragma unroll 1
+        for (unsigned step = 0u; step < 16u; ++step) {
+            uint32_t my_key = 0u;
+            if ((avail >> lane) & 1u) {
+                uint32_t m1 = 0xffffu, m2 = 0xffffu;
+                unsigned b1 = 0u;
+                #pragma unroll 4
+                for (unsigned b = 0u; b < 32u; ++b) {
+                    if (b != lane && ((avail >> b) & 1u)) {
+                        const uint32_t w = uint32_t(C[lane][b]);
+                        if (w < m1) { m2 = m1; m1 = w; b1 = b; }
+                        else if (w < m2) { m2 = w; }
+                    }
+                }
+                const uint32_t prio = (warp == 2u) ? ((step < 15u) ? (m2 - m1) : 0u) : m1;
+                my_key = (1u << 31) | (prio << 10) | ((31u - lane) << 5) | (31u - b1);
+            }
+            const uint32_t gwin = __reduce_max_sync(0xffffffffu, my_key);
+            const unsigned wa = 31u - ((gwin >> 5) & 31u);
+            const unsigned wb = 31u - (gwin & 31u);
+            avail &= ~((1u << wa) | (1u << wb));
+            if (lane == 0u) { u[step] = uint8_t(wa); v[step] = uint8_t(wb); }
+        }
+    } else {
+        uint32_t avail = 0xffffffffu;
+        #pragma unroll 1
+        for (unsigned step = 0u; step < 16u; ++step) {
+            uint32_t my_best = 0xffffffffu;
+            if ((avail >> lane) & 1u) {
+                #pragma unroll 4
+                for (unsigned b = 0u; b < 32u; ++b) {
+                    if (b != lane && ((avail >> b) & 1u)) {
+                        uint32_t w = uint32_t(C[lane][b]);
+                        if (warp >= 4u) {
+                            const unsigned s_ab = lane + b;
+                            const unsigned x_ab = lane ^ b;
+                            const unsigned noise = ((s_ab * 137u + x_ab * 73u + warp * 193u)
+                                                  ^ (s_ab * x_ab * 17u)) & 255u;
+                            w += noise * (warp - 3u);
+                        }
+                        const uint32_t cand = (w << 10) | (lane << 5) | b;
+                        if (cand < my_best) my_best = cand;
+                    }
+                }
+            }
+            const uint32_t gwin = __reduce_min_sync(0xffffffffu, my_best);
+            const unsigned wa = (gwin >> 5) & 31u;
+            const unsigned wb = gwin & 31u;
+            avail &= ~((1u << wa) | (1u << wb));
+            if (lane == 0u) { u[step] = uint8_t(wa); v[step] = uint8_t(wb); }
+        }
+    }
+    __syncwarp();
+
+    // Alternating steepest-descent 2-opt (to local opt) + 3-opt (560 triples x 8 pure 3-cycles).
+    #pragma unroll 1
+    for (unsigned outer = 0u; outer < 8u; ++outer) {
+        #pragma unroll 1
+        for (unsigned it2 = 0u; it2 < 64u; ++it2) {
+            uint32_t lane_best2 = 0u;
+            const unsigned q   = lane & 15u;
+            const unsigned alt = lane >> 4;
+            const unsigned c   = u[q], d = v[q];
+            const unsigned ccd = C[c][d];
+            #pragma unroll 1
+            for (unsigned p = 0u; p < 15u; ++p) {
+                if (q > p) {
+                    const unsigned a = u[p], b = v[p];
+                    const int cur = int(C[a][b]) + int(ccd);
+                    const int nw  = alt ? (int(C[a][d]) + int(C[b][c]))
+                                        : (int(C[a][c]) + int(C[b][d]));
+                    const int gain = cur - nw;
+                    if (gain > 0) {
+                        const uint32_t cand = (uint32_t(gain) << 9) | (alt << 8) | (p << 4) | q;
+                        if (cand > lane_best2) lane_best2 = cand;
+                    }
+                }
+            }
+            const uint32_t best2 = __reduce_max_sync(0xffffffffu, lane_best2);
+            if (best2 == 0u) break;
+            if (lane == 0u) {
+                const unsigned bq   = best2 & 15u;
+                const unsigned bp   = (best2 >> 4) & 15u;
+                const unsigned balt = (best2 >> 8) & 1u;
+                if (balt == 0u) {
+                    const uint8_t tmp = v[bp]; v[bp] = u[bq]; u[bq] = tmp;
+                } else {
+                    const uint8_t tmp = v[bp]; v[bp] = v[bq]; v[bq] = tmp;
+                }
+            }
+            __syncwarp();
+        }
+
+        uint32_t lane_best3 = 0u;
+        const unsigned m     = lane & 7u;
+        const unsigned r_off = lane >> 3;
+        #pragma unroll 1
+        for (unsigned p = 0u; p < 14u; ++p) {
+            const unsigned a = u[p], b = v[p];
+            const unsigned cab = C[a][b];
+            #pragma unroll 1
+            for (unsigned q = p + 1u; q < 15u; ++q) {
+                const unsigned c = u[q], d = v[q];
+                const unsigned ccd = C[c][d];
+                const unsigned c1 = (m & 1u) ? d : c;
+                const unsigned d1 = (m & 1u) ? c : d;
+                const unsigned cb_c1 = C[b][c1];
+                const unsigned ca_c1 = C[a][c1];
+                #pragma unroll 1
+                for (unsigned r_base = q + 1u; r_base < 16u; r_base += 4u) {
+                    const unsigned r = r_base + r_off;
+                    if (r < 16u) {
+                        const unsigned e = u[r], f = v[r];
+                        const unsigned e1 = (m & 2u) ? f : e;
+                        const unsigned f1 = (m & 2u) ? e : f;
+                        const int cur = int(cab + ccd + C[e][f]);
+                        const int nw  = (m & 4u)
+                            ? (int(C[a][e1]) + int(cb_c1) + int(C[d1][f1]))
+                            : (int(ca_c1) + int(C[b][e1]) + int(C[d1][f1]));
+                        const int gain = cur - nw;
+                        if (gain > 0) {
+                            const uint32_t cand = (uint32_t(gain) << 15) | (p << 11) | (q << 7) | (r << 3) | m;
+                            if (cand > lane_best3) lane_best3 = cand;
+                        }
+                    }
+                }
+            }
+        }
+        const uint32_t best3 = __reduce_max_sync(0xffffffffu, lane_best3);
+        if (best3 == 0u) break;
+        if (lane == 0u) {
+            const unsigned bm = best3 & 7u;
+            const unsigned br = (best3 >> 3) & 15u;
+            const unsigned bq = (best3 >> 7) & 15u;
+            const unsigned bp = (best3 >> 11) & 15u;
+            const uint8_t a = u[bp], b = v[bp], c = u[bq], d = v[bq], e = u[br], f = v[br];
+            const uint8_t c1 = (bm & 1u) ? d : c, d1 = (bm & 1u) ? c : d;
+            const uint8_t e1 = (bm & 2u) ? f : e, f1 = (bm & 2u) ? e : f;
+            if ((bm & 4u) == 0u) {
+                u[bp] = a;  v[bp] = c1;
+                u[bq] = b;  v[bq] = e1;
+                u[br] = d1; v[br] = f1;
+            } else {
+                u[bp] = a;  v[bp] = e1;
+                u[bq] = b;  v[bq] = c1;
+                u[br] = d1; v[br] = f1;
+            }
+        }
+        __syncwarp();
+    }
+
+    const uint32_t edge_c = (lane < 16u) ? uint32_t(C[u[lane]][v[lane]]) : 0u;
+    const uint32_t tot_c  = __reduce_add_sync(0xffffffffu, edge_c);
+    if (lane == 0u) warp_cost[warp] = tot_c;
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t best_c = warp_cost[0];
+        unsigned best_w = 0u;
+        #pragma unroll
+        for (unsigned w = 1u; w < 8u; ++w) {
+            if (warp_cost[w] < best_c) {
+                best_c = warp_cost[w];
+                best_w = w;
+            }
+        }
+        win_warp = best_w;
+    }
+    __syncthreads();
+
+    if (tid < 16u) {
+        sigma[tid]       = pair_u[win_warp][tid];
+        sigma[tid + 16u] = pair_v[win_warp][tid];
+    }
+    __syncthreads();
+
+    // 4. Scatter remapped paths back into perm_w0 so matched pairs sit at (l, l^16).
+    #pragma unroll
+    for (unsigned k = 0u; k < 16u; ++k) {
+        const unsigned idx = tid + k * 256u;
+        const unsigned l   = idx >> 7;
+        const unsigned t   = idx & 127u;
+        const unsigned p   = t >> 2;
+        const unsigned ds  = t & 3u;
+        const unsigned d   = ((ds & 2u) << 5) | ((ds & 1u) << 2);
+        perm_w0[w1_kstep_base(p, l) + d] = path[sigma[l]][t];
+    }
+}
+
 // Joint (row W_l + col W_{l+1}) K+32 exchange (adapted from Wave #63 Astra C2):
 // q's color is bit0 XOR bit1. All N-chain neighbors and both K32 neighbors have the other color.
 // Each half pass permutes only its own color in disjoint groups of 16, zero grid-wide barrier.
