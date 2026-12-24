@@ -1,0 +1,416 @@
+#pragma once
+#include <stdint.h>
+
+// After the successor-weighted assignment, exchange runs between two
+// 32-quad cycles. Only the choice of channel permutation is affected.
+#ifdef __CUDACC__
+#define CHAIN_HD __host__ __device__ __forceinline__
+#else
+#define CHAIN_HD inline
+#endif
+
+namespace chain_exchange {
+
+struct Pair {
+    unsigned a, b;
+};
+
+CHAIN_HD Pair slots(unsigned pair, unsigned parity, unsigned round,
+                    unsigned step, unsigned shift) {
+    // First eight cycles against the last eight, changing partners each round.
+    const unsigned partner = 8u + ((pair + 3u * round) & 7u);
+    return {64u * pair + 2u * step + parity,
+            64u * partner + 2u * ((step + shift) & 31u) + parity};
+}
+
+struct Delta {
+    int column, boundary;
+};
+
+// Same physical links as tpow_parc4::joint_cost. Both column neighbors
+// belong to the opposite parity. W4 reads the panels in reverse order.
+CHAIN_HD int column_gain(const uint8_t* cols, const uint16_t* p, bool reverse,
+                         unsigned q, unsigned i, unsigned old_row, unsigned new_row) {
+    const unsigned same = p[4u * (q ^ 1u) + i];
+    int gain = int(cols[old_row + same]) - int(cols[new_row + same]);
+    const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
+    if (internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u)) {
+        const int stride = !internal && reverse ? -49 : 15;
+        const int other = int(q) + ((q & 1u) ? stride : -stride);
+        const unsigned k = p[4 * other + i];
+        gain += int(cols[old_row + k]) - int(cols[new_row + k]);
+    }
+    return gain;
+}
+
+// This edge joins the two current groups to the next two. If the decisions
+// agree, the original edges survive (possibly in the other cycle).
+CHAIN_HD int crossing_gain(const uint8_t* rows, unsigned a, unsigned b,
+                           unsigned next_a, unsigned next_b) {
+    return int(rows[a + next_a]) + int(rows[b + next_b])
+         - int(rows[a + next_b]) - int(rows[b + next_a]);
+}
+
+CHAIN_HD Delta delta(const uint8_t* rows, const uint8_t* cols, const uint16_t* p,
+                     bool reverse, Pair q, unsigned i, int column_weight) {
+    const unsigned a = 4096u * p[4 * q.a + i], b = 4096u * p[4 * q.b + i];
+    const uint16_t* na = p + 4u * ((q.a & ~63u) | ((q.a + 2u) & 63u));
+    const uint16_t* nb = p + 4u * ((q.b & ~63u) | ((q.b + 2u) & 63u));
+    const unsigned rot = (i + 1u) & 3u;
+    return {column_weight * (column_gain(cols, p, reverse, q.a, i, a, b) +
+                             column_gain(cols, p, reverse, q.b, i, b, a)),
+            11 * crossing_gain(rows, a, b, na[rot], nb[rot]) +
+             3 * crossing_gain(rows, a, b, na[i], nb[i])};
+}
+
+struct Path {
+    int gain;
+    unsigned mask;
+};
+
+CHAIN_HD Path best(Path a, Path b) {
+    return (a.gain > b.gain || (a.gain == b.gain && a.mask < b.mask)) ? a : b;
+}
+
+CHAIN_HD Path concat(Path a, Path b) {
+    return {a.gain + b.gain, a.mask | b.mask};
+}
+
+// Row = swap at the start of the interval. Column = swap just past its end.
+// Each step owns its outgoing boundary, including the edge 31 -> 0.
+struct Table {
+    Path v[2][2];
+};
+
+CHAIN_HD Table single(Delta d, unsigned step) {
+    const unsigned bit = 1u << step;
+    Table t;
+    t.v[0][0] = {0, 0};
+    t.v[0][1] = {d.boundary, 0};
+    t.v[1][0] = {d.column + d.boundary, bit};
+    t.v[1][1] = {d.column, bit};
+    return t;
+}
+
+CHAIN_HD Table join(Table a, Table b) {
+    Table c;
+    for (int i = 0; i != 2; ++i)
+        for (int j = 0; j != 2; ++j)
+            c.v[i][j] = best(concat(a.v[i][0], b.v[0][j]), concat(a.v[i][1], b.v[1][j]));
+    return c;
+}
+
+CHAIN_HD Path close_cycle(Table t) {
+    return best(t.v[0][0], t.v[1][1]);
+}
+
+#if defined(__CUDACC__)
+// One block per alignment. Four warps load the four positions of every
+// quad. Warp zero composes transfer tables for lengths 2, 4, 8, 16, 32.
+__global__ void __launch_bounds__(128)
+score_runs(const uint8_t* __restrict__ dist, const uint16_t* __restrict__ perm,
+           uint64_t* __restrict__ choices, unsigned parity, unsigned round) {
+    constexpr unsigned full = 0xffffffffu;
+    const unsigned step = threadIdx.x & 31u, i = threadIdx.x >> 5;
+    const unsigned layer = blockIdx.y, pair = blockIdx.x >> 5, shift = blockIdx.x & 31u;
+    const uint8_t* rows = dist + (layer << 24);
+    const uint8_t* cols = rows + (4u << 24);
+    const Pair q = slots(pair, parity, round, step, shift);
+    __shared__ Delta part[4][32];
+    part[i][step] = delta(rows, cols, perm + 4096u * layer, layer == 2u, q, i, TPOW_D4_K_WEIGHT);
+    __syncthreads();
+    if (i != 0u) return;
+
+    Delta d{};
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        d.column += part[j][step].column;
+        d.boundary += part[j][step].boundary;
+    }
+    Table t = single(d, step);
+    #pragma unroll
+    for (unsigned width = 1; width < 32; width *= 2) {
+        Table right;
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                right.v[r][c].gain = __shfl_down_sync(full, t.v[r][c].gain, width);
+                right.v[r][c].mask = __shfl_down_sync(full, t.v[r][c].mask, width);
+            }
+        }
+        t = join(t, right);
+    }
+    if (step == 0) {
+        const Path pick = close_cycle(t);
+        choices[layer * 256u + blockIdx.x] = (uint64_t(pick.gain) << 32) | pick.mask;
+    }
+}
+
+// One warp per pair. All candidates read the same old layout. After the
+// kernel boundary only this warp owns these two cycles, and the winning
+// shift maps lanes bijectively to the slots of the second cycle.
+__global__ void __launch_bounds__(32)
+apply_runs(const uint64_t* __restrict__ choices, uint16_t* __restrict__ perm,
+           unsigned parity, unsigned round) {
+    constexpr unsigned full = 0xffffffffu;
+    constexpr unsigned max_gain = 32u * 4u * 255u * (4u * TPOW_D4_K_WEIGHT + 2u * (11u + 3u));
+    static_assert(max_gain < (1u << 27));
+    const unsigned lane = threadIdx.x;
+    const uint64_t offer = choices[blockIdx.x * 32u + lane];
+    const unsigned key = (unsigned(offer >> 32) << 5) | (31u - lane);
+    const unsigned shift = 31u - (__reduce_max_sync(full, key) & 31u);
+    const unsigned mask = __shfl_sync(full, unsigned(offer), shift);
+    if ((mask >> lane) & 1u) {
+        const Pair q = slots(blockIdx.x & 7u, parity, round, lane, shift);
+        uint16_t* p = perm + 4096u * (blockIdx.x >> 3);
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const uint16_t a = p[4u * q.a + j];
+            p[4u * q.a + j] = p[4u * q.b + j];
+            p[4u * q.b + j] = a;
+        }
+    }
+}
+#endif
+
+// Sources in the same color share no links. The change on an accepted
+// cycle is the sum of its local changes. Link weights follow dadon
+// fd873ea6, except for the serial weight from akki-rock05 5f5a3634.
+namespace triples {
+constexpr unsigned kw = 12;
+constexpr unsigned bound = 255u * (124u + 32u + 4u * (28u + 2u*kw + 4u + 2u));
+static_assert(6u * bound < (1u<<20));
+CHAIN_HD unsigned slot(unsigned id, unsigned color) {
+    return ((id & ~3u)<<2) | ((id&2u)<<2) | (((id>>1)^(color>>1))&1u)*4u |
+           ((id&1u)<<1) | ((id^color)&1u);
+}
+struct Order { unsigned a, b, c, d; };
+CHAIN_HD Order orientation(unsigned rank) {
+    const unsigned a = rank/6u;
+    unsigned b = (rank/2u)%3u;
+    b += b >= a;
+    const unsigned m = 15u ^ (1u << a) ^ (1u << b);
+    const unsigned small = (m&1u) ? 0u : (m&2u) ? 1u : 2u;
+    const unsigned sum = 6u-a-b;
+    const unsigned c = rank&1u ? sum-small : small;
+    return {a,b,c,sum-c};
+}
+CHAIN_HD unsigned serial_neighbor(unsigned q, bool reverse) {
+    const bool internal = (((q>>4)^q)&1u) != 0u;
+    if (!internal && ((q>>5)&3u) == (((q&1u)^unsigned(reverse)) ? 3u : 0u))
+        return 1024u;
+    const int stride = !internal && reverse ? -49 : 15;
+    return unsigned(int(q) + ((q&1u) ? stride : -stride));
+}
+
+struct Cycle { int delta; unsigned id; };
+CHAIN_HD unsigned cycle_code(unsigned a, unsigned b, unsigned c) {
+    // All rotations of the same exchange have one tie key.
+    // The pair {a,b} repeats the smaller of a and b at the end.
+    if (c==a) return (a < b) ? (a<<16)|(b<<8)|a : (b<<16)|(a<<8)|b;
+    if (a<b && a<c) return (a<<16)|(b<<8)|c;
+    if (b<c) return (b<<16)|(c<<8)|a;
+    return (c<<16)|(a<<8)|b;
+}
+CHAIN_HD unsigned successor(unsigned a, unsigned id) {
+    const unsigned x=id>>16, y=(id>>8)&255u, z=id&255u;
+    return a==x ? y : a==y ? z : x;
+}
+CHAIN_HD bool improves(Cycle n, Cycle o) {
+    return n.delta<o.delta || (n.delta==o.delta && n.id<o.id);
+}
+
+#if defined(__CUDACC__) && TPOW_CYCLE_PASSES
+// Warp lanes 0..15 price the row links, 16..31 price the column
+// links. Entry 4*j+i is the cost of vertex j in output position i.
+__global__ void __launch_bounds__(256)
+score_options(const uint8_t* __restrict__ costs, const uint16_t* __restrict__ perm,
+              unsigned* __restrict__ prices, unsigned color) {
+    const unsigned lane=threadIdx.x&31u, layer=blockIdx.y;
+    const unsigned x=8*blockIdx.x+threadIdx.x/32;
+    const unsigned q=slot(x>>8,color), src=slot(x&255u,color);
+    const uint16_t* p=perm+(layer<<12);
+    const uint8_t* rows=costs+(layer<<24);
+    const uint8_t* cols=rows+(4u<<24);
+    const unsigned j=(lane>>2)&3u, i=lane&3u;
+    const unsigned u=4096u*p[4*src+j];
+    unsigned v;
+    if (lane<16) {
+        const unsigned l=4*((q&~63u)|((q+62u)&63u));
+        const unsigned h=4*((q&~63u)|((q+2u)&63u));
+        v=3u*(rows[u+p[l+i]]+rows[u+p[h+i]])
+         +11u*(rows[u+p[l+((i+3)&3u)]]+rows[u+p[h+((i+1)&3u)]]);
+    } else {
+        const unsigned other=serial_neighbor(q,layer==2);
+        v=kw*cols[u+p[4*(q^1u)+i]];
+        if (other<1024u) v+=kw*cols[u+p[4*other+i]];
+        v+=4u*cols[u+p[4*(q^8u)+i]]+2u*cols[u+p[4*(q^4u)+i]];
+    }
+    const unsigned inside=(lane<16 ? rows : cols)[u+p[4*src+i]];
+    v+=__shfl_xor_sync(0xffffffffu,v,16);
+    const Order s=orientation(lane<24 ? lane:0);
+    const unsigned value=
+          __shfl_sync(0xffffffffu,v,4*s.a)
+        + __shfl_sync(0xffffffffu,v,4*s.b+1)
+        + __shfl_sync(0xffffffffu,v,4*s.c+2)
+        + __shfl_sync(0xffffffffu,v,4*s.d+3)
+        + 35u*__shfl_sync(0xffffffffu,inside,4*s.a+s.b)
+        + 31u*__shfl_sync(0xffffffffu,inside,4*s.b+s.c)
+        + 34u*__shfl_sync(0xffffffffu,inside,4*s.c+s.d)
+        + 24u*__shfl_sync(0xffffffffu,inside,4*s.d+s.a)
+        + 16u*(__shfl_sync(0xffffffffu,inside,16+4*s.a+s.c)
+              +__shfl_sync(0xffffffffu,inside,16+4*s.b+s.d));
+    const unsigned best=__reduce_min_sync(0xffffffffu,lane<24 ? (value<<5)|lane : ~0u);
+    if (!lane) prices[(layer<<16)+x]=best;
+}
+
+__global__ void __launch_bounds__(256)
+pick_cycles(const unsigned* __restrict__ prices, unsigned* __restrict__ pick) {
+    const unsigned a=blockIdx.x, c=threadIdx.x;
+    const unsigned* w=prices+(blockIdx.y<<16);
+    const int tail=int(w[256*c+a]>>5)-int(w[257*c]>>5)-int(w[257*a]>>5);
+    Cycle best{0,~0u};
+    #pragma unroll 4
+    for (unsigned b=0;b<256;++b) {
+        const int d=tail+int(w[256*a+b]>>5)+int(w[256*b+c]>>5)-int(w[257*b]>>5);
+        if (d>=0 || d>best.delta || b==a || b==c) continue;
+        const Cycle move{d,cycle_code(a,b,c)};
+        if (improves(move,best)) best=move;
+    }
+    const unsigned mask=0xffffffffu;
+    __shared__ Cycle winners[8];
+    const int minimum=__reduce_min_sync(mask,best.delta);
+    const unsigned id=__reduce_min_sync(mask,best.delta==minimum ? best.id : ~0u);
+    if ((c&31u)==0) winners[c>>5]=Cycle{minimum,id};
+    __syncthreads();
+    if (c<8u) {
+        const Cycle candidate=winners[c];
+        const int low=__reduce_min_sync(0xffu,candidate.delta);
+        const unsigned out=__reduce_min_sync(0xffu,candidate.delta==low ? candidate.id : ~0u);
+        if (!c) pick[256*blockIdx.y+a]=out;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+apply_cycles(const unsigned* __restrict__ prices, const unsigned* __restrict__ pick,
+             uint16_t* __restrict__ perm, unsigned color) {
+    const unsigned a=threadIdx.x, layer=blockIdx.y;
+    uint16_t* p=perm+(layer<<12);
+    pick+=256*layer;
+    const unsigned id=pick[a];
+    unsigned b=a;
+    if (id!=~0u) {
+        const unsigned next=successor(a,id);
+        if (pick[next]==id && pick[successor(next,id)]==id) b=next;
+    }
+    const Order s=orientation(prices[(layer<<16)+256*a+b]&31u);
+    const uint16_t* src=p+4*slot(b,color);
+    const uint16_t x=src[s.a], y=src[s.b], z=src[s.c], w=src[s.d];
+    __syncthreads();
+    uint16_t* dst=p+4*slot(a,color);
+    dst[0]=x; dst[1]=y; dst[2]=z; dst[3]=w;
+}
+#endif
+} // namespace triples
+
+// The K32 same-panel link couples both row chains at a single step.
+// Choose both orders together. The other K32 neighbor is eight or
+// twenty-four pairs away. It differs in bit 3, even across a boundary.
+// Row edges flip bit 0, and K8 and K4 flip bits 2 and 1, respectively.
+namespace coupled {
+constexpr unsigned serial=16;
+constexpr unsigned limit=255u*(2u*(124u+112u+32u+24u)+12u*serial);
+static_assert(limit < (1u<<22));
+
+CHAIN_HD unsigned pair_id(unsigned id, unsigned color) {
+    const unsigned mix=((id^(id>>1)^(color>>1))&1u)<<3;
+    return ((id&~3u)<<2) | mix | ((id&3u)<<1) | (color&1u);
+}
+
+#if defined(__CUDACC__) && TPOW_DUAL_PASSES
+// The two warps build the two vectors of 24 prices, excluding the
+// mutual link. Then each scores a 12 by 24 rectangle of the joint table.
+// Only the 48 marginal prices and the two winners need shared storage.
+__global__ void __launch_bounds__(64)
+choose_orders(const uint8_t* __restrict__ costs, uint16_t* __restrict__ perm,
+              unsigned color) {
+    using namespace triples;
+    constexpr unsigned mask=0xffffffffu;
+    const unsigned h=threadIdx.x>>5, lane=threadIdx.x&31u;
+    const unsigned layer=blockIdx.y, base=2u*pair_id(blockIdx.x,color);
+    const unsigned q=base+h;
+    uint16_t* p=perm+(layer<<12);
+    const uint8_t* rows=costs+(layer<<24);
+    const unsigned j=(lane>>2)&3u, i=lane&3u;
+    const unsigned node=p[4*q+j];
+    const unsigned u=4096u*node;
+    unsigned outer=0, inside=0, mutual=0;
+    if (lane<16) {
+        const unsigned l=4*((q&~63u)|((q+62u)&63u));
+        const unsigned r=4*((q&~63u)|((q+2u)&63u));
+        outer=3u*(rows[u+p[l+i]]+rows[u+p[r+i]])
+             +11u*(rows[u+p[l+((i+3)&3u)]]+rows[u+p[r+((i+1)&3u)]]);
+        inside=rows[u+p[4*q+i]];
+    } else if (layer<3) {
+        const uint8_t* cols=rows+(4u<<24);
+        const unsigned v=serial_neighbor(q,layer==2);
+        if (v<1024u) outer=serial*cols[u+p[4*v+i]];
+        outer+=4u*cols[u+p[4*(q^8u)+i]]+2u*cols[u+p[4*(q^4u)+i]];
+        inside=cols[u+p[4*q+i]];
+        // Both warps index this 4 by 4 matrix by (even,odd).
+        mutual=cols[4096u*p[4*base+j]+p[4*base+4+i]];
+    }
+    outer+=__shfl_xor_sync(mask,outer,16);
+    const Order s=orientation(lane<24 ? lane:0);
+    const unsigned value=
+          __shfl_sync(mask,outer,4*s.a)
+        + __shfl_sync(mask,outer,4*s.b+1)
+        + __shfl_sync(mask,outer,4*s.c+2)
+        + __shfl_sync(mask,outer,4*s.d+3)
+        + 35u*__shfl_sync(mask,inside,4*s.a+s.b)
+        + 31u*__shfl_sync(mask,inside,4*s.b+s.c)
+        + 34u*__shfl_sync(mask,inside,4*s.c+s.d)
+        + 24u*__shfl_sync(mask,inside,4*s.d+s.a)
+        + 16u*(__shfl_sync(mask,inside,16+4*s.a+s.c)
+              +__shfl_sync(mask,inside,16+4*s.b+s.d));
+    __shared__ unsigned marginal[2][24], win[2];
+    if (lane<24) marginal[h][lane]=value;
+    __syncthreads();
+    unsigned key=~0u;
+    const unsigned odd=marginal[1][lane<24 ? lane:0];
+    if (layer<3) {
+        // In lexicographic order, orientation(23-a) is the
+        // complement of orientation(a). Reverse the four rows
+        // of the second warp's distance table once.
+        mutual=__shfl_xor_sync(mask,mutual,12*h);
+        #pragma unroll
+        for (unsigned a=0;a<12;++a) {
+            const unsigned r=h ? 23-a:a;
+            const Order t=orientation(a);
+            const unsigned cross=
+                  __shfl_sync(mask,mutual,16+4*t.a+s.a)
+                + __shfl_sync(mask,mutual,16+4*t.b+s.b)
+                + __shfl_sync(mask,mutual,16+4*t.c+s.c)
+                + __shfl_sync(mask,mutual,16+4*t.d+s.d);
+            const unsigned score=marginal[0][r]+odd+serial*cross;
+            const unsigned candidate=(score<<10)|(r<<5)|lane;
+            key=candidate<key ? candidate:key;
+        }
+    } else {
+        // With no successor table the two minima are independent.
+        key=(value<<10)|(h ? lane : (lane<<5));
+    }
+    key=__reduce_min_sync(mask,lane<24 ? key : ~0u);
+    if (!lane) win[h]=key;
+    __syncthreads();
+    const unsigned pick=layer==3 ? win[h] : (win[0]<win[1] ? win[0]:win[1]);
+    const Order t=orientation((pick>>(h?0:5))&31u);
+    const unsigned idx=i==0 ? t.a : i==1 ? t.b : i==2 ? t.c : t.d;
+    const unsigned chosen=__shfl_sync(mask,node,4*idx);
+    if (lane<4) p[4*q+i]=uint16_t(chosen);
+}
+#endif
+} // namespace coupled
+} // namespace chain_exchange
+#undef CHAIN_HD
