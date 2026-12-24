@@ -176,6 +176,20 @@ __device__ __forceinline__ uint64_t desc_sw64(uint32_t smem_addr) {
     return (2ull << 62) | (32ull << 32) | (1ull << 16) | (uint64_t(smem_addr) >> 4);
 }
 
+__device__ __forceinline__ void undef_reg(uint32_t& r) { asm volatile("" : "=r"(r)); }
+template <size_t... I>
+__device__ __forceinline__ void undef_acc(uint32_t* c, std::index_sequence<I...>) {
+    (undef_reg(c[I]), ...);
+}
+template <size_t... I>
+__device__ __forceinline__ void set_acc(uint32_t* c, uint32_t v, std::index_sequence<I...>) {
+    ((c[I] = v), ...);
+}
+template <size_t... I>
+__device__ __forceinline__ void fence_acc(uint32_t* c, std::index_sequence<I...>) {
+    (cute::warpgroup_fence_operand(c[I]), ...);
+}
+
 template <size_t... I>
 __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
@@ -226,6 +240,7 @@ struct DeferredDigest {
     uint8_t* result;
     const uint32_t* packed;   // requantised rows of units below packed_units
     uint32_t packed_units;
+    uint32_t total_runs;
 };
 
 constexpr int kRunUnits = 32;
@@ -290,7 +305,7 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false, bool SinglePair = false>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -314,8 +329,8 @@ embed_panel_v4_body(
     constexpr uint32_t W_OFF = kXSlots * A;
     constexpr uint32_t BAR = W_OFF + NC * B, BIAS_OFF = BAR + 256;
     static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
-    const int first = OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
-    const int stride = OnlineChunks ? 2 : gridDim.x / CN;
+    const int first = SinglePair ? 0 : (OnlineChunks ? feed_pair : blockIdx.x / CN), col = blockIdx.x % CN;
+    const int stride = SinglePair ? 1 : (OnlineChunks ? 2 : gridDim.x / CN);
     if (first >= M_tiles) return;
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -363,7 +378,7 @@ embed_panel_v4_body(
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
         for (int step = 0; step < n_steps; ++step) {
-            const int mt = OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
+            const int mt = (OnlineChunks && !SinglePair) ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
@@ -402,9 +417,25 @@ embed_panel_v4_body(
             }
             if constexpr (OnlineChunks) {
                 if (prev.input) {
-                    const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
                     auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
-                    reduce_digest(prev, run, unsigned(step % kRunPeriod), sy, unsigned(tid - 256));
+                    if constexpr (SinglePair) {
+                        const unsigned grp = unsigned(step) / unsigned(kRunPeriod);
+                        const unsigned ph = unsigned(step) % unsigned(kRunPeriod);
+                        const unsigned run = grp * 2u + unsigned(col);
+                        reduce_digest(prev, run, ph, sy, unsigned(tid - 256));
+                        const unsigned base_runs = (unsigned(n_steps) / unsigned(kRunPeriod)) * 2u;
+                        const unsigned extra_per_cta = (prev.total_runs > base_runs) ? ((prev.total_runs - base_runs) >> 1u) : 0u;
+                        if (ph + 1u == unsigned(kRunPeriod) && grp < extra_per_cta) {
+                            asm volatile("barrier.sync 8, 128;" ::: "memory");
+                            const unsigned erun = base_runs + grp * 2u + unsigned(col);
+                            #pragma unroll 1
+                            for (unsigned eph = 0u; eph < unsigned(kRunPeriod); ++eph)
+                                reduce_digest(prev, erun, eph, sy, unsigned(tid - 256));
+                        }
+                    } else {
+                        const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
+                        reduce_digest(prev, run, unsigned(step % kRunPeriod), sy, unsigned(tid - 256));
+                    }
                 }
             }
         }
@@ -419,10 +450,12 @@ embed_panel_v4_body(
         // Keep each source until the final sweep.
         #pragma unroll 1
         for (int serial=0; serial<n_steps*chunks; ++serial) {
-            const int turn=serial/(rows*chunks), lane=serial%rows;
-            const int step=turn*rows+lane;
-            const int chunk=serial/rows%chunks;
-            const int seq=serial/rows;
+            const int turn = (OnlineChunks && SinglePair) ? (serial / (2 * rows * chunks)) : (serial / (rows * chunks));
+            const int cur_pair = (OnlineChunks && SinglePair) ? ((serial / rows) & 1) : first;
+            const int lane = serial % rows;
+            const int chunk = (OnlineChunks && SinglePair) ? ((serial / (2 * rows)) % chunks) : (serial / rows % chunks);
+            const int step = (OnlineChunks && SinglePair) ? (turn * 2 * rows + cur_pair * rows + lane) : (turn * rows + lane);
+            const int seq = turn * chunks + chunk;
             const int wp=(chunk ^ ((turn&1) ? chunks-1 : 0)) * (NC/chunks);
             const unsigned slot = unsigned(step) & unsigned(kXSlots-1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
@@ -433,9 +466,10 @@ embed_panel_v4_body(
             auto acquire_output = [&]() {
                 if constexpr (OnlineChunks) {
                     // Each output region needs 2 rows x 16 reader returns.
-                    if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
-                        if (tid==0) {
-                            const uint32_t* credit=consumed+2*((seq-chunks)/(chunks/2))+first;
+                    constexpr int kRingStrips = SinglePair ? 2 : 1;
+                    if (seq >= kRingStrips * chunks && lane == 0 && (seq % (chunks / 2) == 0)) {
+                        if (tid == 0) {
+                            const uint32_t* credit = consumed + 2 * ((seq - kRingStrips * chunks) / (chunks / 2)) + cur_pair;
                             unsigned count;
                             do {
                                 asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
@@ -450,11 +484,14 @@ embed_panel_v4_body(
 #if __CUDACC_VER_MAJOR__ < 13
             acquire_output();
 #endif
-            const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
+            const int tile_out=OnlineChunks ? 3*cur_pair+lane : first+step*stride;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
-            int8_t* dst0 = y_panel
-                + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
-                + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            int8_t* dst0 = nullptr;
+            if constexpr (!(OnlineChunks && NearX && SinglePair)) {
+                dst0 = y_panel
+                    + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
+                    + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            }
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
@@ -463,11 +500,13 @@ embed_panel_v4_body(
             #pragma unroll 1
             for (int p = 0; p < p_lim; ++p) {
 #if TPOW_FRONT_HOME
+                int8_t* dst_4k = nullptr;
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
-                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p, SinglePair ? (unsigned(turn) & 1u) : 0u);
+                    dst_4k = y_panel + q * 4096u + (unsigned(r0) / 64u % 3u) * 24576u;
+                    if constexpr (!(OnlineChunks && SinglePair))
+                        dst0 = dst_4k + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
                 }
 #endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
@@ -478,22 +517,17 @@ embed_panel_v4_body(
 #if TPOW_SURG_L0_L1_PIPE
                 uint32_t c[128];
                 if constexpr (ACC_OFFSET != 0u) {
-                    #pragma unroll
-                    for (auto& v : c) v = ACC_OFFSET;
-                    #pragma unroll
-                    for (auto& v : c) cute::warpgroup_fence_operand(v);
+                    set_acc(c, ACC_OFFSET, std::make_index_sequence<128>{});
+                    fence_acc(c, std::make_index_sequence<128>{});
                 } else {
-                    #pragma unroll
-                    for (auto& v : c) asm volatile("" : "=r"(v));
+                    undef_acc(c, std::make_index_sequence<128>{});
                 }
 #else
                 uint32_t c[128]{};
                 if constexpr (ACC_OFFSET != 0u) {
-                    #pragma unroll
-                    for (auto& v : c) v = ACC_OFFSET;
+                    set_acc(c, ACC_OFFSET, std::make_index_sequence<128>{});
                 }
-                #pragma unroll
-                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                fence_acc(c, std::make_index_sequence<128>{});
 #endif
                 cute::warpgroup_arrive();
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
@@ -507,15 +541,10 @@ embed_panel_v4_body(
                 }
 #endif
                 cute::warpgroup_wait<0>();
-                #pragma unroll
-                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                fence_acc(c, std::make_index_sequence<128>{});
 
                 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
-                    int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
-#if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
-#endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
@@ -527,25 +556,60 @@ embed_panel_v4_body(
                         o1[j] = pack_top(c[a + 2] * kQMul + b0, c[a + 3] * kQMul + b1,
                                          c[a + 6] * kQMul + b2, c[a + 7] * kQMul + b3);
                     }
-#if TPOW_EMB_NA == 2
-                    uint64_t ypol0, ypol1;
-                    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol0));
-                    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                                 :: "l"(base_r0),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]), "l"(ypol0) : "memory");
-                    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol1));
-                    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                                 :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]), "l"(ypol1) : "memory");
-#else
-                    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                 :: "l"(base_r0),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]) : "memory");
-                    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                 :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]) : "memory");
+#if TPOW_FRONT_HOME && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+                    if constexpr (OnlineChunks && NearX && SinglePair) {
+                        constexpr uint32_t kTmaStageOff = (BIAS_OFF + NC * 1024u + kRunUnits * 132u * 4u + 255u) & ~255u;
+                        static_assert(kTmaStageOff == 221952u);
+                        const uint32_t stage_wg = base + kTmaStageOff + unsigned(wg) * 4096u;
+                        const uint32_t s_off = stage_wg + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+                        if ((tid & 127) == 0)
+                            asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+                        asm volatile("barrier.sync %0, 128;" :: "r"(6 + wg) : "memory");
+                        asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                                     :: "r"(s_off), "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]) : "memory");
+                        asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                                     :: "r"(s_off + 512u), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]) : "memory");
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                        asm volatile("barrier.sync %0, 128;" :: "r"(6 + wg) : "memory");
+                        if ((tid & 127) == 0) {
+                            int8_t* g_dst = dst_4k + (g >> 1) * 1048576u + (g & 1) * 12288u;
+                            asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], 4096;"
+                                         :: "l"(g_dst), "r"(stage_wg) : "memory");
+                            asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+                        }
+                    } else
 #endif
+                    {
+                        int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
+#if TPOW_FRONT_HOME
+                        if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+#endif
+#if TPOW_EMB_NA == 2
+                        uint64_t ypol0, ypol1;
+                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol0));
+                        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                                     :: "l"(base_r0),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]), "l"(ypol0) : "memory");
+                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol1));
+                        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                                     :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]), "l"(ypol1) : "memory");
+#else
+                        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                                     :: "l"(base_r0),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]) : "memory");
+                        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                                     :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]) : "memory");
+#endif
+                    }
                 }
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
             if (lane==rows-1 || chunk==chunks-1) {
+#if TPOW_FRONT_HOME && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+                if constexpr (OnlineChunks && NearX && SinglePair) {
+                    if (lane == rows - 1 && (tid & 127) == 0)
+                        asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+                }
+#endif
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
@@ -554,10 +618,10 @@ embed_panel_v4_body(
                                 // The second column owns the first two steps on odd turns.
                                 const int pub = 2*seq + (col ^ (turn & 1));
                                 asm volatile("st.release.gpu.global.u32 [%0], %1;"
-                                             :: "l"(produced+2*pub+first), "r"(1u) : "memory");
+                                             :: "l"(produced+2*pub+cur_pair), "r"(1u) : "memory");
                             } else {
                                 asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                             :: "l"(produced+2*seq+first) : "memory");
+                                             :: "l"(produced+2*seq+cur_pair) : "memory");
                             }
                         }
                     }
