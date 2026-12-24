@@ -1,5 +1,137 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Stack of four levers on the turn base
+
+Base: the turn base (`TPOW_TURN_*`, 10 kept bias pairs in L1, L2, Mid and side, `TPOW_P0_K16=1`, `TPOW_POLL_L1=4`, `TPOW_WIRE4_PASSES=0`, `TPOW_EMB_NAP=0`). The next four entries describe one lever each, with the values of their own trees. This table holds the values of the stack.
+
+| Lever | Setting in the stack | Reported gain alone |
+|---|---|---:|
+| K+32 seams between channel groups | `TPOW_K_STEP_ORDER=1` | +0.98 TOPS |
+| Quads beside the column distances | `TPOW_PERM_OVERLAP=1`, `TPOW_LAP_QUAD_STEPS=0` (Q1+V1 stays), `TPOW_LAP_ITERATIONS=40` | +0.54 TOPS |
+| Two candidates per bucket | `TPOW_LAP_TOPK=1`, `TPOW_LAP_DN8=0`, arcs 35 31 34 24 | +0.30 TOPS |
+| Persisting L2 limit | `TPOW_L2_PERSIST=1`, `TPOW_L2_PERSIST_MB=16`, `TPOW_L2_PERSIST_MODE=2`, `TPOW_L2_RESET=0` | +0.24 TOPS |
+
+- The gains come from separate paired ABBA races against the base, as handed over for this merge. The logs, driver and telemetry were not at hand. The gains are below the usual 1% noise and need not add up. Speed of the stack: not timed, not run on a GPU. Verdict: open.
+- Overlap of the levers: seams and candidates both change `lap_quad_cost_kernel` and `lap_vert_cost_kernel`. The seams change the cost sums, the candidates only what is kept of them. With `TPOW_LAP_DN8=0` the weight bounds are those of the base.
+- `memory/kstep_check.cpp`, named below and in `lap_edges.cuh`, was left out of this tree.
+- CUDA 13.4.92 for arm64, `sm_90a`, ranked flags: device code and host object both compile; not linked, not compiled with CUDA 12. 70 kernels, at most 168 registers, no stack, no spill, no C75xx. All pipe kernels are byte-identical to the base. PART 1 and PART 2 are byte-identical to the overlap tree and both auctions to the candidate tree. Only the two cost kernels are new code: quad 98 registers (99 in the base), row 48 (48). With all four levers off, all 68 kernels are byte-identical to the base (the persistent search only changes its name).
+
+## 2026-12-24 · K-step order: weight panels already kept, seams between channel groups scored
+
+Base: the tree of the next entry. Speed: not timed, and this change has not run on a GPU. Verdict: open. The expected gain is far below the 1% run-to-run noise, so no single timed run can confirm it.
+
+- **Weight panels across visits: nothing left to take.** `transfer<>` in `schedule.cuh` runs K steps 0..15 on even visits and 14, 15, 12, 13, .., 0, 1 on odd ones, and steps 0 and 1 of the next visit reuse both stages. This holds for L1, L2, Mid and side as well as L3 and L4. Both of the two stages are kept, which is the maximum: a third stage needs 112 KiB and `kSmem` already takes 224 KiB plus the bias tables. A separate `TPOW_L12_SNAKE` would repeat `TPOW_KREUSE`.
+- Shared-memory weight loads in a trial of 2^22 units, from the real `transfer<>`: L1 keeps 170.7 of 1365.3 GiB and L2 234.6 of 1877.3 GiB (12.5%). The supplemental pairs change their column on 7 of 8 visits, so there X stays instead and W keeps 1.6%. This change saves no further bytes, neither in L2 nor in HBM.
+- **`TPOW_K_STEP_ORDER`** 1 (0 is the base). The order of the 16 K steps is part of the channel permutation, so a separate `k_order` table is not needed in the GEMM kernels. The assignment passes skipped the K+32 edges between groups of 512 channels, 8 of the 128 transitions of a visit. The snake meets each group end with the group above on half of the visits and with the group below on the other half; at a turn a group follows itself. Both neighbors now count with `TPOW_LAP_KW / 2`. Only `lap_quad_cost_kernel` and `lap_vert_cost_kernel` change. L4 takes K step 1, and in warpgroup 1 step 15, with the lower panel first; the score ignores this.
+- Rejected: reordering the finished panels (best of all 8! group orders, or annealing over all 16 K steps with the real visit frequencies). A block sums 32 columns of 32,768 bits, so the sums of two orders hardly differ.
+
+CPU model, uniform random weights, exact distances and exact assignments, 6 seeds, random order + 2 passes, then the final Q1+V1 pass. Gain in the weighted objective (rows and K+32, seams included), as a share of what the passes gain over a random order:
+
+| Variant | W2, W3 | W4 | Seam distance per channel pair (bits) |
+|---|---:|---:|---:|
+| Seams not scored | 0 | 0 | 16382 / 16383 |
+| Best order of the 8 groups or 16 steps afterwards | +0.08% | +0.11% | |
+| Seams with 3 + 3 | -0.01% | +0.15% | 16364 / 16362 |
+| **Seams with 6 + 6** | **+0.19%** (sd 0.08) | **+0.13%** (sd 0.14) | 16343 / 16342 |
+| Seams with 9 + 9 | +0.13% | +0.19% | 16322 / 16325 |
+
+The model starts from a random order and not from the chain construction. K+32 switching of the weights falls by about 0.01% in total.
+
+Checks:
+- `memory/kstep_check.cpp` (host, no CUDA): 10 roles, 19 visit counts, every K step once per visit, the right weight and input panel in both stages, sums equal modulo 2^32, and the scored edges equal to the transitions of `transfer<>`. Four deliberate faults in the schedule and the edges were all caught.
+- The source of the two changed kernels, run on the CPU with 256 threads per block, gives the brute-force cost on 2,162,688 entries with the macro at 0 and at 1.
+- CUDA 13.4.92 for arm64, `sm_90a`, ranked flags, device code only: 68 kernels, at most 168 registers, no stack, no spill, no C75xx. `lap_quad_cost_kernel` takes 76 registers (99 before), `lap_vert_cost_kernel` 48 (48). With the macro at 0 all 68 kernels are byte-identical to the base; with 1 only these two differ. Not compiled with CUDA 12.
+
+## 2026-12-24 · Shorter model preparation: quads beside the column distances, three quad steps for Q1+V1
+
+Base: the working tree of the next entries (`TPOW_WIRE4_PASSES=0`, `TPOW_EMB_NAP=0`). Speed: not timed. No GPU was reachable, so every time below marked "estimate" is one. Verdict: open.
+
+| Macro | Now | Base | Meaning |
+|---|---:|---:|---|
+| `TPOW_PERM_OVERLAP` | 1 | 0 | The persistent search is cut before phase 4. PART 1 (quads, row distances only) runs on `S.side_mid` while `S.stream` transposes W2..W4 and computes their column distances. Both join before PART 2 (chains) |
+| `TPOW_LAP_QUAD_STEPS` | 3 | 0 | Quad colors 0, 1, 0 and no row pass: 6 launches in place of 12. 0 gives Q1+V1 back |
+| `TPOW_LAP_ITERATIONS` | 24 | 40 | Auction rounds per price level |
+| `TPOW_SETUP_PROBE` | 0 | - | 1 prints the median time of each preparation stage at the end of `tpow_init`. Development only |
+
+- **Size of the target.** The preparation is not 12 to 18 ms. A whole 4,096-unit request took 9.20 ms on a live NVL before the LAP and 9.55 ms with Q1. Its products alone need at least 4.6 ms at 1,785 MHz, so everything else is below 5 ms. 1 ms is 0.19 TOPS on a full trial.
+- **Row pass.** From the real start order (chain kernel emulated on binomial distances, 18 seeds) Q1 lowers the scored sum by 0.089%, Q1+V1 by 0.094%, three quad steps with 24 rounds by 0.103%. Against Q1+V1 that is better on 13 of 18 seeds, from -0.007 to +0.030 points. The large gains of V1 seen earlier came from random start orders.
+- **Estimate.** Overlap 0.2 to 0.5 ms (the column stage is about 0.5 ms, and it now shares the SMs with PART 1), LAP 0.1 to 0.5 ms: together +0.06 to +0.19 TOPS. This is below the noise of a paired run. Measure it with the probe, not with TOPS.
+- **Dead end, by arithmetic: ordering or packing W3 and W4 beside the first L1||L2.** The pipe holds 384 threads x 168 registers = 64,512 of 65,536 registers on each of the 132 SMs, and `start_pair` cancels the pair when one of the 132 blocks starts late. Nothing else fits, and a leftover kernel would trigger the replay. Between L12 and L34 the same work is serial again.
+- **Already hidden.** On ranked sizes L0 runs inside `hidden_pipe_front_side`; W0 is ordered on `S.side`; digests of full bundles run inside the next Front. A trial has 10 bundles (8 full, 18 grids, the tail). 39 is the number of grids per bundle.
+- Checks: PART 1 + PART 2 give the same bytes as the whole kernel on 4 seeds, with the column tables unmapped during PART 1. Shipped LAP kernels: 18 real and 2 random starts, valid permutations, exact costs, no step raises its sum. CUDA 13.4.92, `sm_90a`: 69 kernels, at most 168 registers, no stack, no spill, no C75xx; 66 are byte-identical to the base (all pipe kernels). New: PART 1 84 registers, PART 2 80, auction 78. With both levers off all 68 kernels are byte-identical to the base.
+
+## 2026-12-24 · Two candidates per bucket in the quad auction, DN8 and arc weights as macros
+
+Base: the working tree of the next entries (`TPOW_WIRE4_PASSES=0`). Speed: not timed, not run on a GPU. Verdict: open; the expected gain is far below what a paired run resolves.
+
+| Macro | Now | Base | Meaning |
+|---|---:|---:|---|
+| `TPOW_LAP_TOPK` | 1 | 0 | A quad bids on the two cheapest sources of each of 32 buckets (64), not on the cheapest (32). The row pass keeps 32 |
+| `TPOW_LAP_DN8` | 0 | - | Extra weight of rows n and n^8 (quads q and q^2) in both cost kernels |
+| `TPOW_LAP_ARC0` .. `ARC3` | 35 31 34 24 | same | Weights of the lane pairs 0-1, 1-2, 2-3, 3-0 in the LAP only |
+
+- Lost candidates: one per bucket drops 11.4 of a slot's 32 best sources on average, as chance predicts (32 / e).
+- Method: kernel text unchanged on CPU fibers, binomial distances, start orders from the emulated chain kernel. Cut = drop of the scored sum (rows + 12 x K32) by Q1+V1. 12 seeds: 0.0908% with 32, 0.1172% with 64, better on 12 of 12. Seeds 11 to 14: 0.0869% and 0.1203%.
+- Same model, 4 seeds: true top 32 0.111%, true top 64 0.131%, all sources 0.154%, exact assignment 0.186%. 40 rounds per level cost about as much as the candidates.
+- Row pass: better candidates changed nothing (0.1234% to 0.1236%), and 1024 threads have 64 registers each. Stopping the scan of a sorted list early saves nothing for quads: prices soon exceed the spread of the costs.
+- `DN8`: q^2 has the other color, but it is always `near.left` or `near.right`, so `kLapId` = 3 already scores this pair. The probe (-0.580% at dn=8, -9.965% at dn=1 with weight 34.5) puts its total weight near 2. Hence 0. The term needs no load.
+- Size, by calculation: with the slope of the probe at dn=1, all of Q1+V1 is worth about 0.0007% of the instruction energy with 32 candidates and 0.001% with 64. The longer scan is estimated at 0.05 to 0.1 ms per request, and 1 ms is 0.19 TOPS. Time the preparation before keeping it.
+- The arcs hardly move dn=1 here: +8 on ARC0 and ARC2 lowers its distance sum by 0.15%, +24 with `DN8=8` by 0.75%, which gives back all of the K32 gain. The order inside quads comes from the chain kernel, whose 35 31 34 24 is fixed by a `static_assert`. A dn=1 lever has to start there.
+- CUDA 13.4.92, `sm_90a`: 68 kernels, at most 168 registers, no stack, no spill, no C75xx, also with `DN8=8` and arcs 59 31 58 24. Quad auction 92 registers (78), row auction 51, quad cost 76 (99), row cost 48. With `TPOW_LAP_TOPK=0` all 68 kernels are byte-identical to the base.
+
+## 2026-12-24 · Persisting L2 limit and one weight window per phase
+
+Base: the tree of the next entry. Speed: not timed, and this tree has not run on a GPU yet. Verdict: open.
+
+| Macro | Now | Meaning |
+|---|---:|---|
+| `TPOW_L2_PERSIST` | 1 | `cudaLimitPersistingL2CacheSize` in `tpow_init`, and a `cudaAccessPolicyWindow` (hit = persisting, ratio 1) on the three kernels of each phase. 0: neither |
+| `TPOW_L2_PERSIST_MB` | 32 | Limit to ask for, clamped to `persistingL2CacheMaxSize`. To time: 16, 24, 32, 36 |
+| `TPOW_L2_PERSIST_MODE` | 1 | Accesses outside the window: 1 = streaming, 2 = normal |
+| `TPOW_L2_RESET` | 0 | Bit 0: `cudaCtxResetPersistingL2Cache` at every change of phase. Bit 1: once at the start of `tpow_run` |
+
+- Windows: `S.weight_store` was already one 64 MiB block. L1 and L2 use bytes 0 to 32 MiB (W1, W2), L3 and L4 use 32 to 64 MiB (W3, W4). No allocation was added, moved or resized.
+- The window is a launch attribute, not a stream attribute. One path covers direct launches and captured nodes, and the clears, the digest and the model build on the same streams keep normal access.
+- The reset acts from the host at once, so bit 0 drains `S.stream` first and runs full bundles through the split graphs, not `bundle_graph`. That adds host round trips. Do not read its time as the cost of the reset alone.
+- A trial of 2^22 units has about 8.5 bundles of 39 grids, so the window changes about 17 times per trial.
+- Open: every weight and X transfer already carries an explicit `createpolicy` hint. The CUDA 13.4 headers do not say whether the hint or the window wins. If modes 1 and 2 tie, suspect that. [launch.md](launch.md) reports no consistent benefit from an earlier change of L2 persistence.
+- Risk of mode 1: the X rings and the `S.part` head ring also live in L2 between producer and consumer, and streaming lines are easier to evict.
+- `-DTPOW_DEBUG_UGPU=1` prints the limits, the windows and the number of captured nodes that carry them (3 per phase, 6 in `bundle_graph`). Check this before timing.
+- CUDA 13.4.92, `sm_90a`: all 68 kernels are byte-identical to the base with `TPOW_L2_PERSIST` at 1 and at 0. At most 168 registers, no stack, no spill, no C75xx. Only host code changed.
+
+## 2026-12-24 · Quad orders after the LAP, P0 lane pairs, X3 priority on Mid and side
+
+Base: the tree of the next entry with `TPOW_EMB_NAP=64`. Speed: not timed, and this tree has not run on a GPU yet. Verdict: open.
+
+| Macro | Now | Meaning |
+|---|---:|---|
+| `TPOW_WIRE4_PASSES` | 2 | After the LAP, in `perm_graph`: best of the 24 orders inside each quad, 4 colors of 256 quads per pass, 8 launches. Kernel of `fd873ea6` |
+| `TPOW_WIRE4_K32` / `K16` / `K8` / `K4` | 12 / 16 / 4 / 2 | Column weights 32, 16, 8 and 4 bytes apart in the packed K. K32 follows `TPOW_LAP_KW` (`fd873ea6`: 16). `TPOW_WIRE4_W4=1` adds W4 by rows only |
+| `TPOW_P0_K16` | 1 | On `S.side`, one block after the chain kernel: pairs the 32 finished W1 paths over lanes l and l^16. All K+32 edges stay |
+| `TPOW_L3_X_KEEP_ALL` | 1 | `evict_unchanged` also on the X3 reads of Mid 4x2 and of the regular side pairs. Needs `TPOW_L3_X_KEEP` |
+
+- X3: a regular strip has five readers (three Main clusters, one Mid, one side pair), so one `evict_first` read lowered the lines for the others. Y2 is stored with `evict_first`, so unchanged lines still leave first. The supplemental strips have one reader: reads 1 to 7 stay `evict_normal`, the eighth stays `evict_first`.
+- Open question: the LAP does not score the 16, 8 and 4 byte pairs. WIRE4 lowers its own sum, and may give back some of the row and K+32 sum that the LAP reached. Time `TPOW_WIRE4_PASSES=0` against 2 before trusting it.
+- CUDA 13.4.92, `sm_90a`: 69 kernels, at most 168 registers, no stack, no spill, no C75xx. `refine_wire_4color_kernel` 32 registers, `p0_k16_pair_match_kernel` 40, Mid L34 155, side L34 163. With the three levers off all 67 kernels are byte-identical to the base. With `TPOW_WIRE4_K32=16` both new kernels are byte-identical to `fd873ea6`. Mid and side L34 differ from the base in two policy constants each.
+- CPU emulation of the two new kernels on synthetic distance tables: valid permutations, no pass raises its sum, the 32 W1 paths survive whole.
+
+## 2026-12-24 · Front weight, L3 clearing and L0 levers of fd873ea6 on c00964dc + LAP
+
+Base: `c00964dc` with the LAP refinement of the row orders (`TPOW_LAP_VCYCLE=1`, Q1+V1, `TPOW_LAP_KW=12`). Levers taken from dadon's `fd873ea6`. Speed of this tree: not timed when this entry was written, and not yet run on a GPU.
+
+| Macro | Now | Base | Meaning |
+|---|---:|---:|---|
+| `TPOW_LINEAR_FRONT_W` | 1 | 0 | W1 and W2 in Front come from `S.layers[1..2].w` through one linear 2D map. No paired copy in `S.raw_w` and no phase probe. The next W2 block is refreshed in L2 |
+| `TPOW_L3_ZERO_PART` | 1 | 0 | L3 clears each strip of `S.part` at step 12, before it publishes the Y3 that L4 needs. The digests only read |
+| `TPOW_L3_X_KEEP` | 1 | 0 | `evict_unchanged` on the X3 reads of the routed 4x4 L3 (no flag in `fd873ea6`) |
+| `TPOW_SURG_L0_L1_PIPE` | 1 | 0 | No zero-init of accumulators that the first L0 multiply overwrites, no packed-row branches in `reduce_digest` |
+| `TPOW_Y1_SLM` | 1 | 0 | L1 keeps its two store bases in 16 free bytes of shared memory |
+| `TPOW_KEEP_L1`, `TPOW_KEEP_L2` | 12 | 10 | Bias pairs that need no load in the conversion |
+
+- Why the clearing is safe: Front, with the deferred digest that reads the previous bundle, joins `S.stream` before L3 starts. In L3 every clearing thread passes a block barrier before the release that L4 acquires. Paths outside the pipe clear with a memset before layer 4.
+- Not taken: `TPOW_WIRE4_PASSES`, `TPOW_P0_K16_MATCH`, the single slab. `S.lap` stays behind `S.pipe_ring` and `S.pipe_y3_sync`.
+- CUDA 13.4.92, `sm_90a`: at most 168 registers, no stack, no spill, no C75xx. With all levers off and 10 pairs, all 68 kernels are byte-identical to the base. With them on, all kernels shared with `fd873ea6` are byte-identical to it except the side `hidden_pipe_l34<1,2>`, which matches too once the unused `EarlyT1` lambda is taken out of `fd873ea6`.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
