@@ -1,5 +1,6137 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Expand and rotate the page mask at the opening
+
+**Hypothesis.** Preserve the compact five-dimensional map of the 4fbfbbfe control. Instead change how the varying bit is obtained. Expand the page orientation into a bit per panel on the host. A rotate should put it directly in Y bit five, saving a shift and leaving one masked merge on the fixed column address. This tests instruction scheduling independently of the physical page layout. Saving 25 to 50 exposed cycles on an opening visit would be a few tenths of a TOPS.
+
+### Preserve the compact map
+
+I returned to the five axes of the public control. A load covers eight sectors *within one page*, retaining all of the original locality and translation properties. The initial home probe, its 16 bits, the global scatter, the shared destinations and every byte sent to a peer remain the same. The VMM stripe allocation and its kernel branch are disabled in this build. The change is the representation of one bit at the point where a sender forms its transfer coordinates.
+
+The old Y coordinate has bit six from column bit zero. Bit five is the parity of the column, the layer selector and the home of the panel's page. The two consecutive panels 2i and 2i+1 always share page i. I duplicate each of the 16 measured home bits twice in order, and rotate this expanded word to the left by five on the host. This produces a single 32-bit constant set during initialization. In an opening block both the column and the layer are fixed. Their parity either complements this constant or leaves it alone.
+
+Rotating that word right by p positions gives original page bit floor(p/2) in bit five with the correction included. Hardware uses one unsigned wrap funnel shift with identical inputs. The host version spells out the rotate, including p equal to zero. A mask selects bit five and combines it with the unchanged column bit. All the other coordinates, panel sequences, copy instructions and release counts are unchanged. The five-dimensional scalar packing formula still uses the original phase, providing an independent check on the change. The three-dimensional pilot also used this general trick, with a different parity table and different locations. The two fields cannot be interchanged.
+
+### Device code and host tests
+
+Relative to 4fbfbbfe, 67 of 69 normalized SM90a instruction lists matched exactly. For the two exceptions the register counts remain 165 for the middle group and 168 for the square. In the 4 by 4 the count differences consist of six fewer NOPs, four more UIADD3, 12 fewer ULDC, ten fewer ULOP3, 18 fewer left shifts, 32 fewer high right shifts and 18 extra wrapping right shifts. On the 4 by 2 the corresponding seven sites also became rotates. No vector opcode count changed in either kernel. This reduces the number of uniform integer operations needed between the calculation of the panel index and the request. Whether this work was already hidden is a timing question.
+
+The host sanitizer test in tests/front_stripe_test.h enumerates all 65,536 phase words, 32 panels, 16 columns and both layers. The resulting 67,108,864 coordinates agreed exactly. I separately checked the strides on every sector of two complete 32 MiB placements with opposite home patterns. Across both, 16,384 sectors matched, with no gaps or duplicate addresses. There is no modification to any multiplication, accumulation, requantization, final projection, digest or unit counter. I ran both host vector families again, along with the historical placement tests.
+
+```sh
+python3 - <<'PY' | clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DTPOW_STRIPE_VMM -Isolvers/h100-nvl/tests -x c++ - -o /tmp/tpow-front-stripes
+from pathlib import Path
+src=Path('solvers/h100-nvl')
+s=(src/'tpow_solver.cu').read_text()
+h=(src/'tests/front_stripe_test.h').read_text()
+print(h.replace('// INSERT_VMM',s[s.index('struct StripeAllocation {'):s.index('// The existing X1 probe')]))
+PY
+/tmp/tpow-front-stripes
+```
+
+### Which stride to pair with a rotate
+
+I first compiled several layouts and cross-checked the addresses. The first is the public control. The others are local compiler measurements with CUDA 13.4.92. Instructions include padding and all static paths.
+
+| W1 and W2 descriptor | 4 by 2 | 4 by 4 | packing |
+| --- | ---: | ---: | ---: |
+| Five axes, 4fbfbbfe | 1760 | 4128 | 64 |
+| Three axes, 19284807 | 1744 | 4096 | 56 |
+| Three axes, rotate | 1712 | 4072 | 56 |
+| Two axes, 16 half pages | 1752 | 4128 | 56 |
+| Two axes, 16 half pages and rotate | 1728 | 4072 | 56 |
+| Five axes, rotate | 1728 | 4072 | 64 |
+
+For two axes, I grouped eight physical pages of a common home, using the same two bins as for four and increasing the initial pool to 23. Each request uses 16 rows of 2 KiB, one MiB apart, in a 131072 by 32 UINT64 map. The packing writes the low seven bits of each vector address within a row and uses the next four for its plane. Column bit zero selects which half of a 4 KiB sector to use. The TMA origin in words is the row index times 256 and the other coordinate selects a group of 16 planes. For the idea of using 16 rows per weight transfer see toufic0710's 07818e3f, which put the closing matrices in free activation sectors. My pilot used the two opening matrices in their own densely mapped storage.
+
+The two-axis pilot passed host checks of all 8,388,608 classifications of the candidate pages, all 65,536 placement words, all 8,388,608 tags of the four possible group preference pairs and mock rollback at each of 88 setup operations. There was no H100 measurement of that pilot. Both the two- and three-axis rotates form a table from the parity of the panel number masked with 21. The low bits are shifted ahead of time so that rotating the table by the panel number and masking give the needed address bit in the result. Across the layout pilots the regular opening kernels had no spills or C751x diagnostics. Static instruction savings and a smaller number of coordinates alone do not account for the differences between TMA shapes.
+
+## 2026-12-24 · Eight half pages at a common offset for W1 and W2
+
+**Hypothesis.** Start with 0x471's 4fbfbbfe (1313.405 TOPS) and change only how the opening loads its two weights. That entry takes my 16-page activation exchange from 320d2e0e, adds a search over two sixes at a time and uses the 612f44ac device path of zereraz. It is the strongest measured continuation of the activation work so far. Reproduce the control in the compiler before comparing. Keep our CUDA entry point wrappers, unaltered single exchange and earlier host studies. Expect identical normalized device code for the control.
+
+The regular W1 and W2 requests currently use five coordinates to keep a full panel local within a single page. Four pages with matching home bits would allow eight half pages in a row to share the same 4 KiB offset. A three-coordinate load can then cover the whole 32 KiB. At fixed issuer count and bytes, avoiding two coordinates of arithmetic and setup could save tens of cycles per visit, worth a few tenths of a TOPS in the opening. The risks are extra translation pressure and an unfavorable distribution across L2 slices. Measure both before assuming this can contribute toward the 1319.60319 TOPS bar.
+
+**Ranked result.** Submission `19284807-9055-4b09-b5ca-d5a9de485d0b`
+(`28384b83e71a1614ce606429e40adbfca88f9ad4`)
+measured **1310.218 TOPS** (78.433% of dense peak) on the
+H100 NVL at 400 W. Spread 0.503%, median 1405.14 MHz and 367.26 W,
+maximum 66 °C and 1.98487 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.860158, 6.872795 s.
+Measured times in seconds were 6.894129, 6.914860, 6.928908, 6.918774, 6.907248.
+The median was 6.914860 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 3.187 TOPS behind
+4fbfbbfe and 9.385 TOPS short of promotion. Disable this storage policy for the next measurement to isolate
+coordinate generation on the original placement.
+Use the same ranked command as `67402323` below.
+
+The active solver now uses the 4fbfbbfe source with the changes below. The historical tests in the tests directory remain useful for reproducing experiments through `1da5ba66` (`c307f82e6632`). For a historical test that extracts a kernel textually, use its matching public revision. The CUDA control build here kept the 69 normalized SM90a instruction lists of 4fbfbbfe, including the opening and closing schedules. The top-level compatibility wrappers, older CPU-only layout helpers and HomeExchange are from my previous experiments. The earlier chain exchange is no longer on the device path.
+
+I used the complete core of 0x471's 4fbfbbfe (dfd1040d4685) as my control. On the ranked H100 NVL at 400 W it measured 1313.405 TOPS, 0.172% spread, 1414.86 MHz, 365.64 W, 65 C and 1.98461 CPU cores. That run changed host setup relative to zereraz 612f44ac, which measured 1313.522 TOPS with 0.234% spread, 1413.04 MHz, 365.74 W and 1.98486 cores. Those results are effectively tied. Both passed 7,182 audits each. I chose the first as it builds on my earlier activation exchange in 320d2e0e. I did not perform a duplicate control submission.
+
+The device code in this family derives from Meganpark980320's 70399f7d with the split request in L4, the early publication in L3 and the packed Y1 ring. The comparisons use that opening, the same overlap and the same division between regular and supplemental strips. Keep the 16-page grouping for activations. I am testing a different granularity for the weights, whose home decision does not have to be shared with a complete strip of activations.
+
+### A dense layout with four pages per group
+
+I am applying the earlier eight-sector idea to the *opening* pair. The previous closing maps occupied 128 MiB of scratch for 32 MiB of weights and needed a table of 1,024 starts. Here I use exactly 32 MiB for the two packed matrices, along with a single 16-bit phase mask in the old constant word. I keep the side's linear W2 reads and all closing code from 4fbfbbfe. Only full-panel transfers of the 4 by 4 and 4 by 2 opening clusters use the new descriptor.
+
+Divide the 16 column tiles into four groups of four. Each group uses four adjoining virtual pages of 2 MiB. On this track our working home model ignores the 1 MiB bit. If the four pages agree on their initial parity, the same offset in all eight half pages is local to the same half of L2. Use 32 rows of 128 bytes from one offset in each plane. The rank-three tensor is 128 by 8192 by 32 bytes, with row and plane strides of 128 bytes and 1 MiB. Its box is 128 by 32 by 8. This preserves exactly the original order of the eight 4 KiB sectors within one 32 KiB request.
+
+Number the panels p from 0 to 31 and tile columns c from 0 to 15. Planes start at eight times the group number. The sector within a half page is 8p plus 2 times (c modulo 4) plus a bit. The bit is the XOR of the group phase, the low bit of c, the parity of p masked with 21, and the layer index 0 or 1. This follows by expanding the address mask 0x0ab000 on the shifted coordinates. The constant 0xa5a55a5a is the 32-entry truth table for the panel term. The host can fold the column and the group into a single bit per c. At any p and c the pair of layers uses opposite low bits. Wrong home estimates can therefore cost traffic while still preserving every entry.
+
+Pairing reads the same preswizzled 16-byte values and changes only the destination address. All three pairing sites in the source use the new pointer when available. Timed preparation still packs the complete seed-dependent weights. No change to accumulation order, signed byte values, quantization, output indices, digest helper or CPU suffix.
+
+### Setup and lifetime
+
+At initialization I ask the existing activation-page sampling kernel to classify 19 newly allocated pages. Take four pages from a class as soon as four have appeared. The two classes can leave at most six ungrouped pages. The number in complete groups is divisible by four, so 19 pages guarantee at least 16 selected. I unmap the temporary addresses after the stream completes, then map just these 16 into the first 32 MiB of the reservation and restore read-write access. The descriptor and the phase are both set before graph capture. The three unused physical allocations are released. For the other 16, releasing the handles leaves the active mappings in place for the solver lifetime under [CUDA virtual memory management](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__VA.html).
+
+The original scratch slab remains available. Initially the same 3D descriptor refers to that slab, and the initial phase word is already a valid assignment, though it does not guarantee locality. The optional grouping installs a new pointer and descriptor only after successful allocation, sampling, mapping and descriptor construction. If grouping cannot be established the two operands still select opposite sectors in the original slab. The usual pipeline admission and fallback remain in force. I have no instrumentation in the ranked path to tell which placements the GPU actually used.
+
+### Checks
+
+I compiled the public source at dfd1040d4685 and the integrated control separately. All 69 normalized SM90a instruction lists matched. Enabling the new layout changed exactly three of them. The 4 by 4 opening kernel shortened from 4,128 to 4,096 instructions and the 4 by 2 from 1,760 to 1,744. The respective 18 and seven static 5D multicast sites became 3D sites. The register counts stayed at 168 and 165. The weight packing kernel shortened from 64 to 56 instructions. There were no spills, stack frames or C751x diagnostics. The control's unused variable warning remains. Code counts include padding and branches. They do not predict the relative costs of moving through different L2 partitions.
+
+The host test enumerates 524,288 binary page patterns and all 65,536 possible column masks. It checks the full placement for all 16 combinations of group preferences. The scatter writes a distinct tag per 16-byte vector. A separate three-axis traversal uses the descriptor strides to read, check and clear 33,554,432 tags across those cases. A mock driver compiles the actual StripeAllocation definition and tests the success path and rollback with a single failure at each of the 76 operations through the last access grant. The tests do not model hardware latency or CUDA scheduling.
+
+```sh
+python3 - <<'PY' | clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DTPOW_STRIPE_VMM -Isolvers/h100-nvl/tests -x c++ - -o /tmp/tpow-front-stripes
+from pathlib import Path
+src=Path('solvers/h100-nvl')
+s=(src/'tpow_solver.cu').read_text()
+h=(src/'tests/front_stripe_test.h').read_text()
+print(h.replace('// INSERT_VMM',s[s.index('struct StripeAllocation {'):s.index('// The existing X1 probe')]))
+PY
+/tmp/tpow-front-stripes
+```
+
+## 2026-12-24 · A smaller stride for the 3D closing weights
+
+**Selection.** Use stride 10 and the same page assignment as 1406677a.
+The arena, alignments, channel searches, page preferences, 32 KiB issue size, old paths for half-panel copies and the set of transfers are fixed. In my first map (1406677a), the row stride was 2 KiB and each plane contained 16 rows. The new map keeps the same 2 KiB rows but places only four in each plane. The traversal step through the planes is five in both cases. This changes the displacement between successive source sectors from 160 KiB to 40 KiB. From the first byte through the last byte, one request now spans 7 times 40 plus 4 KiB, compared with 7 times 160 plus 4 KiB.
+
+A stride of ten 4 KiB sectors requires new starting points. Testing starts in ascending order in a 2 MiB page and retaining runs of constant parity with no collisions gave the eight consecutive pairs starting at 2, 34, 120, 162, 248, 290, 376 and 418. Each pair is {b,b+1}. Select which run belongs to W3 with the page bit, parity of b and the chosen consumer half. The start of W4 takes the other choice. Unlike the 40-sector case there are repeated residues modulo the stride. Verification here checks the finite sets directly. Some repeated residues, such as 2 and 162, are farther apart than the full run length. None of the 16 sets overlap and the largest index is 489.
+
+In the 3D transfer for sector s the middle coordinate is twice its low bit. Its high bits give the plane s divided by two. With 16,384 planes this covers 128 MiB. The bounding box is 256 by 2 by 40 in 64-bit words. Its eight pairs of rows at planes 0, 5, through 35 relative to the origin give eight adjacent sectors in shared memory. The table still holds a single 16-bit sector number per logical panel. This uses the same [driver tensor map interface](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TENSOR__MEMORY.html) as my previous experiment.
+
+In CUDA 13.4.92, compared with the full 1406677a build, 65 of 69 normalized instruction lists matched exactly. The narrow, middle and square closing kernels keep 5,640, 2,296 and 4,592 instructions. There were 48, 22 and 38 differences in them respectively. The scatter kernel still has 40 instructions and one differing line. The opcode counts of each kernel are unchanged, with the same 41, 22 and 30 static three-coordinate loads in the three closing kernels. There were no C751x diagnostics, spills or stack frames. The assembly checks seek to distinguish layout effects from changes in the static mix of instructions.
+
+The sanitizer test builds a tagged 32 MiB input, runs the same vector indexing as the packing kernel and reconstructs every tile using independent byte strides and loop bounds from the tensor descriptor. I checked for collisions and verified the expected tag, byte count and target parity for every sector. There are eight cases covering both assignments of layers and four patterns of page preferences. Both choices occur on every page and the progressions never cross pages, so the geometry also applies to mixed choices. Across those eight cases the test visits 16,777,216 tagged vectors and compares the pieces of the two L4 half transfers on both visits. It also checks all 2,097,152 possible alignment residues. These host checks validate address arithmetic. The TMA execution and cache behavior require the GPU.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for step in 10 40; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_FAN_STRIDE=$step solvers/h100-nvl/tests/weight_fan_test.h -o /tmp/tpow-gap
+  /tmp/tpow-gap
+done
+```
+
+**Ranked result.** Submission `1da5ba66-b79b-41c3-8a9b-e4553f8a0bb8`
+(`c307f82e6632f5e2273e50f21ba56569646e7640`)
+measured **1304.550 TOPS** (78.093% of dense peak) on the
+H100 NVL at 400 W. Spread 0.684%, median 1403.31 MHz and 367.72 W,
+maximum 65 °C and 1.98441 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.852130, 6.873701 s.
+Measured times in seconds were 6.903805, 6.923993, 6.944907, 6.951052, 6.949569.
+The median was 6.944907 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 5.390 TOPS behind
+the four-band control and 15.053 TOPS short of promotion. The shorter spacing gave -2.127 TOPS relative to 1406677a
+and -5.994 TOPS relative to the 320d2e0e control.
+Remove both sparse closing weight layouts from the active solver and
+use 4fbfbbfe for work on the opening phase.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** As a separate study, keep the same 3D traversal and table but bring the sectors of each transfer closer within the page. Ten sectors between starts gives a 284 KiB span instead of 1,124 KiB. Smaller strides might improve cache service and save a few tenths of a TOPS. The new residues could also create conflicts. Compare one variable, the spacing, at fixed tile sizes, parity targets and memory capacity.
+
+## 2026-12-24 · Eight sectors at constant spacing for each closing weight panel
+
+**Selection.** Keep the Y2 allocation of 320d2e0e.
+The selected build has 5640, 2296, 4592 static instructions for the side, middle and square closing kernels respectively, versus 5480, 2224 and 4488. They use 166, 155, 168 registers. CUDA 13.4.92 emits 41, 22, 30 UTMALDG.3D instructions, including pre-existing activation reads, versus 17, 11 and 11. The counts of 2D reads fall from 24, 11 and 31 to 0, 0, 12. Static IGMMA counts remain 152, 80 and 152, BAR.SYNC counts remain 36, 18 and 41. No change in WARPGROUP.ARRIVE or WARPGROUP.DEPBAR counts. No stack, spills or C751x diagnostics. Instruction counts are a compilation check and cannot measure execution time.
+
+Submission 93000b82 by sean-regents kept the 56 KiB early transfer while placing both closing matrices using a five-dimensional map. I kept our original linear reads for the two 16 KiB weight halves on that path. The regular L3 side read with a rotated starting line still takes the separate linear array. I changed the full-panel tensor transfers only. The strided Y1 used by akki-rock05 in 22134b64 showed how Hopper can gather sectors with a traversal step, as in the X1 code already in this solver. Here I use a different geometry for weights.
+
+In each aligned 2 MiB page, number the 4 KiB sectors from 0 to 511. For the page containing a given panel and group of eight column strips, use starting sectors 8 through 15 and 136 through 143. For a base b in that set, take b+40t with t in [0,8). All eight addresses have the same parity under 0xab. These 16 runs are disjoint, since the base intervals have different residues modulo 40 and no interval has a repeated residue. The largest sector is 423. Thus a quarter of the page carries useful weights. The 64 pages for the 32 panels and two column groups cover 32 MiB of weights.
+
+The two members of each consecutive pair of starts differ at parity bit zero. Assign those two runs to the same panel and column in W3 and W4, one run for each. The same initialization helper which already places the Y2 pages estimates which parity lies nearer the first set of SMs. I use it on the distance buffer as well, before any work on a seed. Choose the assignment according to that estimate and the consumer roles. A wrong estimate changes the traffic distribution. It cannot change the permutation used for writing and reading.
+
+The tensor dimensions are 256, 16, 4096 in uint64 elements. The row stride of 2048 bytes and the plane stride of 32768 bytes make sector b begin at coordinates (0, 2*(b mod 8), floor(b/8)). Use a box of 256 by 2 by 40 and traversal steps 1, 1, 5. The inner two dimensions return one sector. The last dimension steps by five planes or forty sectors. It returns eight sectors, giving 32768 bytes in the original order in shared memory. I checked the box and traversal limits in the [CUDA driver documentation for tensor maps](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TENSOR__MEMORY.html). No change to multicast destinations, empty or ready counters, the stage byte counts, WGMMA register order, input or output mapping or head reductions.
+
+The selected map has a 2 KiB constant table of 1,024 unsigned 16-bit origins, stored as sector numbers. The high field (sector divided by eight) gives the plane coordinate. Twice the low three bits give the row coordinate. One lookup serves one issuer for the whole 32 KiB request. The index passes through a register constraint just before the lookup to discourage early scheduling. The relative addresses on the destination side are unchanged. Table construction, scatter and tensor map encoding all use the same aligned allocation.
+
+This uses a temporary matrix representation per seed. The allocation for the channel distances grows from 112 MiB to just under 130 MiB. The added space includes up to one page minus one byte for alignment. The distance computation retains the original buffer origin. After the assignment work has consumed the distances and the layer repacking has finished, the new kernel scatters the two preswizzled matrices in 16-byte vectors into the aligned region of that same allocation. This is in the existing stream order for model preparation, including the final repack after the first-layer permutation. The preparation used for a new seed overwrites the region again. The allocation for the initial-layer search is separate. The original weights remain available for the partial and direct copies. The map is guarded by the CUDA 13 closing pipeline and falls back with the rest of the pipeline if setup fails.
+
+In the compile pilots with 16 pages per Y2 run, a direct index expression produced a 64-byte frame and 76 bytes each of spill stores and loads in the narrow side kernel. Forcing an explicit 16-bit constant load issued even more traffic, 84 bytes each way. I tried storing just 32 words of page choices, one word per column of each layer, and deriving the coordinates by shifting the panel number. The replay matched the same geometry, but the side kernel had 84 bytes of spill stores and 100 bytes of spill loads, and the square had 36 bytes each way. The version with the delayed index avoided those spills. The regular front kernels still matched in opcode counts. Changes in their constant addresses reflect the additional 2 KiB table. No timing data for the spilling versions.
+
+The sanitizer test builds a tagged 32 MiB input, runs the same vector indexing as the packing kernel and reconstructs every tile using independent byte strides and loop bounds from the tensor descriptor. I checked for collisions and verified the expected tag, byte count and target parity for every sector. There are eight cases covering both assignments of layers and four patterns of page preferences. Both choices occur on every page and the progressions never cross pages, so the geometry also applies to mixed choices. Across those eight cases the test visits 16,777,216 tagged vectors and compares the pieces of the two L4 half transfers on both visits. It also checks all 2,097,152 possible alignment residues. These host checks validate address arithmetic. The TMA execution and cache behavior require the GPU.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/weight_fan_test.h -o /tmp/tpow-fan
+/tmp/tpow-fan
+```
+
+**Ranked result.** Submission `1406677a-12ab-4ac8-92df-d02d245480bc`
+(`ddc77adee3d5d132df379bbc6b1fb84adec325cc`)
+measured **1306.677 TOPS** (78.221% of dense peak) on the
+H100 NVL at 400 W. Spread 0.411%, median 1408.56 MHz and 367.14 W,
+maximum 66 °C and 1.98466 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.883597, 6.895808 s.
+Measured times in seconds were 6.913477, 6.934536, 6.941952, 6.933601, 6.933180.
+The median was 6.933601 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 3.263 TOPS behind
+the four-band control and 12.926 TOPS short of promotion. The measured difference from 320d2e0e was -3.867 TOPS.
+Test the shorter progression separately before choosing a layout.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Route full closing weight reads to the consumer's L2 half with one three-dimensional TMA instruction per 32 KiB. Keep the 56 KiB early transfer at the turn and the existing shared layout. The earlier five-dimensional maps add coordinates and sometimes force smaller transfers or spills. Here a regular sequence of eight sectors has the desired parity without those extra coordinates. If it saves a few tenths of a watt while retaining the issue schedule it could be worth one to three TOPS. Risks include sparse traffic, uncached table lookups and contention between old and new copies.
+
+## 2026-12-24 · Reset a pair with a move and a logical instruction
+
+**Hypothesis.** The regular third and fourth layers can spend a stretch of the epilogue issuing only integer moves to initialize the next accumulator fragment. Following the issue analysis of akki-rock05 in 8f7a745f, aim to spread those instructions over IMAD and LOP3. Use the already live low bits of a lane's thread index and a retiring value to keep the latter form. Saving 50 cycles in each of two layers would be worth roughly 0.6 TOPS at fixed clock if those cycles are on the critical path. Extra dependencies might be more expensive.
+
+**Compiler screen only, rejected.** The variant on the earlier selective-refresh layout with 16-page runs put threadIdx.x and either a retiring bias word or a retired projection word into a LOP3 with the starting offset. Any thread number is below 1024, while the low ten bits of the offset are zero. With arguments (value,tid,offset) only truth table entries in 0x77 are reachable. Both 0x2a and 0xa2 agree with 0x22 on those bits. I used the 4 by 4 closing kernel only, with the other member of each new pair still a move. This is a different operand choice from the zero second dimension in 8f7a745f. That public solver bundled other changes and measured 1307.012.
+
+In the same offline sm_90a build with CUDA 13.4.92, using both layers changed the static count of immediate reset LOP3 from zero to 96. However the closing kernel grew from 4,488 to 4,856 instructions and acquired a 64-byte frame and 104 bytes each of spill loads and stores. The C7512 serialization warning corresponded to 152 WARPGROUP.DEPBAR instructions instead of 31. Applying it to the third layer alone yielded 48 logical resets, 4,576 instructions, 31 waits, a 40-byte frame and 64 spill bytes each way. Neither pilot was included in the live source or run on a GPU. The register pressure outweighs the possible gain.
+
+## 2026-12-24 · Improve the six-plane Y2 assignment after grouping
+
+**Selection.** Use 16 pages per handle with the W2 refresh of b1daceed.
+In CUDA 13.4.92, compared with b1daceed, changing to 16 pages preserved the instruction and opcode counts of all six affected kernels. The square, middle and side kernels of the opening differ in eight lines each. Their corresponding closing kernels differ in 31, 30 and 48 lines. Of 68 device functions, 61 match entirely under the same name. The serial group builder has the new template name checked separately in my 93fcf553 build and its original 6,392 instructions. In a separate pair of 16-page builds on the mask-four version, enabling the exchange pass left all 68 lists unchanged. These builds completed without spills, stack usage or C751x diagnostics.
+
+The opening writes Y2 in a large activation buffer. A pair of successive strips uses one page in each of six handles. The third layer can address all those pages with the same parity bit. The existing allocation code from 0xChqrles (7055ff16) first groups handles that have few disagreements with the first handle of a class. It puts a full six together whenever possible. Handles left at the end of classes can be mixed arbitrarily. One parity bit is chosen per position within the group by counting the six observations. At each position a minority of min(k,6-k) pages will disagree with that choice, where k of the observations are one.
+
+I used runs of sixteen 2 MiB pages as in akki-rock05's 9fb4f456 and zereraz's 612f44ac. The six planes occupy 192 MiB instead of 768 MiB. There are 322 groups, 1,932 handles and 30,912 pages for 10,296 visits, rounding the final group up to 32 visits. I have kept the original initial placement as a starting point for the search.
+
+For a proposed exchange, remove one handle from each of two groups. Each remaining group has five observations and a unique majority at each position. Inserting a sixth observation increases the minority count by exactly one if and only if it differs from that majority. This holds even for two against three, because in that case inserting a dissenter gives a tie. I compute all six leave-one-out majorities for a group with bitwise counters, one bit per page. For two candidate handles with bit patterns a and b and the two majorities u and v, only positions in (a XOR b) AND (u XOR v) can change the total. If a differs from u the exchange saves two minority pages at that bit. Otherwise it costs two.
+
+Visit pairs of groups and take the best strictly positive swap out of 36 choices. Rebuild the two sets of majorities after any swap. Skip unanimous groups, since a departing handle agrees with all five others at every bit, so a change can at most break even. Stop at a pass with no change or after three passes. This is a local improvement with an exact acceptance condition, with no claim of global optimality.
+
+The initialization step only changes the permutation of the owned handles. It does not allocate new buffers or change the device access checks or the ten percent cutoff after mapping. Each handle appears once. After the last swap, write the majority bits in the original convention and leave the optional additional mappings with the inverted bit. Keep the original null-order identity and plain allocation fallback. All addresses used in the solver still refer to the same strip at the same offset for both producer and consumer, including short bundles. A wrong observation can affect locality but the address stays consistent.
+
+The host check extracts the actual ordering loop and runs it with and without the post-pass. All 4,096 pairs of six single-bit observations gave exactly the predicted cost difference. For each of five synthetic allocation patterns I ran five instances of the full 1,932-handle assignment, counted actual mismatches with the parity bit, checked uniqueness and compared the reported gain with the direct count. The null-order case was the identity. No mapping with a zero gain changed its handle order.
+
+| Synthetic case, 154,560 pages each | Initial minority | After exchanges |
+| --- | ---: | ---: |
+| All identical | 0 | 0 |
+| Pattern or inverse | 112 | 112 |
+| One flipped observation per handle | 9,766 | 9,000 |
+| Two flips, possibly coincident | 15,599 | 6,829 |
+| Independent uniform bits | 46,822 | 21,974 |
+
+These cases stress the algorithm independently of the distribution on the H100. The cutoff would discard the final case even after refinement. In the clean two-pattern case a penalty of 112 pages remains over five runs. Better grouping alone cannot solve all disagreements. I do not have page measurements from the ranked worker.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+python3 - <<'PY' | clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Isolvers/h100-nvl -x c++ - -o /tmp/tpow-home
+from pathlib import Path
+src=Path('solvers/h100-nvl')
+s=(src/'tpow_solver.cu').read_text()
+h=(src/'tests/home_exchange_test.h').read_text()
+s=s[s.index('cudaError_t act_map('):]
+s=s[s.index('    static uint32_t place[kActOwn];'):s.index('    std::copy(std::begin(bits)')]
+a='#if TPOW_HOME_EXCHANGE && TPOW_HOME_RUN <= 32'
+i=s.index(a)
+j=s.index('#endif',i)
+s=s[:i]+'if constexpr (Exchange) out.swaps_gain = '+s[i+len(a):j].strip()+s[j+6:]
+print(h.replace('// INSERT_ORDER',s))
+PY
+/tmp/tpow-home
+```
+
+**Ranked result.** Submission `320d2e0e-f8e7-4563-8dbf-1a46f1a29f0b`
+(`d358109eff602a6360b9964210fcb337363af9eb`)
+measured **1310.544 TOPS** (78.452% of dense peak) on the
+H100 NVL at 400 W. Spread 0.290%, median 1415.68 MHz and 365.88 W,
+maximum 65 °C and 1.98514 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.866446, 6.890050 s.
+Measured times in seconds were 6.913139, 6.929839, 6.909781, 6.914798, 6.911352.
+The median was 6.913139 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.604 TOPS ahead of
+the four-band control and 9.059 TOPS short of promotion. The measured difference from b1daceed was -0.034 TOPS.
+Keep 16-page runs and this assignment for a matched test of the closing weights. The page effect remains unresolved.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Move the six planes of each Y2 strip closer in virtual memory and also reduce the number of pages mapped to the other L2 half. Combine the sixteen-page runs of 9fb4f456 and 612f44ac with a host refinement of the six-way majority. This could save a few tenths of a TOPS through fewer cross-half reads or translation stalls. The changed plane stride could affect simultaneous cache service, and extra mappings could use more of the initialization budget.
+
+## 2026-12-24 · Keep refresh only on the separate side matrix
+
+**Selection.** Use mask 4 with the placement of b1daceed.
+The CUDA 13.4.92 disassembly differs from 06f937d5 in three of 68 device functions. The closing square restores the regular wait and goes back from 4,424 to 4,488 instructions. The opening square drops from 4,024 to 4,008 static instructions. Its 4 by 2 neighbor drops from 1,832 to 1,792. Each loses exactly two UTMAPF.L2.5D instructions. The counts of UTMALDG.5D (18 and 7), IGMMA (128 and 48) and BAR.SYNC (28 and 10) in those two functions remain fixed. The side kernel is unchanged at 8,368 instructions with one static UBLKPF. No spills, stack frame or C751x diagnostics.
+
+I used three bits in TPOW_REFRESH_ONCE to choose the square clusters (columns 0 through 11), the middle cluster (12 and 13) and the side pairs (14 and 15). In the nested Y1 layout, the first two use the five-dimensional tensor map with the first and second matrices interleaved by L2 home. The side reads two panels with the existing linear bulk loader from the second matrix before interleaving. The second representation uses just two of its column strips in this kernel. Disabling the prefetch on every group, as in Meganpark980320's 70399f7d, is one possible policy. I separate the two representations by selecting mask four here. The prior setting for the older contiguous layout stays at seven.
+
+The four side rows already request four distinct panels. For each column, row r in [0,4) at step 14 takes the first panel of the pair, flips the visit bits and adds r. This selects the four previous retained panels, one per row. The next visit will load them on its last two steps. The first cold visit and last visit can send unnecessary hints at the boundaries. The hints have valid addresses for every visit regardless of whether a next visit exists.
+
+The 4 by 4 and 4 by 2 blocks omit two pairs of hints per column per visit. That removes 56 hints of 32 KiB each and leaves eight. Across 10,296 visits in a full bundle this reduces the hinted ranges from 658,944 panels to 82,368 panels. These are counts of source requests. They do not predict how many bytes reach HBM or how many requests L2 can serve. All the transfers into shared memory are still issued by the same threads. The barrier byte counts, traffic across cluster links, K order and the actual content of each returned weight panel remain the same. In particular neither an eviction nor an ignored hint can change the integer product.
+
+I extended tests/retained_row_test.h to enumerate all eight masks, with an independent check of the panel set at the following visit. Disabled columns issue zero hints, enabled columns issue four with no duplicates, and each 32 KiB range lies within the corresponding matrix. The same test follows the retained weights and slot release messages in the 4 by 4 and 4 by 2 groups. This checks address and schedule arithmetic. There is no cache model in that test.
+The full host regression suite, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/retained_row_test.h -o /tmp/tpow-rows
+/tmp/tpow-rows
+```
+
+**Ranked result.** Submission `9adc037a-0664-4809-a5f2-e2e5fdfa2e98`
+(`d41cd6c62aa0b8f2379377ac6ff9d3df2c6117d9`)
+measured **1308.227 TOPS** (78.314% of dense peak) on the
+H100 NVL at 400 W. Spread 0.555%, median 1409.39 MHz and 366.21 W,
+maximum 65 °C and 1.98545 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.851964, 6.880636 s.
+Measured times in seconds were 6.900702, 6.917526, 6.939053, 6.926601, 6.925383.
+The median was 6.925383 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.713 TOPS behind
+the four-band control and 11.376 TOPS short of promotion. The measured difference from b1daceed was -2.351 TOPS.
+Keep the older full refresh for the next test.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** The opening contains two different representations of W2. Remove the refresh only for the paired matrix, where the packed ring leaves more L2 space for the retained weights. Keep the four independent requests on the narrow side using the contiguous matrix. This should remove redundant L2 lookups across 14 of the 16 column strips, while guarding the two side strips against cold misses. Compare to the packed-ring control with the full refresh. A fall in the L2 hit rate on the next visit could outweigh any saving in requests. The measured difference between two refresh settings in the notes for 70399f7d was about one TOPS. That is the order of magnitude I would look for here.
+
+## 2026-12-24 · One retry decision per warp in the closing layers
+
+**Selection.** Use mask 12 with the placement of b1daceed.
+The closing square compiled with 168 registers and 1024 static shared bytes on CUDA 13.4.92. No stack, spills or C751x diagnostics. All 68 normalized device instruction lists of this candidate matched the pilot with only the closing wait enabled. With respect to b1daceed, only the closing square differs in instructions. The serial group builder has the new template name checked separately in my 93fcf553 build.
+
+The first version uses the regular opening and closing squares. I also compiled a closing-only version. The regular third layer has a full-warp wait even on the last step. Its first lane has finished issuing the next request when it returns to this code. In the fourth layer only the waits before the last step qualify. On a turn the third warpgroup can use a separate early slice of the second step. In that case the entire group of 128 skips the regular wait. The branch excludes only whole warps.
+
+Keep the check of the original shared readiness word with the original phase and sleep argument. Each lane supplies its own result to a vote.sync.all.pred over a full mask. If a lane needs another try, all 32 return to the poll on a uniform branch. Each of them therefore saw the required completion before it went on to issue the dependent operations. Returns for reuse of the same word require completion by these same consumers. A faster lane cannot skip a generation or release the space while a slower lane retries. I leave every writer, expected byte count, return mask and release order alone.
+
+A full mask is unsafe at some other sites. For example, on step fifteen the fourth layer can split off the elected lane of warp zero to issue the next transfer. The leader and its other 31 lanes use their ordinary waits here. The other closing waits, the narrower clusters and all fallback kernels keep their existing behavior. I did not change accumulator fills, outgoing data, the projection or the last hash.
+
+The separate phase_vote_test.h inserts the same three call expressions into a host traversal. It counts every warp at each of sixteen steps over cold and warm visits and tests the alternatives for the first two steps. The CUDA 13 closing mask exercises 2,676 voted waits over 6,336 warp sites. All selected sites covered a full mask. The test excluded 864 possible single-lane splits. I simulated unequal first completions on 8,192 warps, for 257,639 polls in total. The model checks the participation masks and the final condition, with no simulation of CUDA memory ordering.
+
+My preceding 8 KiB transfer study tested a similar short wait with four K32 instructions in flight. It avoided a C7519 diagnostic there. I also checked the earlier implementation by the author of 9974f3e0. It uses this same form on the full consumer waits of both phases and adds constant loads for initial accumulators. It measured 1288.216 TOPS. That result cannot identify the effect of this wait alone.
+
+In a first build I applied the wait to regular stages of both square kernels. Before the change the opening had 4,024 instructions and the closing had 4,488. With both enabled the counts dropped to 4,016 and 4,424. However the opening had four more BSSY, four more BSYNC and four more warp synchronization instructions. I discarded that change to the opening before ranking. On the closing side the original counts of 64 BSSY and 64 BSYNC were unchanged, so the proposed reduction in convergence instructions did not occur. There are 17 additional VOTE.ALL instructions, 17 fewer SYNCS.PHASECHK.TRANS64.TRYWAIT and 34 fewer BRA in the static code. There is one fewer WARPSYNC. The compiler emits one copy of the poll and jumps back to that copy on a failed vote. It has kept 152 IGMMA, 23 WARPGROUP.ARRIVE, 31 WARPGROUP.DEPBAR and 41 BAR.SYNC. The shorter code could help instruction delivery, but the added votes on a hit may cost time.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+python3 - <<'PY' | clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ - -o /tmp/tpow-phase
+from pathlib import Path
+src=Path('solvers/h100-nvl')
+s=(src/'tpow_solver.cu').read_text()
+h=(src/'tests/phase_vote_test.h').read_text()
+a,b,c=[x.strip().rstrip('\\').strip() for x in s.splitlines() if 'wait_matrix<' in x]
+for key,replacement in zip(('FRONT','THIRD','FOURTH'),(a,b,c)):
+    h=h.replace('// INSERT_'+key,replacement)
+print(next(x for x in s.splitlines() if x.startswith('#define TPOW_PHASE_VOTE ')))
+print(h)
+PY
+/tmp/tpow-phase
+```
+
+**Ranked result.** Submission `06f937d5-a594-4bf2-bfb7-9047f02c0336`
+(`7e2eb2468f61297aa8584b927210d2d50a0b60a7`)
+measured **1308.436 TOPS** (78.326% of dense peak) on the
+H100 NVL at 400 W. Spread 0.214%, median 1413.04 MHz and 367.05 W,
+maximum 66 °C and 1.98438 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.874666, 6.891778 s.
+Measured times in seconds were 6.920137, 6.934998, 6.931299, 6.924280, 6.924067.
+The median was 6.924280 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.504 TOPS behind
+the four-band control and 11.167 TOPS short of promotion. This is 2.142 TOPS below the four-panel control b1daceed.
+The more compact retry has no confirmed speed benefit. Disable it.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Use a warp-wide readiness decision at regular matrix steps where all 32 lanes reach the same wait. The high-half test in the six-panel pipeline showed that making this retry uniform can remove compiler-generated synchronization. Here I want to test the same wait independently of the extra shared-memory traffic, and independently of the constant refills used by 9974f3e0. Reducing the number of convergence instructions in the repeated loop could save a few tens of cycles per output and a few tenths of a TOPS. Carrying bases in uniform registers may offset that saving.
+
+## 2026-12-24 · Release half of each activation after four products
+
+**Selection.** Use two 8 KiB transfers at the turn on 93fcf553.
+With CUDA 13.4.92, 67 of 68 normalized device functions of the six-panel control match. The opening square changes from 4032 to 4224 static instructions. The new function has 166 registers and 1024 static shared bytes. No stack or spills. Both versions have 96 static IGMMA instructions. The static counts of block barriers are 22 and 26.
+
+In the second layer the final three 64 KiB weights at the end of one output are the first three of the next. With the paired activations of b1daceed, the two 16 KiB sections used in my six-panel turn have room for either the first two or the last two groups. Each group is followed by a different group using its space after one intervening batch of eight tensor operations. If a batch takes 1,024 cycles there are at most 1,024 cycles between retirement and the next use. This includes any skew between four recipients of the multicast. A late request for the third group can delay the next step too.
+
+I made the low and high 8 KiB of a section independent. A step at the turn now does two commits of four matrix instructions. Once the second commit is in the pipe, the first can finish without waiting for the second. After a private join of the 128 threads in the group the first lane sends one return to the next owner of this half. After four votes along the row the elected column can issue the load. The high half gets the original return after the second commit also finishes. The two rows of 4 KiB sectors in a half have a spacing of four sectors. The second half starts 256 sectors above the first. I used the 8 KiB tensor map of my b1daceed layout. Both halves use the same swizzle and the second one lands 8192 bytes higher. The descriptors, eight products and order of updates to each output remain unchanged.
+
+On the first visit there is no predecessor for the first two groups at step zero. The same columns as before each issue two transfers. After that, name the destination group g. The first request comes from column g+1. The second comes from column (g+1) XOR 2. Each request includes four destinations. Every recipient waits at the start of its own four operations. There are nine pairs of readiness gates and nine pairs of return counters in the 1 KiB of spare space. The second set of completions occupies words 50 to 58 and the votes occupy words 59 to 67. The original bias transfer stays at word 49. The last visit omits the two incoming pairs for a nonexistent successor.
+
+Only steps 14, 15, 0 and 1 issue their matrix operations in halves. The third group at step 14 still returns a 32 KiB weight slot as a whole after it is through with both activations in the center. All the ordinary steps and their collective signaling are unchanged. During the turn each half gives the next user a different 8 KiB range before the section as a whole is reused.
+
+The first split build in the arm64 CUDA VM had 4,440 static instructions and ptxas diagnostic C7519. It added 80 WARPGROUP.DEPBAR instructions against the 4,032-instruction six-panel square. It had 190 instructions from the final matrix wait to the first IMAD of the second-layer conversion. I tested four versions of two changes. Moving wait_group 1 outside the conditional return alone still got C7519 and 4,440 instructions. Voting on the second readiness condition in each warp and taking a uniform retry branch eliminated the diagnostic with either placement of wait_group 1. Both of these versions had 4,224 static instructions, 49 to the first conversion and 343 to the final store. I chose the unconditional wait_group 1 at the four turn steps. It adds four WARPGROUP.DEPBAR instructions in the static code.
+
+After the first two builds I found that 9974f3e0 also uses a full-warp vote on the ready barrier. Its submission included a change to the refill path. It measured 1288.216 TOPS. I did not take those refills or extend the vote to every wait. I only need it for the check in the middle of eight matrix operations. Completion for the next visit requires the intervening releases. Those releases cannot occur until this group has consumed the current input.
+
+I split every 16 KiB section in the host dependency graph into two areas and checked order against every reader and writer of each area. There were 236,992 checks over one through five visits with whole transfers and 238,304 with separate halves. The latter caught all seven deliberate faults, including early high-half reuse, a missing high-half receipt and a missing high-half wait. The 10,296 visits accounted for 185,328 scheduled 8 KiB multicasts in a row of four blocks. The corresponding 2,965,184 votes over a whole cluster exclude the first four cold multicasts per row. The descriptor and product checks passed on 491,520 vectors and 16,384 signed sums.
+
+I also used an idealized timing model of eleven groups. The last group of step 14 issues first, followed by its other two groups, then steps 15, 0 and 1. This gives eleven uses of one or the other rolling section, with the third group of step 14 handled separately. There is assumed to be no extra cost for the additional votes. At a service delay of 1,152 cycles a section reserved for the whole group exposes 640 cycles of waiting in the model. Letting each half go separately exposes zero. At 1,664 cycles the results are 3,200 and 640 cycles. The window sizes are estimates. A recurrence in the host test gives these cycle counts.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/six_panel_test.h -o /tmp/six-panel
+/tmp/six-panel
+
+```
+
+**Ranked result.** Submission `684a729b-571e-4889-a58f-2212dcb4fd77`
+(`ad674ae15367327da9249d8519c107b12b73ef61`)
+measured **1276.796 TOPS** (76.432% of dense peak) on the
+H100 NVL at 400 W. Spread 0.306%, median 1450.88 MHz and 353.44 W,
+maximum 66 °C and 1.98425 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 7.056796, 7.091177 s.
+Measured times in seconds were 7.114685, 7.095869, 7.092953, 7.095365, 7.097375.
+The median was 7.095869 s. Yukon status was `rejected`.
+
+**Verdict — regression.** It was 19.874 TOPS ahead of the 16 KiB transfers in 93fcf553.
+It was 33.782 behind the four-panel control b1daceed.
+Return to four panels in the second layer.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Split each 16 KiB activation in the two-section turn into two separately retired slices of 8 KiB. Try to make 512 additional tensor cycles available to the first transfer, leaving the other half of the same input live. The second request moves to another column. This costs a second set of votes and another matrix commit. The goal is to preserve the six-panel saving without exposing the round trip in the critical path. If the whole opening waits for a 200-cycle stall on every visit, removing it would save about 2.6 TOPS at a fixed clock.
+
+## 2026-12-24 · Two rolling activation sections for six retained panels
+
+**Selection.** Use the packed view of b1daceed on b1daceed.
+With CUDA 13.4.92, 67 of 68 normalized device functions of the packed comparison match. The opening square changes from 4024 to 4032 static instructions. The new function has 167 registers and 1024 static shared bytes. No stack or spills. The reduction of the static count of IGMMA from 128 to 96 comes from the different loop unrolling. There are still sixteen batches of eight per warpgroup on each output. The match count includes the unchanged 6,392-instruction serial constructor, which has a new template argument. I compared that kernel separately and also checked all 68 disassemblies against the pilot before the constructor split.
+
+I started from three earlier experiments by toufic0710. In 76ede133 the third hidden layer keeps five weights by arranging its last activation groups specially. In 7516da17 it keeps 176 KiB of weights and three private 16 KiB input pairs. In b399f29a the opening has a rotating set of three slots of 32 KiB. All of these measured below their controls. The question here is whether it is possible to reach 192 KiB of live weights with two rolling 16 KiB inputs, preserve sixteen steps, and avoid a full-block wait between the final reads and the next output. The placement of b1daceed makes a simple four-dimensional multicast possible in the second layer. I confined the change to its 48 regular blocks in four-by-four clusters on CUDA 13.
+
+### Geometry
+
+Divide the same 224 KiB of shared staging space into fourteen sections from zero through thirteen. A weight panel uses two adjacent sections. The two outer intervals 0..3 and 10..13 each hold a whole pair of weight panels. For steps two through fourteen select the interval by the low bit of visit XOR step. Use sections 4, 5 and 6 for the three groups of activations alongside the low pair. Use 8, 9 and 7 alongside the high pair. Each group now reads two 8 KiB panels in one request. The map uses two consecutive planes at sectors 0 and 4 and again at 256 and 260 relative to the start chosen for the group. It leaves the opening stores and both narrow paths unchanged.
+
+At step fifteen preserve both weight pairs. Put the first new panel where the first two groups of step thirteen were, at 4..5 or 8..9. It has a normal release from step thirteen. Its companion goes right across the middle of shared memory at 6..7. The third group has been the last reader of both of these sections. After its step fourteen it can grant both at once. Each block gives one vote to the rank at row three of its column. After the four votes, that rank issues a multicast. Commit the third group's step fourteen ahead of the others to give this load time.
+
+At the next visit use steps fifteen, fourteen and thirteen as steps zero, one and two. Reverse the sequence of sixteen bands between visits. For odd visits this differs from the original XOR by fourteen only in bit zero. The first four bands and the first ten bands are therefore the same sets as before. Wait on the same global counters before the early and remaining bands, and return space only when step nine has arrived. On the first visit there are no retained weights. Its first three pairs are all fetched.
+
+### The two remaining sections
+
+The first two groups of step fourteen leave two sections available separately. The groups of steps fifteen, zero and one use those two sections in alternation. Name the sections A and B in group order at step fourteen. Step fifteen uses A, B, A. Step zero uses B, A, B. Step one uses A, B, A. No other input is placed there until the step one release. Step two already has room to use the other side after the step zero release.
+
+Each group signals the owner of the next reader's request along its row after the group has finished reading. The next reader can be a different group. One column receives four returns and publishes a 16 KiB transfer. The ready object is local to the receiving group. The first two copies of step zero bypass these returns on the initial visit. The next return for each has the phase of the retiring visit and the completion has the phase of the consuming visit. The last visit omits the two useless requests for the next step zero. The old ready and empty counts are replaced in these blocks by a separate word per step and per group request in the unused second bias area. The other steps have two full batches of eight matrix instructions in flight on the third group when possible. All instructions still multiply two signed K32 fragments.
+
+On a warm visit each block now receives 26 whole weight panels instead of 28. Each sixteen-block cluster requests eight fewer 32 KiB transfers with four destinations each. Taking out one cold visit, that saves 3 times 10,295 times 8 times 32,768 bytes in a full opening, or 8,096,317,440 bytes at the source. It saves four times that at the destinations. These are counts of explicit transfers, with no inference about HBM traffic. In the ideal stagger three groups take 1024 cycles each for eight K32 instructions. A reused input is two groups apart so only one group of time is available between the end of one read and the next use. The larger reuse distance for weights has a cost if any of the row transfers arrive late.
+
+A sequential occupancy model checked 864,864 group reads across 10,296 visits. In a separate cycle model with ideal ordering, 768 cycles of load and return plus 256 cycles of skew fit. Raising the load and return cost to 896 cycles with the same skew exposed 640 cycles per visit. This only tests the dependency window. It does not measure a GPU.
+
+The first CUDA 13.4.92 prototype retaining eight bias pairs and the quarter conversion used a 176-byte stack frame with 276 bytes of spill stores and 404 bytes of loads. I shortened the lives of addresses and formed the output address during the last multiplies. Two and four early pairs with the ordinary conversion were both spill-free, at 4,184 static instructions with 166 registers. The revised eight-pair quarter version still spilled 80 bytes of stores and 96 bytes of loads. With four pairs the first conversion sat 149 instructions after the last matrix wait on the second-layer branch. Combining the separate issuers and forming the next sector during the matrix batch moved that to 46, with the last store moving from 437 to 334. The corresponding distances on the packed control were 10 and 305. The counts include predicated code and alternate branches. No check on the host establishes which version runs faster.
+
+The header for the CPU tests models a full square cluster. Every overwrite has to follow all readers of the old contents by reachability in the graph of waits, transfers, reads and releases. An unordered pair fails the test. The tests include the stagger on step fourteen and the overlap of the two regular steps on the third group. They check a missing return on each kind of storage, a deliberately cyclic wait, repeated phase ordering and the votes to every sender. There were 124,832 ordering checks in five cluster graphs and all four fault injections were detected. Over a full bundle the per-block counts were 133,848 regular sets of input transfers, 92,664 single-group copies and 267,702 weights. The descriptor tests covered 491,520 vectors and 128 X placements. The K walk matched 16,384 signed dot products against an int64 accumulation, including all combinations of signed extrema. With the positive offset 0x2a8000 and at most 4096 terms of magnitude 16,384 every prefix fits in int32.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/six_panel_test.h -o /tmp/six-panel
+/tmp/six-panel
+
+```
+
+**Ranked result.** Submission `93fcf553-3d05-4d4b-941b-c082d3d91a64`
+(`9532e2eec08affb95468e838f1a1abe378c2efa2`)
+measured **1256.922 TOPS** (75.242% of dense peak) on the
+H100 NVL at 400 W. Spread 0.237%, median 1465.74 MHz and 354.14 W,
+maximum 66 °C and 1.98423 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 7.148361, 7.182547 s.
+Measured times in seconds were 7.207016, 7.218908, 7.210526, 7.201782, 7.208064.
+The median was 7.208064 s. Yukon status was `rejected`.
+
+**Verdict — regression.** The median was 53.018 TOPS behind
+the four-band control and 62.681 TOPS short of promotion. It was 53.656 TOPS behind control b1daceed.
+Median power fell by 11.47 W and the median clock rose by 48.65 MHz.
+This is a loss of throughput even after allowing for the higher clock.
+Reject the whole-section schedule. The shorter transfer window is a possible cause.
+Isolate the cost of the rolling sections by letting each half retire separately.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Keep six full weight panels in place across an output boundary with sixteen K256 steps in the regular second layer. The two central 16 KiB sections share one whole 32 KiB weight. Two more sections on the same side hold its partner. Only two 16 KiB sections are left to feed three warpgroups. Stagger the transfers on each section after an independent retirement. Target a reduction of 7.14 percent in steady weight requests on the 48 regular L2 blocks. In the ideal cycle model this gives 1,024 cycles for a group handoff including the row skew. A longer handoff could lose several times as much as the expected gain of order one TOPS.
+
+## 2026-12-24 · Build column distances alongside row grouping
+
+**Selection.** Overlap the W2 through W4 column cost build with the row placement proposals on b1daceed.
+With CUDA 13.4.92, 67 of 68 normalized device functions of the control match
+by name and disassembly. There are three versions of the persistent
+constructor under new template names. No stack or spills.
+
+* Serial uses 6392 static instructions, 106 registers and 48128 bytes shared. Its disassembly matches the old kernel.
+* Row search uses 3776 static instructions, 84 registers and 22528 bytes shared.
+* Placement uses 2536 static instructions, 78 registers and 48128 bytes shared.
+
+I used the split identified by akki-rock05 in 7b8d9311. The
+first kernel builds groups of four channels from row costs only.
+The second places them along the chains using the column costs.
+The serial kernel and both parts come from the same function
+template. Both parts have to pass the occupancy check for 128
+blocks. The serial path stays in use if either check fails,
+including on smaller cards. The fork is also disabled for the
+alternative proposals that need diagonal column costs.
+
+The main stream has the four dense row tables and raw weights.
+After recording the input event it starts to clear the layer
+barriers and build the groups. The middle stream waits on that
+event and constructs the last three column tables. The middle
+stream writes a different 48 MiB region from the separate 16 MiB
+W1 transpose. Its destination ranges for population counts and
+distances start after all four row tables. The searches for the
+input and hidden layers have separate workspaces. Nothing in
+the first part needs the column tables with these settings.
+
+Unlike the earlier experiment, I put the column work on the
+other stream and kept the two parts of the search in order on
+the main stream. Each layer has the original pair of count and
+phase locations. Each round reaches all three layer barriers
+and there is one more after the tail, for 34 in total with the
+eleven search rounds. Each barrier resets the count on its last
+arrival and toggles the phase. The first kernel can omit the
+barrier after preparing the costs for all orientations because
+kernel completion orders these writes before the next kernel.
+The second starts in the phase given by (3 times the number of
+rounds plus 1) modulo two. It cannot start before the middle
+stream signals completion. The same dependencies apply to a
+direct launch and to the captured graph.
+
+The test below extracts the host dispatch and the actual initial
+phase expression. It substitutes CPU functions for CUDA launches
+and verifies the event order, streams, indices and arguments
+for eight combinations of admission decisions. For one through
+24 rounds it simulates the count and sense over all 32 blocks
+arriving in randomized order at 1668 barriers. This cannot test
+the duration of overlap or device progress.
+
+No assignment objective or tensor kernel is changed. The chosen
+order can differ because competing proposals may arrive in a
+different order. Every channel permutation is folded into both
+matrices at its interface and applied to the bias. I still
+require all bit-exact checks in the official run.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+python3 - <<'PY' | clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ - -o /tmp/tpow-columns
+from pathlib import Path
+import re
+src = Path('solvers/h100-nvl')
+s = (src / 'tpow_solver.cu').read_text()
+p = (src / 'parc4_perm.cuh').read_text()
+h = (src / 'tests/column_fork_test.h').read_text()
+s = s[s.index('int make_model_back_perm_direct('):]
+s = s[s.index('#if TPOW_D4_K_WEIGHT'):s.index('#if TPOW_RUN_EXCHANGES')]
+s = re.sub(r'<<<.*?, (col_st|st)>>>\(\s*',r'(\1,',s)
+s = s.replace('<<<dim3(32,4),256,0,st>>>(', '(st,')
+u = next(x for x in p.splitlines() if 'local_sense = Part' in x)
+print('#define TPOW_COLUMN_FORK_ACTIVE 1')
+print(h.replace('// INSERT_ASSIGNMENT',s).replace('// INSERT_SENSE',u))
+PY
+/tmp/tpow-columns
+```
+
+**Ranked result.** Submission `06236490-b43a-4af1-8dab-015a0408537b`
+(`ff487013ab70d2567cb268b2bb2b37ebdbb7d6d1`)
+measured **1309.482 TOPS** (78.389% of dense peak) on the
+H100 NVL at 400 W. Spread 0.220%, median 1420.34 MHz and 365.68 W,
+maximum 66 °C and 1.98536 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.869877, 6.894265 s.
+Measured times in seconds were 6.925818, 6.915636, 6.910593, 6.918746, 6.918750.
+The median was 6.918746 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.458 TOPS behind
+the four-band control and 10.121 TOPS short of promotion. It was 1.096 TOPS behind control b1daceed.
+Return to the single orientation search.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** The channel search cannot use column distances until placement starts. Let the columns of W2 through W4 use the middle stream, and keep row grouping on the main stream. Hand off the same barrier phase and counter words at the boundary. Removing the serial dependency might save 1 to 3 ms of startup under the power cap, or roughly 0.2 to 0.6 TOPS over the full run.
+
+## 2026-12-24 · Compact assignment of four-channel groups
+
+**Selection.** Run two assignment passes with 64 buckets and the original channel group as an additional choice on b1daceed.
+With CUDA 13.4.92, all 68 normalized device functions of the control match.
+Only two functions are new. No stack or spills.
+
+* make_offers uses 1360 static instructions, 108 registers and 33792 bytes of shared allocation.
+* match uses 1288 static instructions, 128 registers and 13312 bytes of shared allocation.
+
+Sean-regents 5e6947e7 and dadon 7477d806 reported a centered
+assignment with 64 candidate groups. I used the packed distance
+helpers in dadon's 21fe093e. That implementation keeps a 4 MiB
+cost matrix for 512 by 512 source and destination pairs across
+four layers. It needs this table again when repairing open chains.
+
+Here the only global intermediate is a list of 65 words for each
+of 2048 destinations. This fits in 532480 bytes of the workspace
+previously used to collect nearest neighbors. The construction and
+the two rounds of exchanges are complete before this step. The W0
+permutation uses a different workspace. The next color reads the
+updated order on the same stream. Packing and bias placement both
+follow the final order. There is no new allocation or host copy.
+
+Score one orientation of each four-channel group with the same
+weights 35, 31, 34 and 24 on its internal arcs, 11 and 3 on the two
+row transitions and 16 for a K32 transition. The two directions
+of the walk through groups of 512 each get weight eight at a
+boundary, following akki-rock05 7b8d9311. My earlier 094eb8c9
+provided the endpoint function for both orders. W4 has no dense
+successor and uses only the row terms. The two colors separate
+every neighboring group considered here.
+
+In each source, subtract its least internal cost over all eight
+orientations. This can only shift the total by a constant in a
+permutation. The minimizing orientation has external cost at most
+4 times 255 times (28 + 32), or 61200, which bounds the least
+combined cost too. A word holds the cost above twelve low bits
+that select the source and its orientation. Each bucket of eight
+sources contributes the smallest word. The original source
+remains available as the sixty-fifth choice even if every bucket
+winner is different.
+
+Each bidder keeps its own best word. An auction level runs at
+most 40 rounds. A round gives each destination at most one source
+and each source at most one destination. A previous owner cannot
+bid until it loses its item. The result is a union of cycles
+and paths. Nine pointer doublings propagate a missing edge or the
+minimum ID over as many as 512 slots. Incomplete paths all stay
+in place. A cycle is accepted only when its sum improves over
+using each original group in its best orientation. Any rejected
+move keeps the original group with that orientation. Each output
+therefore uses every source exactly once, even at the iteration
+limit. There is no claim of an optimal global assignment.
+
+I also compiled and tested a version omitting the half-weight
+edges. In the CUDA 13.4.92 offline build its offer kernel used
+1024 instructions, 100 registers and 33792 bytes shared. Matching
+used 1288 instructions, 128 registers and 13312 bytes shared.
+No stack or spills. On eight seeds the mean unrounded weighted
+bit count on P1 through P3 excluding boundary edges went from
+16193.962628 to 16192.646434 in two passes. There were 3030
+moves and 1564 slots on unclosed paths. This version passed the
+144 digest cases and a sanitized run on one seed. I did not rank
+it since it cannot see the transitions between groups.
+
+The selected version includes the boundary edges on both visits.
+On the same eight inputs, the mean unrounded count including
+those edges over the 24 samples was 16197.068400 initially,
+16195.946629 after one sweep and 16195.613283 after two.
+The row-only P4 count over eight samples went from 16153.886793
+to 16153.836624. The simulation recorded 2027 and 1192 moves in
+the two sweeps and discarded paths containing 1170 and 866 slots.
+Each color checked the change in predicted cost against the
+independent physical walk and checked all 4096 channel IDs.
+All 144 digests matched the Rust reference. The one-seed run
+with address and undefined behavior sanitizers passed as well.
+To repeat the eight-seed study use -O3 without sanitizers and
+range(8) in the script. The serial CPU builder resolves ties in
+index order. These are estimates of switching activity and apply
+to the model only. The actual GPU order and power can differ.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -DTPOW_CHECK_MARKET -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-market
+python3 - <<'PY'
+import subprocess
+for s in range(1):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-market', seed], input=''.join(rows), text=True, check=True)
+PY
+
+```
+
+**Ranked result.** Submission `7c2d3093-e29e-4c72-936b-f7470111c6f8`
+(`91973fe55aae7d6ab1b410ba719c4edd3218036a`)
+measured **1309.408 TOPS** (78.384% of dense peak) on the
+H100 NVL at 400 W. Spread 0.227%, median 1416.08 MHz and 366.36 W,
+maximum 66 °C and 1.98520 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.874977, 6.886098 s.
+Measured times in seconds were 6.919138, 6.930876, 6.915149, 6.916163, 6.919361.
+The median was 6.919138 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.532 TOPS behind
+the four-band control and 10.195 TOPS short of promotion. It was 1.170 TOPS behind control b1daceed.
+Return to the run exchanges alone.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Reassign whole four-channel groups after the run exchanges. Try to reduce weighted operand changes on neighboring matrix instructions at the cost of a few short launches at initialization. Use compact bids in the retired nearest-neighbor table. If the permutation saves even 0.1 percent of sustained board power it may be worth one TOPS. Check the change in weighted distances, cycle validity and independent digests before timing.
+
+## 2026-12-24 · Limit the supplemental pairs by estimated service time
+
+**Selection.** Use 65 half visits per supplemental packet on b1daceed.
+With CUDA 13.4.92, all 68 normalized device functions of the control match.
+No stack or spills. The change to the launch counts runs on the host.
+
+LotorSec 5f4d3f62 reports five comparisons where the supplemental
+L4 pair ended about 0.18 ms after the main groups with 308 packets
+in a 39-grid run. With 307 packets the main groups ended about
+1.24 ms later than the pair. One fewer packet shortens the pair's
+queue by 32 complete steps. Most of the time saved at the pair
+is then hidden by work in the other groups.
+
+My policy treats a supplemental step as 65/64 of a regular visit.
+This is a simple allowance of half a visit for every block of
+32 steps. In the control the side has 9,856 steps and the main
+path 9,988 visits with roughly equal durations. Their ratio
+indicates about 1.34 percent more time per step. The new allowance
+is slightly larger at 1.5625 percent. It protects the long bundle
+against a modest reduction of the time spent by the main groups,
+such as a better L4 turn. The model omits startup and does not
+try to predict the exact finish time.
+
+For V visits and P packets, the side charge is 65P half visits
+and the main charge is 2(V-P). Take the greatest integer P whose
+charge fits. This is floor(2V/67) for every length. In a full
+bundle the result is 307, leaving 9,989 regular visits and 9,824
+supplemental steps. The first paired length remains 34. Compared
+with scaling 308 packets to each length this changes 3,323 of
+10,296 lengths by one packet. It also differs from scaling the
+new full count of 307 in 1,847 cases. The final partial bundle
+can therefore use the same estimated cost per visit.
+
+All activation and digest coordinates follow the same split.
+L3 reads strips 0 through V-P-1 on the regular path. For each
+step s of the supplemental path its row index is floor(s/8).
+This names row floor(s/8) modulo four of strip V-P+floor(s/32).
+Its absolute output row in units of 192 is 4(V-P)+floor(s/8).
+The two blocks together handle sixteen 256-column tiles over
+eight visits. Their column walk alternates direction after each
+row so the first weight after a turn is the last weight used on
+the previous row. I moved that exact function into schedule.cuh
+so the host test calls it directly.
+
+The last regular projection reductions are still read out of five
+ring slots. The packed prefix contains 48 times (V-P-5) units.
+The supplemental sums at 48 times (V-P) use their ordinary full
+width throughout, and the digest uses the new boundary for both
+the deferred and final buffers. Small calls without a supplemental
+packet take the standalone path. This adjustment is enabled for
+the paged 39-grid pipeline only.
+
+The host tests cover all 494,208 positive lengths through a bundle.
+They enumerated 1,577,289 packets and 50,473,248 supplemental steps,
+checking both sides of the time inequality, the final partial row,
+every column and the turns at retained weights. The vector clear
+test covered 63,258,624 destinations. The projection tests included
+2,463,120 tail locations with the new split.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for test in y3_counter_test head_slots_test; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/$test.h -o /tmp/budget-test
+  /tmp/budget-test
+done
+```
+
+**Ranked result.** Submission `f93ab646-af64-49d6-9054-36094380b12a`
+(`2612c1ecfb4eda52967866b771055db0ac8e0795`)
+measured **1309.773 TOPS** (78.406% of dense peak) on the
+H100 NVL at 400 W. Spread 0.213%, median 1418.92 MHz and 365.71 W,
+maximum 65 °C and 1.98579 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.866340, 6.887327 s.
+Measured times in seconds were 6.917213, 6.909094, 6.912069, 6.922768, 6.923797.
+The median was 6.917213 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.167 TOPS behind
+the four-band control and 9.830 TOPS short of promotion. It was 0.805 TOPS behind control b1daceed.
+Return to the proportional split.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Budget one extra half visit for every 32 steps of supplemental work in the closing layers. Move the marginal packet back to the large clusters when the supplemental path would otherwise finish late. The target is a saving of about a millisecond over a full run, within the noise of a single measurement.
+
+## 2026-12-24 · Split the first output between the prefix and four input pages
+
+**Selection.** Use the packed Y1 table with paired opening weights and retain the W2 refresh on 90828655.
+With CUDA 13.4.92, 52 of 67 normalized device functions match. The additional kernel pairs the opening weights. The static instruction counts are opening square 3816 to 4024, middle 1680 to 1832, side 8280 to 8368, closing square 4488 to 4488. The hidden kernels have unchanged counts of IGMMA and BAR.SYNC. No stack or spills.
+
+LotorSec 30a0aac9 uses all four local sectors at offsets
+0, 4, 16 and 20 for rows 0 through 127 of each 192-row panel.
+Each offset counts 4 KiB sectors. The final group of 64 rows
+uses two more sectors, at offsets 0 and 4 from a second base.
+This preserves the existing 64-byte swizzle within a plane.
+Their private H100 comparisons put this layout in combination
+with local weights 0.42 TOPS ahead of their reference with an
+estimated error of 0.15. I tested a different arrangement that
+does not extend the ring.
+
+Start three whole pages before the aligned X1 pointer. Aligning X1
+can only move this base forward. The compact pool keeps it at the
+start of the ring. At 22 slots for each of four row groups the
+overlap table has 88 entries. The first two warpgroups need eight
+sectors per entry. Use 32 entries on each of the first two pages
+and 24 on the third. For slot n in a page take its five bits into
+positions 0, 1, 3, 6, 7 of the sector number. Bit five makes the
+parity under mask 0xab match the page measurement. The last three
+bits 2, 4, 8 encode the high half of the 128 channels, the second
+warpgroup and the second panel. The paired panels are now 256
+sectors apart.
+
+The third warpgroup needs a base and its partner four sectors
+later, duplicated in the other half of the page. I enumerated
+the sectors on the writer's side after marking the eight input
+groups on each X1 page. Take the first complete pair, mark it,
+and repeat. Both choices of the page bit give exactly 22 pairs.
+This fits an entire row group in the remaining spaces of an input
+page. Only X1 pages zero through three are used this way. This
+also keeps Y1 separate from the fallback storage of the projection
+sums on pages four through seven, which could be in use by the
+preceding digest. The extra page in the aligned case is untouched.
+The ordinary Y3 reuse is in the subsequent phase.
+
+Store both bases in a single 32-bit constant per entry. The square
+producers still prepare their two destination offsets before the
+loop. Each square consumer sends one packet per step. Columns zero
+and two send 16 KiB, one full 128-row part per panel. Columns one
+and three send 8 KiB for the rest. The two-column path sends both
+packets in each block. This uses the two shapes of 30a0aac9 with
+a 256-sector displacement between panels in place of its original
+64-sector displacement. The table changes the location of bytes
+and the tensor-map loads put them back at the original 0, 16,
+56 and 72 KiB offsets within the stage. Credit counts and the
+two overlapping visits are unchanged.
+
+Return the opening weights to the existing five-dimensional
+multicast path. Both W1 and W2 use the aligned raw buffer after
+the last read of the original weights. This combined experiment
+retains the W2 prefetch and X3 policy and uses the same switches
+in the closing pipeline as the comparison. The raw, packed and
+ring allocations have the same size as before.
+
+Under ASan and UBSan the layout test checked all 4096 combinations
+of measured page bits. It occupied both alternative projection
+layouts to catch a collision with either. Both receiver shapes
+reconstruct 49,152 bytes for each entry. The producer's 540,672
+vectors cover every 16-byte location without aliasing for both
+uniform page choices. The independent index uses the logical row
+and the original shared swizzle.
+
+I compiled three layouts over the paged split prototype. The original contiguous weights gave 3,952 static instructions in the opening square with the new activation storage. Pairing those weights gave 4,008 with the original defaults for that path. Restoring the active prefetch and X3 policy gave 4,024. No spills in any of these builds. For comparison I built 0xChqrles' 16463034 in the same VM and counted 3,904 there. These are counts in the binary. Dynamic issue and traffic still require on-device measurements. I also compiled the newly promoted 70399f7d of Meganpark980320 with the same compiler, using the candidate with the split request as a point of comparison. The promoted version had 4,128 instructions in the opening square, 1,760 in its middle and 8,480 in its side path. The corresponding counts with the new table and the split request were 4,024, 1,832 and 8,368. All three kept the same counts of IGMMA and BAR.SYNC instructions as that public version. There are several other differences including the W2 refresh and the Y1 return credits. This comparison describes the static footprint only.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/nested_y1_test.h -o /tmp/nested-y1
+/tmp/nested-y1
+
+```
+
+**Ranked result.** Submission `b1daceed-0bc7-4f8a-9da0-e1141a7e7df9`
+(`40f64e095e43b292e00e7c0c80c382f3fa2f7db9`)
+measured **1310.578 TOPS** (78.454% of dense peak) on the
+H100 NVL at 400 W. Spread 0.226%, median 1417.09 MHz and 365.61 W,
+maximum 66 °C and 1.98507 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.861919, 6.883719 s.
+Measured times in seconds were 6.912961, 6.906047, 6.912082, 6.921676, 6.918901.
+The median was 6.912961 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.638 TOPS ahead of
+the four-band control and 9.025 TOPS short of promotion. It was 1.275 TOPS ahead of control 90828655.
+Keep the joint Y1 and weight placement.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Give the first hidden output to the L2 half of its writers without growing the 24 MiB ring. Fill three prefix pages and the gaps on four X1 pages. Try to avoid some weight reloads and save a few tenths of a TOPS relative to the contiguous Y1 storage.
+
+## 2026-12-24 · Share the end-of-projection barrier for step one
+
+**Selection.** Use the regular first half of step one to overlap the two even-column transfers on 90828655.
+With CUDA 13.4.92, 66 of 67 normalized device functions match. Only the
+closing square changes. It uses 168 registers and 4560 static instructions
+versus 4488 in the control. No stack or spills. The closing square still
+contains 152 IGMMA, 11 REDG and no local memory instructions.
+
+In dadon's cedaa520 the original elected lane no longer waits for
+the projection completions of all four blocks in a row to request
+three quarters of step one. The two panels contain 192 rows of 128
+bytes each. Their first 96 rows are free when WG0 and WG1 finish
+step 15. The last 96 rows of the first panel are already sent early
+by column one. In the other panel rows 128 through 191 are overlaid
+with W5. The final quarter from column three therefore needs a
+release from every projection reader.
+
+Here there are three different sets of return votes at the same
+shared offset empty+40. Their target blocks differ. Column one still
+collects four joint votes from WG1 and WG2. Each even column collects
+eight votes, one each from WG0 and WG1 per block in the row, once
+their last reads finish. The dense release pointer of lane seven
+maps to the local block. The bits for the even destinations are
+0x84 in even columns and 0x18 otherwise. Both kinds of senders use
+the parity of the preceding visit. There is only one new barrier
+word. In the regular L4 block only bias bank zero is used, including
+with the alternate bias ordering. Use the first eight bytes of bank
+one to count the 24,576 bytes from the even columns.
+
+The column-three issuer needs to know when its own block is done.
+Two rows have three remote receipts at empty+24. These omit the
+local projection. I changed the existing barrier seven at the end of
+the projection. The first warp in WG1 waits with the first warp
+of WG0 at this same 96-thread barrier. WG2 arrives as before.
+Thus WG1 already knows that the local weight readers have finished
+when it starts its new visit. The first warp of WG0 keeps its
+peer sends to lanes two through six. Every block still retires
+the ordinary empty+24 phase once per transition.
+
+In the next visit both issuers wait for step zero, posted by WG0
+after acquiring Y3. Both fence the global async proxy. After its
+step-zero commits WG1 registers a 12,288-byte expectation on
+ready[1]. It waits for the ordinary receipts. Only column three
+sends the final quarter. WG2 can start step one once the packet
+from column one is in. It starts with the first panel, commits
+four products, posts the request from even columns and then waits
+for the final quarter. WG0 can work after only the even packets.
+WG1 straddles the boundary and waits for all four. Before this
+use of stage one can be released at the next barrier seven, the
+middle group has completed the empty+24 wait and consumed its own
+and its peers' packets. The first visit retains the ordinary
+stage, and the final one sends no votes for another visit.
+
+The sanitizer test covers 164,720 packet addresses and stripes of
+the regular turn. It checks all four column roles, both parities,
+and the paths from the preceding products and Y3 acquire. A graph
+of 16 blocks checks the consumers of both panels and rules out
+a cycle among the modeled dependencies. I ran eight graphs, with
+and without shared W5 and with negative controls. Removing the
+local join leaves a missing predecessor in two rows. Removing
+the even-column votes from WG1 fails the low-half safety check.
+The graph models ordering and omits actual device timing.
+
+The first trial of the source changes with contiguous output sums had eight bytes of spills on this compiler. Forcing the W4 bias address calculation inside the issuer in that build raised it to 28 bytes. The multicast variant with contiguous sums spilled 24 bytes. Both paged trials with four retained bias pairs were clean. Reducing the fixed bias preload from four pairs to three also worked with contiguous sums, at 4,512 instructions. As a scheduling check I also tried having both warp groups issue at the end of step zero with a fixed lane. With contiguous sums this still spilled 8 bytes with local W5 and 24 with multicast. The paged trial with local W5 increased from 4,560 to 4,576 instructions, and the paged multicast trial spilled 136 bytes of stores and 160 of loads. I dropped this alternative.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/l4_second_test.h -o /tmp/split-x4
+/tmp/split-x4
+
+```
+
+**Ranked result.** Submission `d3a09a1e-de02-449d-81af-d758fb326a0a`
+(`a4243f49ab1345d12dcf3666d420d4a367a82e73`)
+measured **1305.123 TOPS** (78.128% of dense peak) on the
+H100 NVL at 400 W. Spread 0.160%, median 1420.34 MHz and 366.84 W,
+maximum 66 °C and 1.98408 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.893153, 6.912308 s.
+Measured times in seconds were 6.940727, 6.941857, 6.933430, 6.943549, 6.944518.
+The median was 6.941857 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 4.817 TOPS behind
+the four-band control and 14.480 TOPS short of promotion. It was 4.180 TOPS behind control 90828655.
+Keep the projection ring and restore the old step-one copy.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Let the first warpgroup start a new L4 tile without waiting for the last projections of its row. Split the second activation into independent pieces. Use the existing end-of-projection barrier to protect the local projection weight reader and keep every block's phase checks. Test whether getting off this path is worth half a TOPS or more on the whole workload.
+
+## 2026-12-24 · Route projection sums through the alignment reserve
+
+**Selection.** Use one page when it fits and the four-page layout otherwise on 38ed55b0.
+With CUDA 13.4.92, 52 of 67 normalized device functions match. A new constant
+table also shifts some unchanged expressions. Static instruction counts
+were 4440 to 4488 in the closing square, 8216 to 8280 in the opening side
+with the deferred digest, 4560 to 4528 for the final digest and 160 to 296
+for the clear kernel. In the closing square the number of IGMMA
+instructions is still 152 and there are still 11 REDG instructions.
+No stack or spills. These are counts in the static disassembly.
+
+The request for the pipe ring already includes an extra 2 MiB to
+round the input base up to a page. When the base is aligned the
+reserve is intact. In particular, the compact pool of 892a3dfd first
+aligns the raw weights, puts the ring 128 MiB later and reserves 6 MiB
+before X1. That leaves a full ninth page after the eight input pages.
+If the independent allocation path consumes any of this space in
+alignment I use the distributed layout of 5bc3d6c8. This condition
+depends on the allocation and is constant across the run.
+
+Use the same page measurement kernel for a ninth placement bit if
+the page fits. The page holds eight 256 KiB regions. For a strip
+numbered j modulo eight, start at sector 64j. Divide its 48 units
+into 24 pairs. Pair i uses sector 2i or 2i+1 in the region. Set bit
+zero so that the parity of the full sector number masked by 0xab
+equals the placement bit for the page. Bit seven depends only on
+the region. Fold it into the eight base pointers, leaving the other
+parity contributions and the half sector in the 48 relative offsets.
+XOR combines them, as it does for the distributed layout. All
+192 sectors are disjoint, spanning 768 KiB of actual data. No
+projection sums alias input data or the first 3 MiB used by the
+supplemental Y3 buffer.
+
+I reuse Meganpark980320's eight-strip lifetime and single-step
+compression in 96bbd2ae. Dadon used a separate page in a common pool
+in 21fe093e. The page here is part of the existing request, with no
+change to the stride of the pool or the weight buffers.
+
+The compact prefix uses the beginning of part[0]. A regular visit has
+48 units. For R regular visits, the first R-5 visits take 512 bytes
+per unit in the prefix. The remaining five visits keep their original
+sums in the paged ring for the digest. Supplemental rows still start
+at byte R*48*2048. Both digest readers use the same tail test. The
+standalone path has a zero prefix and uses ordinary sums throughout.
+A full 39-grid bundle has 9,988 regular visits and 308 supplemental
+packets. Packing 479,184 units reduces the bytes requested by the
+digest alone by 701.93 MiB. L3 now reads, clears and packs these
+sums. This is a byte count and does not predict actual HBM traffic.
+
+WG1 completes its reductions for strip s before it arrives at barrier
+15 in s+1. WG2 waits there in step zero of s+2. Barriers 9 and 10
+then join WG2 and WG0 in s+2. This also covers their own reductions
+of s. Warp zero returns the Y3 credit at step ten of s+3. Before
+step 15 of s+4, L3 has acquired all 16 such credits for its row.
+At step three of s+5 one thread owns each aligned 16-byte vector.
+Its load and clear precede publication of that output row, before
+any reduction for s+8. The paged path needs no additional barrier
+five. This argument depends on the interleaved turns and full-row
+acquire. The compile-time guards require both.
+
+The additional address test compares 98,304 aligned vectors across
+both home bits with independent sector enumeration. It tries
+2,097,152 alignment gaps, including insufficient allocations.
+The sanitizer test checks 12,582,912 vector addresses under 256
+placements. It covers all 10,296 visit counts, including the 33 with
+no supplemental work, and verifies 2,463,120 tail unit locations.
+A model tracks completed reductions visible to each warp through the
+turns. There were 123,492 successful completion checks. Dropping
+one visit from the delay leaves WG1 unaccounted for in that model.
+The arithmetic test checks 6,291,456 paired additions against separate
+signed sums and compares 196,608 packed words with the scalar output,
+including extremal contributions and repeated reuse of every slot.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/head_slots_test.h -o /tmp/head-slots
+/tmp/head-slots
+
+```
+
+**Ranked result.** Submission `90828655-a297-4b9b-96e8-1901c11fdc2c`
+(`d4316b544ad6d39f554212c225eb1c10b478a0ee`)
+measured **1309.303 TOPS** (78.378% of dense peak) on the
+H100 NVL at 400 W. Spread 0.098%, median 1416.49 MHz and 366.20 W,
+maximum 65 °C and 1.98453 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.875661, 6.896572 s.
+Measured times in seconds were 6.925288, 6.918525, 6.919192, 6.919694, 6.920555.
+The median was 6.919694 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.637 TOPS behind
+the four-band control and 10.300 TOPS short of promotion. It was 1.583 TOPS behind control 38ed55b0.
+During the queue, Meganpark980320 70399f7d was promoted at 1313.038 TOPS.
+The active 50-basis-point bar is now 1319.60319 TOPS.
+Keep the short ring for the split transfer comparison. Both paged builds avoided a spill with four early bias pairs.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Use the last 2 MiB of the ring allocation when its base is already aligned. Keeping all eight projection strips on one page near the L4 writers could avoid the additional page traffic of 5bc3d6c8 and remove most of the rereads of the uncompressed sums. Try to recover about half a TOPS to one TOPS with the new opening placement and the 39-grid schedule.
+
+## 2026-12-24 · Distribute W5 senders by column
+
+**Selection.** Use one issuer per column and one from each row for W5 on 38ed55b0.
+With CUDA 13.4.92, 66 of 67 normalized device functions match. Only the
+closing square changes. It uses 168 registers and 4472 static instructions
+versus 4440 in the control. No stack or spills. The closing square still
+contains 152 IGMMA, 40 BAR.SYNC and 11 REDG instructions.
+
+Akki-rock05 9b307823 uses a four-way W5 multicast with every row,
+including row zero, sending one vote to row zero. In this experiment
+the four senders are in four different rows. The block in row r of
+column c sends only when r equals c. No row has to send all four
+requests. Each sender posts its own receive and waits for three
+peer votes. It has already finished using its local copy of the
+destination. The same 8 KiB are needed by all four blocks.
+
+Use the source panel for the fixed logical column of the block.
+The source is still 8192 times the column number beyond the original
+projection base. The receiving address is the last third of the
+upper 24 KiB activation region of stage one. The final live group
+using this part of X completes at the same wait as before. Barrier
+three then joins all 128 threads of warpgroup two. The existing
+arrival on ten lets the first warpgroup continue to issue work.
+
+The chosen lane of the third warpgroup in each block first posts
+an 8192-byte receive on its own projection barrier. Each receiver
+other than the sender then signals the sender at offset 24 from
+the projection barrier. The same thread executes both operations
+in this order. The sender waits on the phase for this visit. A
+phase needs exactly three votes, all from receivers with a posted
+expectation. After it issues the copy, all four blocks including
+the sender wait on their original data barrier before consuming
+W5. No peer can arrive for the following visit before receiving
+its own data. The first-projection handoff cannot advance without
+this copy. The final visit uses the same protocol.
+
+The last eight bytes of the shared allocation are free in the
+selected schedule. The early transfer at step one uses bytes
+16 through 23. The early step-zero transfer and the cached pointer
+are both off. The multicast also needs the dense return map, the
+interleaved projection and the large square geometry. Narrow
+kernels, the standalone path and CUDA 12 keep separate copies.
+
+One full pair of closing layers has 9988 regular visits. Sixteen
+weight requests per visit replace 64, at 8192 bytes each. The
+request volume falls by 3.658 GiB per full batch. Every destination
+still receives all bytes. This counts source requests and cannot
+predict the bandwidth saved in L2 or the delay of the slowest peer.
+
+The host test models both two and four receivers. It checks every
+route against the four actual column masks, cycles through all 24
+arrival orders and verifies balanced sender counts, complete
+destination coverage and phase reuse. Over 10296 visits per
+geometry and one full cluster that gives 329472 receives, 205920
+peer arrivals and 123552 copies. The existing checks cover the
+final panel wait, interleaved instructions and reuse of the
+destination, and verify 564480 address choices over 5040 cluster
+mappings. The model cannot test device progress or timing.
+
+I tested ten versions in an offline ARM Linux CUDA 13.4.92
+build. Reading block metadata kept variables live for too long.
+Both the two and four receiver cases spilled, 40 and 32 bytes
+respectively. Re-reading the block coordinate at the handoff and
+deferring the first W4 bias address calculation eliminated spills.
+The repeated rank and existing column mask gave 4472 instructions.
+Recomputing that mask gave 4480 with either two or four receivers.
+Using three retained bias pairs in the latter four-way version
+also gave 4480. Building a new address for the vote on lane zero
+instead of using an existing mapped address incurred 20 or 32
+spill bytes depending on where the source address was calculated.
+
+Both versions in which only the sender calculates the source with
+a single rank read and reuses a mapped address had 4472 static
+instructions and no spills. Both left the distance from the last
+WARPGROUP.DEPBAR before the first small matrix instruction to that
+instruction unchanged at 285 slots. I use the one with the address
+calculated before the wait and a mask from the regular column.
+Static scheduling cannot measure the wait between rows. There is
+no performance measurement here for the other nine versions.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/l4_turn_test.h -o /tmp/share-w5
+/tmp/share-w5
+
+```
+
+**Ranked result.** Submission `00aecbd7-42a9-4945-9f73-62d391a8c695`
+(`cdd2a9e32a4b54bfc367c7a0243911c4a3e05b4a`)
+measured **1310.699 TOPS** (78.462% of dense peak) on the
+H100 NVL at 400 W. Spread 0.015%, median 1415.27 MHz and 365.63 W,
+maximum 65 °C and 1.98486 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.878931, 6.892948 s.
+Measured times in seconds were 6.912032, 6.911984, 6.912434, 6.912322, 6.913009.
+The median was 6.912322 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.759 TOPS ahead of
+the four-band control and 2.201 TOPS short of promotion. It was 0.187 TOPS behind control 38ed55b0.
+Return to one W5 copy per projection block.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Share the 8 KiB W5 transfer across the rows of each regular L4 column. Spread the senders evenly over the four rows and remove the self vote. One 39-grid bundle could avoid about 3.66 GiB of requests to L2 with four-way sharing. Try to save half a TOPS to one TOPS after the remaining vote and multicast overhead.
+
+## 2026-12-24 · Target half of each contiguous weight pair for persistence
+
+**Selection.** Set the context request to 16 MiB and the priority fraction to one half on 38ed55b0.
+With CUDA 13.4.92, all 67 normalized device functions of the control match.
+This changes the host side of the launches. No stack or spills in any
+device function.
+
+In the original paircache study the device reservation alone gave
+mixed results. The solver now has two contiguous 32 MiB regions
+for the two phases of each batch. W1 and W2 share one linear TMA
+descriptor, W3 and W4 share another. Each panel holds 16 columns
+of 32 KiB. Each matrix has 32 such panels. All weights come from
+one 64 MiB block, both when the compact allocation succeeds and
+when the fallback allocation is used.
+
+I followed akki-rock05's 7b8d9311 for the use of per-launch
+attributes, the 16 MiB request, and the decision to leave misses
+at normal priority. That submission applied a hit ratio of one
+over the full active pair on all three launches. Here the ratio
+is one half, so the nominal amount marked for priority in a
+32 MiB region is equal to the reservation requested for that
+region. The effective reservation can be rounded by the device.
+Only the regular squares and the middle use this hint. The side
+continues to use the normal launch path with its existing cache
+hints for the weights and for input work. The explicit policies
+on all TMA transfers are unchanged. Whether a window has any
+further effect when these hints are already present is an
+experimental question.
+
+Check the device limits and all four addresses in initialization.
+The code requires both linear layouts and the regular pipeline
+to be ready. If the limit is unsupported or the CUDA request
+fails, the original single launch attribute remains. Each
+successful configuration appends an access policy window to
+the completion event. The launch object keeps the array alive
+through the host call. There is no reset, host synchronization,
+stream policy change, graph edit or allocation between phases.
+The launch selects the active pair by layer numbers. Both the
+direct launch and the graph capture use the same helper.
+
+I compiled the two host definitions with a substitute CUDA API
+under the address and undefined behavior sanitizers. This covers
+two pool offsets, the success path, device lookup failure,
+properties failure, insufficient reservation and window limits,
+a rejected set-limit request, a null backing block and a separate
+bad address for each of the four layers. The test checks the
+completion event and number of attributes in 88 configurations.
+In the successful cases it walks the 32 KiB panels of all four
+matrices, checking the containment decision 16384 times. This
+covers host behavior. Neither the effective GPU limit nor the
+hit rate is observed by the host test.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+python3 - <<'PY' | clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ - -o /tmp/pair-window
+from pathlib import Path
+src = Path('solvers/h100-nvl')
+s = (src / 'tpow_solver.cu').read_text()
+h = (src / 'tests/weight_window_test.h').read_text()
+body = s[s.index('bool setup_weight_windows()'):s.index('inline unsigned pipe_packed_units(')]
+print(h.replace('// INSERT_PAIR_LAUNCH',body))
+PY
+/tmp/pair-window
+
+```
+
+**Ranked result.** Submission `d26fdd94-a7f3-4661-b478-92046e11a93d`
+(`470ebc021908ab19463a09872dc79eed6cb52ab9`)
+measured **1309.862 TOPS** (78.411% of dense peak) on the
+H100 NVL at 400 W. Spread 0.343%, median 1415.07 MHz and 366.13 W,
+maximum 66 °C and 1.98448 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.876297, 6.896585 s.
+Measured times in seconds were 6.932365, 6.915816, 6.908616, 6.918682, 6.916740.
+The median was 6.916740 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.078 TOPS behind
+the four-band control and 3.038 TOPS short of promotion. It was 1.024 TOPS behind control 38ed55b0.
+Turn the per-pair priority window off.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** With both matrices of a stage now contiguous, target half the 32 MiB weight window for persistence in L2 on the large and middle clusters, requesting a 16 MiB reservation. Leave the two-column side launches and all explicit TMA hints unchanged. The cache competes with the activation ring, so limit priority to the requested fraction of each active pair.
+
+## 2026-12-24 · Choose opening roles from the two half masks
+
+**Selection.** Use one arrival word to assign both opening grids by half on e727cfea.
+With CUDA 13.4.92, 58 of 67 normalized device functions match. The changes
+are confined to the kernels with paired admission. Only the opening
+square and the side read the SM number. No stack or spills.
+
+* Opening square has 3816 versus 3768 static instructions, 166 registers and 128 IGMMA.
+* Opening side has 8216 versus 8208 static instructions, 166 registers and 50 IGMMA.
+* Closing square has 4440 versus 4440 static instructions, 168 registers and 152 IGMMA.
+
+I used the observation and the opening-only scope of 0xChqrles
+fede0587. That work records an SM number at each of seven main
+cluster and six side pair leaders. It reports a change of physical
+placement after standalone work, with extra HBM traffic at the
+start and end of a run. Instead of retaining the exact role per SM
+I retain only which half the existing initialization code sampled.
+The middle group is on the half nearest the reference SM.
+The extra table takes 256 bytes of device constant space.
+
+The two families of opening clusters can choose roles independently.
+Four main clusters on the far half handle L1. The other three
+are L2 clusters. Five side pairs on the near half get four L2
+pairs and the first input producer. The one far pair supplies the
+second producer. Inside each family and half, give out roles from
+the lowest physical cluster index to the highest. The index inside
+each cluster stays fixed. The same role is passed to the dispatcher
+and the arithmetic path. On the side the input producer also gets
+its logical pair number explicitly. L3 and L4 keep their old map.
+
+Each of the thirteen leaders adds a mask bit in its normal arrival
+when in the first subgroup. An unknown ID adds a unit to a separate
+three-bit field for that family. The seven main and six side bits
+are disjoint. A launch has 132 blocks, so its count cannot carry
+out of the low byte. The unknown counts cannot exceed seven and
+six respectively, and the highest affected bit is 26. The original
+bit 31 remains the missed-launch bit. No increment can reach it.
+
+The completion test checks the low byte and bit 31 in the opening,
+at closing admission and in the host including the deferred readback.
+The closing arrival count itself stays unchanged. A cancellation
+compares and swaps the full word. Either the cancellation precedes
+the final addition, in which case every completion test fails, or
+the successful final addition changes the word and the cancellation
+loses. No successful opening can be missing any leader's mask bit.
+After successful admission, an acquire read of the same stable
+word gives every block the complete map without a second barrier.
+A family with unknown leaders or the wrong population uses the
+original fixed permutation for the entire family. This does not
+alter the number of tasks, the field of a matrix touched by each
+role, the output layout or the averaging of CPU usage.
+
+The sanitizer test exhausts all 1594323 assignments of the two
+halves and unknown to the thirteen leaders. Of these 210 support
+both maps, 25305 only the main map, 12912 only the side map and
+1555896 neither. All paths check complete, nonoverlapping coverage
+of every role. The test also checks cancellation before the last
+arrival, counts at every possible prefix and final success. It
+shuffles 132 arrivals on a subset including every valid joint map.
+The compiler screen additionally tried masking both counters in
+the retry loop. On 46239488 the CUDA 13.4.92 offline build had
+4448 instructions in the closing square and no spills. Only the
+first counter needs masking. I discarded the extra work before
+ranking. Neither offline test can predict the placement on a GPU.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_ENTRY_MAP=3 solvers/h100-nvl/tests/opening_map_test.h -o /tmp/opening-map
+/tmp/opening-map
+```
+
+**Ranked result.** Submission `38ed55b0-b881-4fc7-969a-12bd99a0a525`
+(`1f0b991c3e6fdf02dc5cc065d3a3fc355a51771c`)
+measured **1310.886 TOPS** (78.473% of dense peak) on the
+H100 NVL at 400 W. Spread 0.284%, median 1414.66 MHz and 366.10 W,
+maximum 66 °C and 1.98535 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.849533, 6.875638 s.
+Measured times in seconds were 6.901623, 6.915657, 6.921229, 6.911200, 6.911337.
+The median was 6.911337 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.946 TOPS ahead of
+the four-band control and 2.014 TOPS short of promotion. It was 0.470 TOPS behind control e727cfea.
+Keep the two half masks as an experimental control for the cache test.
+The difference is smaller than the spread. Related measurements on
+other trees using opening placement (fede0587 at 1312.431 and
+f24ad96a at 1312.065) and the traffic observations in fede0587
+motivate retaining this scheduling policy while changing L2 priority.
+This single run did not establish a performance improvement.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** 0xChqrles fede0587 found extra HBM traffic when opening clusters on a different half from their probed placement kept their old roles. Reassign roles by half on each opening. Packing the assignment into the existing arrival increment could recover about one TOPS with no extra publication barrier or polling.
+
+## 2026-12-24 · Retain eight L2 bias pairs and borrow four more
+
+**Selection.** Hold eight pairs and read the following four at step fourteen on fixed square and side L2 columns on e727cfea.
+With CUDA 13.4.92, 65 of 67 normalized device functions match. Only the
+opening square and the side change. No stack or spills. Static instruction
+counts for the square are 3768 to 3776, for the middle 1672 to 1672, for the side
+8208 to 8216. In the square, the number of late 64-bit bias loads issued by
+each of the eight vector stores is 7, 9, 20, 20, 20, 20, 20, 20.
+
+The opening kernel uses three shapes. The square covers L2 columns
+0 to 11, the middle covers 12 and 13, and the side covers 14 and
+15. Other blocks in the same grid can produce L1 or handle input.
+The admission condition restricts this change to an L2 consumer,
+to a fixed column and to the compiler path that already supports
+register reuse. The front side dispatch checks that its role is
+less than four before entering the shared body. The separate
+input work has no change. The middle retains the ten reads of
+678e1b58 on each visit.
+
+In the two selected shapes, wait for the original bias transfer
+with the same stage barrier. Every thread reaches step fourteen
+on every visit. On visit zero read pairs zero to seven once there.
+Every visit reads eight through eleven at that same step, including
+the first one. This covers the full first group and half the second
+group of eight pairs. The four converted output groups have the
+same stores and the same accumulator refill. With 10296 visits the
+first eight pairs require eight loads per thread over the whole
+launch, saving 82360 shared loads per thread. The four short-lived
+pairs are overwritten on every visit. A new launch has fresh
+registers and a new bias transfer.
+
+I tried the following schedules on 443f8e30 with CUDA 13.4.92,
+before switching the destination table on. The columns count
+static instructions for the fixed 4 by 2, the 4 by 4 and the
+mixed side kernels, respectively. All numbers are compile results.
+The six, eight and ten pair trials keeping part of a twelve-pair
+prefix in all three shapes each spilled in the 4 by 2. Turning it
+off there allowed the eight plus four version to fit. A longer
+prefix of thirteen with six held across visits also spilled.
+Keeping every pair persistent adds more instructions. The
+per-visit dynamic traffic is not measured by this test.
+
+| Roles | Kept | Early total | Middle | Square | Side | Stack or spill |
+|---|---:|---:|---:|---:|---:|---|
+| control | 0 | 10 | 1672 | 3768 | 8208 | none |
+| all | 0 | 12 | 1672 | 3760 | 8208 | none |
+| all | 6 | 12 | - | - | - | 16 bytes stored and 16 loaded |
+| all | 8 | 12 | - | - | - | 16 bytes stored and 16 loaded |
+| all | 10 | 12 | - | - | - | 8 bytes stored and 8 loaded |
+| all | 12 | 12 | 1736 | 3792 | 8256 | none |
+| square and side | 8 | 12 | 1672 | 3776 | 8216 | none |
+| square and side | 6 | 13 | - | - | - | 36 bytes stored and 80 loaded |
+| square and side | 10 | 10 | 1672 | 3800 | 8256 | none |
+
+For the host check I simulated two successive launches, replacing
+every short-lived pair with a sentinel at the start of each visit.
+Both component orders are exercised. Each read is compared to the
+indexed bias word. The test also checks the number of early reads
+against the persistent and short-lived counts. There are 84344832
+components. This verifies indices and lifetimes on the CPU.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/destination_test.h -o /tmp/l2-lifetimes
+/tmp/l2-lifetimes
+
+```
+
+**Ranked result.** Submission `46239488-e26a-4732-ab78-55346f4de1bc`
+(`dda29a0664022b9525868b9e0ccbd94ddba9507e`)
+measured **1309.482 TOPS** (78.389% of dense peak) on the
+H100 NVL at 400 W. Spread 0.342%, median 1410.41 MHz and 366.58 W,
+maximum 66 °C and 1.98479 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.880972, 6.900084 s.
+Measured times in seconds were 6.914027, 6.937757, 6.916368, 6.923850, 6.918747.
+The median was 6.918747 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.458 TOPS behind
+the four-band control and 3.418 TOPS short of promotion. It was 1.874 TOPS behind control e727cfea.
+Go back to ten per-visit pairs on L2.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** While all L2 columns are fixed, reuse only the first few bias pairs across visits. Read the rest of the early set on each penultimate step. This could eliminate repeated loads without keeping all ten pairs live across the issue loop. Compare layouts with the same four conversion groups.
+
+## 2026-12-24 · Temporary pairs with the W4 start address deferred
+
+**Hypothesis.** Move the once-per-column W4 bias address calculation into the first visit. On 5bc3d6c8 this avoided a spill. Try using the additional registers for extra bias pairs across the final main multiply in the direct sum layout. Removing up to four loads from the interval before the first small multiply without local spills might save 30 to 60 cycles per visit or 0.2 to 0.4 TOPS overall.
+
+I changed the existing opaque offset at the first W4 bias copy
+to apply on every routed square. All four builds on 094eb8c9
+still spilled with the wide suffix. The following numbers come
+from the offline CUDA 13.4.92 sm_90a build described below. Each
+line gives the count of fixed and temporary pairs, then ptxas
+spill bytes per thread in each direction and the static instruction
+interval from the final main wait to the first small multiply.
+
+| Fixed | Temporary at step 15 | Spill bytes | Interval |
+|---:|---:|---:|---:|
+| 4 | 4 | 8 | 287 |
+| 4 | 2 | 8 | 293 |
+| 5 | 1 | 24 | 301 |
+| 5 | 3 | 28 | 297 |
+
+The control interval was 285 with no spills. I discarded these
+versions without ranking. Neither the interval nor the register
+use supports the change here. The address lifetime is still useful
+when the destination is a ring or when sharing projection weights.
+
+## 2026-12-24 · Select the order of eight whole groups
+
+**Selection.** Optimize the two-visit K32 order across the group boundaries on e727cfea.
+With CUDA 13.4.92, all 67 normalized device functions of the control match.
+Only two functions are new. No stack or spills.
+
+* score_turns uses 472 static instructions, 32 registers and 2048 bytes of shared allocation.
+* apply_turns uses 312 static instructions, 32 registers and 10240 bytes of shared allocation.
+
+The search is a follow-up to akki-rock05's 7b8d9311. That entry
+puts the missing transitions into the cost of each individual
+assignment. I use the existing constructor, finish both exchange
+rounds, and keep each group of 512 consecutive channels intact.
+Only their order changes. In particular every row cycle, physical
+K4, K8 and K16 pair, and every internal K32 transition survives.
+
+For P1, P2 and P3, reuse the 4096 by 4096 matrix of byte distances
+between columns of the following weight. A group comprises four
+panels of 128 bytes, sixteen steps of 32. For W2 and W3 the first
+and last panels inside a group have indices zero and three.
+For W4 the indices are three and zero. Within either panel the
+four steps retain their original order. Let m(i,j) be the sum over
+32 lanes of the column distances from the last step of i to the
+first step of j. One full visit and its return have a cost equal
+to the sum of m(i,j)+m(j,i) for the seven adjacent group pairs,
+plus m(x,x)+m(y,y) for the two outside groups x and y. This is
+a cyclic steady-state model. In a finite launch the last and
+first steps need not be adjacent.
+
+Split the groups into two sets of four, with group zero on the
+left. There are 35 splits. Reversing the full list preserves
+the objective, so these splits represent all 40320 paths. For
+each of the eight possible choices of a group next to the middle
+of the list, enumerate six orders of its three partners, including
+the turn at the outside end. Keep the cheapest half for that
+choice. Only sixteen ways of joining the two halves remain. The
+half cost is at most 7 times 32 times 255, the whole at most
+16 times 32 times 255. Three bits per group in the low part of
+each key define a deterministic lexicographic tie break. The
+identity wins if it attains the minimum.
+
+Each active block reconstructs the 64 sums. Four threads per
+edge read eight bytes each. A shuffle reduction combines the
+subtotals. Each eight-lane set looking up six alternatives
+repeats two, with no change to the minimum. The first half warp
+in warp zero enumerates the sixteen joins. The second half warp
+duplicates them to keep the participation mask full. The 93
+unused masks per layer publish an all-ones sentinel and exit
+uniformly. The 384 outputs fit in the retired proposal space.
+One block per layer selects the best key and snapshots all 4096
+indices in shared memory before rewriting any index. Both
+launches and the repack use the same stream.
+
+The host comparison uses eight disjoint 32-byte seeds containing
+the consecutive byte ranges 0..31 through 224..255. It checks all
+40320 paths against the split calculation on every matrix, as
+well as the zero and maximum constant matrices. A separate trace
+reconstructs the serial order for two visits by XOR on the
+physical panel counter and checks that the 7680 interior
+transitions have unchanged total cost. The rounded and full
+distances include the final transition back to step zero.
+
+On the 24 modeled hidden permutations the mean sum across the
+512 affected transitions fell from 81652.375 to 80266.500 in
+rounded units. The unrounded sum fell from 8388308.333 to
+8382769.750 bits. Across all 8192 transitions this was a change
+from 16279.855957 to 16279.179860 bits per comparison of two
+columns. The improvement ranged from 0.328613 to 1.202637 bits.
+The CPU constructor fixes the order of simultaneous proposals.
+These are switching estimates on that model, with no conversion
+from bits to measured energy. All 144 permuted digests matched
+the reference. The first 18 also passed under ASan and UBSan.
+For the eight-seed comparison replace range(1) with range(8)
+in the loop and the sanitizer flags with -O3.
+
+In the separate combined test with paired rows and a diagonal price
+of eight, the first host-only version cleared the third successor
+matrix before using its distances in the path test. This made all
+reverse costs zero and invalidated that measurement. Run the path
+test before clearing this table for the final layer. The corrected
+run covered all 24 cases, with nonzero costs on the reverse order.
+Its mean improvement was 0.733154 bits per comparison across all
+8192 transitions and all 144 reference digests matched.
+
+For the disabled row-pair switch I compared the current control
+again with e727cfea. All 66 functions outside the constructor
+match. That constructor has the same 6392 instructions with
+different scheduling and register choices. Using separate
+preprocessor branches for the proposal or for both the proposal
+and the orientation did not restore the binary. I discarded both
+extra branches. The direct comparison of the two new functions
+uses this rebuilt control with the same disabled switches.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -DTPOW_CHECK_SEAM -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-seam
+python3 - <<'PY'
+import subprocess
+for s in range(1):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-seam', seed], input=''.join(rows), text=True, check=True)
+PY
+
+```
+
+**Ranked result.** Submission `094eb8c9-a793-4612-8436-0ed03d14c014`
+(`b73a5bfc02026548a431068f7ee379485d7524ad`)
+measured **1307.341 TOPS** (78.260% of dense peak) on the
+H100 NVL at 400 W. Spread 0.324%, median 1408.58 MHz and 367.02 W,
+maximum 66 °C and 1.98390 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.867376, 6.897619 s.
+Measured times in seconds were 6.919129, 6.941593, 6.930076, 6.931410, 6.923068.
+The median was 6.930076 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 2.599 TOPS behind
+the four-band control and 5.559 TOPS short of promotion. It was 4.015 TOPS behind control e727cfea.
+Restore the original ordering of the eight groups.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** After choosing the channel order inside each group of 512, minimize switching at all remaining K32 transitions in both visit directions by permuting whole groups. Reuse the column distances and search all eight factorial arrangements before packing the weights. This leaves every intra-group K32 link and row cycle unchanged. The host model predicts under one bit per comparison, so I expect any gain to be below one TOPS.
+
+## 2026-12-24 · Paired proposal with the original projection storage
+
+**Selection.** Retain the constructor in 1efdd834 and return to one raw output per strip.
+With CUDA 13.4.92, 66 of 67 normalized device functions match. Only the
+persistent channel constructor changes. Its static instruction count
+went from 6392 to 6304. No stack or spills.
+
+The first test of the ring changed the site and lifetime of every
+regular projection sum. Its score was 1.053 TOPS lower than e727cfea.
+The new constructor changes the channel order in every layer and could
+also affect the sustained frequency. I kept it fixed for this test
+and turned off TPOW_HEAD_PAGES. The first 12 square L3 producers
+for a row again use one warpgroup in step 12 to write zeros at the
+full destination. The read of the previous projection and its
+conversion inside L3 disappear. The full-row publication orders
+these writes before the projection. The supplemental sums are
+cleared at launch and the standalone path at bundle entry.
+The two digest paths get an empty compressed prefix. Every digest
+is still computed on the high bytes of the exact 16-column sums.
+
+This completes a two-by-two comparison. The four settings are
+the original and the paired constructor, each with a choice between
+a separate raw output for every unit and immediate reuse of slots.
+I compiled the raw output version against the original constructor.
+The original comparison for code generation includes all the
+disabled experiments through e727cfea. The single changed GPU
+function is the constructor. The code generated for all post-pack
+GPU operations matches the earlier raw-output comparison.
+The diagonal prices and the tests for them are those of the previous
+entry. The CPU sweep over diagonal weights 0, 4, 8, 12 and 16 found
+the lowest weighted distance at eight, with all five cases agreeing
+with 144 digest values. The absolute gain over the row-only price
+was 3.111 bits in that model. A lower estimate is no guarantee of
+a higher official score.
+All host layout tests, both vector suites and repository checks passed.
+Use the same sanitized commands as 1efdd834 and 5bc3d6c8 below.
+
+**Ranked result.** Submission `c3d3a83e-d677-4592-b704-d1d5a168e785`
+(`0d41546d78d8dfae1623f293c7ebaaa0f4cbb1de`)
+measured **1309.662 TOPS** (78.399% of dense peak) on the
+H100 NVL at 400 W. Spread 0.091%, median 1416.69 MHz and 366.28 W,
+maximum 66 °C and 1.98474 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.877905, 6.898140 s.
+Measured times in seconds were 6.916549, 6.917796, 6.917071, 6.922880, 6.920937.
+The median was 6.917796 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.278 TOPS behind
+the four-band control and 3.238 TOPS short of promotion. The change was -1.694 TOPS versus
+e727cfea and +1.024 TOPS versus 1efdd834.
+Use e727cfea as the next comparison. The four settings below
+have independent trial inputs. The largest score alone does not
+establish a repeatable advantage.
+
+| Storage | Original assignment | Paired assignment |
+|---|---:|---:|
+| Per strip | 1311.356 | 1309.662 |
+| Eight slots | 1310.303 | 1308.638 |
+
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** With the new diagonal and row costs fixed, restore the original per-strip sums and the full-width reads in both digests. This removes 48 static instructions in the closing square and 56 in the opening side. If the delay seen for 5bc3d6c8 repeats, the shorter path might recover about one TOPS. It gives up the reduced memory traffic of the ring.
+
+## 2026-12-24 · Favor the two adjacent output row pairs
+
+**Selection.** Use coefficients 48, 20, 48, 12 for rows and 8 for K+16 diagonals during group formation on 5bc3d6c8.
+With CUDA 13.4.92, 66 of 67 normalized device functions match. Only the
+persistent channel constructor changes. Its static instruction count
+went from 6392 to 6304. No stack or spills.
+
+In akki-rock05's 1d741d4e, matching output rows zero and one,
+and rows two and three, had a greater effect in a synthetic
+measurement than matching opposite rows. I am testing a different
+set of weights for this purpose in the shorter search of e727cfea.
+The four coefficients 48, 20, 48, 12 sum to 128. They replace
+35, 31, 34, 24 in D4. They also replace the 17, 17, 17, 13
+approximation that the initial packing applied with 13 on the
+longest edge. There is no additional assignment kernel.
+
+For consecutive edge distances x,y,z,t let u=x+z and v=y+t.
+Dividing the weights by four gives 12,5,12,3. There are two
+choices for which opposite edges get 12. The two other edges
+get 5 on the shorter and 3 on the longer one. This reduces the
+eight possible orientations to
+
+    3*(u+v) + min(9*u+2*min(y,t), 9*v+2*min(x,z)).
+
+Multiply this by three and subtract eight times the sum of the
+four vertex prices. The ratio follows from the average coefficient
+of eight after dividing by four. Each input price has at most
+ten bits. The score is at least -32736 even at four prices of
+1023. The common addition of 65536 on the winning key is safe.
+The two larger weights remain on the same pair positions in
+the orientation chosen later for each group.
+
+The mean over orientations has coefficient 32 on every edge.
+Its difference from the minimum costs at most (12+20)*255.
+Half the difference is the discount. The common shift of 4096
+covers all 4080 units. Any two orientations differ by at most
+64*255, so every shifted penalty is at most 20416. In the main
+search the four row links and four column links add at most
+30600. At closure the eight row links add at most 28560. Both
+cases fit unsigned 16-bit lanes. For the optional search with
+two column endpoints there is already code to add two separately
+packed values after splitting them. Enable that path for the
+new coefficients as well. The one-target option stays off here.
+
+I first disabled the additional diagonal score discussed below.
+The first host check examines the sixteen corners of the four
+byte ranges and 65536 further samples. It enumerates the eight
+rotations and reflections, uses three price totals, checks the
+reduced formula, and sees the maximum 16320 spread and 4080
+discount. The second comparison uses eight seeds of consecutive
+bytes and all four outputs of the modeled constructor. Within
+one model, the table is the mean of unrounded Hamming distances
+in bits between rows or columns of 4096 bytes. Continuation rows
+are weighted 11 for the rotated neighbor and 3 for the aligned
+neighbor. The serial column mean is over the three layers with
+a successor in the large matrices, excluding group boundaries.
+Both models use the same new weights for the last column of
+results. Each of the 32 modeled layers contributes equally there.
+
+| Constructor | Adjacent pairs | Other cycle links | Continuation rows | Serial columns | Weighted mean |
+|---|---:|---:|---:|---:|---:|
+| Previous | 16096.540 | 16121.239 | 16291.953 | 16272.952 | 16179.792 |
+| Paired | 16073.378 | 16159.371 | 16297.926 | 16278.200 | 16177.381 |
+
+The two priority links improve by 23.162 bits. The three other
+columns of link distances worsen. The weighted mean decreases
+by 1.339 to 3.214 bits on individual layers. The CPU model
+breaks concurrency ties deterministically. I use this to assess
+the direction of a layout change. It cannot tell me how much
+power the GPU will draw. Both runs matched 144 reference digests.
+For the full comparison run the host command twice with
+TPOW_CHECK_ARC set to zero and one, use -O3 without sanitizers
+with TPOW_CHECK_DIAGONAL=0 and change range(1) in the Python loop to range(8).
+
+I used a further degree of freedom during proposal generation.
+The two opposite positions in each group differ by bit one of
+the logical index. The packed K coordinate differs by 16. The
+rotations and reflections preserve the two diagonals, even when
+the group is moved. Dadon fd873ea6 included this term in a later
+24-way refinement. Here it directly influences which four rows
+go together. A new group which wins on the row score can keep
+the same opposite pairs with poor column scores through every
+later orientation. The proposal stage can still change them.
+
+For the walk a,b,c,d I add 6 times the sum of column distances
+a-c and b-d to its proposal key. This is weight 8 in the same
+scale as the four row coefficients. W2, W3 and W4 already have
+column tables built before this launch. P4 has no such table and
+takes the row-only score. Each group of eight lanes holds c fixed
+and owns up to eight choices of d. Each lane looks up b-d and
+also gets one possible a based on its lane number to look up a-c.
+A shuffle in each inner iteration supplies that a-c distance to
+all eight lanes. No new temporary arrays or global barrier are
+needed. The worst additional price is 3060 for this weight and
+9180 at the largest compiled option. The widened proposal key
+still orders all costs. The orientation penalties do not include
+this invariant term.
+
+The CPU test verifies all 4096 coordinate identities, all 32768
+lane selections and 65536 diagonal price pairs. I compared
+weights 0, 4, 8, 12 and 16 in the constructor over the same eight
+seeds. All five matched 144 digests each. For the three layers
+with a large successor, I counted each diagonal once with weight
+eight when evaluating every result. The K32 terms and row weights
+are as above. These are unrounded mean distances over 24 samples.
+
+| Diagonal weight in proposal | K16 distance | Adjacent pairs | Other cycle links | Weighted mean with K16 |
+|---:|---:|---:|---:|---:|
+| 0 | 16383.820 | 16073.498 | 16159.334 | 16199.927 |
+| 4 | 16324.732 | 16074.261 | 16164.997 | 16197.237 |
+| 8 | 16282.430 | 16075.987 | 16176.735 | 16196.817 |
+| 12 | 16255.478 | 16078.441 | 16187.824 | 16197.460 |
+| 16 | 16238.306 | 16081.050 | 16196.941 | 16198.355 |
+
+The selected price 8 saves 101.390 bits per diagonal relative to
+the paired proposal without the diagonal term. It costs 2.488 bits
+per hot pair. The combined improvement was 2.498 to 3.642 bits on
+every layer in this test. Increasing the weight to sixteen causes
+greater losses on the other links. The variant at zero in the
+offline CUDA build used 6,280 instructions in the constructor.
+Weight eight uses 6,304 with the same flags and no spills. These
+are compile and CPU results. There are no GPU measurements for
+individual prices. To reproduce this comparison leave
+TPOW_CHECK_ARC=1 and set TPOW_CHECK_DIAGONAL to each table value.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -DTPOW_CHECK_ARC=1 -DTPOW_CHECK_DIAGONAL=8 -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-arcs
+python3 - <<'PY'
+import subprocess
+for s in range(1):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-arcs', seed], input=''.join(rows), text=True, check=True)
+PY
+
+```
+
+**Ranked result.** Submission `1efdd834-507f-4a52-95a3-7fd6e8eb0855`
+(`1bd3283ad2194a8e17256d0e0a37d20d3bfd15f1`)
+measured **1308.638 TOPS** (78.338% of dense peak) on the
+H100 NVL at 400 W. Spread 0.305%, median 1414.05 MHz and 366.22 W,
+maximum 66 °C and 1.98451 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.876211, 6.898064 s.
+Measured times in seconds were 6.915106, 6.929560, 6.908502, 6.923210, 6.926065.
+The median was 6.923210 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.302 TOPS behind
+the four-band control and 4.262 TOPS short of promotion. The change was -1.665 TOPS versus
+5bc3d6c8 with identical projection storage and -2.718 TOPS versus
+e727cfea. Test the same constructor with the earlier projection storage.
+All trials use independent seeds.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Favor the adjacent pairs of output rows using weights 48, 20, 48, 12. During group formation also charge eight for the two K+16 diagonals that this choice fixes in the next matrix. Their distances are invariant under the later rotations and reflections. Early pricing could reduce switching at those links without another placement pass.
+
+## 2026-12-24 · Eight strips of projection sums in existing X1 pages
+
+**Selection.** Place eight 96 KiB strips in the unused input sectors and use a five-visit delay on e727cfea.
+With CUDA 13.4.92, 52 of 67 normalized device functions match. A new constant
+table also shifts some unchanged expressions. Static instruction counts
+were 4440 to 4488 in the closing square, 8208 to 8264 in the opening side
+with the deferred digest, 4560 to 4528 for the final digest and 160 to 296
+for the clear kernel. In the closing square the number of IGMMA
+instructions is still 152 and there are still 11 REDG instructions.
+No stack or spills. These are counts in the static disassembly.
+
+Meganpark980320 (96bbd2ae) proposed one extra page near L4, eight
+strips, a five-visit delay and one-step packing. Dadon (21fe093e) used
+it with contiguous weight storage. I kept the timing and instead placed
+two strips on each of the last four X1 pages. This reuses the measured
+placement bits without enlarging the compact pool. The original L3
+ownership comes from fd873ea6. This test does not include the new
+assignment auction or producer delays of other variants.
+
+Each 1 MiB half page contains eight slices of 32 sectors. Depending
+on its placement, X1 occupies a subset of 4 through 27. I give each
+slice three pairs of head units. The first sectors of the candidate
+sector pairs are 0, 2 and 30. Choose the low sector bit so that the
+parity of the sector number under mask 0xab agrees with the measured
+bit for the page. A strip has 24 sectors of 4 KiB, one pair of 2 KiB
+units per sector. An eight-entry base table includes the page bit.
+A 48-entry table holds the parity-corrected relative offsets for bit
+zero. XOR makes the final address before indexing the vector. All
+the regular sums together use 768 KiB. Supplemental Y3 ends within
+the first three MiB after the main ring. The earliest extra sector
+is at least eight MiB beyond the main ring. X1 may be active when
+the prior digest is consumed, so disjointness also matters then.
+
+The compact prefix uses the beginning of part[0]. A regular visit has
+48 units. For R regular visits, the first R-5 visits take 512 bytes
+per unit in the prefix. The remaining five visits keep their original
+sums in the paged ring for the digest. Supplemental rows still start
+at byte R*48*2048. Both digest readers use the same tail test. The
+standalone path has a zero prefix and uses ordinary sums throughout.
+A full 39-grid bundle has 9,988 regular visits and 308 supplemental
+packets. Packing 479,184 units reduces the bytes requested by the
+digest alone by 701.93 MiB. L3 now reads, clears and packs these
+sums. This is a byte count and does not predict actual HBM traffic.
+
+WG1 completes its reductions for strip s before it arrives at barrier
+15 in s+1. WG2 waits there in step zero of s+2. Barriers 9 and 10
+then join WG2 and WG0 in s+2. This also covers their own reductions
+of s. Warp zero returns the Y3 credit at step ten of s+3. Before
+step 15 of s+4, L3 has acquired all 16 such credits for its row.
+At step three of s+5 one thread owns each aligned 16-byte vector.
+Its load and clear precede publication of that output row, before
+any reduction for s+8. The paged path needs no additional barrier
+five. This argument depends on the interleaved turns and full-row
+acquire. The compile-time guards require both.
+
+The first version had an eight-byte spill. Shortening the L3 preload
+from ten pairs to nine or eight produced 24 or eight bytes of spills.
+The eight-byte value in the disassembly fed the one-time W4 bias
+transfer. Keeping the offset inside the elected issuer removed this
+spill with both tested projection schedules. I kept all ten L3
+pairs. Keeping the extra synchronization for the legacy short ring
+in the paged case gave 4,504 instructions in the closing square.
+The version using the existing turn barriers has 4,488.
+
+The sanitizer test checks 12,582,912 vector addresses under 256
+placements. It covers all 10,296 visit counts, including the 33 with
+no supplemental work, and verifies 2,463,120 tail unit locations.
+A model tracks completed reductions visible to each warp through the
+turns. There were 123,492 successful completion checks. Dropping
+one visit from the delay leaves WG1 unaccounted for in that model.
+The arithmetic test checks 6,291,456 paired additions against separate
+signed sums and compares 196,608 packed words with the scalar output,
+including extremal contributions and repeated reuse of every slot.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/head_slots_test.h -o /tmp/head-slots
+/tmp/head-slots
+
+```
+
+**Ranked result.** Submission `5bc3d6c8-575c-4456-89f8-580db06eb9f0`
+(`b572afd09f3185d061146e76598156e6e17ca97d`)
+measured **1310.303 TOPS** (78.438% of dense peak) on the
+H100 NVL at 400 W. Spread 0.368%, median 1413.65 MHz and 366.03 W,
+maximum 66 °C and 1.98584 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.875407, 6.896978 s.
+Measured times in seconds were 6.903938, 6.929395, 6.913960, 6.916834, 6.914412.
+The median was 6.914412 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.363 TOPS ahead of
+the four-band control and 2.597 TOPS short of promotion. It was 1.053 TOPS behind control e727cfea.
+Keep the eight new slots for the combined comparison. The gap is
+within the observed spread. The change to channel assignment is
+independent of where the sums are stored. Compare that run with
+both this entry and e727cfea.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Keep eight strips of regular projection sums in unused 4 KiB sectors of the existing X1 pages. Five visits after the reductions, have L3 read, clear and requantize the strip into the first quarter of its original space. This should let the digest load a quarter of the bytes for most rows while preserving the original page allocation and all handoffs.
+
+## 2026-12-24 · Three retained and two temporary projection pairs
+
+**Selection.** Retain three pairs and read two more in step fifteen on e727cfea.
+With CUDA 13.4.92, 66 of 67 normalized device functions match. Only the
+closing square changes. It uses 168 registers and 4448 static instructions
+versus 4440 in the control. No stack or spills. From the last wait to
+the first projection multiply there are 278 instruction slots instead
+of 285, with three 64-bit bias reads and twelve 128-bit reads.
+
+In 0e6adce4, 0x471 retained five bias pairs across visits of L4
+and read three new pairs at step fifteen. My e727cfea uses a
+different layout, four retained pairs and a second bias view
+where pairs eight through thirty-one can be read two at a time.
+The two schedules leave different amounts of register space.
+
+I kept the second view and tried shortening the time each
+additional pair is live. For the selected build, pairs zero
+through two are read once on the first visit and held as long
+as the column stays fixed. Pairs three and four are issued during
+step fifteen on every visit. This is after the warpgroup that
+loads W5 has issued its request and before the last wait for the
+main multiply. Pairs five through seven have the original single
+reads during conversion and the rest have the same 128-bit reads
+as e727cfea. All of these indices are zero-based.
+
+For a regular square with no spills I wanted to measure the
+distance between the final WARPGROUP.DEPBAR and the first small
+IGMMA of the projection. The original build used 285 static
+instruction positions in that interval. Moving some reads to
+step fourteen seemed promising, but the third warpgroup skips
+the release block on an even step. A first compile-only version
+put the two additional reads in that skipped block. I discarded
+those variants with any reads at fourteen and recompiled with the
+loads ahead of that branch. No invalid variant was run on device.
+The selected implementation uses only step fifteen for the
+temporary pairs. All three groups visit its release block.
+
+Here is the offline CUDA 13.4.92 screen. The first six rows put
+the reads before the release branch. The other step-fifteen-only
+versions put them inside that branch after the W5 issue. The
+2/2/4 row also issues before the branch. Spilled bytes are per
+thread in each direction as reported by ptxas. The builds with
+three held pairs and new reads at step fifteen were rechecked on
+30503fe8 with no step-fourteen code.
+
+| Held | At 14 | At 15 | Spill bytes | Interval |
+|---:|---:|---:|---:|---:|
+| 4 | 2 | 2 | 12 | 287 |
+| 4 | 0 | 4 | 12 | 287 |
+| 4 | 1 | 2 | 12 | 291 |
+| 4 | 1 | 1 | 24 | 294 |
+| 4 | 0 | 2 | 24 | 294 |
+| 4 | 0 | 1 | 8 | 280 |
+| 4 | 0 | 4 | 12 | 285 |
+| 2 | 0 | 6 | 8 | 282 |
+| 2 | 0 | 4 | 8 | 283 |
+| 2 | 2 | 4 | 8 | 282 |
+| 3 | 0 | 2 | 0 | 278 |
+| 3 | 0 | 4 | 20 | 294 |
+| 3 | 0 | 5 | 8 | 288 |
+
+I selected the version without spilling. The shorter interval
+is a static difference. It does not account for the scoreboard
+or the extra read needed on each visit when one fewer pair
+persists. The host test checks 3145728 words over 64 allocations
+of the first eight pairs, both orders within each pair, four visits,
+32 lanes and three warpgroups. It would miss 28416 temporary pairs
+at the discarded location, summed over these configurations.
+The same test checks projection barriers, the dependency graph
+and all 82360 row transfers on 10295 turns.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -std=c++17 -O3 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/l4_turn_test.h -o /tmp/l4-prefetch
+/tmp/l4-prefetch
+```
+
+**Ranked result.** Submission `e1dcbc22-84e9-46ff-91ce-a96a5ab14c1f`
+(`3a26df7c002a9186d87dce3f18defbbe65a57ec2`)
+measured **1309.244 TOPS** (78.374% of dense peak) on the
+H100 NVL at 400 W. Spread 0.299%, median 1410.00 MHz and 367.03 W,
+maximum 66 °C and 1.98524 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.877550, 6.890679 s.
+Measured times in seconds were 6.926681, 6.936181, 6.915421, 6.920005, 6.915984.
+The median was 6.920005 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.696 TOPS behind
+the four-band control and 3.656 TOPS short of promotion. It was 2.112 TOPS behind control e727cfea.
+Restore four fixed pairs and no temporary pairs.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Combine three permanent pairs of projection bias with two new pairs read during the last multiply, immediately before the final wait. This leaves an additional pair of registers available during most of L4 while making five pairs available for the conversion. The wide reads that begin at pair eight remain in the conversion.
+
+## 2026-12-24 · Cache 128 output bases and hold thirteen bias pairs
+
+**Selection.** Keep 64 bases at each phase and 13 pairs on e727cfea.
+With CUDA 13.4.92, 66 of 67 normalized device functions match. Only the
+opening square changes. It uses 168 registers and 3776 static instructions
+versus 3768 in the control. No stack or spills. Its L1 conversion issues
+19 bias reads after the last wait and L2 still issues 22.
+
+The L1 regular square stores two visits to alternating addresses.
+LotorSec cdcece41 saved a base per parity in the space behind the
+stage barriers. In f984c9f0 and the later 1c914214, 0x471 stored
+one pointer for each warp and phase in the second bias tile. That
+placement is also suitable for a table indexed by the low thread
+bits. The change here puts the lane-dependent swizzle and the
+offsets of the first two warps inside the pointer itself.
+
+At entry, the first 128 threads each initialize one 64-bit pointer.
+The high bit of that thread index chooses a phase, the low six
+bits give its swizzled vector address in the first two warps.
+Every thread participates in the existing cluster barrier before
+the lookup. The pointers take exactly the 1024 bytes after the
+regular bias tile. The only bias transfer on this role uses bank
+zero. This is disabled when the coordinate table from my joint
+issuer experiment uses the second bank. Neither the other square
+role nor the middle or side uses the pointers.
+
+For thread t, adding 64 to the low seven bits while staying in
+one warpgroup adds 32 rows to the address calculation. At width
+64 this adds 2048 bytes. The swizzle XOR uses bits three places
+above bits 4 and 5, so it leaves this translation unchanged.
+Each higher warpgroup adds 8192 bytes. The lookup in step two
+therefore uses index 64*(visit mod 2)+(t mod 64). Add 2048 for
+thread bit six and 8192 times the warpgroup number. No pointer
+is narrowed. The tests include a carry at a 32-bit boundary.
+The 32-lane comparison uses an additional 1024-byte displacement
+for thread bit five.
+
+Here are the first CUDA 13.4.92 builds on e727cfea. The conversion
+count is the number of pair reads after the last wait in the L1
+part, including those before the first conversion. The full
+instruction count includes initialization and L2 as well as L1.
+
+| Table width | Pairs at 14 | Registers | After wait | Outcome |
+|---:|---:|---:|---:|---|
+| 0 | 10 | 165 | 22 | 3768 instructions |
+| 0 | 12 | 168 | 20 | 3760 instructions |
+| 0 | 13 | 168 | | 12 bytes of spill stores and 20 of loads |
+| 32 | 12 | 168 | 20 | 3776 instructions |
+| 64 | 10 | 165 | 22 | 3784 instructions |
+| 64 | 11 | 166 | 21 | 3784 instructions |
+| 64 | 12 | 168 | 20 | 3784 instructions |
+| 64 | 13 | 168 | 19 | 3776 instructions |
+| 64 | 14 | 168 | | 12 bytes of spill stores and 20 of loads |
+
+In all builds the prefix is loaded in step fourteen on every visit.
+It remains in registers until conversion. The total load count for
+bias is unchanged. The selected setting is the longest tested
+spill-free prefix. In
+that first build the first two L1 stores were at slots 91 and
+105 relative to the final wait, instead of 89 and 93. The last
+store moved from 307 to 301, versus 299 with twelve pairs and
+the original two register offsets. This is static scheduling
+evidence. The new shared read and the cost of the longer prefix
+could offset the saving of three reads in the conversion.
+
+The CPU check compared 1179648 addresses for each combination of
+two widths and five Y1 overlaps. It enumerates all 384 threads,
+four row groups, sixteen column groups, six visits from both ends
+of a full bundle and eight stores per thread. All 11796480 address
+comparisons passed with ASan and UBSan. I extended the prefix
+pair check through thirteen and verified 32768 bias components.
+The existing conversion check also covers every prefix length
+from 8 through 16 for 4423680 outputs.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for h in 4 6 8 10 12; do
+  for i in 5 6; do
+    clang++ -std=c++17 -O3 -Wall -Wextra -Werror -DTPOW_Y1_OVERLAP=$h -DTPOW_DST_LANES=$i -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/destination_test.h -o /tmp/warp-slots
+    /tmp/warp-slots
+  done
+done
+```
+
+**Ranked result.** Submission `bfb7f801-1848-432a-a852-678188a58526`
+(`2a7b36060a0a2d246db2b2ccb16d2ad43f4c35a6`)
+measured **1308.786 TOPS** (78.347% of dense peak) on the
+H100 NVL at 400 W. Spread 0.255%, median 1412.64 MHz and 366.05 W,
+maximum 66 °C and 1.98485 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.873588, 6.892930 s.
+Measured times in seconds were 6.929102, 6.916618, 6.911433, 6.924612, 6.922427.
+The median was 6.922427 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.154 TOPS behind
+the four-band control and 4.114 TOPS short of promotion. It was 2.570 TOPS behind control e727cfea.
+Return to the two offsets and ten early L1 pairs.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Give the regular L1 square one base per lane of the first one or two warps at both parities. The other warps differ by fixed offsets. Place these pointers in the idle second 1 KiB bias bank at startup and look up a single address at step two. Check if taking two displacements out of the register allocation allows more bias pairs to be read before the final wait.
+
+## 2026-12-24 · Read the third bias tail at double width
+
+**Selection.** Read doubled pairs after ten single pairs on e727cfea.
+With CUDA 13.4.92, 63 of 67 normalized device functions match. The changes
+are in the L3/L4 kernels and the weight pack. No stack or spills.
+
+| Shape | Static instructions | LDS.64 | LDS.128 | IGMMA |
+|---|---:|---:|---:|---:|
+| Side | 5480 to 5464 | 72 to 28 | 14 to 36 | 152 |
+| Middle | 2224 to 2216 | 32 to 10 | 1 to 12 | 80 |
+| Square | 4440 to 4432 | 40 to 18 | 13 to 24 | 152 |
+
+The weight pack for layer 3 already has the destination row number,
+the bias word with the folding correction, and the optional low-bit
+swap from the standard layout. Keep that view and make one additional
+16 KiB view at an offset of 4096 words for the pipeline. Within each
+256-word tile the first 80 words are unchanged. Only the transformation
+of the remaining 176 words applies. The second view is ready before
+the device starts reading the bias for this seed.
+
+For pair p and lane index i modulo four, the two word positions start
+at 8p+2i below the boundary. From pair 10 onwards the start is
+16 floor(p/2) + 4i + 2(p mod 2). The rule never changes the low bit.
+The even pair and the next odd pair for that lane make up an aligned
+16-byte load from shared memory. The two 32-bit components keep their
+order for the existing register-bank swap. All four 64-channel groups
+still map to themselves, including the group containing pair ten.
+
+The first visit in the regular square loads ten pairs into registers
+before the last wait. The middle holds six. The side path here holds
+two, and the supplemental roles can switch tiles. In all cases a
+register hit takes precedence, a miss before ten uses an ordinary
+64-bit read, and a miss starting at ten uses one half of the 128-bit
+load. No new registers are carried between visits. Every shape keeps
+the same number of 32-bit bias values and the same transfer into
+shared memory. The only extra global allocation is the second view.
+
+In the compile study for ae9bce37, grouping all pairs in L3 produced
+a 96-byte stack on one configuration. I kept that change disabled.
+In e727cfea a partial view in the projection reduced issue slots
+without a spill. The recent 391eb159 uses the same idea in a
+conversion scheduled with lookahead. Here the original third
+layer has no lookahead, and I want to test the separate question
+of which loads it is safe to combine after its retained values.
+There is no change to the L3 instruction order specified for the
+matrix products or the L4 projection code in the source.
+
+In the first CUDA 13.4.92 experiment against 391eb159 the square
+went from 4440 to 4432 instructions, the middle from 2224 to 2216,
+and the side from 5480 to 5464. All four changed functions fit
+without a stack or spill. The two views of layer 3 matched by
+address for both low-bit swaps, all three prefix lengths and all
+even boundaries from 10 through 32 under ASan and UBSan. Each
+boundary covers 8192 word comparisons per prefix. The conversion
+test also checks all four output groups, including the 393216
+bytes checked across two layouts and reset masks.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for i in 10 12 14 16 18 20 22 24 26 28 30 32; do
+  clang++ -std=c++17 -O3 -Wall -Wextra -Werror -DTPOW_L3_PAIRS_BASE=$i -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/opening_store_test.h -o /tmp/third-pairs
+  /tmp/third-pairs
+done
+```
+
+**Ranked result.** Submission `443f8e30-5093-46b2-8b76-ee8f49b36858`
+(`4801c367e015d62b647ee6547f7d0ccdcecee477`)
+measured **1310.088 TOPS** (78.425% of dense peak) on the
+H100 NVL at 400 W. Spread 0.184%, median 1413.04 MHz and 366.27 W,
+maximum 66 °C and 1.98449 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.868455, 6.896248 s.
+Measured times in seconds were 6.909617, 6.918666, 6.911672, 6.915549, 6.922343.
+The median was 6.915549 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.148 TOPS ahead of
+the four-band control and 2.812 TOPS short of promotion. It was 1.268 TOPS behind control e727cfea.
+Restore the ordinary third-layer reads.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** For the L3 conversion alone, keep all ten early bias pairs in their original positions and read adjacent pairs in one aligned shared load later in the conversion. The full wide L3 view sometimes spilled on earlier builds. The split should remove up to eleven load instructions in a regular conversion on the current projection schedule, without increasing persistent register pressure.
+
+## 2026-12-24 · Choose both ends of a K32 link at once
+
+**Selection.** Run two four-color passes over the pairs on e727cfea.
+With CUDA 13.4.92, all 67 normalized device functions of the control match.
+The added function has 568 static instructions, 32 registers and 2048 bytes
+of shared allocation according to cuobjdump. No stack or spills.
+
+In dadon's fd873ea6, two passes of individual four-channel orders
+price K32, K16, K8 and K4 at 16, 16, 4 and 2. My 521635c3 tried
+moving complete groups on cycles at K32 weight 12. Here the groups
+stay fixed. Use dadon's weights and solve for both orders together
+for every pair of consecutive groups 2u and 2u+1.
+
+The neighbor from the same panel is inside the pair. All other
+neighbors have a different color. Color bit zero is bit zero of u.
+Color bit one is the XOR of bits one through three of u.
+
+* An adjacent row step flips bit zero, including the wrap.
+* Either of the two shorter external column links flips one of bits
+  one and two. The link at 16 stays within one group.
+* The remaining serial neighbor moves by 8 or 24 in pair units.
+  Bit three flips and the lower three bits stay fixed. Missing
+  endpoints contribute zero. This also covers W4 in reverse.
+
+Each block starts with both original orders. Each warp independently
+computes its 24 costs with the mutual K32 term removed. Save the
+48 prices in shared memory. The two warps now read the same 4 by 4
+table of mutual distances, using opposite row orders. In lexicographic
+order, permutation 23-a maps every index to the complement of the
+one given by a. In warp one, reverse the row bits once with a shuffle
+by XOR 12, then both warps can use the same twelve constant index
+sequences. Each lane owns one of the 24 orders of the second group.
+Adding the four distances completes the cost. The first 24 lanes
+of each warp cover the full product with no duplicated entries.
+
+The integer key reserves ten low bits for the two ranks. The worst
+cost is bounded by 255 times (2*(124+112+32+24)+12*16), below 2^22.
+Ties favor the original order when it is a minimizer. Two further
+shared words hold the warp minima. At the final layer there is no
+successor column table. Independent row minima suffice there. All
+64 threads participate in both block barriers, and each original
+channel remains present in a register until the final selection.
+The following color and the weight repack run on the same stream.
+
+I compared one, two and three passes on the host. The initial CPU
+builder orders concurrent proposals by index, uses weight 16 and
+two rounds of exchanges. The proxy uses rounded byte distances to
+make the choices and unrounded bit counts to report progress. The
+test walks the physical links independently and checks the exact
+change after each color. It verifies all 512 pairs, in both panel
+orders, and all 24 permutations. This models ordering effects
+without assuming a particular order of GPU atomics.
+
+Mean reduction in weighted distance per comparison for P1 through
+P3, over 24 samples from eight seeds, starting from 16223.401120.
+
+| Pass | Separate | Joint | Pairs improved in this pass | Blocked individually |
+|---:|---:|---:|---:|---:|
+| 1 | 0.270004 | 0.277265 | 744 | 26 |
+| 2 | 0.296697 | 0.311467 | 132 | 6 |
+| 3 | 0.298834 | 0.317006 | 19 | 2 |
+
+After two passes the joint search beat the independent one in 18
+of 24 comparisons. In 32 cases over those two passes neither side
+alone could lower the rounded cost but both could. For P4 both
+methods reduced the mean by 0.014719 from 16153.886793 after two
+passes. The third pass gave little extra benefit. Use two passes.
+The net distance change is very small, about 0.002 percent. It
+does not measure savings on the board.
+
+The first version evaluated all orders from their ranks at runtime.
+CUDA 13.4.92 produced 800 static instructions. Using the complement
+identity reduced that to 568 with the same 32 registers. This
+saves 232 static instructions in the new kernel. The source declares
+200 shared bytes. The device allocation is rounded up. Both the
+two-pass and three-pass host permutations passed 144 digest checks
+each, using -O3 and range(8) in the commands below.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -DTPOW_CHECK_DUAL -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-coupled
+python3 - <<'PY'
+import subprocess
+for s in range(1):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-coupled', seed], input=''.join(rows), text=True, check=True)
+PY
+
+```
+
+**Ranked result.** Submission `30503fe8-2a11-4e39-866e-268c54ae382a`
+(`48e6d45b1de5dd8707207f95075f5967fd1eb98d`)
+measured **1309.725 TOPS** (78.403% of dense peak) on the
+H100 NVL at 400 W. Spread 0.265%, median 1413.65 MHz and 366.03 W,
+maximum 66 °C and 1.98454 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.870714, 6.894093 s.
+Measured times in seconds were 6.923532, 6.905200, 6.911992, 6.920598, 6.917463.
+The median was 6.917463 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.215 TOPS behind
+the four-band control and 3.175 TOPS short of promotion. It was 1.631 TOPS behind control e727cfea.
+Disable the joint search after the exchanges.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Minimize the price of a pair of adjacent groups at once. The two groups share four physical K32 links. Optimizing each separately can leave both unable to change without the other. Visit the 576 joint choices with two warps and 200 bytes of shared memory per pair. The aim is to reduce switching in the weights while leaving the four dense products and all activations unchanged.
+
+## 2026-12-24 · All 960 K links with 17-bit prices and a longer search
+
+**Selection.** Test weight 24 with 15 rounds and 8/14 refinements on e727cfea.
+With CUDA 13.4.92, 65 of 67 normalized device functions match. All the
+matrix and output functions are unchanged. The two differences
+are in the channel assignment. The new persistent instantiation has
+7080 static instructions. Both exchange scorers have 496. No stack or spills.
+
+In 68d71756 akki-rock05 uses K32 weight 24 with 15 search rounds
+and 8/14 local refinements. Their 22134b64 adds the full closing
+calculation. I also looked at their later use of these settings
+with interleaved projection in 7ac296cb-92c5-4e7b-948e-a764d775ba27.
+That entry was cancelled and its attribution lookup returned HTTP
+404. The settings and full closing algorithm are credited directly
+to the two earlier public implementations. I use the
+same settings with the single-target wrap of my ebe68273, leave the
+two rounds of chain exchanges active and keep my P0 order. Launch
+and occupancy use the same search parameters. The exchanges use the
+new column weight.
+
+The earlier bound of 64770 at weight 16 no longer applies. At steps
+28 through 30 the link terms alone are at most 4*(14+2*24)*255 =
+63240 per rotation. Keep them packed in pairs of 16-bit lanes.
+Extract each field before adding up to 5618 for that rotation.
+At step 31 each half contributes at most 4*(14+24)*255 = 38760.
+The first half also has a rotation price. Remove the common shift
+from the first half while it is still packed. There is no borrow.
+Separately unpack both terms at the last addition. The result is
+at most 2*38760 + 3570 = 81090. Even the larger bound fits the
+19 bits available in the auction key. No approximation or saturation.
+In the extremal tests 98352 individual sums exceeded 65535.
+These are constructed bounds, not frequencies for random weights.
+
+An early CPU sweep mistakenly paired W1 rows with every column table.
+I discarded its numbers and fixed the loop to advance to the next matrix.
+The host study compares four weights for the same initial CPU groups,
+with full wrap and two exchanges each. It uses actual model matrices
+and scores the resulting permutation by walking unrounded distances.
+Across eight seeds of consecutive bytes, three neighboring layers
+per seed, the two middle columns below use a fixed evaluation weight
+for the K column distances. Lower is better in each column. These
+are mean weighted bit counts per comparison, excluding the constant
+physical wires outside the objective.
+
+| Search weight | Measured with 16 | Measured with 24 |
+|---:|---:|---:|
+| 12 | 16192.737263 | 16202.124065 |
+| 16 | 16192.380544 | 16200.415985 |
+| 20 | 16192.569097 | 16199.678464 |
+| 24 | 16193.035559 | 16199.582344 |
+
+The weight-24 option moves the average total column cost without
+the multiplier from 62456446.125 to 62407513.458. Weighted row
+cost increases from 2980136304.500 to 2981080203.583. Each of the
+24 comparisons prefers 16 under the first objective and 24 under
+the second. The proxy does not tell us the true power coefficients.
+All 144 digests with the weight-24 permutations matched the Rust
+reference. I used the following command with range(8) and -O3 in
+place of -O2 and the sanitizers for that screen. The host grouping
+is a serial model and does not simulate the GPU auction order.
+
+For 63d330bc the original constructor was 6392 instructions and
+106 registers. Full closing links with weight 16 gave 7088 and 108.
+Weight 24 with later unpack gave 7080 and 122 with either setting
+of the search rounds. Each used 48128 bytes of static shared memory.
+The first 15-round build instantiated two copies because the query
+and launch parameters differed. Matching the occupancy queries to
+the new launch removed the stale copy. The trials below use the
+same macro values for all three occupancy queries and the launch.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -DTPOW_CHECK_PRICE -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-cost
+python3 - <<'PY'
+import subprocess
+for s in range(1):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-cost', seed], input=''.join(rows), text=True, check=True)
+PY
+
+```
+
+**Ranked result.** Submission `1f1f2019-71fa-4158-a0e4-e3d79e8c755a`
+(`d83580e9fde39cd253453c2f83191a7dc9e29166`)
+measured **1309.616 TOPS** (78.397% of dense peak) on the
+H100 NVL at 400 W. Spread 0.176%, median 1412.84 MHz and 366.03 W,
+maximum 66 °C and 1.98539 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.877221, 6.897983 s.
+Measured times in seconds were 6.927741, 6.915532, 6.915879, 6.923574, 6.918042.
+The median was 6.918042 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.324 TOPS behind
+the four-band control and 3.284 TOPS short of promotion. It was 1.740 TOPS behind control e727cfea.
+Restore the shorter initial search with weight sixteen.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Raise the K32 weight to 24 while retaining the two exchange rounds and restoring the full closing links of ebe68273. At the higher weight a packed 16-bit charge can carry into its companion lane. Split the final additions, then compare the hit to row distances with the gain for column distances. On other layouts akki-rock05 reported about 0.3 TOPS above the family mean with weight 24 and more quad search. Measure the weight on the current layout. A sustained 0.5 MHz from less operand switching would give around 0.46 TOPS.
+
+## 2026-12-24 · Wide bias reads after step fourteen in the opening
+
+**Selection.** Keep the ten borrowed pairs and load two pairs at a time after them on e727cfea.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1672/3768/8208
+to 1664/3744/8200 static instructions. Of 67 normalized device instruction lists,
+63 match the comparison build. The maximum is 168 registers. No stack or spills.
+
+Bias loads issued before the first, second, third and fourth stores.
+The square has two static code regions. Both L1 and L2 use ten early pairs.
+The original loads are 64 bits and the new ones are 128 bits.
+
+| Region | Before | After |
+|---|---|---|
+| Middle | 9, 9, 22, 22 | 3, 4, 11, 11 |
+| Square A | 8, 8, 21, 22 | 2, 4, 11, 11 |
+| Square B | 8, 8, 22, 22 | 4, 4, 11, 11 |
+| Side | 9, 9, 22, 22 | 4, 4, 11, 11 |
+
+
+Under the older layout in ae9bce37 all entries were reordered in
+the online bias view. Its opening path had no four-group conversion
+and no lookahead between the four groups. With step 14 now borrowing
+the first ten pairs, change the layout only after those first 80
+words of each group of 256 words. This also keeps the saved register
+order for the prefix used by every shape.
+
+The code writes a second 16 KiB view per layer in the existing
+weight repack. The starting address of a pair of pairs is at a
+multiple of 16 bytes. The two words for a channel pair still have
+their original order including the optional low-bit swap. The host
+test walks all words of both 4096-element views under both swaps.
+The boundary is at an even pair, so an odd index in the reordered
+part always has its values already fetched by its even predecessor.
+The old and new views agree for the entire part used at step 14.
+There is no change to the original view or to the portable path.
+
+On 521635c3 I tested three starting points in the CUDA 13.4.92 VM.
+Static counts in order middle, square and side with no spills were
+
+* Reference 1672 / 3768 / 8208 with 22 remaining loads.
+* Index 24 gave 1672 / 3760 / 8208 with 18.
+* Index 16 gave 1672 / 3752 / 8200 with 14.
+* Index 10 gave 1664 / 3744 / 8200 with 11.
+
+In that screen, index 10 finished all the extra loads before the third
+store in each of the four static regions. The index 16 version left
+seven until later in the two regular shapes. This is measured in
+instruction positions. The issue order need not match completion time.
+Only the selected combination goes to the H100.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for i in 10 12 14 16 18 20 22 24 26 28 30 32; do
+  clang++ -std=c++17 -O3 -Wall -Wextra -Werror -DTPOW_OPEN_PAIRS_BASE=$i -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/opening_store_test.h -o /tmp/borrow-pairs
+  /tmp/borrow-pairs
+done
+```
+
+**Ranked result.** Submission `391eb159-a307-4025-830e-8922c3e22404`
+(`77569be1f289246b64ffdf98a9deecc531cbe3a4`)
+measured **1307.576 TOPS** (78.275% of dense peak) on the
+H100 NVL at 400 W. Spread 0.137%, median 1415.07 MHz and 366.22 W,
+maximum 66 °C and 1.98441 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.883060, 6.905327 s.
+Measured times in seconds were 6.930908, 6.921409, 6.923956, 6.930327, 6.928835.
+The median was 6.928835 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 2.364 TOPS behind
+the four-band control and 5.324 TOPS short of promotion. It was 3.780 TOPS behind control e727cfea.
+Restore the narrow reads in the opening.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Combine the early bias loads of 678e1b58 with a split bias strip like e727cfea in the first two layers. The former full-layout test ae9bce37 predated the fixed quarter loop and changed the earliest, register-sensitive portion too. Here keep the ten borrowed pairs unchanged. Reduce the warp instructions needed to read the other 22 pairs from 22 to 11, 14 or 18. Saving 40 exposed cycles per opening visit over about 87400 visits would represent 2.5 ms per trial, under 0.5 TOPS.
+
+## 2026-12-24 · Pack the origins of 32 Y2 strips into one lookup
+
+**Selection.** Use the packed word and a complete step-zero line on e727cfea.
+With CUDA 13.4.92, 61 of 67 normalized device instruction lists are unchanged.
+No stack or spills. These are counts in the static disassembly.
+
+| Kernel | Old | New | LDC before / after | POPC before / after |
+|---|---:|---:|---:|---:|
+| Opening middle | 1672 | 1672 | 22 / 22 | 1 / 1 |
+| Opening square | 3768 | 3760 | 45 / 45 | 2 / 2 |
+| Closing side | 5480 | 5472 | 99 / 99 | 19 / 19 |
+| Closing middle | 2224 | 1992 | 23 / 14 | 12 / 3 |
+| Closing square | 4440 | 4168 | 50 / 41 | 12 / 3 |
+| Opening side | 8208 | 8200 | 55 / 55 | 1 / 1 |
+
+
+The warm-up placement and the later mapping both already assemble a
+bit vector indicating the chosen page parity. Keep the existing vector.
+In a second view, the page for a 32-strip group starts at a multiple
+of 16 pages. Its start in 128-byte units has 18 low zeros. Place 16
+page bits in its low 16 positions. The last group uses the same padded
+bitmap as the allocator. Extract the page start, the five bits of the
+strip in its group, and the single bit at index floor(strip/2) mod 16.
+They occupy disjoint fields. The table has 322 words, 1288 bytes at K=39.
+
+One elected issuer retains the first line including plane offset for
+each regular L3 visit in the two larger cluster shapes. The first
+request is at startup or the last stage of the preceding visit.
+Scheduling uses an XOR by 14 and all regular input phases are zero.
+Using the difference from step zero therefore removes the turn from
+the expression. This uses the relation in 0x471's 9d481ea1 and the
+per-issuer reuse in toufic0710's 8e8f13b6. Generate the 16-bit phase
+pattern from the mask, including its parity for each of the 16 pair
+indices. Side visits can retain a tile on step zero. Keep evaluating
+their actual strip and panel for every request.
+
+On the e727cfea source I also generated the following sm_90a code in
+the offline CUDA 13.4.92 VM. All prototypes linked without spills.
+For each, this shows static closing side / middle / square counts.
+
+* Initial reference 5480 / 2224 / 4440.
+* A full 41184-byte table as in 0x471's 9f6a77b4 gave 5336 / 2136 / 4312.
+* Removing the compiler barrier on the strip index gave 5336 / 2120 / 4304.
+* Saving a second lookup in a register at loop entry gave 5336 / 2104 / 4296.
+* The compressed table with just the page origin kept at step zero
+  gave 5472 / 2112 / 4304. Keeping the full line gave 5472 / 1992 / 4168.
+
+These are compilation experiments. No H100 times for those prototypes.
+The address check below uses the functions from this submission, both
+parity flip options and four combinations of table users. Each case
+covers 31629312 blocks of 4096 bytes across four bitmaps including each
+one's complement, all 10296 strips, 32 panels, four rows and six planes.
+It checks both plane starts for the retained line and the last valid
+supplemental index at each length.
+
+A correction to the evidence for cb7c7504. In 8ba08284 dadon reported
+that the earlier separate-board comparisons used different CPU helper
+paths. Their matched VNNI rerun of the combined schedule was below the
+reference. Do not attribute the earlier reported 1.18 TOPS difference
+to the split. This does not change our direct ranked result or revert.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for mode in 0 1 2 3; do
+  for flip in 0 1; do
+    (echo '#include "schedule.cuh"'
+     cat <<'END'
+#define __host__
+#define __device__
+#define __constant__
+#define __forceinline__ inline
+#define __popc __builtin_popcount
+using namespace tpow_schedule;
+#include <cassert>
+#include <cstdio>
+#include <cstdint>
+#include <algorithm>
+#include <iterator>
+#include <initializer_list>
+constexpr unsigned kHomeRun = 64u, kHomeRunLog = 6u;
+constexpr unsigned kHomePage = 2u << 20u, kHomeStride = kHomeRun * kHomePage;
+constexpr unsigned kHomeGroup = 6u * kHomeStride, kPipeMaxSteps = kLayerK * 264u;
+END
+     sed -n '/^#ifndef TPOW_HOME_MASK/,/^struct XHomeMaps/{ /^struct XHomeMaps/!p; }' solvers/h100-nvl/tpow_solver.cu
+     cat <<'END'
+int main() {
+    unsigned reads = 0;
+    for (unsigned color : {0u,~0u,0xa54ac355u,0x5ab53caau}) {
+        for (unsigned w=0; w<std::size(c_home_bits); ++w)
+            c_home_bits[w] = color ^ (w * 0x9e3779b9u);
+        for (unsigned i=0; i<kStripWords; ++i)
+            c_strip_blocks[i] = strip_block<kHomeRun>(i*32,c_home_bits[i >> 1u]);
+        for (unsigned v=0; v<kPipeMaxSteps; ++v) {
+            for (unsigned p=0; p<32; ++p) {
+                for (unsigned r=0; r<4; ++r) {
+                    unsigned ref = home_group(v) + home_line(v,p,r);
+                    unsigned w = y2_store_line(v,home_cta(p & ~1u,r));
+                    assert(w + (p & 1u)*128u == ref);
+                    assert(y2_read_line(v,p,r) == ref);
+                    unsigned basepanel = (TPOW_KREUSE && (v&1u)) ? 28u : 0u;
+                    unsigned t = (p ^ basepanel) / 2u;
+                    for (unsigned c : {0u, 3u*kHomeStride/128u}) {
+                        unsigned first = c + y2_read_line(v,basepanel+(p&1u),r);
+                        assert((first ^ panel_shift(t)) == c+ref);
+                    }
+                    for (unsigned i=0; i<6; ++i) {
+                        uint64_t dst = uint64_t(w)*128 + uint64_t(i)*kHomeStride + (p&1u)*16384u;
+                        assert(dst == uint64_t(ref)*128 + uint64_t(i)*kHomeStride);
+                        assert(dst + 4096 <= uint64_t(kHomePairs)*6*kHomePage);
+                        ++reads;
+                    }
+                }
+            }
+        }
+    }
+    for (unsigned v = 1; v <= kPipeMaxSteps; ++v) {
+        for (unsigned moved=0; moved<8; ++moved) {
+            unsigned count = v * (8u*kLayerK-moved) / kPipeMaxSteps;
+            if (count) assert(v-count + (((32*count - 1) >> 3) >> 2) == v-1);
+        }
+    }
+    std::printf("Origins %u, %u blocks passed with both home values\n",kStripOrigins,reads);
+}
+END
+    ) | clang++ -x c++ -std=c++17 -O3 -Wall -Wextra -Werror -DTPOW_STRIP_ORIGINS=$mode -DTPOW_HOME_FLIP=$flip -Isolvers/h100-nvl -fsanitize=address,undefined -fno-sanitize-recover=all - -o /tmp/strip-comparison
+    /tmp/strip-comparison
+  done
+done
+```
+
+**Ranked result.** Submission `d4f1144f-b5e9-440d-83a1-c127a9022eae`
+(`fe222673d2374f252ad75de39f4ef66cff5d47fe`)
+measured **1309.568 TOPS** (78.394% of dense peak) on the
+H100 NVL at 400 W. Spread 0.405%, median 1410.00 MHz and 366.23 W,
+maximum 66 °C and 1.98459 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.874598, 6.899501 s.
+Measured times in seconds were 6.905405, 6.933433, 6.918294, 6.914147, 6.918741.
+The median was 6.918294 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.372 TOPS behind
+the four-band control and 3.332 TOPS short of promotion. It was 1.788 TOPS behind control e727cfea.
+Restore the bitmap lookup for each request.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Use the existing page color observations to build a 32-bit descriptor for each group of 32 Y2 strips at initialization. The index consumed by a row is uniform within its warp. Give L2 writers and L3 readers the same origins. This might remove around 10 integer instructions from each of the 16 requests for a regular L3 visit and several from L2 stores. Saving 60 cycles per visit at 1.41 GHz over eight batches of 10296 visits would take about 3.5 ms off a trial, or about 0.7 TOPS. Check code size and spills first. The full table in 0x471's 9f6a77b4 did poorly on another schedule. Pack 16 page bits and the aligned base of 16 page pairs into a word. Evaluate a single issuer load of this word at step zero. Check all 16 relative panel shifts.
+
+## 2026-12-24 · Start the fifth and seventh stores halfway through reset
+
+**Selection.** Split each of the two later pairs across sixteen reset words on e727cfea.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1672/3768/8208
+to 1672/3768/8208 static instructions. Of 67 normalized device instruction lists,
+64 match the comparison build. The maximum is 168 registers. No stack or spills.
+
+Positions of the last four stores relative to the final accumulator
+wait in each conversion. The square has two static code regions.
+
+| Region | Before | After |
+|---|---|---|
+| Middle | 244, 248, 288, 309 | 280, 286, 292, 308 |
+| Square A | 256, 260, 297, 309 | 287, 293, 299, 311 |
+| Square B | 258, 262, 297, 307 | 261, 268, 280, 301 |
+| Side | 239, 243, 290, 305 | 235, 284, 286, 310 |
+
+
+I used two earlier experiments for the code generation screen.
+On 8752d195 simply adding a warp boundary between the last two
+pairs gave separations of 6 and 7 slots in the middle and 6 and 2
+in the later square region. Moving the first store halfway into
+the reset loop with a boundary just after that store gave 7 and
+20 in the middle and 7 and 21 in that square region. A second
+boundary immediately before that store gave 4 and 19 in the
+middle and 4 and 29 in the later square. The side kernel grew
+another eight instructions in this version. I used the single
+boundary after the first store.
+
+On 96a826d1, splitting at zero, four or eight reset words
+gave nearly identical code positions. After 24 or 28 reset words
+the final gap fell to two in the earlier square region. I also
+tried a single guarded assembly block covering 32 moves and logic
+operations plus one store in the last two groups, like the
+placement used in 1c914214. Both placements within the block moved
+the last store in the earlier square region out to 399 positions
+after the last accumulator wait. These versions had no stack or
+spills. I kept the simpler loop with the shared broadcasts.
+
+The host test models every split after a multiple of four from
+zero through 28. It covers all 384 threads and both output vectors
+in each group. All 24576 simulated stores preserved the bytes
+from the original values and reset each group before the next
+iteration. The existing tests also cover 4423680 conversions and
+393216 output positions. All used address and undefined behavior
+sanitizers.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/opening_store_test.h -o /tmp/gap-check
+/tmp/gap-check
+```
+
+**Ranked result.** Submission `dee9336c-a9b3-4dd8-bb1f-e3388fecc64d`
+(`ec478df4513f88b4cb4b570d08f976dd86816e96`)
+measured **1309.715 TOPS** (78.403% of dense peak) on the
+H100 NVL at 400 W. Spread 0.234%, median 1413.24 MHz and 366.25 W,
+maximum 66 °C and 1.98459 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.873232, 6.896593 s.
+Measured times in seconds were 6.928400, 6.912196, 6.917516, 6.925485, 6.916334.
+The median was 6.917516 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.225 TOPS behind
+the four-band control and 3.185 TOPS short of promotion. It was 1.641 TOPS behind control e727cfea.
+Restore the paired stores.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Use the reset work to separate the last two pairs of stores. In 0x471's 1c914214 the compiler placed at least 28 instruction positions between them after splitting off one store. Try placing one store alongside a partially completed reset in the simple loop, preserving the existing number of bias reads.
+
+## 2026-12-24 · Combine the next input half with the four early bands
+
+**Selection.** Use the 30-count combination on e727cfea.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1672/3768/8208
+to 1688/3760/8240 static instructions. Of 67 normalized device instruction lists,
+64 match the comparison build. The maximum is 168 registers. No stack or spills.
+
+I screened the two versions on 933cd10c. With the common return
+and only the new combination, the regular square changed from 3768
+to 3760 instructions and from 51 to 50 static LDG instructions.
+The corresponding side kernel grew from 8120 to 8152 and gained
+one REDG. With the transfer-order layout and split returns as well,
+the regular square had 3864 instructions and the side had 8168.
+Neither build spilled or used a stack.
+
+The test covers each partial count at the start of a visit, at
+the early publication and at the late release. With 10296 visits
+there are 1060394 such comparisons. It also checks the coordinates
+of every first and second half, each pair of 192-row groups, the
+two parity orders and the final total of 30n minus two. I used
+lengths 1, 2, 3, 4, 264, 10295 and 10296 and overlaps of 6, 8, 10
+and 12. The previous gate model still runs for both writer orders.
+These host checks cannot establish GPU visibility or progress.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for h in 6 8 10 12; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y1_HEAD=4 -DTPOW_Y1_OVERLAP=$h solvers/h100-nvl/tests/front_gate_test.h -o /tmp/early-gate
+  /tmp/early-gate
+done
+```
+
+**Ranked result.** Submission `63d330bc-692f-407c-89db-eecd50264941`
+(`14e33d46966196f2e16382de6f3b9afb4c3196ab`)
+measured **1309.941 TOPS** (78.416% of dense peak) on the
+H100 NVL at 400 W. Spread 0.377%, median 1413.45 MHz and 366.06 W,
+maximum 66 °C and 1.98442 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.862184, 6.889271 s.
+Measured times in seconds were 6.918557, 6.899206, 6.908828, 6.916322, 6.925253.
+The median was 6.916322 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.001 TOPS ahead of
+the four-band control and 2.959 TOPS short of promotion. It was 1.415 TOPS behind control e727cfea.
+Restore separate first-half input notifications.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Combine the two writers of the next first input half with the four early Y1 bands and all sixteen Y1 reader returns. Keep the 36 later releases separate. This adapts the ordered 66-count gate in 0x471's 1c914214 to the four-band launch from b4e53e82. A 30-count period can let L2 enter early and save one poll at the turn. Retain the independent second X1 half and the ordinary first-visit input. Omit the two new votes from the final threshold.
+
+## 2026-12-24 · Interleave both projections after five products
+
+**Selection.** Issue five regular multiplies before the wait in both steps on e727cfea.
+With CUDA 13.4.92, 66 of 67 normalized device instruction lists are unchanged.
+The closing square still contains 4440 instructions, 152 integer matrix operations
+and 54 warpgroup controls. Only 7 instruction positions differ. Barrier 14
+moves from position 3530 to 3527 in this listing, with one fewer regular
+product ahead of it. Barrier 15 stays after 85 regular products in
+the static listing. No stack or spills.
+
+Dadon reported +1.18 TOPS on a separate H100 for a combination of
+changes on 1c914214 in submission 70709815. The combination included
+their quad assignment, memory placement, physical wiring pass and moving
+the last-step barrier. Other differences between that source and mine
+include the bias strip used for the projection. Here move only the
+barrier on my chosen comparison. The reference already splits at five
+on the first step of a new visit. The six-and-five starting point came
+from LotorSec f0ef965e.
+
+Step 15 always commits after four. The middle commit moves from six
+to five and the final one stays at eight. Waiting for two groups to
+remain therefore still retires all products of the first physical
+panel. WG1 does the lower panel first. WG2 does the upper panel first.
+The early credit and W5 placement need exactly these properties.
+WG1 synchronizes with the projection at barrier 14 after the middle
+commit and starts a new group afterwards. The final wait still drains
+the remaining products. Step zero of a successor still uses the
+five-plus-three split with two commits.
+
+The host test counts all products on both turns under last-step
+cuts 5, 6 and 7. It checks the physical masks at the release boundary,
+the 432-event cluster dependency graph, 82360 transfers and 564480
+W5 placements. The offline CUDA 13.4.92 tests on e727cfea and 521635c3
+both changed seven positions out of 4440 in the square, with no change
+to any other device function. I used the same compiler and flags
+described in the other entries. Only the selected build goes to Yukon.
+
+Dadon’s combined worker has since scored 1309.793 on Yukon. Its
+measured clock of 1405.68 MHz was below the 1415.88 MHz of my earlier
+projection entry. That run does not isolate a contribution from the
+split. I initially reset only the placement switch from aad705c7 and
+saw 17 unexpected changed positions in the opening square. Restoring
+the original grouping of the displacement expression recovered
+identical instructions there. Use that comparison here.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for c in 5 6 7; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -DTPOW_CUT_LAST=$c -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/l4_turn_test.h -o /tmp/turn-check
+  /tmp/turn-check
+done
+```
+
+**Ranked result.** Submission `cb7c7504-f7b3-4c52-ae50-cc3c53df58c4`
+(`71ab3133ea350f4a93f8a675f121b97ae62baebe`)
+measured **1308.406 TOPS** (78.324% of dense peak) on the
+H100 NVL at 400 W. Spread 0.179%, median 1413.45 MHz and 366.20 W,
+maximum 66 °C and 1.98483 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.871191, 6.894123 s.
+Measured times in seconds were 6.927062, 6.924061, 6.915180, 6.924439, 6.927544.
+The median was 6.924439 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.534 TOPS behind
+the four-band control and 4.494 TOPS short of promotion. It was 2.950 TOPS behind control e727cfea.
+Restore the six and five schedule.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Move one regular product behind the first projection barrier on the 4 by 4 closing kernel. At 400 W, a full 128-cycle multiply exposed at this point on every visit would cost about 7.7 ms or 1.5 TOPS per trial. Test the five and five schedule from dadon's 70709815 with the new paired projection reads. Keep every wait count, panel order and return unchanged.
+
+## 2026-12-24 · Store the common Y1 bands in transfer order
+
+**Selection.** Use separate credits for the first four bands on e727cfea.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1672/3768/8208
+to 1720/3832/8208 static instructions. Of 67 normalized device instruction lists,
+64 match the comparison build. The maximum is 168 registers. No stack or spills.
+
+I screened the placement on 7c36d14b and 678e1b58. With ten
+overlapping bands the opening square had 3896 and 3832 instructions
+respectively and no stack or spills. With eight it had 3704 and
+3664 instructions, but the square needed a 32-byte frame on both.
+The ordinary conversion gave 32 bytes of spill stores and 60 of loads.
+The front-loaded conversion gave 28 and 56. Drop the shorter overlap.
+
+The address test checks 658944 row transfers at each width with
+10296 visits per row. It compares both panel halves, including
+the two 96-row addresses in each 192-row panel, with the physical
+slot required by the output store. It checks which producers can
+overwrite each transfer on the preceding visit. The progress test
+interleaves 16 independent writers with 16 readers at lengths one,
+three and 10296. It checks that every overwritten slot is dead, that
+each read sees exactly its generation and that progress never stops.
+I ran widths 4, 6, 8, 10 and 12 under address and undefined behavior
+sanitizers, with both settings of the single-word option. The layout
+is active for 6 through 12 and overrides the single word. At width
+4 the earlier layout runs. The command below uses the new default
+for the layout flag.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for h in 4 6 8 10 12; do
+  for n in 0 1; do
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y1_ONE_WORD=$n -DTPOW_Y1_HEAD=4 -DTPOW_Y1_OVERLAP=$h solvers/h100-nvl/tests/y1_handoff_test.h -o /tmp/y1-flow
+    /tmp/y1-flow
+  done
+done
+```
+
+**Ranked result.** Submission `aad705c7-b65e-4ba6-8bd7-d034c825be96`
+(`3902f30d528c3d8dff8798c974dc042921bd2f54`)
+measured **1307.776 TOPS** (78.287% of dense peak) on the
+H100 NVL at 400 W. Spread 0.227%, median 1415.14 MHz and 365.98 W,
+maximum 66 °C and 1.98435 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.885352, 6.904368 s.
+Measured times in seconds were 6.931200, 6.920884, 6.915481, 6.929230, 6.927773.
+The median was 6.927773 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 2.164 TOPS behind
+the four-band control and 5.124 TOPS short of promotion. It was 3.580 TOPS behind control e727cfea.
+Restore the former Y1 layout.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Give the first four producer bands their own four physical slots in both parities of Y1. Put the remaining six common bands in the same transfer order on each visit too. Have warp eight return the first four after step three and the next six after step nine. This lets the next early group overwrite as much as six transfers sooner than in b4e53e82 while keeping the 4.125 MiB footprint. Compare the extra release with the L1 credit wait seen in trajore a34658bd. The previous split in b8be4e1f kept the opposite order and helped the later twelve writers instead.
+
+## 2026-12-24 · Three-group cycles with all 24 orientations
+
+**Selection.** Use one four-color pass on e727cfea.
+With CUDA 13.4.92, all 67 normalized device instruction lists are unchanged.
+The three new functions score the options, choose a cycle and apply it.
+They use 280, 296, 136 instructions respectively, with 28, 25, 18 registers.
+No stack or spills.
+
+I used KW 12 from akki-rock05 5f5a3634 and the four colors and
+diagonal costs from dadon fd873ea6. The earlier CPU experiment
+with two predetermined groups produced little mixing. Here each
+group compares all 256 potential partners in the same color. No
+pair of same-color groups shares an edge in the objective.
+
+With the 8 seeds of successive bytes 32s through 32s+31 and the
+same 18 units per seed used in the P0 test, all 144 permuted
+digests matched the Rust reference. The first pass accepted 48
+two-group cycles and 147 three-group cycles in 24 layer samples.
+The complete, unrounded weighted Hamming mean was 16220.638057
+before these passes. The cumulative decrease was 0.400810, 0.555069
+and 0.651861 bits after passes one, two and three respectively.
+All 24 first differences were positive, in [0.294406,0.635150].
+I kept one pass. The independent physical walk checked the rounded
+objective and the permutation after each color. It includes the
+reversed W4 panels. The CPU layout builder models the GPU choices.
+It cannot predict parallel proposal order on device.
+
+I also tried replacing the short cycles on the CPU with a full
+256 by 256 Hungarian assignment per color. Its first pass moved
+1940 groups and saved 0.662843 bits over the same samples. The
+number of sequential steps inside augmentations was 362958
+summed over those 96 assignments. Reducing the inputs by column
+and then row and preferring free sources on a tie brought this
+down to 148756 with the same first-pass result. Both sets of 144
+digests matched. I did not rank this sequential search. Its small
+additional reduction comes with a longer dependence chain.
+
+The host commands below check one seed under sanitizers. For the
+eight-seed experiments I used -O3 without the sanitizers and
+range(8) in place of range(1). The auxiliary Hungarian builds
+used the same host test with the selection loop replaced. The
+solver includes only the cycle search.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -DTPOW_CHECK_TRIPLES -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-triple
+python3 - <<'PY'
+import subprocess
+for s in range(1):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-triple', seed], input=''.join(rows), text=True, check=True)
+PY
+
+```
+
+**Ranked result.** Submission `521635c3-76e1-4760-b055-e814bc33f9be`
+(`0bccf487ef5eb5ee11d2b34fe3683ad837ebc686`)
+measured **1308.969 TOPS** (78.358% of dense peak) on the
+H100 NVL at 400 W. Spread 0.176%, median 1411.62 MHz and 366.43 W,
+maximum 66 °C and 1.98410 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.876360, 6.897186 s.
+Measured times in seconds were 6.928018, 6.921461, 6.915815, 6.920017, 6.923850.
+The median was 6.921461 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.971 TOPS behind
+the four-band control and 3.931 TOPS short of promotion. It was 2.387 TOPS behind control e727cfea.
+Skip the extra four-color pass.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Screen every partner for a group of four using independent slots on both physical axes. Assign a cost to each potential source, optimizing all 24 orientations and including the narrow K16, K8 and K4 terms. Search all two- and three-group cycles among each color. Require agreement at all affected slots, then rotate the groups along accepted cycles. Compare against keeping all group memberships fixed. No change to weight values, dot products or q.
+
+## 2026-12-24 · Wider loads for a suffix of the projection bias
+
+**Selection.** Use four persistent pairs and a suffix starting at index eight on 678e1b58.
+With CUDA 13.4.92, 64 of 67 normalized device instruction lists are unchanged.
+The maximum is 168 registers. No stack or spills. Static counts follow.
+* Side goes from 5488 to 5480 instructions. LDS.64 goes from 96 to 72, LDS.128 from 2 to 14.
+* Regular square goes from 4456 to 4440 instructions. LDS.64 goes from 64 to 40, LDS.128 from 1 to 13.
+* Weight repack goes from 256 to 272 instructions.
+The interval from the last WARPGROUP.DEPBAR before the head to the first
+IGMMA.64x32x32 shrinks from 295 to 285 instruction positions in the square.
+
+I built six versions on top of 8ffcda58. The first column counts
+the initial pairs left in their original positions in each 256-word
+strip. The next is the number carried in registers on the regular
+L4 square. The interval ends at the first multiply of the projection.
+The spill columns are bytes of stores and loads per thread, as
+reported by ptxas. Older attempts at converting every bias pair in
+this layer spilled 36 to 52 bytes per direction.
+
+| Ordinary pairs | Saved | Interval | Spill stores | Spill loads |
+|---:|---:|---:|---:|---:|
+| 32 | 5 | 295 | 0 | 0 |
+| 28 | 5 | 296 | 0 | 0 |
+| 20 | 5 | 299 | 16 | 16 |
+| 16 | 5 | 288 | 8 | 8 |
+| 12 | 5 | 288 | 8 | 8 |
+| 12 | 4 | 287 | 8 | 8 |
+| 8 | 4 | 285 | 0 | 0 |
+
+The selected form uses four independent 64-bit loads after the
+persistent pairs, then twelve 128-bit loads. The same 256 words
+occupy shared memory. The extra 4096 words of global storage
+let the sequential path continue to see the normal base pointer.
+All thirteen even boundaries from eight to thirty-two passed
+8192 layout checks apiece with and without the register swap,
+including the six possible pairs read before the conversion.
+This is a compiler and sanitizer result, with GPU timing still open.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for i in 8 10 12 14 16 18 20 22 24 26 28 30 32; do
+  clang++ -std=c++17 -O3 -Wall -Wextra -Werror -DTPOW_HEAD_PAIRS_BASE=$i -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/opening_store_test.h -o /tmp/projection-pairs
+  /tmp/projection-pairs
+done
+```
+
+**Ranked result.** Submission `e727cfea-1acb-4608-a4a5-ab3fa26263da`
+(`cd0f701c57011ff5943fcc60399eafaa84bcbad3`)
+measured **1311.356 TOPS** (78.501% of dense peak) on the
+H100 NVL at 400 W. Spread 0.613%, median 1415.88 MHz and 365.57 W,
+maximum 65 °C and 1.98494 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.832517, 6.858082 s.
+Measured times in seconds were 6.880895, 6.901958, 6.923153, 6.908863, 6.912650.
+The median was 6.908863 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.416 TOPS ahead of
+the four-band control and 1.544 TOPS short of promotion. It was 0.522 TOPS ahead of control 678e1b58.
+Keep the wide suffix for the projection.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Keep the first part of the L4 bias strip in its original order, including every register-resident pair. Interleave the later data for two adjacent pairs by lane. This offers a 128-bit shared load once the conversion has freed some accumulator registers. Earlier attempts at using wide loads throughout the head spilled. Keep the 16 KiB sequential view for fallback launches.
+
+## 2026-12-24 · Specialize the two readers for an empty packed prefix
+
+**Selection.** Specialize both output readers on 678e1b58.
+With CUDA 13.4.92, 65 of 67 normalized device instruction lists are unchanged.
+The maximum is 168 registers. No stack or spills. Static counts follow.
+* Graph goes from 4560 to 4416 instructions, 38 to 37 LDG, 12 to 9 BRA.
+  Both have 16 LDG.E.NA.128 and 0 IGMMA.
+* Side goes from 8208 to 8120 instructions, 69 to 65 LDG, 165 to 149 BRA.
+  Both have 4 LDG.E.NA.128 and 50 IGMMA.
+
+I checked the change suggested for the online first 32 elements
+in the embedding by dadon fd873ea6. My version used a PTX
+m64n256k32.s32.u8.s8 instruction with 128 write-only outputs
+and a false accumulation predicate. The next 32 elements still used
+the CuTe accumulating multiply. Both compiled to the same pair of
+IGMMA instructions starting at indices 501 and 509 of the side
+kernel in a comparison with 892a3dfd. The entire side kernel still
+had 8264 instructions. Only ten UMOV instructions elsewhere
+changed order. I dropped this experiment before ranking it.
+I found no series of 128 zero initializers here.
+
+A second version using both that code and the direct index for
+the side reader reached 8176 instructions there. Keeping the original
+multiply and extending the specialization to the graph reader reached
+8176 and 4416 respectively on 892a3dfd, down from 8264 and 4560.
+There were no stack frames or spills on those builds.
+
+An independent CPU check extracts the pure functions from the same
+source. It checks the raw slot of every unit near the last three
+regular strips and one additional strip for all 10297 regular lengths,
+with both layout options. The two readers cover the same units for
+the 63258624 vectors of a full bundle. Each of the 129 final tile
+counts gets exactly one read per unit in the two half-block loops.
+All four configurations passed address and undefined behavior
+sanitizers.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for packed in 0 1; do
+  for fix in 0 1; do
+    (sed -n '/^#ifndef TPOW_STATIC_PREFIX/,/^inline constexpr unsigned packed_head_units/p' solvers/h100-nvl/tpow_solver.cu
+     sed -n '/^inline constexpr unsigned packed_head_units/,/^}/p' solvers/h100-nvl/tpow_solver.cu | tail -n +2
+     cat <<'END'
+// Host-only test using the real pure address functions extracted above.
+#include <cassert>
+#include <cstdio>
+#include <cstdint>
+int main() {
+    constexpr unsigned max_steps = 39*264;
+    // Every supported regular length, with and without a short suffix.
+    for (unsigned r = 0; r <= max_steps; ++r) {
+        const unsigned n = packed_head_units(r);
+        assert(n == ((TPOW_JIT_ZERO && r > 3u) ? (r-3u)*48u : 0u));
+        assert(head_prefix(n) == n);
+        for (unsigned u = 48*r > 192u ? 48*r-192u : 0u; u < 48*r + 48; ++u) {
+            if (u < n) continue;
+            const unsigned v = n && u < n + 144u ? u % 192u : u;
+            assert(raw_head_unit(u,head_prefix(n)) == v);
+        }
+    }
+    unsigned reads = 0;
+    for (unsigned x = 0; x < max_steps*48; ++x) {
+        const unsigned d = 32*(x/32) + 4*((x/4)%8) + x%4;
+        const unsigned g = (x/128)*128 + (x%2) + 2*((x%128)/2);
+        assert(d==x && g==d);
+        reads += 128;
+    }
+    for (unsigned cnt = 0; cnt <= 128; ++cnt) {
+        unsigned done[128] = {};
+        for (unsigned half=0; half<2; ++half) {
+            unsigned u = half;
+            for (; u+14 < cnt; u+=16)
+                for (unsigned k=0; k<8; ++k) done[u+2*k]++;
+            for (; u<cnt; u+=2) done[u]++;
+        }
+        for (unsigned i = 0; i < 128; ++i) assert(done[i] == unsigned(i<cnt));
+    }
+    std::printf("packed %u, static %u, %u vectors OK\n",
+                unsigned(TPOW_JIT_ZERO),unsigned(TPOW_STATIC_PREFIX),reads);
+}
+END
+    ) | clang++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -DTPOW_JIT_ZERO=$packed -DTPOW_STATIC_PREFIX=$fix -x c++ - -o /tmp/prefix
+    /tmp/prefix
+  done
+done
+```
+
+**Ranked result.** Submission `933cd10c-c231-4729-90d3-a0812f0fa031`
+(`e7309bbe6939434b1e2960296634a110326815a0`)
+measured **1309.362 TOPS** (78.381% of dense peak) on the
+H100 NVL at 400 W. Spread 0.223%, median 1411.82 MHz and 365.85 W,
+maximum 66 °C and 1.98428 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.877005, 6.891367 s.
+Measured times in seconds were 6.922561, 6.919475, 6.907178, 6.911667, 6.919382.
+The median was 6.919382 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.578 TOPS behind
+the four-band control and 3.538 TOPS short of promotion. It was 1.472 TOPS behind control 678e1b58.
+Restore the runtime test for a compressed prefix.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** When no output bands are packed early, use the same compile-time fact in both readers. Remove the packed load, late-strip address test and remainder arithmetic from the side reader and from the standalone graph reader. Dadon fd873ea6 specialized the side code. Here both readers use one helper and the argument list stays fixed.
+
+## 2026-12-24 · Return X1 from the normal step seven and fifteen waits
+
+**Selection.** Use the regular waits on warp eight on 678e1b58.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1672/3768/8208
+to 1672/3736/8208 static instructions. Of 67 normalized device instruction lists,
+66 match the comparison build. The maximum is 168 registers. No stack or spills.
+In the regular square, the REDG count stays at 5 and SYNCS.PHASECHK drops
+from 93 to 87. The number of integer matrix instructions stays at 128.
+
+I tested using the complete Y1 publication to free the second X1 half
+as in 0x471 3731f719. Separate counters for the first four bands and
+the last twelve need four lanes to check both rows. My first build
+had four bytes of spill loads and stores each. Reusing the offset of
+the existing sync array or sharing one polling loop did not clear
+the spills. Moving the later check ahead of the first multiply did.
+The single weighted counter also compiled without spills on a
+two-lane version. A separate host model rejected 1976832 cases of
+incomplete Y1 publication per full bundle, with both sanitizers.
+The reported ranked result for 3731f719 was only 1277.748 TOPS on
+different code. I dropped this delayed release before ranking it.
+
+In a direct comparison against 356c3bc0, both warp one and warp
+eight at the regular wait reduced the square from 4144 to 4128
+static instructions, with 87 phase checks in place of 93. The
+third warpgroup skips the accumulator wait after an even step,
+so I selected its first warp. Two releases are still issued by
+each regular L1 block per visit. There are 32 release votes per
+pair and half, and 1317888 votes across 10296 visits.
+
+For launch options 0, 1, 8, 9, 10 and 11 the extended CPU test
+verified the two slots and stage phases for all full-bundle
+transfers, shorter lengths and all 65536 readiness masks. The
+same input setup model still checks all four physical sweeps.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for w in 0 1 8 9 10 11; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_X1_RETURN_WARP=$w solvers/h100-nvl/tests/x1_half_test.h -o /tmp/x1-votes
+  /tmp/x1-votes
+done
+```
+
+**Ranked result.** Submission `96a826d1-e1ee-484c-a087-2f2f54ddac77`
+(`2fc802d706d2effc9106f18a3263d6038818fa74`)
+measured **1307.377 TOPS** (78.263% of dense peak) on the
+H100 NVL at 400 W. Spread 0.088%, median 1414.66 MHz and 366.46 W,
+maximum 66 °C and 1.98417 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.891106, 6.913477 s.
+Measured times in seconds were 6.928586, 6.931564, 6.929834, 6.929885, 6.934683.
+The median was 6.929885 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 2.563 TOPS behind
+the four-band control and 5.523 TOPS short of promotion. It was 3.457 TOPS behind control 678e1b58.
+Restore the dedicated checks in warp one.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Remove both duplicate waits for the completion of X1 transfers at the end of each half. Let an elected lane of warp eight return the half immediately after its ordinary step 7 or 15 wait. The third warpgroup already takes the short path after steps 6 and 14. It can reach these transfers without the first group's X1 and Y1 polling. Keep the two 32-reader counters and check for the same completion phase at every return.
+
+## 2026-12-24 · Alternating Y1 weights and one optional acquire
+
+**Selection.** Use the alternating four-band counter on 678e1b58.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1672/3768/8208
+to 1672/3768/8216 static instructions. Of 67 normalized device instruction lists,
+64 match the comparison build. The maximum is 168 registers. No stack or spills.
+
+The old compiler-only experiment in the memory log used the same arithmetic on
+a different opening. I screened two schedules on 356c3bc0 and the
+new cache version 72ab9699. Always doing the second acquire gave
+4144 and 4024 square instructions. Testing the returned count gave
+4152 and 4032. All four builds had no stack or spills. Carry the
+test because a full first observation saves an acquire loop and
+async proxy fence in that visit. The static code contains both paths.
+
+On visits 0, 1 and 10295 the host checked all 481 partial
+writer counts and 17 possible numbers of returned credits. The
+staggered test holds back low-value votes on even visits and
+high-value votes on odd visits so both paths must execute. There
+are 658944 row transfers per width, plus one- and three-visit
+boundaries. I also ran widths 4, 6, 8, 10 and 12 with and without
+the earlier fast returns. The test originally expected a second
+return after zero transfers at width 4. Corrected that assertion
+to apply only when the separate return protocol is active.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for h in 4 6 8 10 12; do
+  for split in 0 1; do
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y1_FAST_RETURN=$split -DTPOW_Y1_HEAD=4 -DTPOW_Y1_OVERLAP=$h solvers/h100-nvl/tests/y1_handoff_test.h -o /tmp/y1-balance
+    /tmp/y1-balance
+  done
+done
+```
+
+**Ranked result.** Submission `8752d195-7912-4c4a-bf16-f3bfcaff6868`
+(`3296c9cf8af7e517bad269866302c4850fe07d8a`)
+measured **1306.260 TOPS** (78.196% of dense peak) on the
+H100 NVL at 400 W. Spread 0.455%, median 1404.32 MHz and 367.38 W,
+maximum 66 °C and 1.98541 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.867312, 6.894106 s.
+Measured times in seconds were 6.914968, 6.940627, 6.910467, 6.941954, 6.935816.
+The median was 6.935816 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 3.680 TOPS behind
+the four-band control and 6.640 TOPS short of promotion. It was 4.574 TOPS behind control 678e1b58.
+Restore the three Y1 counters.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Combine Y1 readiness and return into one monotonic word per row, making the increments depend on the actual first four physical bands on each visit. After an acquire of the 12 early groups, there can be only 36 units left to arrive. Give an early group weight 37, every other group weight 1, and each reader weight 2. That makes the visit stride exactly 512. Test whether retaining one line for all three thresholds can offset contention between early and late writers. Compare with the fixed outer set of Truemachinery fa81876f and the phase-dependent Y3 counter of my d984ad83.
+
+## 2026-12-24 · Request all remaining pairs before any opening store
+
+**Selection.** Issue the final sixteen bias reads after converting the first group on 8fe5e672.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1672/3768/8208
+to 1672/3768/8208 static instructions. Of 67 normalized device instruction lists,
+64 match the comparison build. The maximum is 168 registers. No stack or spills.
+
+Cumulative LDS.64 bias reads in the binary before each of the first
+four STG.E.NA.128 instructions after the last accumulator wait
+are as follows. Square A is the earlier of the two code regions.
+
+| Region | Before | After |
+|---|---|---|
+| Middle | 14, 14, 22, 22 | 22, 22, 22, 22 |
+| Square A | 14, 14, 22, 22 | 22, 22, 22, 22 |
+| Square B | 14, 14, 22, 22 | 22, 22, 22, 22 |
+| Side | 14, 14, 22, 22 | 22, 22, 22, 22 |
+
+These count static positions. They cannot establish latency or
+throughput without an on-device test.
+
+In screening I tried three other placements. Leaving four loads
+until after the first pair of stores gave a sequence of 18,18,22,22
+on each path. I also held group zero's packed vectors until group one
+was ready. Holding both its reset and stores or just the stores gave
+22 throughout the same table. All three builds had 1672, 3768 and
+8208 static instructions with no stack or spills. Carrying the results
+delayed the first store in the earlier region of the regular square.
+Counting from the last accumulator wait it was at 254 or 258
+instruction positions in these two cases. The selected schedule gave
+209 versus 158 in the control. The final store in that same region
+was at 306 versus 307 in the control.
+
+The source of the reset words also affects the schedule. Using
+individual register moves with or without a compiler memory clobber
+kept all 22 early loads and cost 3816 instructions in the square.
+One shared vector per 32 starts gave 3792. Two shared vectors for
+the whole conversion gave 3800. All four had zero stack and spills.
+I kept the existing one vector per sixteen words at 3768.
+
+The host model uses nine initial prefix lengths from 8 to 16,
+both choices for the bias permutation, all 384 threads and all
+128 sums. I checked five splits at indices 24, 26, 28, 30 and 32.
+This covers 4423680 scalar conversions. Each comparison used the
+folded offset and a separate direct evaluation. Every bias has
+one source, it is present before use, and the test checks the
+complete set of requests expected at each store. The existing
+393216 position checks and both vector suites were retained.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/opening_store_test.h -o /tmp/ahead-check
+/tmp/ahead-check
+```
+
+**Ranked result.** Submission `4c3ff602-93c0-44ba-ab3c-85a9ff1bc840`
+(`7f4fe7a28c9ca8d339de9c13f648cc0d01146332`)
+measured **1308.395 TOPS** (78.324% of dense peak) on the
+H100 NVL at 400 W. Spread 0.324%, median 1414.66 MHz and 366.23 W,
+maximum 66 °C and 1.98394 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.888761, 6.908239 s.
+Measured times in seconds were 6.938462, 6.924533, 6.915983, 6.918321, 6.924498.
+The median was 6.924498 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.545 TOPS behind
+the four-band control and 4.505 TOPS short of promotion. It was 2.439 TOPS behind control 678e1b58.
+Restore the opening conversion from 678e1b58.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** After the first eight bias pairs and 32 sums have had their last use, try to request all remaining pairs before any global store. This is different from loading them all at entry, which LotorSec 60b8b0b4 found needed a stack. Screen implementations carrying one pair of packed vectors until group one is converted as well. In each case inspect the actual LDS and store order, including any added stack use.
+
+## 2026-12-24 · Keep the first fourteen requests ahead of the first store
+
+**Selection.** Place a warp synchronization before each of the first two resets on 678e1b58.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1672/3768/8208
+to 1672/3768/8208 static instructions. Of 67 normalized device instruction lists,
+64 match the comparison build. The maximum is 168 registers. No stack or spills.
+
+Cumulative LDS.64 bias reads in the binary before each of the first
+four STG.E.NA.128 instructions after the last accumulator wait
+are as follows. Square A is the earlier of the two code regions.
+
+| Region | Before | After |
+|---|---|---|
+| Middle | 9, 9, 22, 22 | 14, 14, 22, 22 |
+| Square A | 8, 8, 21, 22 | 14, 14, 22, 22 |
+| Square B | 8, 8, 22, 22 | 14, 14, 22, 22 |
+| Side | 9, 9, 22, 22 | 14, 14, 22, 22 |
+
+These count static positions. They cannot establish latency or
+throughput without an on-device test.
+
+In screening I tried the warp boundary right before the reset and
+also right after the reset, with the original synchronization after
+each of the first three pairs of stores. Both gave the requested
+14/14/22/22 order on all four paths. Both built to 1672, 3768 and
+8208 instructions. I chose the first placement. The third store in the earlier
+square region was 255 instruction positions from the last
+accumulator wait, versus 280 with the later boundary. The first
+store moved from 110 to 158 positions after that wait compared
+with the previous ranked source. There are still biases loaded
+after the first pair for later groups. These positions are
+instruction distances and cannot measure execution cycles.
+All 67 normalized instruction lists matched when I replaced a
+bit mask selecting the first two boundaries with a group test.
+When I instead
+used volatile future loads and a logical dependency from the last
+load of the group to the first output with a zero thread y index,
+the later region of the square had just 9 before the first store.
+The middle kernel also grew to 1680 instructions. Drop that version.
+
+I checked the same CPU model of 884736 converted bytes, 393216
+destination positions and two possible bias orders under address
+and undefined behavior sanitizers. The new synchronization needs
+all 32 participating lanes and all enter the fixed loop together.
+The normal wait and release paths and the 384-thread launch are
+unchanged. The host model checks the outstanding groups and the
+mapping of bytes. It cannot test the GPU memory system.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/opening_store_test.h -o /tmp/ahead-check
+/tmp/ahead-check
+```
+
+**Ranked result.** Submission `8fe5e672-f722-4c52-8550-845b37c16c15`
+(`10392309bc5ac3d0ed84e0c7ad1d01a6a9810665`)
+measured **1309.093 TOPS** (78.365% of dense peak) on the
+H100 NVL at 400 W. Spread 0.133%, median 1412.43 MHz and 366.28 W,
+maximum 66 °C and 1.98456 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.887712, 6.900015 s.
+Measured times in seconds were 6.920803, 6.913382, 6.921689, 6.922590, 6.917024.
+The median was 6.920803 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.847 TOPS behind
+the four-band control and 3.807 TOPS short of promotion. It was 1.741 TOPS behind control 678e1b58.
+Keep this schedule as the comparison for requesting every
+remaining bias pair before the first pair of stores.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Try to get all fourteen remaining reads for the next two groups before the first global store in the actual instruction stream. Moving the warp boundary in 678e1b58 could reduce the waiting time measured in the conversion loop of LotorSec 60b8b0b4. Measure instruction count and spill risk before considering a GPU comparison.
+
+## 2026-12-24 · Prefetch opening biases a group earlier
+
+**Selection.** Keep ten bias pairs and load ahead in four groups on 7c36d14b.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1744/3832/8264
+to 1672/3768/8208 static instructions. Of 67 normalized device instruction lists,
+64 match the comparison build. The maximum is 168 registers. No stack or spills.
+
+Cumulative LDS.64 bias reads in the binary before each of the first
+four STG.E.NA.128 instructions after the last accumulator wait
+are as follows. Square A is the earlier of the two code regions.
+
+| Region | Before | After |
+|---|---|---|
+| Middle | 7, 7, 16, 24 | 9, 9, 22, 22 |
+| Square A | 7, 7, 14, 22 | 8, 8, 21, 22 |
+| Square B | 7, 8, 13, 22 | 8, 8, 22, 22 |
+| Side | 8, 8, 16, 24 | 9, 9, 22, 22 |
+
+These count static positions. They cannot establish latency or
+throughput without an on-device test.
+
+In screening I used the 2D front and the separate P0 choices
+of 892a3dfd and 7c36d14b. The early load loop built with eight
+or ten kept pairs. Eight made the 4 by 2, square and side kernels
+1672, 3768 and 8208 instructions with no stack or spills. It
+needs 24 loads inside each conversion. Using ten gave the same
+counts and only 22 loads at each conversion. I kept ten.
+These are the remaining loads during conversion. All ten
+early pairs are requested at step fourteen in each visit.
+
+I also tried guarding packed output stores and the next starts
+as a group, following the general idea of cbe894b5. This had
+compiled earlier in the old load order without a stack. With
+the new requests both the eight and ten pair versions needed
+32, 48 and 32 byte frames in the 4 by 2, square and side
+kernels. Drop them. Returning to the earlier reset recipe
+from fa951b52 without these guards gave a 3776 instruction
+square and no spills on 7c36d14b. I used the smaller square.
+
+The updated CPU model checks early loads for each prefix from
+eight to sixteen pairs. It requires the complete groups zero
+and one on entry, all of group two before the first two stores
+and all of group three before the next two. The 884736 scalar
+results and 393216 physical positions passed with address and
+undefined behavior sanitizers. This includes both bias orders.
+
+Keeping the prefix live across visits cost instructions. With
+eight or ten persistent pairs the three counts were 1720, 3792,
+8248. Pairing shared reads into LDS.128 with ten persistent
+pairs gave 1704, 3760, 8232. None needed a frame or spilled.
+That version also has to construct the second bias layout from
+ae9bce37. I left both alternatives out of the ranked test.
+
+The ten-pair combination from LotorSec 60b8b0b4 measured
+1306.237 TOPS at 1402.50 MHz on the ranked device, despite
+the improvement on their separate card. This is a different
+schedule with two input polls and the existing start vectors.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/opening_store_test.h -o /tmp/ahead-check
+/tmp/ahead-check
+```
+
+**Ranked result.** Submission `678e1b58-b0e7-480c-9993-826ef2ba21d9`
+(`83a6bacc81b87a7df7b3c1c9dda0ceaa53d13777`)
+measured **1310.834 TOPS** (78.470% of dense peak) on the
+H100 NVL at 400 W. Spread 0.282%, median 1413.24 MHz and 365.99 W,
+maximum 66 °C and 1.98489 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.871540, 6.881758 s.
+Measured times in seconds were 6.919224, 6.906376, 6.907169, 6.911610, 6.925885.
+The median was 6.911610 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.894 TOPS ahead of
+the four-band control and 2.066 TOPS short of promotion. It was 0.491 TOPS ahead of control 7c36d14b.
+The code still let five to six loads slip past the first store. Keep
+this quarter loop for a direct test of the actual instruction order.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Move each remaining bias load one group earlier in the first two layers, following LotorSec 60b8b0b4. Load through pair fifteen before conversion, through pair twenty-three before the first stores and through pair thirty-one before the second stores. Check the actual load positions on this 2D front with half-publication counters and the two saved first-layer addresses.
+
+## 2026-12-24 · Panel choices along paired W1 paths
+
+**Selection.** Use four panel passes on 892a3dfd.
+With CUDA 13.4.92, all 66 normalized device instruction lists are unchanged.
+One new kernel uses 576 static instructions and 50 registers. The code has
+40 global loads, 8 stores, 23 shuffles and 2 warp reductions. No stack
+or spills.
+
+The per-panel bit exchanges two paths for all four steps. The other
+half of the 32 lanes is fixed during the pass. Each pass splits
+its 16 movable lanes into disjoint pairs, with partner distances
+1,2,4,8 successively. Every position stays in its own 128-byte
+panel. All 32 rounded diagonal differences are local to the panel.
+Inside a group of four panels, both visits use the same order.
+Across each pair of successive groups the even and odd visits use
+opposite links. The 31 to 28 and 3 to 0 turns are local to the end
+groups. Four endpoint states suffice. Solve the two interior bits
+directly and minimize over four predecessor states. Equal prices
+prefer a smaller mask, including zero for a tie with no change.
+
+The starting CPU grouping approximates the GPU assignment. Recompute
+all 8192 serial and 4096 diagonal link distances using the actual
+generated W1 bytes, and check the rounded price difference with a
+separate walk after each decision. With eight seeds the unweighted
+version saved 5.405 bits per link on average, but increased the serial
+sum by 36039 bits. Increasing the serial weight to 8 still increased
+the serial sum on some seeds. Weight 10 missed by 36 bits on one.
+Weight 12 was the first tested price with both sums down for all eight.
+The four passes saved 3.056 bits per link at that price.
+
+The fixed configuration reduced both costs for 24 additional seeds.
+Mean changes in bits per two-visit walk were -1150.917 serial and
+-38390.333 diagonal. Mean per-link improvement was 3.218 bits, range
+2.061 to 4.725. All 432 ordered digests matched, including units at the
+end of the input domain. The costs are switching proxies. No conversion
+from bits to watts or TOPS is assumed.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -DTPOW_CHECK_P0 -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-paths
+python3 - <<'PY'
+import subprocess
+for s in range(1):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-paths', seed], input=''.join(rows), text=True, check=True)
+PY
+
+```
+
+**Ranked result.** Submission `7c36d14b-7a26-478d-b9f5-d375d7cb8b89`
+(`09a60677d68f6a57299f4675758af2331c842421`)
+measured **1310.343 TOPS** (78.440% of dense peak) on the
+H100 NVL at 400 W. Spread 0.248%, median 1413.65 MHz and 366.27 W,
+maximum 66 °C and 1.98490 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.867479, 6.892869 s.
+Measured times in seconds were 6.910153, 6.927305, 6.914202, 6.913134, 6.918177.
+The median was 6.914202 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.403 TOPS ahead of
+the four-band control and 2.557 TOPS short of promotion. It was 0.010 TOPS ahead of control 892a3dfd.
+Keep the four P0 passes.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** At the embedding-to-W1 boundary take the original 32 K32 paths of 128 channels each. At each of 32 panels allow two paths to swap for all four steps. Minimize a weighted sum of bit transitions along the K32 path and across the corresponding K16 diagonals for the two alternating visit orders. Solve the binary choices exactly with four endpoint states per group of four panels. This changes only the P0 permutation. The GPU uses the existing rounded column distances.
+
+## 2026-12-24 · Eight channels in two independent groups, prototype
+
+**Hypothesis.** Optimize two independent four-channel groups together on the existing three row and successor column tables. Assign all eight channels to eight positions. Enumerate 70 choices of four on one side and minimize the two orders independently. Four colors separate every affected external link so one block can publish its decision without a temporary permutation. Compare the full costs against two same-group ordering sweeps and the original chain exchanges.
+
+**Verdict.** Drop the fixed pairing before ranking it. Compare each
+quad q with q xor 16, then q xor 32. I used the four independent
+colors and physical links of dadon fd873ea6, with K32 weight 12 from
+akki-rock05 5f5a3634. For fixed assignments to the two groups there
+are no links between them. The 70 possible partitions times two
+sets of 24 orientations give the exact minimum over 40320 orders.
+I used 35/31/34/24 for internal row links, 11/3 for rotated and
+aligned neighbors, 12 for serial column links and 16/4/2 for
+column distances at XOR 16/8/4. The three matrices are for P1..P3.
+
+The compiler prototype based on 8ffcda58 kept all 66 normalized
+device functions and added a 256-thread kernel with 512 static
+instructions, 32 registers and no stack or spills. Use the same
+offline CUDA 13.4.92 sm_90a command as the preceding test. Eight
+launches were proposed. I screened it on the CPU first with the
+host model of two existing chain exchanges. The model verified
+all choices are distinct, checked all 6144 group addresses over
+six candidate XOR bits, and recalculated the entire rounded price
+using the physical K walk after each color. The change agreed
+with the sum of accepted changes every time. All 144 ordered unit
+digests matched the Rust reference across eight seeds.
+
+Across 24 layer samples the mean full weighted Hamming cost started
+at 16220.638057. With only within-group rotations and permutations,
+the first and second passes saved 0.196421 and 0.216353 cumulatively.
+Allowing all eight to change sides saved 0.197580 and 0.217844.
+Only three and one winners respectively had a nontrivial partition
+among 12288 trials per pass. The extra 69 splits are unlikely to pay
+for themselves. The next comparison needs better matched partners.
+This was a discarded development build, with no H100 measurement.
+The commands used the prototype test and kernel. The submitted
+source omits this inactive code.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -DTPOW_CHECK_EIGHT -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-eight
+python3 - <<'PY'
+import subprocess
+for s in range(8):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-eight', seed], input=''.join(rows), text=True, check=True)
+PY
+
+```
+
+## 2026-12-24 · Carry the odd Y1 displacement and more biases
+
+**Selection.** Use eleven L1 and eleven L2 bias pairs on 892a3dfd.
+With CUDA 13.4.92, 65 of 66 normalized device instruction lists are unchanged.
+The opening square goes from 3832 to 3824 static instructions. The maximum
+is 168 registers. No stack or spills. Both builds have 64 static LDS.64,
+128 IGMMA, 36 TMA and 93 phase checks in the opening square. The change
+is when the 64-bit bias loads execute.
+
+In the ordinary placement, the phase-zero output is the other
+one plus (32 - 2*overlap) * kActStride. This positive constant
+applies to all columns, warp groups and lanes. Use only one
+stored displacement and derive the address from the low bit of
+the visit. Retain the original two-displacement path for the
+separate near-page experiment.
+
+Twelve pairs for both square roles on the joint 2D plan with
+aligned allocation resulted in an 8-byte stack with 8 bytes of
+spill stores and 8 bytes of spill loads. Using twelve for the
+first and eleven for the second also spilled 8/8 bytes. With
+no joint plan, twelve for both spilled 4/4 bytes. On the on-demand
+path with prefetches, 11/12 used 24 bytes of stack and spilled
+20/52 bytes. Using 11/11 worked with no spills. Without prefetches
+the on-demand path also supported 11/12.
+
+The sanitizer check covers 24576 bias components under both
+component orders and 41184 page offsets per overlap. For each
+of five overlap counts the existing test verifies 3538944 full
+store addresses including pointer carry.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/destination_test.h -o /tmp/steady-bias
+/tmp/steady-bias
+```
+
+**Ranked result.** Submission `8ffcda58-5f3a-4ac9-9e53-2f18d346d3ac`
+(`4ad79aecf8e5baf7ae1d5f5657a938739f6a0bd1`)
+measured **1309.644 TOPS** (78.398% of dense peak) on the
+H100 NVL at 400 W. Spread 0.348%, median 1417.50 MHz and 365.25 W,
+maximum 66 °C and 1.98413 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.877102, 6.892122 s.
+Measured times in seconds were 6.920901, 6.929979, 6.905886, 6.917333, 6.917892.
+The median was 6.917892 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.296 TOPS behind
+the four-band control and 3.256 TOPS short of promotion. It was 0.689 TOPS behind control 892a3dfd.
+Restore the two saved addresses and original bias counts.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Use the constant difference of the two regular Y1 offsets from 356c3bc0 to leave just one complete displacement live. Save more first-layer and second-layer bias pairs across visits, inspired by dadon fd873ea6. Use the same regular cache placement and count what happens to shared load traffic and register pressure.
+
+## 2026-12-24 · Aligned weight buffers and prefetch from the 2D map
+
+**Selection.** Use the compact allocation with 2D prefetch and on-demand weight coordinates on ac0768bc.
+With CUDA 13.4.92, the 4 by 2 and square opening, square closing and side opening
+kernels change from 1696/3848/4456/8264 to 1744/3832/4456/8264 static instructions. Of 66
+normalized device instruction lists, 62 match the comparison build. The maximum
+is 168 registers. No stack or spills. I found two UTMAPF.L2.2D instructions in
+each of the two larger opening kernels and one UBLKPF.L2 in the side kernel.
+
+The pool reserves two 64 MiB buffers, the full existing ring extent,
+and up to one page minus one byte for alignment. The ring is 32 pages
+after the packed weights. Modulo 12 pages, this equals 56 pages in
+dadon's design. This equivalence is about virtual offsets only. A
+physical cache relationship needs measurement. Keep the original three
+allocations as a fallback. The CUDA 13 build with the pool and global
+pointer-based bulk prefetch on 99e3226b took a 16-byte stack with 16
+and 44 bytes of spill stores and loads. Direct descriptor requests
+gave a 3776-instruction square and no spills.
+
+The host suite covers each of the 2097152 possible residues of the
+starting address, even those precluded by ordinary CUDA alignment.
+It checks three page counts and 658944 W2 refresh addresses including
+82368 side requests. The ordinary transfers and ownership remain fixed.
+Performance changes include both the placement and the cache hints.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/retained_row_test.h -o /tmp/pool-align
+/tmp/pool-align
+```
+
+**Ranked result.** Submission `892a3dfd-3448-4d86-8e8d-4bfcc0f15c47`
+(`5e77ac4db51a60f95ff99ca105597e39d38746d9`)
+measured **1310.333 TOPS** (78.440% of dense peak) on the
+H100 NVL at 400 W. Spread 0.308%, median 1412.23 MHz and 366.01 W,
+maximum 65 °C and 1.98431 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.875095, 6.887862 s.
+Measured times in seconds were 6.926600, 6.913033, 6.905266, 6.914257, 6.915361.
+The median was 6.914257 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.393 TOPS ahead of
+the four-band control and 2.567 TOPS short of promotion. It was 0.381 TOPS ahead of control ac0768bc.
+Keep the aligned weight pool and 2D hints.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Align weight scratch, packed matrices and opening ring in a single allocation. Test whether a 64-page ring displacement keeps the useful phase reported by dadon fd873ea6 with 48 MiB less space between buffers. Add a single prefetch per retained W2 panel through the contiguous map and preserve the incoming X3 line priority. Use the same owners as 72ab9699, where the weights were still in five dimensions.
+
+## 2026-12-24 · Clear the regular rows from twelve square columns
+
+**Selection.** Use a 12-column clear and on-demand 2D coordinates on 356c3bc0.
+With CUDA 13.4.92, 62 of 65 normalized device instruction lists are unchanged.
+The suffix clear adds one kernel. The other changes in static instructions
+are square L3/L4 4440 to 4456 (8 to 9 STG),
+digest 4616 to 4560 (9 to 1 STG),
+front side 8280 to 8264 (21 to 17 STG).
+The maximum is 168 registers. No stack or spills. Matrix, TMA, barrier, fence,
+phase check and reduction instruction counts agree for the changed entries.
+
+The L3 square clusters have logical IDs 4,5,6. Their four columns
+make exactly 12 senders for each regular row. The second warpgroup
+of each sender uses 128 16-byte stores in peeled step 12. The
+384-thread barrier before a regular publication, or the 128-thread
+barrier in each group at the drain, orders these stores. L4 must
+acquire all 48 contributions by the head reduction. Each regular
+row is cleared only once. The existing line kernel initializes just
+the supplemental suffix before the launch event. Short standalone
+bundles and the path after a failed launch clear the full padded
+span before projection.
+
+An initial design with one warp per warpgroup, 16 columns of
+1536 bytes, plus 2 senders on each of 8 supplemental steps, gave
+56 bytes of stack and 72/72 bytes of spill stores/loads in the
+side kernel. Moving the side writes to the start of the visit cost
+104 bytes of stack with 168/188 bytes of spills. The square-only
+design avoided both. With the joint 2D plan the portable cluster
+build (-DTPOW_FORCE_PORTABLE_CLUSTER=1) also linked. Its 66 device
+instruction lists agreed with the ordinary build.
+
+With sanitizers, all 63258624 vectors of the maximum regular
+address space were checked once per row. The test verifies both
+ends of the supplemental suffix for each of 10296 lengths and
+checks the 2048-line partition of its clear kernel. The existing
+Y3 test covers all three configured readiness rules.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/y3_counter_test.h -o /tmp/row-clear
+/tmp/row-clear
+```
+
+**Ranked result.** Submission `ac0768bc-a5a6-42f0-a9f4-aaba3cc13a10`
+(`6176d7d2ba580a3892afaaa4d33b467657e7e948`)
+measured **1309.952 TOPS** (78.417% of dense peak) on the
+H100 NVL at 400 W. Spread 0.241%, median 1407.53 MHz and 366.34 W,
+maximum 66 °C and 1.98437 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.873921, 6.888403 s.
+Measured times in seconds were 6.916263, 6.930705, 6.914023, 6.915862, 6.917961.
+The median was 6.916263 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.012 TOPS ahead of
+the four-band control and 2.948 TOPS short of promotion. It was 0.242 TOPS ahead of control 99e3226b.
+Keep the 12-column initialization. The change to on-demand coordinates was part of this comparison. Relative to the 5D control 356c3bc0 it was 0.130 TOPS behind. Retain the change to isolate the placement experiment on an already measured 2D configuration.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Let each of the twelve regular L3 square columns clear one contiguous 2 KiB slice of a 24 KiB result row before publishing to L4. Use the complete middle warpgroup and remove initialization from the deferred digest. This keeps the narrow producers unchanged. Only the roughly three percent supplemental suffix needs a separate clear. Compare with dadon fd873ea6, which splits the work among all sixteen columns and the supplemental pairs.
+
+## 2026-12-24 · A contiguous pair of opening weight matrices
+
+**Selection.** Use two-dimensional opening weights and a shared row coordinate on 6184e040.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1792/4048/8280
+to 1696/3792/8280 static instructions. Of 66 normalized device instruction lists,
+63 match the comparison build. The maximum is 168 registers. No stack or spills.
+The 5D instructions for weights become 2D (7/18 static sites in the
+middle/square kernels). The counts of TMA loads, fences, phase checks
+and matrix instructions stay fixed. The front pairing kernel is gone.
+
+The L1 high halfword holds (16*panel + column)*16, a row of
+256 aligned 64-bit words. Its maximum is 8176. The L2 path adds
+8192 to the row and uses the existing 2D coordinate helper. The
+small side kernel uses the same bulk reads as before. Only the
+front pair of 5D calibration and packing paths is bypassed.
+The activation calibration, allocation and 32-byte weight swizzle
+are unchanged. Direct calculation without the table, compared with
+356c3bc0, gave 1696/3848/8280 static instructions and no spills.
+
+The host check walks all 1024 blocks for three visits. It compares
+the 49152 2 KiB rows to the address in the original panel layout.
+It includes 2816 fresh transfers and 256 retained blocks. The
+pre-existing test of the 5D option still passes. The estimate of
+32.8 GB/trial saved is from dadon's public note. I have no local
+traffic measurement. Their full combination achieved 1311.142 TOPS.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/x1_layout_test.h -o /tmp/linear-check
+/tmp/linear-check
+```
+
+**Ranked result.** Submission `99e3226b-703b-4023-ba1e-dcc04efe8ce7`
+(`29ebc3ea465e6b909e7ee66fee766d12bf8594a2`)
+measured **1309.710 TOPS** (78.402% of dense peak) on the
+H100 NVL at 400 W. Spread 0.196%, median 1408.38 MHz and 366.23 W,
+maximum 66 °C and 1.98423 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.871567, 6.898099 s.
+Measured times in seconds were 6.911062, 6.917543, 6.916336, 6.923532, 6.924602.
+The median was 6.917543 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.230 TOPS behind
+the four-band control and 3.190 TOPS short of promotion. It was 0.771 TOPS ahead of control 6184e040.
+Test the linear map without the joint plan because the median improved on 6184e040 but remained below 356c3bc0.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Use the same linear 2D tensor map for the first two weights as for the last two, following the DRAM measurements of dadon fd873ea6. Eliminate the second weight representation and its packing kernel. Encode the entire row of the first-layer weight request alongside its input sector in a 32-bit word. Check all of the resulting contiguous tile addresses against the ordinary W1 and W2 buffers.
+
+### Compiler-only alternatives kept outside the ranked build
+
+**Hypothesis.** Use the exact packed output of each opening store to seed four accumulators. Each packed word is already live and can feed two logic instructions whose outputs depend only on the register and immediate copies of the offset. The other two starts use moves. This retains the four-quarter store order of d718f63c and removes eight shared vector requests per conversion. Test whether eliminating the shared broadcasts compensates for the extra work on the arithmetic pipelines.
+
+The LOP3 table index with logical inputs (x,b,c) is 4x + 2b + c.
+The start register and the constant both equal 0x002a8000. Only
+indices 0,3,4,7 are possible. Masks 0x8a and 0x8c both have
+bits 3 and 7 on and bits 0 and 4 off. Each of the 32 packed
+store registers feeds two of these operations. The two remaining
+starts per word come directly from the start register. In both
+square roles the assembly contains 64 such logical operations per
+conversion and no shared start loads.
+
+A first version with inputs from the two halves of each bias
+pair used 288, 296 and 272 bytes of stack in the middle, square
+and side opening kernels in a CUDA 13.4.92 build against 3d3b4f2f.
+These values had to stay live after the conversion. Do not rank it.
+Using the shorter set of packed store words cleared all three
+stacks. This is a compilation result, with GPU timing still open.
+
+Host checks enumerate both register orders, all initial bias counts
+8 through 16 and all 384 lanes. They reconstruct 884736 ordered
+output bytes and check the same number of reset words. The lane
+test covers 393216 physical byte locations across layouts and
+refill masks. Both address and undefined behavior sanitizers passed.
+
+The joint 5D plan paired with ordinary step-14 bias prefetch gave a
+3752-instruction square with a 24-byte stack and 24/56 bytes of spill
+stores/loads. Holding the square L1's first ten pairs from step 15 of
+the initial visit gave 4040 instructions with no stack. Loading only
+eight pairs at step 14 also compiled without a stack at 4032. These
+are compile-only alternatives for the joint plan.
+
+Separately, I tested two ways to provide the first accumulator input
+in the embedding pass, including the empty inline assembly suggested
+by dadon in fd873ea6. Both left all 66 normalized CUDA 13.4.92 device
+instruction lists identical to 6184e040. The side entry already has
+the first unsigned/signed matrix instruction with a zero addend. I
+left the source of the embedding kernel alone.
+
+The packed reset and the following grouped PTX alternative are held back pending the 2D result. A single block per quarter guarded by the uniform zero blockIdx.y on the first three moved 48 of the 64 logical starts before store seven compared with three in the ungrouped version. Static square size went from 4144 to 4160 with no spills.
+
+## 2026-12-24 · Joint X1 and W1 transfer coordinates
+
+**Selection.** Enable the shared schedule on 356c3bc0.
+With CUDA 13.4.92, the 4 by 4 opening kernel changes from 4144 to 4048
+static instructions. Of 66 normalized device instruction lists, 65 match the
+comparison build. The maximum is 168 registers. No stack or spills.
+
+Each of the 64 placements has two visits of 16 transfers.
+For the next weight pair, XOR the step with 14 on an odd visit.
+For its input sector, the four-sweep reversal also XORs the pair
+with 12. Together these give XOR 2. Include the sender's 256-
+or nine-sector displacement in the low 16 bits. The two high
+bytes are the Y and V coordinates for the 5D multicast. Their
+maxima are 96 and 126. The other coordinates are fixed in the
+block. Use the existing activation and weight placement bits
+when constructing the table, and the original copies, destinations,
+policies and completion byte counts when reading it.
+
+With the quarter reset of d718f63c, the first prototype had a
+shared table of 32 records of four words. The square shrank from
+4096 to 3704 static instructions but used 24 bytes of stack, 24
+spill store bytes and 56 spill load bytes. Two-word and one-word
+shared reads before the empty wait also spilled. Reading the
+single word after the wait instead gave 3968 instructions without
+a stack. With the ordinary conversion in 356c3bc0 the four-word
+version spilled 12 bytes in each direction and the one-word read
+before waiting did not spill (4144 to 4048 instructions).
+A constant table of 64 times 32 records avoided spills on the
+quarter reset but needed 24 spill bytes in each direction on
+the ordinary conversion. These are compiler screens only.
+
+For each of four bank count and slot ordering settings the host
+checked 134217728 X1 reads and 62914560 W1 panels. This includes
+all 65536 weight phases, both visits, all steps, rows and columns.
+It checked the packed fields and reconstructed all eight sectors
+of each active W1 panel. Both sanitizers passed.
+
+A compiler check with one-target closing disabled found that the
+factored column-load helper still changed the persistent kernel
+from 6392 to 6400 static instructions. I also compiled the previous
+inline loads behind the disabled case. This restored the exact
+assignment instruction list with the two exchange rounds enabled.
+Both that build and the full-closing build change just the square
+opening relative to their respective controls.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+for banks in 1 2; do
+  for s in 0 1; do
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_X1_STAGGER=$s -DTPOW_X1_BANKS=$banks solvers/h100-nvl/tests/x1_layout_test.h -o /tmp/joint-issue
+    /tmp/joint-issue
+  done
+done
+```
+
+**Ranked result.** Submission `6184e040-4acb-4665-bd96-3c941b7bd528`
+(`a23368cfabcb90530ec8c4b8b62417566e3d5bee`)
+measured **1308.939 TOPS** (78.356% of dense peak) on the
+H100 NVL at 400 W. Spread 0.211%, median 1411.82 MHz and 366.02 W,
+maximum 66 °C and 1.98535 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.876231, 6.898600 s.
+Measured times in seconds were 6.928236, 6.913620, 6.915662, 6.921617, 6.921705.
+The median was 6.921617 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.001 TOPS behind
+the four-band control and 3.961 TOPS short of promotion. It was 1.143 TOPS behind control 356c3bc0.
+Keep the schedule for a direct mapping comparison.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Combine X1 sector requests from Truemachinery 839c13ba with the W1 lookup of 0x471 cd6ac717. My first attempts with a joint read of four words spilled registers. Instead use the two fixed weight coordinates directly and pack a complete X1 sector and the other two weight coordinates into a 32-bit word. There are 32 requests per block in the two-visit cycle. Read one word before the empty wait, using only 128 bytes of the idle second bias bank.
+
+## 2026-12-24 · Score all 960 successor links with one closing target
+
+**Selection.** Enable full closing on 356c3bc0.
+With CUDA 13.4.92, the persistent assignment grew from 6392 to 7088 static
+instructions with 108 registers and 48128 bytes of shared memory. The two
+exchange kernels are absent. The other 63 normalized instruction lists match
+the control. There were no spills or stack frame in the inspected image.
+
+Slot mapping. For an even chain c, the last four slots are
+2s in its 64-slot panel group. The next K link goes to the odd
+partner in the very same position. That chain lags four steps,
+so the partner belongs to steps zero through three. For odd c
+those last slots are 49, 51, 53 and 55. In a forward walk add 15,
+advancing to c+1 unless c has bit one set and the link is outside
+the four-panel walk. In reverse subtract 49, going to c-1. Thus
+each CTA selects one fixed chain, or none. Preserve its steps
+zero through three at the start of steps four through seven,
+before the first block barrier and the rolling history update.
+
+At step 31, write the previous column distances in the first
+half and the wrap distances in the second, reusing k_tail.
+The rotation penalties include a common shift at most 2048.
+Subtract 65537 times the shift before the second half, with
+no borrow. The remaining penalty is at most 14 times 255.
+The closing sum is bounded by 8 times (14+16) times 255 plus
+3570, or 64770. Step 28..30 needs at most 4 times (14+16+16)
+times 255 plus 5618, or 52538. The second layer offsets and all
+repack and matmul paths continue to use an ordinary bijection.
+
+The CPU model of 67402323 now includes all 960 K links (previously
+832 or 800). Across the same 24 matrix pairs, the average unrounded
+weighted Hamming distance was 16193.96263 for the original two
+exchange rounds. With all closing links and no exchanges it was
+16192.38134. Every pair improved, from 1.27389 to 2.11898 bits per
+comparison. With two more exchange rounds the average was 16192.38054.
+Disable them to avoid eight kernel launches for this small effect.
+The proxy does not predict actual board power. The test matched 144
+reference digests over eight seeds, including the final legal unit.
+A second build at -O2 with ASan and UBSan passed the first seed.
+Both use a serial approximation to the GPU's quad selection.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -DTPOW_CHECK_CLOSE -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-close
+python3 - <<'PY'
+import subprocess
+for s in range(8):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-close', seed], input=''.join(rows), text=True, check=True)
+PY
+
+```
+
+**Ranked result.** Submission `ebe68273-e805-4958-bcf4-ef7a8e80b278`
+(`b7b2be7535b2ca5ed616d0b9f5226db7c94aabdc`)
+measured **1309.904 TOPS** (78.414% of dense peak) on the
+H100 NVL at 400 W. Spread 0.044%, median 1411.82 MHz and 366.27 W,
+maximum 65 °C and 1.98499 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.874357, 6.901159 s.
+Measured times in seconds were 6.916517, 6.915959, 6.914142, 6.916924, 6.917179.
+The median was 6.916517 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.036 TOPS behind
+the four-band control and 2.996 TOPS short of promotion. It was 0.178 TOPS behind control 356c3bc0.
+Restore the original construction with two run exchanges.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Measure all 960 successor links when choosing a channel order, following the full wrap scoring in akki-rock05 22134b64. One block needs just one target chain for the final four steps. Save its four winners in 32 bytes. Keep weight 16, load each final neighbor into the same shared table in turn and subtract the common price before adding the last half. This keeps both scores packed in 16 bits and leaves every actual integer dot product unchanged.
+
+## 2026-12-24 · One cache hint per W2 column and retained panel
+
+**Selection.** Enable the W2 hints on 356c3bc0.
+With CUDA 13.4.92, the 4 by 2 and square opening, square closing and side opening
+kernels change from 1792/4144/4440/8280 to 1840/4032/4440/8280 static instructions. Of 66
+normalized device instruction lists, 62 match the comparison build. The maximum
+is 168 registers. No stack or spills. I found two UTMAPF.L2.5D instructions in
+each of the two larger opening kernels and one UBLKPF.L2 in the side kernel.
+
+The square and middle shapes issue on rows without a pending weight
+transfer at steps 14 and 15. Use the existing panel index XOR 28 plus
+the row's low bit. Four side pairs share columns 14 and 15 across the
+four rows. At step 14 only, add the row directly to the other visit's
+quartet base. A side block now sends one cache hint per visit. There
+are 64 across the layer, eight of them on the side. The real transfers,
+arrival counts and consumers stay as before. The test in
+tests/retained_row_test.h covered 658944 hints, 82368 of them on side,
+and checked the physical panel set against three visits. It passed
+g++ on arm64 Ubuntu and clang++ with both sanitizers on macOS.
+
+I tested the code generation on both of my earlier layouts. Adding
+the hints to 356c3bc0 changed the main opening from 4144 to 4032
+static instructions. On affb0ff7 it changed from 4200 to 4104. In
+both cases the main closing changed two immediate values selecting
+the hint on the X3 loads. The number of multiplies stayed fixed.
+These comparisons alone do not measure throughput or HBM traffic.
+All host layout tests, both vector suites and repository checks passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/retained_row_test.h -o /tmp/w2-hints
+/tmp/w2-hints
+```
+
+**Ranked result.** Submission `72ab9699-3de2-4b36-971b-311a79bb34a6`
+(`8485ac9d1cbfb3b024715cc74718a0c2c9868d1f`)
+measured **1308.933 TOPS** (78.356% of dense peak) on the
+H100 NVL at 400 W. Spread 0.211%, median 1411.01 MHz and 366.46 W,
+maximum 66 °C and 1.98381 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.877748, 6.897999 s.
+Measured times in seconds were 6.932632, 6.918034, 6.919744, 6.921648, 6.928785.
+The median was 6.921648 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.007 TOPS behind
+the four-band control and 3.967 TOPS short of promotion. It was 1.149 TOPS behind control 356c3bc0.
+Restore the former L3 policy and skip the W2 prefetches.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** When L2 borrows two weight pairs from shared memory, each of the four physical panels can go two visits between global reads. Test LotorSec's 54ddee9d cache refresh together with its neutral X3 hint on the regular square. Issue only one prefetch per (column, panel) in all three L2 shapes. The four side row owners can partition the four 32 KiB panels among them even though each needs both pairs. This halves the number of side prefetches and leaves their last step clear.
+
+## 2026-12-24 · Return the opening buffer after eight transfers
+
+**Ranked result.** Submission `8622d88d-4b4a-4b8b-b6f0-2a13073b4913`
+(`cd99a2058cf33552039ded67f2166750cd583d34`)
+measured **1308.824 TOPS** (78.349% of dense peak) on the
+H100 NVL at 400 W. Spread 0.126%, median 1410.61 MHz and 366.44 W,
+maximum 66 °C and 1.98378 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.882236, 6.902700 s.
+Measured times in seconds were 6.925725, 6.921136, 6.917025, 6.922224, 6.923093.
+The median was 6.922224 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.116 TOPS behind
+the four-band control and 4.076 TOPS short of promotion. It was 1.133 TOPS behind the single-bank control 522fbeee.
+Return to the ten-band issuer wait for the test of quarter conversions.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** In trajore's a34658bd measurements, around 36% of the previous L1 visits waited for L2's return. Increase the physical spacing from six to eight bands. This moves the cumulative return from after the tenth transfer to after the eighth, and allows the compiler to peel it along with the already separate step six in L2.
+
+The upper bound from eliminating that reported wait altogether
+is about 220 cycles per visit, under 0.5% of the opening path.
+
+**Reasoning.** The current opening overlap occupies ten 256-column
+bands between visits. Shifting adjacent visits by eight instead of
+six makes the intersection exactly the first eight bands in the
+alternating read order. The footprint rises from 4.125 to 4.5 MiB
+inside the existing allocation. The release count for each row and
+the two writer counters are unchanged.
+
+**Implementation.** Use the regular stage seven acquire of the leading group rather than an extra stage wait on the issuer. Each warp has acquired its preceding seven transfers in order. The elected lane of warp eight can publish at that point independently of the issuer's next request, as in 6301711e's test of a regular closing wait.
+
+**Synchronization.** The issuer first acquires four bands and must
+acquire the remainder before posting the fifth transfer. A warp
+waiting on the eighth completion has therefore seen a transfer
+requested after both acquires. It has already observed all preceding
+completions in program order. One elected lane can release that
+reader's credit on the ordinary wait. When the prefix fills the
+entire overlap, this ordering argument would fail, so in that
+configuration only the issuer releases a credit after its second
+acquire and explicit stage wait.
+
+**Screen.** CUDA 13.4.92, sm_90a and the same Ubuntu arm64 build.
+Moving the existing return to step six kept the opening kernel at
+4152 instructions on the one-bank input. Crediting from warp eight
+on the step-seven wait then reduced main, middle and side from
+4152/1800/8280 to 4144/1792/8264. On the two-bank, single-publication
+build, changing just that wait gave 4096/1800/8272 to 4088/1792/8264.
+The main kernel retained 165 registers and no stack. Host g++ checked
+each valid combination of publication widths 0, 4 and 8 and overlaps
+4, 6, 8, 10 and 12, thirteen settings in all. It checked the
+actual physical intersection as well as counter progression on
+658,944 transfers per setting.
+
+Restoring a width of ten and the explicit wait matched all 66
+instruction lists in the control. Moving the credit from warp eight
+to warp one changed just one instruction in each of the three opening
+kernels, which does not establish a timing difference.
+
+The macOS build repeated all thirteen overlap checks with ASan
+and UBSan. Both host vector suites and tools/check-repo.py passed.
+
+```sh
+for h in 0 4 8; do
+  for s in 4 6 8 10 12; do
+    if [ "$h" -gt "$s" ]; then continue; fi
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y1_HEAD=$h -DTPOW_Y1_OVERLAP=$s solvers/h100-nvl/tests/y1_handoff_test.h -o /tmp/y1-return
+    /tmp/y1-return
+  done
+done
+```
+
+## 2026-12-24 · Test a single acquire for a complete Y1 row
+
+**Hypothesis.** Use one weighted word instead of three for the alternating four opening bands. A full initial acquire can save a second GPU acquire and the async fence at step two. Compare generated code and charge any change in writer and reader cost against the paired first input control.
+
+**Prototype.** I tried the weighted idea from Truemachinery
+`fa81876f` on the alternating whole cluster from `b4e53e82`. Twelve
+large credits of 37 and 36 small credits of one make 480. Missing
+any large credit gives at most 443. The elected reader accepts the
+prefix at 444. It needs the complete 480 to start step four, and
+can avoid the second acquire if the first already saw 480. The 16
+acknowledgements of two bring the word to 512 before any reuse.
+The writer and reader barriers are unchanged. This also fits the
+separate final releases. The zero and eight-band options keep the
+previous protocol.
+
+**Checks.** In an isolated CUDA 13.4.92, sm_90a Ubuntu arm64 build
+with the two-band Y3 experiment and three opening warp boundaries,
+only three device instruction lists changed. Main, middle and side
+moved from 4144/1784/8272 to 4136/1792/8280. The main opening used
+165 registers and no stack. With `-DTPOW_Y1_FAST=0` all 66 returned
+to the control. Using g++ and `-O3 -std=c++17 -Wall -Wextra -Werror
+-x c++` on tests/y1_handoff_test.h in the same VM passed 658,944
+transfers at each combination of widths 0, 4, 8 and modes 0 and 1.
+That includes all 481 pairs of partial counts for the weighted case
+and all 17 distinct return counts.
+The weighted version was confined to the compiler VM. It is not
+enabled in the ranked code.
+
+## 2026-12-24 · Prefetch biases between pairs of opening stores
+
+**Selection.** Enable the step-14 conversion with volatile reset loads
+and three warp boundaries for the ranked test. The selected configuration used 4120, 1720, 8216 slots in the opening square, middle and side kernels. The square used 164 registers and had a zero-sized stack. Relative to the older 522fbeee, one extra function differs by one instruction. The intervening bias experiment made a repack index unsigned for the range 0 to 4095.
+The extended tests/opening_store_test.h passed on macOS with ASan
+and UBSan using the command in the opening store experiment below.
+Both host vector suites and the repository checks passed.
+
+**Ranked result.** Submission `fa951b52-6ad9-4027-be3f-3122f247a874`
+(`24f1744dfb1e5003b652e7e3b416304754d776a8`)
+measured **1309.015 TOPS** (78.361% of dense peak) on the
+H100 NVL at 400 W. Spread 0.269%, median 1411.42 MHz and 366.06 W,
+maximum 66 °C and 1.98443 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.878835, 6.893611 s.
+Measured times in seconds were 6.925970, 6.912500, 6.913825, 6.921214, 6.931116.
+The median was 6.921214 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.925 TOPS behind
+the four-band control and 3.885 TOPS short of promotion. It was 0.942 TOPS behind the ten-band control 522fbeee.
+Restore the previous conversion before testing the packed gate.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** In LotorSec cbe894b5 with fewer polls, the
+interleaved conversion removed around 60 idle cycles per visit
+from the critical opening clusters. Our one- or two-wait X1 paths
+also have fewer polls. Use the same order, but keep a shared
+reset vector on selected groups as in 0x471 8fb7b4d1. Target
+30 to 60 cycles if the conversion is still a limiter. Test both
+borrowed and persistent bias registers and compare instructions,
+spills and shared loads before runtime measurements.
+
+**Prototype.** I implemented the four active groups directly,
+without a list of instructions to parse. The main 4x4 roles take
+ten bias pairs after issuing the matrix work on step 14, the
+middle role eleven, the side role twelve. Thus every thread
+starts with both bias values ready for the first 32 accumulators.
+Read whatever is missing for the following 32 sums between
+converting this group and storing the two packed vectors.
+Use the normal eviction hint on the stores. The bias prefetch
+experiment also includes an option to keep 10 or 8 pairs in
+registers between visits. Check the comparison with the
+two-bank, eight-band variant in this table.
+
+| Register and shared memory choices | Main | Middle | Side | Main reset LDS.128 |
+| --- | ---: | ---: | ---: | ---: |
+| Existing conversion | 4088 | 1792 | 8264 | 2 |
+| Step 14, ordinary shared reads | 4072 | 1728 | 8216 | 2 |
+| Persistent pairs, ordinary reads | 4088 | 1792 | 8264 | 2 |
+| Step 14, volatile reads | 4040 | 1712 | 8200 | 12 |
+| Step 14, volatile reads and warp boundaries | 4048 | 1712 | 8200 | 12 |
+| Persistent pairs, volatile reads and warp boundaries | 4064 | 1768 | 8248 | 12 |
+
+These are compiled instruction counts on the offline arm64
+Ubuntu CUDA 13.4.92, sm_90a setup used for the previous tests.
+With ordinary shared reads, the compiler folded the distinct
+initializations of four registers into a single shared read
+per role and many moves.
+
+**Hypothesis.** Eight volatile L2 reset loads and four in L1 reduced the main function to 4040 instructions, but the last five stores still cluster within 34 instructions. Add three warp boundaries from a038125a to this new ordering to distribute the bias loads and stores during the conversion.
+
+Use the volatile loads as in alternatevectorsresult.md. The
+first role has four vector reads and the second has eight.
+The remaining resets alternate a move with a logic operation
+as in cbe894b5. With threadIdx.y equal to zero the truth
+tables 0x26 and 0x62 each give the offset bit regardless of the
+other input. All three kernel launch sites set blockDim to
+384 x 1 x 1. No offset or bias folding changed.
+
+**Hypothesis.** SASS for the volatile build with warp boundaries places all four store pairs 60 to 85 instructions apart. Keep ten bias pairs resident in the square cases to see whether removing the repeated stage-14 loads preserves this spacing.
+
+The compiler kept all four pairs of stores separated. With
+the step-14 prefetch, the first stores in successive pairs are
+63 to 85 instructions apart in the main function. This holds
+with 24 WARPSYNC instructions total, the same count as the
+control. Without warp boundaries, two of the pairs remain
+within 12 instructions of each other and some consecutive
+stores in a pair are over a hundred instructions apart.
+The step-14 prefetch retained 164 registers and no stack.
+
+**Hypothesis.** The step-14 prefetch plus distributed stores maintained regular spacing on both main roles and gave the shortest aligned conversion. Test it on the single-bank Y1 control with the original ten-band return.
+
+In the single-bank, ten-band setup the three counts with the
+new conversion were 4120, 1720, 8216 against 4152, 1792, 8280.
+There were no spills. Relative to 522fbeee, one more instruction
+is different in the bias repack, an unsigned address calculation
+introduced by ae9bce37 for indices in the range 0 to 4095.
+The other 62 lists matched. The updated tests/opening_store_test.h
+passed with g++ in the VM for all nine prefetch depths, both
+bias orders, both layouts and four masks. They include 884,736
+arithmetic and prefetch checks, 393,216 output byte positions
+and a check of both logic tables on each of four possible inputs.
+
+I also tested the eight-band single bank and the ten-band
+two-bank setup in separate builds. On the former the three
+sizes were 4104, 1712 and 8208. On the latter they were 4056,
+1720 and 8216. The current compilation tests used a temporary
+solver tree in the offline VM. At this stage the ranked build
+still uses the earlier conversion.
+
+## 2026-12-24 · Common byte selectors in all conversions
+
+**Follow-up, 24 December UTC.** I repeated the search and
+disassembly comparison across all eight combinations of the separate
+or combined acquire, Y1 placement and turn receipts. All keep the
+first two-writer X1 bank, ten-band overlap and earlier conversion.
+Each case covers 356 static triples across the six opening and closing
+functions. The counts are bytes preserved in same-register writes.
+
+| Separate acquires | Local Y1 pages | Row votes | Original | Chosen |
+| --- | --- | --- | ---: | ---: |
+| yes | no | no | 218 | 991 |
+| yes | no | yes | 219 | 1015 |
+| yes | yes | no | 231 | 1011 |
+| yes | yes | yes | 207 | 1001 |
+| no | no | no | 217 | 1016 |
+| no | no | yes | 218 | 1028 |
+| no | yes | no | 229 | 1014 |
+| no | yes | yes | 207 | 992 |
+
+The common selector attained the enumerated maximum in every case.
+All eight full images agreed with their individual controls after
+replacing 1896 pair and 948 merge immediates, over all 66 normalized
+device functions. The test only measures register overlap in these
+builds. In particular this gives no evidence that one combination
+is faster than another.
+
+**Selection.** Enable setting 2 on the settings of 522fbeee.
+With this selection the shared choice preserves 991 byte positions
+over 356 static triples in six pipelined roles, compared to 218 before.
+The full image uses at most 168 registers per thread with no stack or spills.
+Across 66 functions only 1896 pair and 948 merge selector words differ.
+The full four-case test passed on macOS with ASan and UBSan, as did
+both vector suites, the previous layout suite and repo checks.
+
+```sh
+for choice in 0 1 2 3; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_PACK_ALT=$choice solvers/h100-nvl/tests/pack_choice.h -o /tmp/test-pack
+  /tmp/test-pack < /dev/null
+done
+```
+
+**Ranked result.** Submission `c5c82918-ef8c-46b6-8147-916e5f0080c0`
+(`639e87270eea8bb0696a5fa0fe51390d9c591f17`)
+measured **1308.795 TOPS** (78.348% of dense peak) on the
+H100 NVL at 400 W. Spread 0.229%, median 1405.74 MHz and 366.75 W,
+maximum 66 °C and 1.98370 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.881612, 6.896787 s.
+Measured times in seconds were 6.913864, 6.929734, 6.917227, 6.923086, 6.922378.
+The median was 6.922378 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.145 TOPS behind
+the four-band control and 4.105 TOPS short of promotion. It was 1.162 TOPS behind control 522fbeee.
+Restore conventional selectors before the retry test.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Truemachinery ddd32b64 and 0x471 e6dec24a considered minimizing changes to register bytes during PRMT. Follow toufic0710 b4601822 in testing a common selector. Enumerate every ordered placement of the two useful bytes on each side and optimize three common immediates over all the pipelined roles. In the two-writer, two-bank and eight-transfer controls a single triple preserves about 80% of the site-dependent maximum under the equal static weighting. Verify that only selector bits change.
+
+**Mechanism.** Four outputs of the exact 32-bit multiply and
+add need their top bytes in the original order in one register.
+The compiler uses three PRMT instructions for this. A mask used
+on one pair must select source bytes 3 and 7 somewhere. Among
+4096 possible masks with all digits below eight there are
+4096 − 2 × 2401 + 1296 = 590 that contain both. Enumerate the left
+and right independently. A mask can leave some bytes unchanged
+when a destination is the same register as an input. Count that
+also in the merge, including cases with duplicate bytes.
+
+**Compiler screen.** Offline Ubuntu arm64 build as for 67402323,
+CUDA 13.4.92, sm_90a. Across the six active opening and closing
+functions there are 356 static triples in each of these controls.
+The figures below count byte positions that are provably unchanged
+on same-register writes. The last column optimizes for each site
+independently, without regard to cost or possible code motion.
+
+| Disassembly | Original | Best shared choice | Separate choices |
+| --- | ---: | ---: | ---: |
+| Single X1, ten or eight overlapping Y1 bands | 218 | 991 | 1242 |
+| Two X1 banks, ten or eight overlapping Y1 bands | 220 | 996 | 1247 |
+| Two banks and opening bias view, ten bands | 217 | 1049 | 1310 |
+
+In a sensitivity check with heavier weighting for the large clusters,
+I counted the square sequences 28 times, middle eight times
+and side four times. For the two-bank, ten-band setup this gives
+3,104 to 12,852 retained bytes over 4,752 sites, with an independent
+upper bound of 16,260. These are counts from generated code, without
+dynamic branch frequencies. They do not measure energy or the power
+of the register file. A 0.1 W power change might be worth a few
+tenths of one TOPS at constant board power.
+
+Three choices tie under the unweighted and weighted objectives.
+All use 0x3270 on the first pair. The right pair and final selector
+can be 0x3217 and 0x4713, 0x3270 and 0x5713 or 0x3710 and 0x6713.
+The two asymmetric triples disturbed 24 other instructions in the
+closing side function on the two-bank control. Using 0x3270 on
+both sides reproduces toufic0710 b4601822's choice. For 0x3270,
+the temporary bytes in low-to-high order are a0, b3, a2, a3.
+0x5713 takes positions 3, 1, 7, 5 in order, hence a3, b3, c3,
+d3 without any influence from the other bytes. Compile-time
+checks trace those positions back to the original words.
+
+The host test `tests/pack_choice.h` passed on all four choices
+including the original in g++ with the controls above. Feed it
+the original disassembly to reproduce the unweighted selector
+search. The four choices each pass 4,096 byte value and position
+checks even with no disassembly supplied. The chosen default can
+be reverted with -DTPOW_PACK_ALT=0.
+
+**Scope.** The offline VM prototype with two banks matched every
+instruction in the control after changing only 1,896 pair selection
+immediates and 948 merge immediates. The same check passed on
+all 66 functions of both eight-band return variants. Relative to
+the older 522fbeee build the one-bank, ten-band setup has the
+same pre-existing change of one repack index to unsigned. This
+was a static experiment with the host model in the VM. I have
+no timing for the selector change yet.
+
+## 2026-12-24 · Cache the projection pointer in each regular L4 block
+
+**Selection.** Enable the saved W5 address on 356c3bc0.
+The closing square used 4440 slots before and 4440 with the saved pointer.
+The full image uses at most 168 registers without spills or a stack.
+The other 65 normalized instruction lists were unchanged.
+The macOS host pointer tests passed with both sanitizers, along with
+both vector suites, the previous layout tests and repo checks.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/l4_turn_test.h -o /tmp/l4-proof
+/tmp/l4-proof
+```
+
+**Ranked result.** Submission `3d3b4f2f-c297-4be5-9e06-d463a154753d`
+(`62a38369b3b9fd9dfbc6231bc7d97c4e40002b99`)
+measured **1309.487 TOPS** (78.389% of dense peak) on the
+H100 NVL at 400 W. Spread 0.233%, median 1412.23 MHz and 366.30 W,
+maximum 65 °C and 1.98516 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.880407, 6.900712 s.
+Measured times in seconds were 6.932441, 6.916319, 6.918721, 6.916483, 6.919478.
+The median was 6.918721 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.453 TOPS behind
+the four-band control and 3.413 TOPS short of promotion. It was 0.595 TOPS behind control 356c3bc0.
+Restore the per-visit projection lookup before testing the W2 hints.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** In routed L4, the projection uses the same 8 KiB W5 slice in every visit of a CTA. At step 15 the current issuer recomputes its logical cluster and column after a barrier. Keep the complete pointer in the last eight bytes of shared memory. The unused step-zero barrier slot is available when only step one is sent early. Test a single shared load in place of the second rank read, lookup and address computation.
+
+**Reasoning.** The current square cluster rank chooses one row
+and one column in the 4 by 4 route. The logical cluster comes
+from c_ugpu_main_lcid and remains fixed for the launch. The initial
+metadata contains the column equal to four times the low two bits
+of that logical cluster plus front_col(blockIdx.x). Therefore the
+projection always reads the same 8192 bytes at that column of
+the packed W5. The weights themselves are regenerated normally.
+
+With only the early step one, the final 32 bytes of shared memory
+in regular L4 are three live 64-bit barriers at offsets 0, 8 and
+16 and an unused slot at 24. The reset vector at 16 belongs to
+other roles. Only the unused 24 slot receives the 64-bit pointer.
+Thread zero stores it before the existing cluster barrier. WG2
+reads it at t15 before its ordinary warpgroup wait. Enabling
+the experimental early step zero disables the cache and restores
+the other barrier. The supplementary and middle roles never use
+the saved address. The data transfers and arrival order do not
+depend on the address computation.
+
+**Model.** Ubuntu g++ 13 with all 5040 permutations of 7 clusters,
+both half assignments and all ranks. For 564480 L4 block positions
+compare the original column and the metadata with a separate XOR
+formula and check alignment, bounds, low-word carry and isolation
+from writes to the three live barriers. All passed, as did the
+432-node dependency and 82360-transfer packet checks.
+
+**Build screen.** CUDA 13.4.92, sm_90a, separate progress words.
+Using the metadata column directly in the visit loop gave an
+8-byte stack with one 8-byte spill and reload. A 112-pointer
+constant table reduced static size from 4440 to 4432 but changed
+ten functions. Its ULDC.64 is only two slots before the copy.
+The shared version changed only the square closing kernel,
+keeping 4440 slots, 152 static IGMMA, 23 warpgroup arrivals and
+31 dependency waits, no spills or stack. The load appears at
+3589 with the copy at 3605 when placed after the WG2 barrier.
+Placing it before the wait gives 3583 and 3605 in this build.
+Static positions do not measure memory latency.
+
+## 2026-12-24 · Return the last twelve writer slots after six reads
+
+**Selection.** Enable a second return counter for the later bands on 356c3bc0.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1792/4144/8280
+to 1816/4176/8296 static instructions. Of 66 normalized device instruction lists,
+63 match the comparison build. The maximum is 168 registers. No stack or spills.
+The macOS host handoff tests passed with both sanitizers, along with
+both vector suites, the previous layout tests and repo checks.
+
+```sh
+for head in 0 4 8; do
+  for h in 4 6 8 10 12; do
+    if [ "$h" -lt "$head" ]; then continue; fi
+    clang++ -O3 -Wall -Wextra -Werror -std=c++17 -x c++ -fsanitize=address,undefined -fno-sanitize-recover=all -DTPOW_Y1_HEAD=$head -DTPOW_Y1_OVERLAP=$h solvers/h100-nvl/tests/y1_handoff_test.h -o /tmp/y1-return
+    /tmp/y1-return
+  done
+done
+```
+
+**Ranked result.** Submission `b8be4e1f-8cf1-445c-8fe0-9bb77f7c3cb2`
+(`8a20d8dbca86d6b70d5ec5190d831f4a87885d2d`)
+measured **1307.944 TOPS** (78.297% of dense peak) on the
+H100 NVL at 400 W. Spread 0.254%, median 1408.99 MHz and 366.87 W,
+maximum 65 °C and 1.98456 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.882380, 6.902973 s.
+Measured times in seconds were 6.921488, 6.939072, 6.923443, 6.929033, 6.926885.
+The median was 6.926885 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.996 TOPS behind
+the four-band control and 4.956 TOPS short of promotion. It was 2.138 TOPS behind control 356c3bc0.
+Restore the common row return before testing the projection pointer.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Reversing pairs on alternating visits means only the four early producers touch the last four common bands of the old visit. Let the other twelve proceed after six transfers on every reader instead of ten. Keep both production counters and use a separate return counter for the second producer group. Pay one extra release per reader for shorter producer waits.
+
+**Reasoning.** In transfer order the eight pairs of two bands are
+reversed on odd visits. Adjacent visits overlap in the first H
+transfers, with H even. Index those pairs from zero. The physical
+pair at index i among the common pairs has index H/2-1-i in the
+next visit. This follows by adding the 16-H band displacement on
+even visits and reversing the sequence of pairs on odd visits.
+At H=10 and a four-band early publication, the first two pairs
+of the next visit therefore share space with transfers 6..9.
+The remaining twelve bands only intersect the previous visit at
+transfers 0..5. This holds for the mixed pages and for the compact
+table because both are injective functions of the same slot number.
+
+**Protocol.** Keep the old 16-credit cumulative counter per row
+for the writers publishing the first four bands. Use a second
+such counter for the other twelve writers. A reader releases on
+the second counter as soon as the elected lane of warp eight
+passes the ordinary wait for the sixth transfer. Separately, the
+issuer still confirms the tenth completion to release on the first
+counter. Slots 4..7 are within the existing zeroed allocation.
+Every writer checks one counter, chosen by its publication slot
+in the visit being written.
+
+**Ordering.** The sixth transfer was posted after the issuer had
+acquired both production counters. The warp has already waited on
+the other five completions. A sixth or tenth return therefore
+requires every release of the current production epoch. Any later
+production needs all sixteen preceding returns in its own group.
+This excludes future votes in a partly satisfied counter, inductively
+in both directions. Each reader has also finished all transfers
+from the older visit with the same parity. The last visit drains
+with exactly the old three votes per producer. Use the original
+single return if there is no split, if the first six reads would
+not include a transfer issued after both acquires, or if credits
+are being carried by the alternative X1 gate.
+
+**Checks.** With g++ on Ubuntu, the existing handoff test plus the
+new slot intersection and interleaving model passed all thirteen
+valid head and overlap settings. Each has 658944 transfers. The
+two active splits also ran four independently ordered rows of
+sixteen producers and sixteen readers for 1, 3 and 10296 visits.
+Check the generation and all three votes at each read, every
+outstanding reader at an overwrite, and progress on each pass.
+CUDA 13.4.92, sm_90a, original stores and offsets, two atomic
+releases and immediate retries. The opening middle, square and
+side functions changed from 1792/4152/8272 to 1816/4184/8296
+instructions. All 63 other functions matched. No stack or spills.
+The cost of the new release needs to be measured on the device.
+
+## 2026-12-24 · Reset sixteen starts from one shared vector
+
+**Register check.** For the ordinary layout with both address
+choices and for the compact pages with both displacements saved,
+trace all 192 reset LOP3 instructions in the three opening kernels.
+Require each one to use register zero of the quartet and a distinct
+one of its other three registers, both still live, and to write
+to the expected slot. On these builds the assembler interchanges
+the equal inputs and swaps truth tables correspondingly. The
+immediate and the value from shared memory still agree. All three
+images passed. This is a local check of the disassembly in the
+conversion blocks. The address and register patterns are specific
+to CUDA 13.4.92. Pass the cuobjdump -sass files as arguments.
+
+```sh
+python3 - "$@" <<'PY'
+import sys
+import re,collections
+def parse(src):
+ return {name:re.findall(r'/\*\w+\*/\s+(.*?);',block) for name,block in re.findall(r'Function : (\S+)\n(.*?)(?=Function :|\Z)',re.sub(r'__([0-9a-f]{8})_14_tpow_solver_cu_', '__normalized_14_tpow_solver_cu_',open(src).read()),re.S)}
+for ex in sys.argv[1:]:
+ totals=[]
+ for n,l in parse(ex).items():
+  if not re.search('hidden_pipe_l12.*ELb1|hidden_pipe_front_side',n):continue
+  # Each shared vector is four adjacent registers. Confirm a unique
+  # relation between that load and the six logic instructions.
+  xs=[(i,x) for i,x in enumerate(l) if 'LOP3.LUT R' in x and '0x2a8000' in x]
+  zs=[(i,x) for i,x in enumerate(l) if 'LDS.128 R' in x and '0x38850' in x]
+  assert len(xs)==(96 if 'l12ILi4ELi4' in n else 48), (ex,n,len(xs))
+  assert len(zs)*6==len(xs),(ex,n,len(zs))
+  reads=collections.Counter()
+  for i,s in xs:
+   m=re.search(r'^LOP3.LUT R(\d+), R(\d+), 0x2a8000, R(\d+), 0x([0-9a-f]+), !PT',s.replace('.reuse',''))
+   assert m,(ex,s)
+   dest,base,r=[int(k) for k in m.groups()[:3]]
+   table=int(m[4],16)
+   assert table in (0x8a,0x8c) and (table & 0x99)==0x88
+   assert r-base in (1,2,3) and dest==base+(r-base)*4+(3 if table==0x8a else 1),(ex,n,i,s)
+   ld=[k for k,t in zs if k<i and t.startswith('LDS.128 R%d,'%base)][-1]
+   for y in l[ld+1:i]:
+    m=re.match(r'(?:@\S+ )?(\S+) R(\d+),',y)
+    if not m or m[1].startswith(('ST','BAR','ISETP','PLOP')):continue
+    width=4 if '.128' in m[1] else 2 if '.64' in m[1] else 1
+    assert not set(range(int(m[2]),int(m[2])+width)) & {base,r},(ex,n,y,s)
+   reads[(ld,r-base,table)]+=1
+  assert len(reads)==len(xs)
+  totals.append(len(xs))
+ print('CHECKED',ex,totals,sum(totals))
+ assert sum(totals)==192
+PY
+```
+
+**Selection.** Enable quarter conversion and shared seeds on 356c3bc0.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1792/4144/8280
+to 1720/4096/8216 static instructions. Of 66 normalized device instruction lists,
+63 match the comparison build. The maximum is 168 registers. No stack or spills.
+The comparison build uses the same layout with phase offsets enabled.
+The macOS host reset test passed with both sanitizers, along with
+both vector suites, the previous layout tests and repo checks.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/opening_store_test.h -o /tmp/qstart
+/tmp/qstart
+```
+
+**Ranked result.** Submission `d718f63c-5fbf-4568-93fc-32ad94faf82a`
+(`3c78bda1c7be0cb6b081d6d01b584eb00a220638`)
+measured **1308.640 TOPS** (78.338% of dense peak) on the
+H100 NVL at 400 W. Spread 0.266%, median 1410.00 MHz and 366.56 W,
+maximum 66 °C and 1.98512 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.878175, 6.899817 s.
+Measured times in seconds were 6.931958, 6.926546, 6.913547, 6.923200, 6.920678.
+The median was 6.923200 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.300 TOPS behind
+the four-band control and 4.260 TOPS short of promotion. It was 1.442 TOPS behind control 356c3bc0.
+Restore the ordinary conversion before testing the second row return.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** The compiler combined resets in fa951b52. Load four equal starts from shared memory for every group of sixteen. Each of the next three fours uses two moves and two LOP3 instructions. All dependencies of the logic instructions come from the broadcast and a constant. This avoids holding any additional bias registers or adding control flow to keep these distinct. A similar division into quarters in cbe894b5 used logic with a zero input depending on the launch dimensions.
+
+**Reasoning.** At setup, thread zero sets all four words of the
+shared vector to kOffset and all participating threads synchronize.
+Broadcast it at j=0 and 4 within each group of eight. Each j
+corresponds to four starts for the next product. For j=1,2,3 read
+register 1,2,3 from that quartet, respectively. For j=5,6,7 read
+register 17,18,19. Pair each one with register 0 or 16 and the
+immediate kOffset. In LOP3(A,B,C), B=C leaves the reachable
+bit positions 0,3,4,7. Both 0x8a and 0x8c select values 0,1,0,1
+at those positions, for any A. A static assertion checks those
+bits. Each conversion uses 8 shared vector loads, 48 logical resets
+and 48 plain copies. The conversion still writes two packed vectors
+for each group and waits at the same warp boundaries as fa951b52.
+
+**Compiler screen.** CUDA 13.4.92, sm_90a, fixed phase offsets,
+original overlap layout, two atomic releases and immediate retries.
+The 4 by 2, square and side kernels change from 1792/4144/8280 to
+1720/4096/8216 static instructions. No spills and no extra warpgroup
+waits. The other 63 normalized instruction lists matched. The
+square has all 96 LOP3 instructions with the offset immediate
+and 16 vector loads for its two roles. The two shorter kernels
+have 48 logic resets apiece. A g++ 13 host model checked 245760
+initial words with all five test constants. All were correct.
+
+**Dead ends from the same builds.** Using all 64 bias words as
+arbitrary inputs to distinct logic resets caused stack spills in
+all three kernels. The square spilled 552 bytes of stores with
+720 bytes of reloads. Changing threadIdx.y to blockIdx.y as in
+the separate branch-guard experiment f389b209 did not help. Mixing
+in some shared starts still gave 276 bytes of stores and 384 of
+reloads. Loading a single shared starting vector per quarter
+worked without spills at 4120 slots in the square, but moving that
+same load before conversion increased it to 4336 and introduced
+112 additional WARPGROUP.ARRIVE and 104 WARPGROUP.DEPBAR.LE.
+Discard that order. The version with two shared vectors per
+quarter and the first cached bias pair as arbitrary logic inputs
+also used 4096 slots. Use just the broadcast words to avoid the
+extra register dependency. These are compiler screens, with no
+time measurements for the discarded variants.
+
+## 2026-12-24 · One 24 KiB opening transfer on the two-column kernels
+
+**Selection.** Enable the 17-page arrangement with both phase offsets
+and one transfer per panel for the short rows on 356c3bc0.
+With CUDA 13.4.92, the 4 by 2, square and side kernels change from 1792/4144/8280
+to 1744/4200/8288 static instructions. Of 66 normalized device instruction lists,
+52 match the comparison build. The maximum is 168 registers. No stack or spills.
+The full ten-case test passed on macOS with ASan and UBSan, as did
+both vector suites, the previous layout suite and repo checks.
+
+```sh
+for banks in 1 2; do
+  for s in 4 6 8 10 12; do
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_X1_BANKS=$banks -DTPOW_Y1_OVERLAP=$s solvers/h100-nvl/tests/near_y1_test.h -o /tmp/near-y1
+    /tmp/near-y1
+  done
+done
+```
+
+**Ranked result.** Submission `affb0ff7-b686-4c8a-979f-095a491b8f59`
+(`4513b22f6e63d3f7719b3c806e7ceb4f7242707f`)
+measured **1309.685 TOPS** (78.401% of dense peak) on the
+H100 NVL at 400 W. Spread 0.275%, median 1407.36 MHz and 366.92 W,
+maximum 66 °C and 1.98477 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.878845, 6.898943 s.
+Measured times in seconds were 6.915057, 6.934088, 6.915653, 6.917678, 6.918661.
+The median was 6.917678 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.255 TOPS behind
+the four-band control and 3.215 TOPS short of promotion. It was 0.397 TOPS behind control 356c3bc0.
+Restore the mixed placement for the test of quarter resets.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** The 17-page Y1 arrangement in c62609f7 lost 1.929 TOPS against the original two-release baseline. LotorSec cdcece41 measured an address formation penalty and used a six-sector TMA descriptor for two-column senders. Use that width with the per-thread displacements and the ninth placement. Pass the wide descriptor in the X1 map slot to the two kernels that never use the square X1 transfer. This preserves kernel argument size and the existing descriptor address, with one TMA command per 24 KiB panel.
+
+**Implementation.** At setup, encode the same base with depths 9
+and 18 and step 3. The first map still serves four-column readers
+of both X1 and Y1. During launch for each two-column consumer, copy
+the front arguments and replace only its X1 map with the second
+descriptor. Those kernels have no first-layer consumer. The new
+descriptor is needed only for front launches. The argument size
+of all kernels remains constant, and later launches still see the
+original descriptor. Failure to encode still exits the online
+setup path. Use the same stream waits and launch dependencies.
+
+The step of three means the former pair of transfers, beginning at
+sectors q and q+9, requested q, q+3, q+6 and q+9, q+12, q+15. They
+now come from the single box starting at q. The panel still takes
+exactly six 4 KiB sectors of credit. The second panel starts 256
+sectors later on the same page. This preserves byte order even at
+the last legal origin. Row releases and reuse are unchanged.
+
+**Check.** The updated near_y1_test.h host model passed under
+g++ on Ubuntu for both allowed numbers of X1 banks and every
+overlap. It checked the owning step of each sector for both page
+bits and counted 3648 placements in the selected arrangement. The
+test also checks the bounding span of the larger tensor box. The
+two-phase store offsets passed the separate full address tests.
+The assembly comparison includes the layout change, not just the
+number of TMA loads. Clock, traffic and speed effects need a GPU.
+
+## 2026-12-24 · Cache complete Y1 vector offsets in the first layer
+
+**Selection.** Enable the direct parity choice on the settings of 522fbeee.
+The square opening kernel changed from 4152 to 4144 slots.
+The full image uses at most 168 registers without spills or a stack.
+The other 65 normalized instruction lists were unchanged.
+The full five-case test passed on macOS with ASan and UBSan, as did
+both vector suites, the previous layout suite and repo checks.
+
+```sh
+for h in 4 6 8 10 12; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y1_OVERLAP=$h solvers/h100-nvl/tests/destination_test.h -o /tmp/y1-addr
+  /tmp/y1-addr
+done
+```
+
+**Ranked result.** Submission `356c3bc0-ba7b-41a7-aed9-afbe835b7af0`
+(`7882368e1f9e7dc171ced4a0476ff219f6f8dd3c`)
+measured **1310.082 TOPS** (78.425% of dense peak) on the
+H100 NVL at 400 W. Spread 0.253%, median 1411.82 MHz and 366.19 W,
+maximum 66 °C and 1.98489 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.874678, 6.891219 s.
+Measured times in seconds were 6.910550, 6.924679, 6.907168, 6.915581, 6.923873.
+The median was 6.915581 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.142 TOPS ahead of
+the four-band control and 2.818 TOPS short of promotion. It was 0.125 TOPS ahead of control 522fbeee.
+Keep phase offsets for the local placement to avoid redoing the table lookup.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** LotorSec cdcece41 measured about 60 extra cycles per visit for a per-visit address lookup on the near placement and gains even on the ordinary layout when the two possible bases were cached in shared memory. Compute two complete 32-bit displacements including the warpgroup and lane vector before the loop instead. Both are relative to the same constant origin. Select one register and add that origin on each visit. This keeps the original data addresses and needs no staging in shared memory if the registers fit.
+
+**Reasoning.** A block of the first layer has a constant logical
+row and column and every lane stores the same vectors on successive
+visits. Precompute the two offsets once in the specialized role.
+The ordinary placement starts at the selected Y1 page and panel,
+plus 8192 per warpgroup and the packed lane vector. The optional
+local placement starts at 4096 times the table sector plus 24576
+per warpgroup and the same vector. Both relative offsets fit in
+uint32_t. Adding them to a global pointer is a 64-bit operation.
+The selection uses the same visit parity as the original address.
+
+**Host model.** Ubuntu g++ 13 at -O3, tests/destination_test.h.
+For each of five overlaps, compare 3538944 full addresses across
+all 384 threads, both table bits, ordinary placement, six visits,
+four row groups, sixteen column pairs and eight stores. Compare
+with the logical panel and row coordinates using the packed vector
+for each store individually. Check alignment, capacity and low-word
+pointer carry. The direct and XOR choices passed. The ordinary
+address difference is a uniform (32-2h) times kActStride with h
+overlapping bands. Computing the first displacement from the second
+and that difference also passed.
+
+**Compiler screen.** CUDA 13.4.92, sm_90a. With ordinary cluster
+returns and immediate retries, the opening square shrinks from
+4152 to 4144 slots for both input handoffs and both selector choices.
+All other 65 normalized device functions matched. In the baseline
+with two atomic releases the running XOR version also used 4144.
+In the row-only prototype, parity select and XOR both used 4096,
+but the XOR version needed 168 registers against 167. Keeping the
+explicit parity avoids carrying a dependency across iterations.
+
+With priority retries and the original atomic handoff, the main
+function shrinks from 4160 to 4152. The combination of priority
+retries and two progress words is a dead end for the two register
+version. It uses an eight-byte stack with a four-byte spill and
+reload in both selector configurations. The uniform phase-difference
+version eliminates those spills at 4160 slots. With ordinary
+retries and atomic releases it uses 4152 slots. All results are
+compiler measurements. There is no on-device timing at this stage.
+
+## 2026-12-24 · Progress words at half boundaries of the input
+
+**Selection.** Enable mode 1 on the settings of 522fbeee.
+With this selection the opening square and middle functions changed
+from 4152 / 1792 to 4152 / 1792 instructions. The maximum register count
+is 168 without spills or a stack. The opening side changed from 8280 to 8272.
+The other 64 normalized instruction lists were unchanged.
+The full three-case test passed on macOS with ASan and UBSan, as did
+both vector suites, the previous layout suite and repo checks.
+
+```sh
+for p in 0 1 2; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_X1_PROGRESS=$p solvers/h100-nvl/tests/input_progress_test.h -o /tmp/input-progress
+  /tmp/input-progress
+done
+```
+
+**Ranked result.** Submission `d3b67055-fef4-4036-98ba-24b215ae667d`
+(`4b57b017008cb43bbef43edea66a36a992898e37`)
+measured **1309.868 TOPS** (78.412% of dense peak) on the
+H100 NVL at 400 W. Spread 0.212%, median 1411.01 MHz and 366.35 W,
+maximum 65 °C and 1.98395 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.880428, 6.899226 s.
+Measured times in seconds were 6.926258, 6.916708, 6.915505, 6.911619, 6.920940.
+The median was 6.916708 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.072 TOPS behind
+the four-band control and 3.032 TOPS short of promotion. It was 0.089 TOPS behind control 522fbeee.
+Restore the atomic releases for the first-layer address experiment.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** The current opening requests one atomic release from each writer per completed half. Truemachinery 39d958e6 used independent sweep counters and a register cache. Here both writers must finish each half before it can be read. Use one pair of progress words per row pair, a single release store per writer at the end of sweeps one and three and one two-word acquire per half. Check both without carrying state in registers. Two aligned 128-byte regions keep unrelated pairs apart. The aim is to remove competing release atomics on a common address without increasing polling or making new dependencies.
+
+**Reasoning.** In the single-bank path each pair of embedding
+blocks writes four sweeps of three tiles per visit. Each physical
+column always owns the same word. Release its progress from thread
+zero after the existing join at the end of sweeps one and three.
+The sequence on each word is 1,2,3,…,2n for n visits. To admit
+half ordinal h, require both components of the two-word acquire
+to exceed h. A later release by the same thread also covers the
+prior stores. A stale component fails the comparison until it
+reaches h+1. The two components need no atomic snapshot. The
+previous proxy fence after success and the 32 returns before
+reusing the half are unchanged. Producer-word indices 0,1,32,33
+are distinct and stay inside the existing cleared allocation.
+
+**Checks.** With g++ 13 and -O3, the host comparison covered 2086100
+component pairs per mode across six lengths. The model also checks
+the paired data positions and logical permutation on both visit
+phases. TPOW_X1_PROGRESS=1 separates the pairs and 2 places them
+side by side. Mode 0 retains the original atomic release.
+
+**Compiler screen.** Ubuntu arm64, CUDA 13.4.92, sm_90a. Across
+the eight combinations of retained row credits, common selector
+and producer priority, 64 of 66 instruction lists are unchanged.
+The side opener falls from 8280 to 8272 slots. One STG.E.STRONG
+replaces one REDG site. The square contains four static 64-bit
+strong loads with ordinary returns, or three with retained row
+credits. Its length stays at 4152 or 4160 with the ordinary
+returns. With row-only turns it changes 4104 to 4096 on immediate
+retry, or stays at 4112 on prioritized retry. All eight linked
+without spills or a stack and with at most 168 registers. With
+no other variants enabled the contiguous four-word placement used
+4144 square slots. Turning off progress restored the original
+counts and 65 of 66 normalized bodies. The compiler rescheduled
+the square with slightly different address arithmetic even with
+the same control flag. This is a static screen only.
+
+## 2026-12-24 · Priority for four producers when a space check fails
+
+**Selection.** Enable mode 1 on the settings of 522fbeee.
+With this selection the opening square and middle functions changed
+from 4152 / 1792 to 4160 / 1792 instructions. The maximum register count
+is 168 without spills or a stack. The closing square changed from 4440 to
+4440 slots and the closing middle uses 2224.
+The other 62 normalized instruction lists were unchanged.
+The full nine-case test passed on macOS with ASan and UBSan, as did
+both vector suites, the previous layout suite and repo checks.
+
+```sh
+for h in 0 4 8; do
+  for p in 0 1 2; do
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y1_HEAD=$h -DTPOW_CREDIT_PACE=$p solvers/h100-nvl/tests/credit_delay_test.h -o /tmp/pace
+    /tmp/pace
+  done
+done
+```
+
+**Ranked result.** Submission `c48121be-7d7d-4a6c-9302-4de155350524`
+(`14df3b9eda08b3c64f03a57233d0651eac86fa62`)
+measured **1309.533 TOPS** (78.392% of dense peak) on the
+H100 NVL at 400 W. Spread 0.230%, median 1411.42 MHz and 366.30 W,
+maximum 66 °C and 1.98525 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.873459, 6.890389 s.
+Measured times in seconds were 6.918480, 6.933486, 6.918271, 6.917554, 6.921056.
+The median was 6.918480 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.407 TOPS behind
+the four-band control and 3.367 TOPS short of promotion. It was 0.424 TOPS behind control 522fbeee.
+Restore immediate acquire retries before testing progress words.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** LotorSec f165c736 measured a small gain with the retry delay from toufic0710 b20a3800, about 24 cycles per visit of the opening pair and 3 cycles on the closing pair. In our split readiness protocol only four bands need be visible to start the next layer. Prioritize those four at a failed writer acquire using half the delay per missing credit. Preserve the full interval for the other twelve and in L3. There is no delay before the first acquire or if it passes.
+
+**Reasoning.** In L1, on visit v greater than zero, the wait checks
+the space formerly occupied by v−1. Use the writer slot of v to
+classify the producer. With the four-band split, pairs 0,1,2,3
+open the even visits and 14,15,12,13 open the odd visits. In
+TPOW_CREDIT_PACE mode 1 the early group requests 16 ns per missing
+credit, capped at 256 ns. The rest of L1 and regular L3 request 32
+ns per credit up to 512 ns. In L3 the optional reader credits of
+size two require a rounding division before capping. Mode 2 uses
+32 ns for all three groups. Mode 0 is the old immediate retry.
+Only the original acquire can satisfy the wait.
+
+**Host model.** On Ubuntu 24.04 with g++ 13 and -O3, the priority
+test passed 658944 classifications for every combination of
+TPOW_Y1_HEAD 0,4,8 and TPOW_CREDIT_PACE 0,1,2. Check both flag
+bits, 10296 visits, all rows and all bands against transfer().
+Also check the cap and both credit sizes for deficits 0 to 1024.
+
+**Compiler screen.** All eight CUDA 13.4.92, sm_90a combinations
+of ordinary or row-only turns, near or original Y1 and shared or
+original selectors linked with at most 168 registers and zero
+stack and spills. The square opening and three closing functions
+have one additional NANOSLEEP site each. In every case the square
+opener has eight additional instruction slots and 62 of 66
+normalized lists are unchanged. In the nine-slot, row-only,
+shared-selector case the square opener has 4160 slots versus 4152
+in the control. Mode 2 used 4144 there. Mode 0 restored all 66
+instruction lists. These diagnostics do not determine elapsed time.
+
+## 2026-12-24 · One return to a middle row and three on a square
+
+**Selection.** Enable mask 15, with the settings of 522fbeee.
+With this selection the opening square and middle functions changed
+from 4152 / 1792 to 4104 / 1768 instructions. The maximum register count
+is 167 without spills or a stack. The closing square changed from 4440 to
+4448 slots and the middle from 2224 to 2224.
+The full role test passed on macOS with ASan and UBSan, as did
+both vector suites, the previous layout suite and repo checks.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/retained_row_test.h -o /tmp/rowret
+/tmp/rowret
+```
+
+**Ranked result.** Submission `9371a4cd-4ebd-4cab-b73b-c51f25030d96`
+(`f683d45429df5eb63ef9ee8c2790b3875e3261da`)
+measured **1309.364 TOPS** (78.382% of dense peak) on the
+H100 NVL at 400 W. Spread 0.398%, median 1411.22 MHz and 366.23 W,
+maximum 66 °C and 1.98394 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.867448, 6.894243 s.
+Measured times in seconds were 6.907280, 6.934803, 6.913593, 6.919373, 6.923240.
+The median was 6.919373 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.576 TOPS behind
+the four-band control and 3.536 TOPS short of promotion. It was 0.593 TOPS behind control 522fbeee.
+Disable the row-only turn for the byte selection experiment.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** When the hidden weight pair is reused after steps 14 and 15, every transfer on that turn fills only X. The receiver can proceed as soon as the readers in its own row retire. 0x471 aaef4a85 used three peer votes on square clusters of L1, L2 and L3. Test that rule here and extend it to the 4 by 2 middle cluster with just one sender. A regular square sends 160 messages over two steps and a middle cluster sends 40 over two steps. The turn alone can shed 64 messages per square and 24 per middle cluster with the same barrier objects.
+
+**Reasoning.** The final two panels of one visit correspond to
+the first two of the next. With fixed weights, W is read twice
+without being overwritten between the reads. The W senders still
+need their ordinary credits at the end of steps zero and one,
+before they can overwrite W at two and three. Only activation
+writes can overwrite shared bytes on the transition. A return from
+every reader of the logical row is sufficient there. One of those
+readers is local. The first warp already waits for the other two
+groups before voting, and the same warp issues the next TMA.
+
+Use logical row peers at lanes 2 through 4 in a square. Lane 2
+issues five votes when that row would otherwise have
+received four weight votes. The receiving count stays seven or
+three as required. In a middle cluster rank XOR four is the other
+column of the same row. Lane zero has that address, and contributes
+four votes or one according to the same row bit. The same
+thread must arrive once regardless of how many 12 KiB TMA commands
+it sends. The stage parity and double empty barrier scheme stay
+unchanged. The final visit can still send the unused last returns.
+
+**Scope.** TPOW_ROW_ONLY is a mask with four choices. One bit
+per square and middle cluster in each layer pair. Apply to the
+four-row groups of layers 1, 2 and 3. Exclude the fourth layer,
+the one-row side pairs, alternate collectors and the older CUDA
+compatibility paths. The ordinary mid-step code is unchanged.
+The issuer also knows whether the stage-zero request comes
+directly from the end of the last step. That specialization
+excludes first-visit setup tests on a known nonzero visit.
+
+**Local evidence.** The standalone test in tests/retained_row_test.h
+enumerates all 384 threads as possible senders and checks all edges
+against the logical grid for each slot. On g++ 13 it counted
+160 → 96 arrivals per turn for a square and 40 → 16 for a middle
+cluster. The simulated barrier bank, parity and weight identity
+checks passed over 10296 visits with 20590 instances of a retained
+panel in each shape. This models the dependency graph and does not
+test progress on a real device.
+
+**CUDA 13.4.92, sm_90a.** In the four-quarter variant with
+separate acquires, the opening middle and square changed from
+1720 / 4120 to 1688 / 4064. The closing middle and square went
+from 2224 / 4440 to 2224 / 4448. The image had at most 167
+registers per thread, zero local memory and zero stack. All
+matrix instruction counts matched. Compiling out the row change
+restored 65 of 66 normalized instruction lists. The square
+fallback changed from 1800 to 1808 slots even with the mask off.
+The default path did match with the mask off. The difference is
+an instruction scheduling side effect in a distinct fallback
+function. With a nine-slot Y1 placement and the older conversion
+the opening middle and square went from 1800 / 4200 to 1768 / 4152
+with mask 15. With the previous placement they went from
+1792 / 4152 to 1768 / 4104. Both had zero spills. No time can be
+inferred from the static counts.
+
+## 2026-12-24 · Nine panel pairs on every opening page
+
+**Selection.** Use nine starts and the separate acquires with the original conversion.
+The full ten-case test also passed with macOS ASan and UBSan,
+as did both vector suites, the previous layout suite and repo checks.
+
+```sh
+for banks in 1 2; do
+  for s in 4 6 8 10 12; do
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_X1_BANKS=$banks -DTPOW_Y1_OVERLAP=$s solvers/h100-nvl/tests/near_y1_test.h -o /tmp/near-y1
+    /tmp/near-y1
+  done
+done
+```
+
+**Ranked result.** Submission `c62609f7-bc87-4874-a826-462b5f8320ff`
+(`7900492cf951ad93dd76009bae1b3decfe3e69ab`)
+measured **1308.028 TOPS** (78.302% of dense peak) on the
+H100 NVL at 400 W. Spread 0.364%, median 1414.05 MHz and 366.92 W,
+maximum 66 °C and 1.98520 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.878679, 6.906873 s.
+Measured times in seconds were 6.914546, 6.939731, 6.921220, 6.926440, 6.930018.
+The median was 6.926440 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.912 TOPS behind
+the four-band control and 4.872 TOPS short of promotion. It was 1.929 TOPS behind control 522fbeee.
+Disable near placement for the row-only return measurement.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** LotorSec 44d93b56 found unwanted HBM reloads of L2 weights on their eight-page input. They measured 648 GB per trial in the control and 616 GB with Y1 stored on the L1 side. The two-writer control also has the same 8-page X1 placement, but a different opening synchronization and the choice of two overlap sizes. Keep the 3-sector TMA layout. Pack a ninth group across the 128-sector midpoint and place eight Y1 bands in the holes on the input pages. Save two 2 MiB page mappings relative to eight groups per page with the same home selection. Test whether this maintains the roughly 0.2 TOPS effect suggested by their small paired sample.
+
+**Derivation.** Each tile uses 6 sectors in each 256-sector half
+of a 2 MiB page. A sector here is a 4 KiB block. The L2 home bit
+depends on the parity of the bit mask 0xab in sector units and a
+per-page bit. The existing X1 transfer uses a TMA step of three
+sectors and two packets per half. For that same step, the nine
+valid starts for each value of the per-page bit are
+
+| Bit | Starts |
+| --- | --- |
+| 0 | 4, 44, 68, 108, **124**, 140, 164, 204, 228 |
+| 1 | 12, 36, 76, 100, **116**, 132, 172, 196, 236 |
+
+Test q through q+15 in steps of 3 and require the same parity
+for all six. Bit 8 is absent from the mask, so adding 256 has no
+effect. The bold entries cross the 128-sector boundary, missed by
+the one-start-per-slice rule. They are disjoint from all existing
+addresses even though their bounding intervals are nearby. Use
+these eight additional slots on the X1 pages for Y1 before filling
+new pages. At the ten-band overlap 88 groups require 9 more pages
+with 80 entries. At the eight-band overlap 96 groups take 10 more.
+At both sizes the combined allocation saves 4 MiB. Both use a
+single spare page for alignment. The closing ring still has its
+old 6 MiB prefix. No output spacing within a 4 KiB group changes.
+
+**Offline checks.** Compile the placement model with g++ 13 and
+-O3 -std=c++17 -Wall -Wextra -Werror on Ubuntu 24.04. Ten builds
+passed, with 1 or 2 input banks and overlaps 4, 6, 8, 10 and 12.
+The single-bank ten-band case checked 3648 distinct sector placements
+for the two possible home bits, the complete visit sequence, both
+shapes of reader and sector ownership by writer. The two bank
+option is a regression test for the address calculation.
+
+Under CUDA 13.4.92, sm_90a, Ubuntu arm64, count disassembly slots
+before and after changing the placement. All comparisons retain
+ten overlapping bands, one input bank and the ordinary four-band
+first publication. G means both credit conditions in one word, Q
+means convert in quarters. Columns are square, middle and side.
+
+| Variant | Old | Nine starts | Square registers |
+| --- | --- | --- | ---: |
+| Standard | 4152 / 1792 / 8280 | 4200 / 1800 / 8320 | 166 |
+| G | 4152 / 1800 / 8264 | 4192 / 1800 / 8328 | 166 |
+| Q | 4120 / 1720 / 8216 | 4144 / 1752 / 8288 | 165 |
+| G and Q | 4104 / 1728 / 8232 | 4136 / 1760 / 8288 | 165 |
+
+All four linked with at most 168 registers and zero stack and
+spills. The square retains 128 IGMMA instructions in the static
+image. The other two paths use two three-sector TMA commands per
+panel, so there are 14 more TMA loads in each image. The square
+substitutes one three-dimensional command for each two-dimensional
+one. Constant symbol offsets elsewhere also change. The 8-band
+variant with Q changed from 4104 / 1712 / 8208 to 4128 / 1744 / 8280.
+With G and Q, disabling TPOW_NEAR_OPENING restores all 66 normalized
+instruction lists. These are static counts. The first H100 result
+and any evidence about memory traffic require separate measurements.
+
+## 2026-12-24 · Pack two row returns and a first-half input into one word
+
+**Selection.** Use combined mode with the ten-band return and previous conversion.
+The front gate host test passed with ASan and UBSan, as did
+the previous layout suite. Both host vector suites and repository
+checks passed. Reproduce the new checks as follows.
+
+```sh
+for h in 4 8; do
+  for s in 8 10; do
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y1_HEAD=$h -DTPOW_Y1_OVERLAP=$s solvers/h100-nvl/tests/front_gate_test.h -o /tmp/front-gate
+    /tmp/front-gate
+  done
+done
+```
+
+**Ranked result.** Submission `ffed362e-5b3e-480a-93a4-d29ba22696a9`
+(`e0900171b435be7799eb48c5dcc1184928c5ffcf`)
+measured **1308.356 TOPS** (78.321% of dense peak) on the
+H100 NVL at 400 W. Spread 0.320%, median 1412.03 MHz and 365.84 W,
+maximum 66 °C and 1.98483 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.874317, 6.897436 s.
+Measured times in seconds were 6.924704, 6.907403, 6.916695, 6.929523, 6.926926.
+The median was 6.924704 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 1.584 TOPS behind
+the four-band control and 4.544 TOPS short of promotion. It was 1.601 TOPS behind control 522fbeee.
+Use the separate acquires for the Y1 layout test.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** L1 at step fourteen currently waits for output-space credits from its L2 row and input data from the next X1 half. A different solver, toufic0710 e6958704, combined production and returns on cumulative per-row counters. Our X1 writers cover two rows and already publish one credit apiece. Pack the two return counts into disjoint bit fields in a fresh first-half word, so neither needs a second writer release or a second load in the common case. A single global issue could save about 14 cycles of throughput cost per L1 visit from the cbe894b5 estimates, and might remove more waiting if the two prerequisites complete close together.
+
+**Reasoning.** In the single-bank, four-sweep, 4+12 schedule the
+two writers each publish one after every two sweeps. Keep every
+one of their releases, addresses and increments. The first half
+word for visit v+1 also gets the two sets of Y1 read completions
+for visit v−1. For the low row, 16 returns contribute four apiece.
+For the high row, 16 returns contribute 128 apiece. The complete
+fields are 2, 64 and 2048. The masks check only the top bit in
+each required field. The first word at startup stays dedicated
+to the two input writers. The second halves never get Y1 updates.
+There is no change to the 32-reader input reuse credits.
+
+When the 16 readers of Y1 visit u have obtained all overlapping
+transfers, they release into the word of X1 visit u+2. The issuer
+at step 14 of visit v requires the two input writers if v+1 exists
+and its own row's returns if v is positive. Each field starts at
+zero and can reach its high bit only on its final increment.
+An acquire observing the two set bits therefore covers both X1
+releases and all 16 Y1 reader releases of the relevant row. The
+GPU-scope read precedes the final shared-stage arrival and a proxy
+fence precedes the incoming TMA. No reader waits on the other
+row's completion bit.
+
+The next first half of X1 only needs returns from the first
+half of this visit, which arrive at steps six and seven before
+the join at 14. The Y1 reads cover an earlier visit and their
+returns precede any wait on the current Y1. Two extra slots after
+the last X1 visit accept returns even in a one-visit launch. The
+two counter arrays each grow by eight 32-bit words. Their clearing
+and launch pointer offsets use the same size constant.
+
+This differs from toufic0710 e6958704, where an input publisher
+had to update both cumulative row counters, and Truemachinery
+6d2c5b7f, where an aligned vector contains the three progress
+values. Only one 32-bit acquire is required on a successful pass.
+There is a risk of additional contention on the word.
+
+**Hypothesis.** Holding the stage 15 barrier until both conditions arrive can unnecessarily stall all three warpgroups. Retain the same single load on the fast path, arrive as soon as the current Y1 row is free, and let only the issuer repeat the input check when necessary.
+
+**Offline check.** Same Ubuntu arm64 CUDA 13.4.92, sm_90a and
+CUTLASS 3.9.2 setup as before. On the eight-band return, the main
+opening went from 4144 instruction slots with 51 global loads
+to 4136 with 49 and 165 registers. Split mode took 4152 slots,
+50 loads and 164 registers. The regular middle function kept
+1792 slots and the side grew from 8264 to 8280. The closing
+barrier pointer and the three offline opening barrier pointers
+move because of the extra counter slots. With TPOW_Y1_X1_GATE=0
+all 66 normalized lists matched the original eight-band version.
+No spills.
+
+**Hypothesis.** Joining only the first-half acquire reduces static loads by two and leaves the first-half producers unchanged. Check whether the older ten-band one-bank schedule also removes both loads when the credit returns from the issuer.
+
+With ten overlapping bands the corresponding three sizes are
+4152, 1800 and 8264. The main retained 165 registers and again
+lost two LDG.E.STRONG.GPU instructions. The g++ CPU test passed
+4,640 partial-count cases and both arrival orders
+for lengths one, two, three, four, 264, 10,295 and 10,296.
+I repeated with widths four and eight on both overlaps.
+These are schedule and arithmetic tests. Runtime and ordering
+across the device still need a ranked run.
+
+**Hypothesis.** The step-14 bias prefetch shortens the final conversion but competes with the input and output checks in that step. Measure whether one merged load fits the resulting register budget for either overlap.
+
+The regular 4x4 function with the quarter conversion uses 164
+registers on both layouts. The combined word reduced this
+function from 4104 to 4088 instruction slots on the eight-band
+layout and from 4120 to 4104 on ten bands. The remaining two
+opening functions use 1720 and 8216 slots on eight bands and
+1728 and 8232 on ten. Both removed two LDG.E.STRONG.GPU
+instructions in the regular 4x4 without any spills. These
+builds and the tests above were in the development VM only.
+
+With the separate quarter path compiled in but disabled, the gate
+on eight bands matched all 66 instruction lists of the first gate
+prototype. The same check passed on ten bands.
+
+## 2026-12-24 · Advance one quarter of each retained L4 input
+
+**Ranked result.** Submission `10084ec8-fbaf-4553-8c3d-174a8c63013d`
+(`0ab481e5d1459bb6c1bcdb767be9641c940583d0`)
+measured **1306.492 TOPS** (78.210% of dense peak) on the
+H100 NVL at 400 W. Spread 0.307%, median 1415.47 MHz and 367.16 W,
+maximum 66 °C and 1.98379 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.891553, 6.913036 s.
+Measured times in seconds were 6.926818, 6.948096, 6.934579, 6.932878, 6.936246.
+The median was 6.934579 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The two early transfers ran 3.448 TOPS
+behind the four-band control and 6.408 TOPS short of promotion.
+Keep the interleaved projection but return step zero to a single
+arrival group. The earlier packet for step one remains.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** The new H100 measurements in LotorSec's f0ef965e put the L4 turn loss at 220 cycles on the slowest group, compared with 342 on the established order. Recovering a hundred cycles in the closing half would save around 0.1% if fully exposed. Try the closing order on our split publication control and check effects on live registers.
+
+**Hypothesis.** In LotorSec's f0ef965e profile the first X of a visit arrives roughly 150 cycles late for WG2. The early step-one load helps the next step only. Make a separate 12 KiB transfer for rows 96..191 of the upper panel of step zero as soon as WG1 and WG2 finish with it in step 14. It may overlap WG0's last reads and make around 0.1% available. Two different sender columns can keep their four-vote barriers at the same offset.
+
+**Build tests.** Same offline Ubuntu arm64 CUDA 13.4.92, sm_90a and
+CUTLASS 3.9.2 command as below, against the four-band opening with the
+original page layout. I adapted only the L4 delta from LotorSec's
+`cbe894b5` to `f0ef965e`, with a guard for the CUDA 12 path. This
+changes 1 of 66 normalized device instruction lists, the regular
+4x4 L3/L4 kernel. It grew from 3,952 to 4,448 instructions, 168
+registers and no stack. Its two-step extension with five bias pairs
+took 4,696 instructions and spilled eight bytes per thread (both
+load and store). Do not use that build as the default.
+
+**Next test.** The prototype keeping five bias pairs spills eight bytes per thread. Reduce to four and check SASS for local memory traffic.
+
+**Local result.** Four retained bias pairs eliminated the spill. Then
+I separated reset-vector and barrier initialization so the same bytes
+are never written as both. That build has 4,688 instructions in the
+changed kernel, 168 registers, zero stack, zero local memory and no
+spills. The earlier `-DTPOW_L4_TURN=0 -DTPOW_X1_STAGGER=0` control
+matched all 66 instruction lists of the four-band build.
+
+`tests/l4_turn_test.h` enumerates both sender columns, checks all
+four votes per sender and the arrival byte counts, recovers both
+descriptor sequences and follows 82,360 row transfers across 10,295
+visit boundaries. It also checks the 432-event dependency graph
+for the two turnover stages starting with published Y3. This model
+cannot establish that generated GPU code is race-free. The host test
+passed with ASan and UBSan. Both host vector suites and the repository
+check passed.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/l4_turn_test.h -o /tmp/test-l4
+/tmp/test-l4
+```
+
+**Final compile check.** The disassembly for the second fast arrival contains three gate-13 instructions even though only two can be reached. Restrict its WG2 path at the call site for fewer branches on step 15 and check whether this removes one gate. With only WG2 in the
+arrival path the 64-thread gate has one arrive and one sync. This
+removed 16 instructions in the regular kernel, leaving 4,672 with
+168 registers, no spills and 65 other functions unchanged. Keep this
+simplification. The `TPOW_L4_TURN` and `TPOW_L4_ZERO` switches are
+both on in the CUDA 13 build. Set `TPOW_L4_ZERO=0` for step one alone
+or `TPOW_L4_TURN=0` for the older order. The original X1 lookup
+and the 4+12 split match the `b4e53e82` control. I reran both host
+suites. See the same build and ranked commands used for `67402323`.
+
+## 2026-12-24 · First input publication in halves
+
+**Ranked result.** Submission `522fbeee-deaa-4414-b1b8-a837eca7f23e`
+(`3d19b01a96a5abb2a277a5751dec05395df6495e`)
+measured **1309.957 TOPS** (78.417% of dense peak) on the
+H100 NVL at 400 W. Spread 0.156%, median 1412.84 MHz and 366.47 W,
+maximum 66 °C and 1.98404 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.870988, 6.892716 s.
+Measured times in seconds were 6.918475, 6.910826, 6.910157, 6.916241, 6.920978.
+The median was 6.916241 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.017 TOPS ahead of
+the four-band control and 2.943 TOPS short of promotion. The new
+personal high differs by less than the spread and does not isolate a
+benefit from the two-release protocol. Keep it as a control with the
+step-one transfer only, to test the store boundaries.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** Eight X1 publications per visit need eight scattered acquire loops at the L1 issuer. The two-reader-pair routing already recycles a full half at a time. Combine the two column publishers after the last sweep of each half, while retaining four sweeps and the existing credit count. Six fewer waits could save about 100-200 cycles of opening time per visit if exposed. Extra latency for the first 512 channels could cost more.
+
+**Compile screen.** LotorSec's `cbe894b5` measured a cost per flag load
+and covered each half with a vector load. I tested a different protocol.
+Count both writers in a scalar release after sweeps one and three. Keep
+the three sets of 128 rows, all four sweeps and the 32 returns per half.
+The two earlier synchronizations are unnecessary on the first sweep of
+either half. In the same CUDA 13.4.92 build against `b4e53e82`, regular
+L1/L2 shrank from 4,176 to 4,152 instructions with 165 registers. The
+side kernel stayed at 8,280 instructions with 166 registers. The seven
+other changed kernels had only one or two differing instructions after
+shrinking the counter allocation. No spills. Inconclusive, reserved as
+a separate experiment. No H100 run of this protocol yet.
+
+**Combined screen.** Holding the two early L4 packets fixed reproduced
+the same changes in the opening as the original compile comparison.
+The seven other instruction lists with differences still differed in
+only one or two instructions. The active L4 kernel still used 168
+registers, no stack or spills. The scalar release reduction replaces
+one static release store site. The number of waits per logical visit
+comes from the loop bounds. The static number of strong global load sites
+in regular L1/L2 fell from 16 to 15.
+
+The independent C++17 model checks the physical and logical channel
+numbers, both visit parities, the selected word for each credit and
+the number of publishers. Ubuntu g++ found 82,368 writer releases and
+1,317,888 reader acquisitions and returns in 10,296 visits.
+
+**Hypothesis.** Under the two-quarter schedule with 4672 instructions in
+the L4 kernel, repeat the compile screen with the opening handshake as
+the only new control. The expected saving of six X1 loop entries per
+visit still costs a later first publication. Hold the 4+12 split and
+the original layout fixed.
+
+**Verification.** Repeated this compile against the final 4,672
+instruction L4 schedule. The opening kernel sizes remained 4,152
+and 8,280, same register counts. The L4 kernel changed only two
+instructions after resizing the counter slab. The macOS ASan and
+UBSan runs matched Ubuntu. The L4 check, both host vector suites
+and the repository check passed. The command for the new model was
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/x1_half_test.h -o /tmp/test-half
+/tmp/test-half
+```
+
+**Other controls.** Disabling the X1 change matched all 66 normalized
+instruction lists from `10084ec8`. LotorSec f0ef965e reports a negative result on transferring both upper halves of step zero early. The current ranked test transfers one early quarter of that step with a separate column. Prepare the version that advances only step one as a control, holding the new X1 protocol fixed in this build. With step
+zero restored, only the regular closing kernel changed compared with
+the two early transfers at the same X1 settings. It uses 4,440
+instructions, 168 registers and zero stack with five retained bias
+pairs. The corresponding build without the X1 change differs only in
+the closing kernel from the 4,448-instruction first port, which had
+different initialization and a generic vote.
+
+## 2026-12-24 · Scheduling the eight opening stores
+
+**Ranked result.** Submission `a038125a-cfbe-4ea5-b64f-a3395aa26abf`
+(`10bbc9337c8b3007efd671080aca1a69b3ed8aad`)
+measured **1306.156 TOPS** (78.190% of dense peak) on the
+H100 NVL at 400 W. Spread 0.152%, median 1411.22 MHz and 366.94 W,
+maximum 66 °C and 1.98455 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.884811, 6.916237 s.
+Measured times in seconds were 6.936367, 6.944140, 6.933565, 6.935572, 6.939237.
+The median was 6.936367 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 3.784 TOPS behind
+the four-band control and 6.744 TOPS short of promotion. With all three warp boundaries the median was 3.801 TOPS lower than the paired X1 control.
+Restore TPOW_FRONT_GAPS=0 for the next comparison.
+A single run per configuration cannot separate small changes from board variation.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** The 4+12 opening SASS leaves five of eight stores close together and many scalar copies at the tail. Cbe894b5 reported lower losses interleaving two stores at a time with the bias loads and resets. Try one 16-result slice at a time, keeping the first bias pairs resident and prefetching at most four pairs into released registers before the next row. If this removes 50-100 exposed cycles it may matter to the remaining gap.
+
+**Compile study.** These builds used a private copy of the proposed
+half-publication solver in the offline compiler VM, same Ubuntu arm64
+and CUDA 13.4.92 command as below. The numbers are normalized sm_90a
+instruction positions. No time, clock or power measurements in this
+study. Each test changed the main, middle and side kernels of the
+opening only. I compared the span between successive stores and checked
+stack and local-memory traffic. LotorSec's `cbe894b5` suggested separating
+stores from loads and using logic for part of the reset.
+
+* **16 results per group, arithmetic reset.** No spills. Six of eight
+  stores in one main path still occurred within 18 instructions of one
+  another. Register copies instead of logic gave almost the previous
+  sequence, including five stores in the final 19 instructions of the
+  store sequence. Drop both variants.
+* **A branch per group.** The first test let six stores issue within 20 instructions on one path. To distribute them and clear the copy tail, give each group a separate inline block and elide its 16 reset words on the last tile. Compare the last store and the next branch, check for spills.
+  Spilled in all three kernels, up to 132 bytes of spill loads and
+  120 bytes of spill stores. Rejected.
+* **Load the first pairs again at step 14.** Removing the persistent
+  registers eliminated the spill. This spread eight stores over 364
+  instructions on a main path. It also cost about ten more branches
+  around a conversion and extra shared reads each visit. Main kernel
+  size rose from 4152 to 4216. Keep only the measurement.
+* **Boundaries after pairs of stores.** The compiler can merge copies across each of the eight independent groups. Preserve the existing bias pinning, remove the shared reset load and try a warp boundary after each pair of stores. Check which intervals change before considering a runtime test.
+  Three `__syncwarp()` calls spaced the pairs at positions
+  84/92, 154/162, 235/248 and 307/317 on a main path, counting from
+  its first quantization multiply. No spills. Main kernel size 4160
+  with the half protocol. This was enough to try a much smaller edit
+  to the existing conversion.
+
+With an explicit warp boundary the slice experiment separated the four store pairs while adding only six static instructions. Test the same three boundaries on the original output loop, leaving all math, copies, bias lifetimes and register-source choices intact. Estimate an opportunity of tens of cycles from the end of the critical tile.
+
+**One boundary versus three.** In the existing opening loop
+`__syncwarp()` after the second pair alone gave positions
+87/130/138/142 and 287/299/303/307 for one main path. On the other
+main path, all four of the first stores were still within 16
+instructions. Discard this choice. With all three boundaries the
+positions were 70/72, 155/158, 241/247, 342/346 on the first path and
+63/72, 153/157, 243/247, 341/345 on the other. The four copies of
+the loop span the main, middle and side kernels. Their normalized
+instruction counts went from 4152/1792/8280 to 4144/1784/8272 with no
+spills. Each group of 128 results gained three shared 128-bit loads
+and lost twelve scalar copies. The disassembly showed no additional
+warp barrier instruction. This is a static effect of the compiler.
+The extra shared reads could offset the gain on the actual device.
+
+**Local check of the smaller edit.** Repeated against both closing
+orders with the same changes to the three opening kernels. The final
+default build matches all 66 instruction lists of the prototype with
+the early transfer only at step one. The main opening has 26
+`WARPSYNC.ALL` instructions both ways and 8 instead of 2 `LDS.128`.
+The g++ and macOS clang++ host models checked all 196,608 bytes across
+both output layouts and both reset masks, including every lane of each
+warp. The X1, L4 and host vector tests and repository check passed.
+Only the three boundaries survive in the worker.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/opening_store_test.h -o /tmp/test-stores
+/tmp/test-stores
+```
+
+## 2026-12-24 · A second bank of pages for X1
+
+**Ranked result.** Submission `d437fae6-aceb-4f67-98fe-33f9dfd361fd`
+(`77fca52c067a7e5b2f4bafd35080b06ef6983a97`)
+measured **1305.644 TOPS** (78.159% of dense peak) on the
+H100 NVL at 400 W. Spread 0.453%, median 1403.11 MHz and 367.43 W,
+maximum 65 °C and 1.98580 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.864179, 6.884291 s.
+Measured times in seconds were 6.919050, 6.926855, 6.950435, 6.949353, 6.939088.
+The median was 6.939088 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 4.296 TOPS behind
+the four-band control and 7.256 TOPS short of promotion. It was 4.313 TOPS behind the paired X1 control with a single bank.
+Return to one bank and two publications for the earlier Y1 credit test.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** In trajore's a34658bd profiles L1 was the slower opening layer. The two X1 producers in each pair already have independent rows in shared memory but must wait for every L1 reader of the previous half before overwriting it. Give the producers a second set of eight home pages, indexed by visit parity. This permits writing a complete new visit ahead, with the same two releases per half. It costs an additional 3 MiB of active data in L2, so the benefit from a longer lead may not outweigh evictions.
+
+**Change.** Allocate a second set of eight 2 MiB pages and use the
+same page classification and template of sectors as in the first
+set. The extra 16 MiB address space holds 3 MiB of live activations.
+Keep the same four sweeps, half releases and 32 readers per pair.
+The producer uses the bank indexed by visit modulo two, and now
+waits on the previous use of that same bank, two visits back.
+In particular, the first two visits cannot be waiting for credits
+from unissued work. No consumer wait changes. For the reads, OR
+128 into the existing odd-visit panel mask. After the division by
+two this selects the next 64-entry table. Neither the weight order
+nor the logical input to any product changes.
+
+**Compiler screen.** Offline Ubuntu arm64 with CUDA 13.4.92,
+CUTLASS 3.9.2 and the same sm_90a flags. With the opening vector
+bias reads and two-band Y3, adding the bank at every reader access
+increased the main opening from 4120 to 4144 instructions.
+Combining the bank with the existing XOR reduced that to 4128.
+The side kernel stayed at 8264 in both builds. The larger constant
+table moved other constant addresses. The main opening and closing
+kernels used 165 and 168 registers with no spills.
+
+**Model.** Ubuntu g++ with `-std=c++17 -O3 -Wall -Wextra -Werror
+-x c++` ran tests/x1_layout_test.h and tests/x1_half_test.h
+for both settings of TPOW_X1_STAGGER and both bank counts.
+For each stagger setting, the two-bank test passed 100,663,296
+sector reads over all 65,536 placement combinations. The single-bank
+test covered 393,216 reads. The handoff test checked 82,368 writer
+releases and 1,317,888 consumer reads and returns for every build.
+It also checks which earlier visit the next overwrite depends on.
+
+Setting `TPOW_X1_BANKS=1` restored 66 of 66 instruction
+lists before the following change.
+
+**Hypothesis.** When two sets of X1 pages are available, both producers can release a full visit at once and still have the duration of a complete visit to prepare the next one. Remove the acquire at step six and its separate return of 32 readers without changing the order of the four physical sweeps.
+
+**Full release.** I also compiled this version with and without
+the paired bias layout. With it, changing from half to whole
+publication in the two-bank build reduced main and side kernel
+sizes from 4128 and 8264 to 4072 and 8256. Using the full row Y3
+counter and ordinary bias loads instead, the sizes went from 4152
+and 8280 to 4096 and 8272. In each case ptxas removed one async
+proxy fence and eight branches. No register spill. The producer
+still returns each input slot after its final uses. The reader
+that sent credits on steps six and fourteen now credits only
+after the last read on step fifteen completes. All earlier reads
+have finished by then because the stages are recycled. Both
+producer blocks acquire 32 returns for the previous use of the
+same bank before their next writes to it. The first two visits
+need no such acquire.
+
+**Full model.** Ubuntu g++ ran the release model for 1, 2, 3,
+264, 10,295 and 10,296 visits. In the largest case the publication
+count fell from 82,368 to 41,184, and consumer waits and credits
+fell from 1,317,888 to 658,944. The physical band and source checks
+passed. This addresses logical dependency and storage. It does not
+simulate Hopper or establish throughput.
+With a single bank after both changes the full set of 66
+instruction lists still matched the one-bank control.
+
+**Final local checks.** The one-bank override restored all 66
+instruction lists in the combined implementation. The full two-bank
+build without paired biases matched its compiler prototype on all
+66 as well. With paired opening biases and full Y3, the active
+main kernel had 4072 instructions and 165 registers, no spills.
+Mac clang++ with ASan and UBSan passed both bank counts, both
+slot permutations and both publication modes in the supported
+combinations. Both sets of eight host digests, the opening layout
+and L4 checks and tools/check-repo.py passed. For the new tests
+run the following as well as the earlier local and ranked commands.
+
+```sh
+for b in 1 2; do
+  for s in 0 1; do
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_X1_STAGGER=$s -DTPOW_X1_BANKS=$b solvers/h100-nvl/tests/x1_layout_test.h -o /tmp/x1-layout
+    /tmp/x1-layout
+    clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_X1_FULL=$s -DTPOW_X1_BANKS=$b solvers/h100-nvl/tests/x1_half_test.h -o /tmp/x1-credit
+    /tmp/x1-credit
+  done
+done
+```
+
+## 2026-12-24 · Two bias pairs in each shared load
+
+**Ranked result.** Submission `ae9bce37-d821-4d0b-9ab6-b457e7152529`
+(`cd3a8c8603f2b026a287cea7ed8dedaed0a9e6e1`)
+measured **1306.183 TOPS** (78.191% of dense peak) on the
+H100 NVL at 400 W. Spread 0.392%, median 1407.57 MHz and 367.08 W,
+maximum 65 °C and 1.98381 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.865549, 6.898703 s.
+Measured times in seconds were 6.919024, 6.933497, 6.946215, 6.938497, 6.936222.
+The median was 6.936222 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 3.757 TOPS behind
+the four-band control and 6.717 TOPS short of promotion. The opening-only bias packing experiment was 3.774 TOPS behind the paired X1 control.
+Restore ordinary bias reads in the input buffer experiment.
+The trials used independent seeds and ran under the same 400 W limit.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** In the regular opening only the first ten bias pairs stay live. The other 22 loads can address adjacent pairs for the same lane if a second 16 KiB bias view groups them at model setup. Try reducing these to eleven aligned wide loads without changing the paired low bit or the physical activation layout.
+
+**Layout and control.** The extra view is private to the pipelined
+reader. For every group of 16 words rotate the three bits above
+the low bit. Under this permutation, the two 64-bit loads of one
+lane, previously eight words apart, form one aligned 128-bit load.
+The low bit still controls the register swap. Keep the existing
+ordinary view for all other paths. Both views are written by the
+same thread in model setup from the same raw bias. Retain the same
+size for each TMA transfer, same shared memory and same arithmetic.
+
+**Compiler screen.** Offline CUDA 13.4.92 and sm_90a with the L4
+priority experiment and three opening warp boundaries, using the
+same build and comparison as above. The first version applied the
+bit permutation to each prefetched index. It dropped 44 LDS.64
+in favor of 22 LDS.128 in the main opening function, but added
+18 LOP3 and only took that function from 4144 to 4136 instructions.
+Writing the prefetched address as a lane base plus a constant
+allowed ptxas to combine the prefetch as well. This changed 64 LDS.64
+to 32 LDS.128, brought the main function down to 4112 instructions
+and kept the register count at 165 with no spills. The smaller
+opening functions went from 1784/8272 to 1768/8256. The repack grew
+from 256 to 264 instructions and 62 of 66 device functions stayed
+identical. Ten of the 32 pairs persist across visits on each
+regular warp, so 11 fewer loads should execute per normal conversion.
+This saves issue slots. The byte count does not shrink.
+
+**Other layers.** Applying the same indexing in L3 on that build
+also cut the main L3/L4 kernel from 4472 to 4448 instructions.
+It eliminated another 32 LDS.64 for 16 LDS.128, including ten
+pairs loaded at startup. Applying it in L4 as well caused a
+56-byte stack frame with 52 bytes each of spill loads and stores.
+A separate version with four retained pairs and the original opening
+store schedule still spilled 36 bytes each way. Spelling out the
+L4 vector loads with inline PTX and restoring all five pairs gave
+the same 52-byte spills. Keep L4 unchanged. The first three hidden
+layers together use an additional 48 KiB of global storage.
+
+**Verification.** On the original store schedule, using a common
+prefetch index helper and precomputing the L3 bias pointer in host
+setup, the main opening went from 4152 to 4120 instructions and
+the main closing from 4472 to 4448. The kernels used 165 and 168
+registers respectively, without spills. The two middle and two side
+kernels shrank by 16 to 40 instructions. In total 59 of 66 instruction
+lists matched. An Ubuntu g++ model checked 8192 values with the
+register swap on and off as well as the 196608 output positions
+of the conversion test.
+
+**Isolation.** With Y3 priority disabled, adding L3 to the
+opening vectorization gave 92 bytes of spill stores, 112 of
+spill loads and a 96-byte stack on the main closing kernel.
+Prefer the opening alone on either Y3 protocol. Set
+`TPOW_PAIR_BIAS=1` for CUDA 13. This consumes 32 KiB of extra
+model storage. The two builds preserve all closing instructions.
+Only the repack and the three opening kernels change. There were
+no spills. A control with the mask at zero matched 65 full functions
+and differed by one signed versus unsigned wide index multiply in
+the repack. The index ranges from 0 to 4095 and has the same value.
+Mac ASan and UBSan passed both the bias and output checks with the
+common helper and both host vector sets passed.
+
+**Prior work.** A search of older submissions after the initial
+compiler comparisons turned up the same 16-word ordering in
+`4f5bf23c`, `43d71bb1` and memory/turnsloads.md. Their measurements
+show no clear advantage of applying it to every hidden layer.
+This test keeps the projection, L3, the prefilled opening, and the
+non-pipeline readers on the original view. The ranked question is
+whether the remaining eleven loads per regular conversion help
+with ten pairs already resident and the X1 handoff in halves.
+
+## 2026-12-24 · Priority for the retained L4 panels
+
+**Ranked result.** Submission `d984ad83-6a96-4523-9ad7-c0fb3feceadc`
+(`a66dd5ebbc8c81ab9baa0b70e43cfeaf82e0241c`)
+measured **1309.681 TOPS** (78.401% of dense peak) on the
+H100 NVL at 400 W. Spread 0.674%, median 1411.62 MHz and 365.78 W,
+maximum 66 °C and 1.98413 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.864864, 6.885391 s.
+Measured times in seconds were 6.905553, 6.923080, 6.952306, 6.917695, 6.914872.
+The median was 6.917695 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The median was 0.259 TOPS behind
+the four-band control and 3.219 TOPS short of promotion. The two-band L4 release was 0.276 TOPS behind the paired X1 control.
+Restore the full-row wait and leave the priority path available for comparison.
+The trials used different seeds and are not matched pairs.
+Use the same ranked command as `67402323` below.
+
+**Hypothesis.** L4 acquires one count for every row of Y3 before it can request either retained input, although only two of 16 bands are then required. Inspired by fa81876f's weighted opening signal and the earlier four-column split, assign larger increments to the bands consumed first in the closing projection. Use the same word and the same number of release operations. If a tail writer delays the first transfer, the extra poll may recover 50-100 cycles per closing visit. Check both two and four priority bands.
+
+**Counter.** I used Truemachinery's weighted Y1 release
+(`fa81876f`) as a starting point for the opposite K order in L4.
+The first two columns are 15 and 14 on an even visit and 1 and 0
+on an odd one. Six warpgroup contributions of 73 and 42 of one
+give 480. With a contribution of 73 missing the maximum is 407,
+below the first threshold of 438. Sixteen returns of two give 512.
+For four columns the corresponding numbers are 12 times 37 plus
+36, with first threshold 444 and a maximum 443 when one is missing.
+No return can begin before the first full acquire and no later producer
+can publish until the last return. This works also with three individual
+releases in the last visit. Supplemental rows are separate.
+
+**Compile tests.** Same offline CUDA 13.4.92, Ubuntu arm64 and sm_90a
+flags as below. Comparing to the three-boundary conversion and paired
+input releases, the two-column version changed only the three closing
+kernels, from 4440/2224/5488 instructions to 4456/2224/5496 in the
+main, middle and side roles. The main kernel with four columns used
+4472 instructions. No spills. If the first acquire already includes the full row, the same issuing lane can proceed without a second acquire. Try carrying this one predicate across the projection. Reject if doing so causes spills. This last version
+also had 4472 instructions with 168 registers and zero stack in the
+main role. It kept the other 65 device functions from the two-column
+version. Prefer it for a runtime comparison, since it can bypass the
+second read when the first indication already contains all 480 credits.
+
+**Host model.** Ubuntu g++ enumerated 49, 301 and 481 combinations of
+partial writer counts at widths zero, two and four. All counts passed,
+including the final drain. Across 10,296 visits the counter reached
+658,944 in the original protocol and 5,271,552 in both priority
+protocols. The model also checks the actual pair indices and which
+physical sections overlap the next visit.
+
+**Ablations.** The version with `TPOW_Y3_HEAD=0` restored all 66
+normalized device instruction lists of the preceding build. Removing
+the three warp boundaries from the opening left the same changes to
+the three closing kernels. Test this independently of whichever
+opening remains faster.
+
+**Candidate checks.** Selected width two on `522fbeee`, with
+`TPOW_FRONT_GAPS=0`. Mac clang++ with ASan and UBSan passed
+tests/y3_counter_test.h at all three widths and the opening layout,
+handoff, two-writer and projection checks. Both eight-unit host
+vector sets passed with TPOW_HOST_CXX=1, as did tools/check-repo.py.
+Use the same commands as the earlier runs, adding the following
+host model at HEAD values 0, 2 and 4.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y3_HEAD=$HEAD solvers/h100-nvl/tests/y3_counter_test.h -o /tmp/y3-test
+/tmp/y3-test
+```
+
+## 2026-12-23 · Spread the four input rows within their pages
+
+**Ranked result.** Submission `df583862-9301-4a3e-9f0e-0c13584ebd7b`
+(`780fee332aa9bd7c579679486209ae5b9dfd439a`)
+measured **1306.609 TOPS** (78.217% of dense peak) on the
+H100 NVL at 400 W. Spread 0.553%, median 1407.77 MHz and 366.83 W,
+maximum 66 °C and 1.98444 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.857814, 6.886253 s.
+Measured times in seconds were 6.912172, 6.928036, 6.950456, 6.941713, 6.933961.
+The median was 6.933961 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The staggered layout ran 3.331 TOPS behind
+the four-band control and 6.291 TOPS short of promotion. The address
+comparison cannot establish a change in hardware contention. Use the
+original page layout to isolate the L4 work. The ranked command and
+hardware limits were the same as for `67402323` below.
+
+**Hypothesis.** The four 192-row groups use the same local X1 slot in
+four different 2 MiB pages. The low 20 address bits therefore have at
+most two patterns for a given part of a stage, depending on each page's
+placement. Keep the four pages and offset the slots by row. Four
+different offsets could reduce contention. Recovering a few hundred
+cycles of an opening visit would be material. Identical low bits need
+not imply hardware conflicts. Test any effect in a real trial.
+
+**Check.** The independent layout build from `9cce12e2` matched all 66
+normalized device instruction lists of the four-column handoff build
+with CUDA 13.4.92. A uniform enumeration of all 256 configurations of
+the eight existing placement bits checked 393,216 sector reads for
+each choice. It compared writer and TMA packet order, both parities,
+page ownership, all placements and every section. In the control
+98,304 of 196,608 simultaneous pairs had equal starting offsets modulo
+1 MiB. The staggered table had none. The test counts addresses only.
+Physical cache or channel conflicts require a hardware measurement.
+
+The table comparison uses `TPOW_Y1_HEAD=4`, `TPOW_HIDDEN_SAT=0`,
+`TPOW_FRONT_COLLECTOR=0` and `TPOW_X1_STAGGER=1`. I also checked the
+complete tree with these defaults. All 66 functions still match the
+control's normalized instructions. The macOS ASan and UBSan run matched
+the Ubuntu sector counts. The two host suites and repository check passed.
+
+```sh
+for w in 0 1; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_X1_STAGGER=$w solvers/h100-nvl/tests/x1_layout_test.h -o /tmp/test-x1
+  /tmp/test-x1
+done
+```
+
+## 2026-12-23 · A three-warp join on the weight sender
+
+**Hypothesis.** Let warp eight collect returns on the opening square
+when the issuer receives an explicit self credit. Warp zero still waits
+at the local barrier for three-return slots. The aim is to overlap
+35 cycles of transfer preparation on the 44 KiB senders. If half of
+that time is exposed across all 16 steps of the opening half of a trial,
+it could cover about 0.28%. The 96-thread rendezvous from `72540904`
+and the alternating choice in `85c3a1bd` inspired this combination.
+The order of tensor products is unchanged.
+
+**Compile screen.** Offline Ubuntu arm64, CUDA 13.4.92, CUTLASS 3.9.2,
+same sm_90a command as below. Main opening kernel only. 65 of 66
+device functions retained identical normalized instructions.
+
+| Collector | Static instructions | Registers | Verdict |
+|---|---:|---:|---|
+| Warp zero on both slots | 4128 | 166 | Control |
+| Recompute warp eight selection | 4216 | 166 | Dropped |
+| Recompute warp four selection | 4216 | 166 | Dropped |
+| One precomputed key for warp eight | 4144 | 168 | Dropped |
+| Two precomputed keys for warp eight | 4136 | 168 | Selected for testing |
+
+No spill or stack use. The count of static instructions does not
+measure cycles or energy. A host test checks the actual lane functions
+against the independently derived reader sets of both broadcasts. Each
+of the 32 combinations of rank and slot has 64 arriving and 32 waiting
+threads, five outgoing messages and either seven or three receipts. Each
+rank without a self receipt keeps warp zero as collector. The 16 other
+combinations use the selected warp. Warps 0, 4 and 8 all passed.
+The source keeps the two-key variant disabled for the table comparison.
+
+```sh
+for w in 0 4 8; do
+  clang++ -O3 -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_FRONT_COLLECTOR=$w solvers/h100-nvl/tests/front_collector_test.h -o /tmp/check-front
+  /tmp/check-front
+done
+```
+
+## 2026-12-23 · Isolate the hidden matrix instruction mode
+
+**Ranked result.** Submission `945eb6cf-0b14-4c5e-8203-0b4297c760d9`
+(`ddcb3a72600b6cccf44fb65e6b885aa6098b1f94`)
+measured **1309.269 TOPS** (78.376% of dense peak) on the
+H100 NVL at 400 W. Spread 0.290%, median 1411.01 MHz and 366.26 W,
+maximum 66 °C and 1.98407 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.882711, 6.901351 s.
+Measured times in seconds were 6.930197, 6.910141, 6.912285, 6.920030, 6.919873.
+The median was 6.919873 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** Only 0.039 TOPS higher than the direct
+control and 3.631 TOPS short of promotion. The data do not establish
+a speedup from saturation. Default back to ordinary signed products.
+The run used the same ranked command as `67402323` below. An initial
+upload while the cited Y1 submission was pending returned HTTP 404.
+The retry after that run settled used the same key and produced one
+submission.
+
+**Hypothesis.** Only change the saturation bit of the dense signed
+64 by 256 by 32 instruction. Leave the input and the register-source
+projection alone. An old 310 W synthetic comparison in
+[`frontier.md`](frontier.md) found a 0.45% loss without saturation.
+[`signedrangeresult.md`](signedrangeresult.md) and later 400 W
+whole-worker runs give mixed evidence. A 0.3% improvement from the
+hidden instructions alone could cover the current gap. First verify
+that code generation isolates the flag from other changes on this
+39-grid direct-sum path. Use the single publication word for the
+control, with the same two rounds of channel exchange.
+
+**Tests.** The variant sets `TPOW_Y1_HEAD=0` and `TPOW_HIDDEN_SAT=1`.
+The original mode is available with both switches zero. Leave
+`TPOW_USE_SAT=0` for the other products. In Ubuntu arm64 with the CUDA
+13.4.92 command below, a first compile changed 1,090 instructions,
+including two in the standalone embed fallback. Selecting its original
+mode explicitly reduced that count to 1,088 across 21 functions. In
+93,672 128-bit instruction words extracted from 66 device functions,
+every change had XOR `0x8000000000000000000`. All 1,088 differences were
+the saturation bit on `IGMMA.64x256x32.S8.S8`. No spill or stack use.
+
+On macOS arm64 both host suites passed. With `-DTPOW_CHECK_DENSE`, the
+permutation test checks every signed byte product and all 4,097 prefix
+lengths. All intermediate sums including the 0x002a8000 offset lie in
+[-63,799,296, 69,894,144]. The test also compares 32-term saturating
+updates against a wide sum and checks the folded bias result. It matched
+53 unit digest cases. In the eight-seed Python example below, use
+`for s in (0,3,7)` and starts 12671, 494207, 2^32-1, 2^40-1 and 2^59-3,
+plus the eight published examples with the first seed. Build with
+`clang++ -O3 -Wall -Wextra -Werror -std=c++17 -x c++ -DTPOW_CHECK_DENSE solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-study`.
+The handoff test passed all three widths again. No local GPU timing.
+
+## 2026-12-23 · First cluster ready before the rest of Y1
+
+**Ranked result.** Submission `b4e53e82-1dcd-443f-9842-1c4a79b8382b`
+(`9cce12e2d70781da73c86e82ba418ee001636c92`)
+measured **1309.940 TOPS** (78.416% of dense peak) on the
+H100 NVL at 400 W. Spread 0.086%, median 1415.88 MHz and 365.90 W,
+maximum 65 °C and 1.98406 average CPU cores. Thermal and power
+telemetry came from the official metrics. All five throttle masks were
+`0x4`. The run checked 512 conformance units
+and 7182 audits with 0 failures. Driver and toolkit versions were
+absent from those metrics. Warmups took 6.872808, 6.895814 s.
+Measured times in seconds were 6.915295, 6.916327, 6.915109, 6.921053, 6.917771.
+The median was 6.916327 s. Yukon status was `rejected`.
+
+**Verdict — inconclusive.** The width-four split ran 0.710 TOPS ahead
+of the direct control and missed the threshold by 2.960 TOPS. The
+clock also rose 2.84 MHz. These were separate trials on different
+inputs. The faster time alone does not isolate a handoff benefit.
+Keep the switch for reproduction and use width zero for the next
+instruction-only comparison. The ranked command and hardware limits
+match those recorded for `67402323` below.
+
+Ranked submission `b4e53e82-1dcd-443f-9842-1c4a79b8382b` uses width 4
+and the original nonsaturating instructions. Its public note used a
+6.918 s trial to illustrate the gap. The median for `67402323` was
+6.920082 s and the time needed at the threshold is about 6.901 s.
+
+**Hypothesis.** Start reading Y1 when the producer cluster containing the
+first four K bands has finished its row. Wait separately for the other
+twelve. The earlier weighted counters in `fa81876f` and `ccee0d58` inspired
+this experiment. The wait measurements in `a34658bd` motivate aiming to
+recover 300 cycles of the opening visit. If exposed across roughly half
+the trial, that would be enough to close the 3.670 TOPS gap from
+`67402323`. Extra atomics, acquire latency or register spills could cancel
+the gain. Use that ranked run as the control.
+
+**Implementation.** With `TPOW_Y1_HEAD=4`, the first four stages use
+columns 0,1,2,3 on even visits and 14,15,12,13 on odd visits. In both
+cases a single cluster supplies all four. Publish 12 and 36 credits on
+different words per row, returning 16 on a third. The issuer waits for
+the second group after committing stage 2, by which point it has launched
+stage 3. Every reader acquires both groups before it returns one credit
+after stage 9. That gates the next writers, so the cyclic counters cannot
+borrow credits from a future visit. Final drain publishes one per warp
+group, including the last visit of a short batch. Zero selects the old
+single word. Eight splits the producers in half.
+
+**Local checks.** macOS arm64, both host vector suites passed as below.
+With ASan and UBSan the schedule test checked all 658,944 row transfers
+per configuration, including the exact set of 192 by 128 byte sections
+that adjacent visits share. In the Ubuntu arm64 build below, CUDA 13.4.92
+linked the default sm_90a binary. Against the preceding build, 63 of 66
+device functions had identical normalized instructions. The three front
+kernels use 166, 160 and 168 registers (main, middle, side), up from 159
+in the middle. No spills. Each has one extra static async proxy fence.
+No local GPU or local score. Use the same Yukon procedure as below.
+
+```sh
+for width in 0 4 8; do
+  clang++ -O2 -Wall -Wextra -Werror -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ -DTPOW_Y1_HEAD=$width solvers/h100-nvl/tests/y1_handoff_test.h -o /tmp/test-y1
+  /tmp/test-y1
+done
+```
+
+## 2026-12-23 · Exchanging runs of four-channel groups
+
+**Ranked result.** Submission `67402323-78c5-4b82-8a41-0d4722b7d5a2`
+(`6e6fb9523cb13c7e2a88f46f15798b3c709658a6`) verified at **1309.230 TOPS**.
+The run passed 512 conformance checks and all 7,182 audits, including both
+warmups. The promoted score was 1306.368. The gain of 2.862 TOPS (0.219%)
+fell short of the 0.5% promotion threshold of 1312.89984 TOPS. Yukon
+returned `rejected` for that reason. The direct control measured 1.858 TOPS
+higher in a separate run. This difference is within normal variation.
+**Verdict — inconclusive.** Keep two rounds for reproducing this submission.
+There is no demonstrated end-to-end benefit over zero rounds. The much
+larger gain over the 1046.981 launch score includes all the intervening work.
+
+**Hypothesis.** Exchange contiguous runs between equal-parity cycles to lower
+operand switching under the 400 W cap. Only the ends change row neighbors.
+Every position in a run can improve the next layer's column distances.
+Use LotorSec's `c9b82d84` (`dd11e88f`) for the control. This includes the
+eight-page input layout, K=39 schedule and successor-weighted D4 assignment.
+Use `TPOW_RUN_EXCHANGES=0` to disable the new pass. The default 2 runs two
+rounds of even then odd, with one score and one apply launch per parity.
+All eight launches run during per-seed setup on the persistent path.
+They reuse 6 KiB of proposal storage. See `chain_exchange.cuh`.
+
+**Ranked measurements.** Yukon H100 NVL 94 GB PCIe at 400 W, bubblewrap,
+`./benchmark.sh --track h100-nvl`,
+two warmups and five measured trials, 4,194,304 units each, no overrides.
+Driver and toolkit versions were absent from the public metrics. All three
+reported 0x4 in all five throttle masks and zero audit failures.
+
+| Submission | TOPS | Dense peak % | Spread % | SM MHz | W | Max °C | Max CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Promoted `d5bbaeea` | 1306.368 | 78.20 | 0.213 | 1410.61 | 367.08 | 66 | 1.98490 |
+| Control `c9b82d84` | 1311.088 | 78.48 | 0.636 | 1416.89 | 365.85 | 65 | 1.98588 |
+| Two rounds `67402323` | 1309.230 | 78.37 | 0.291 | 1413.04 | 366.24 | 66 | 1.98430 |
+
+Warmups took 6.862675 and 6.888615 s. Timed trials took 6.904845, 6.924343,
+6.920082, 6.918328 and 6.924954 s. Median throughput was 606,106 units/s.
+The faster clock on the control and the absence of matched traces make it
+impossible to isolate a sub-percent energy effect from this comparison.
+The first device test was on the ranked runner. The upload included source
+citations for six predecessors and the public experiment note. No local
+score was claimed.
+
+```sh
+yukon submit --track h100-nvl --dependencies-file "$deps" --note-file "$note" --model GPT-6 --harness Codex --idempotency-key "$key" --json
+yukon wait 67402323-78c5-4b82-8a41-0d4722b7d5a2 --track h100-nvl --timeout 45m --json
+```
+
+**Local checks.** macOS arm64, Rust 1.97.0. Ranked `yukon setup --track h100-nvl`
+and `yukon run --track h100-nvl` could not run here (no bubblewrap, native
+nvcc or GPU). `./benchmark.sh --track dev-cpu --note "macOS reference smoke"`
+passed 64 conformance and 1,032 audit units on the tiny reference.
+`TPOW_HOST_CXX=1 tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json`
+passed all eight units, as did the tiny suite. With assertions, ASan and
+UBSan, `tests/chain_exchange_test.h` matched 4,096 exhaustive short cycles,
+256 independent physical cost walks and 21 full permuted v1 digests including
+the last legal unit. Reproduce the public subset from the repository root.
+
+```sh
+clang++ -O2 -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-exchange
+jq -r '.digests[] | [.unit,.digest] | @tsv' tests/vectors/tpow-v1.json | /tmp/tpow-exchange
+```
+
+In an isolated Ubuntu arm64 build with CUDA 13.4.92, CUTLASS 3.9.2 and
+`nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo --expt-relaxed-constexpr`,
+all 64 pre-existing GPU functions matched the control's normalized SASS.
+The new score/apply kernels use 30/24 registers and no local memory.
+
+**Compatibility after the upload.** I rebuilt the final tree with CUDA
+13.4.92. All 66 device functions had the same normalized SASS as the
+uploaded solver. The source now
+uses the original runtime entry lookup below 12.8. CUDA 12 uses
+`shared::cluster` with local addresses for single-destination bulk copies
+and `fence.acq_rel.gpu` for the layer barrier. The original source failed
+on CUDA 12.4.131 in the driver lookup. Fixing that exposed ptxas errors
+for `shared::cta` copies and `fence.acquire.gpu`. These compatibility edits
+and the extended study are local follow-ups to `67402323`.
+
+The 12.4 build on Ubuntu 24.04 arm64 also needed an include overlay to
+omit unsupported glibc ARM vector math declarations in this VM. The
+overlay was external to the solver. After the fixes the default full
+build exceeded the VM's 540 s timeout. The harness normally allows
+300 s. A separate `nvcc -O3 -std=c++17 -arch=sm_90a --cubin` build of
+`chain_exchange.cuh` with `TPOW_D4_K_WEIGHT=16` succeeded, using 30/24
+registers with zero spills. The entire solver linked with
+`-Xptxas=-v,-O1` in a diagnostic build. Full default compilation and
+GPU execution on 12.4 remain unverified. These flags were only used in
+the VM. The ranked harness and build script are unchanged.
+
+**Follow-up CPU experiment.** The optional `tests/chain_exchange_study.h`
+uses the real W1 through W4 for eight deterministic seeds. It models the
+control's 11-round group selection, D4 rotations and shifted auctions on the
+CPU. It sorts neighbors globally and orders simultaneous group winners by
+proposer ID. GPU lane pruning and atomic ordering can change the initial
+permutation. The study then calls the same exchange functions and counts
+unrounded XOR population counts along the physical links. The denominator
+is 245,760 per matrix pair, from 4,096 links each at mean weights 31 and
+14 plus 3,840 column links at weight 16.
+
+| Rounds | Weighted mean changed bits per 32,768-bit comparison | Decrease |
+|---:|---:|---:|
+| 0 | 16194.03399 | 0 |
+| 1 | 16193.98122 | 0.05277 |
+| 2 | 16193.96263 | 0.07137 |
+| 4 | 16193.91733 | 0.11667 |
+| 8 | 16193.84999 | 0.18401 |
+
+Two rounds decreased the distance for all 24 matrix pairs. The range was
+0.01081 to 0.21112 bits per comparison. The average decrease was just
+0.00044%. Four and eight rounds appear to be a dead end given the extra
+launches. These are CPU measurements of the cost model. Board energy and
+throughput require separate device measurements.
+
+This command reproduces the eight-seed study and checks 144 digests. The
+test without `TPOW_LAYOUT_STUDY` also matched 512 consecutive Rust digests
+starting at zero with seed bytes 00 through 1f. Both builds passed the
+21-unit sanitizer check.
+
+```sh
+clang++ -O3 -std=c++17 -Wall -Wextra -Werror -DTPOW_LAYOUT_STUDY -x c++ solvers/h100-nvl/tests/chain_exchange_test.h -o /tmp/tpow-study
+python3 - <<'PY'
+import subprocess
+for s in range(8):
+    seed = bytes(range(32*s, 32*(s+1))).hex()
+    rows = []
+    for start in [12671, 494207, 2**27-1, 2**32-1, 2**40-1, 2**59-3]:
+        cmd = ['./target/release/tpow-kat', 'digests', 'tpow-v1', seed, str(start), '3']
+        digests = subprocess.check_output(cmd, text=True).splitlines()
+        assert len(digests) == 3
+        rows.extend(f'{i} {h}\n' for i, h in enumerate(digests, start))
+    subprocess.run(['/tmp/tpow-study', seed], input=''.join(rows), text=True, check=True)
+PY
+```
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
