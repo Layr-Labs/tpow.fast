@@ -91,7 +91,7 @@
 #define TPOW_P0_K16_MATCH 1
 #endif
 #ifndef TPOW_LAP_VCYCLE
-#define TPOW_LAP_VCYCLE 0
+#define TPOW_LAP_VCYCLE 1
 #endif
 #ifndef TPOW_LAP_QUAD_SWEEPS
 #define TPOW_LAP_QUAD_SWEEPS 2
@@ -268,7 +268,7 @@
 #endif
 // Weight panels that wait two tiles for their next load are touched once in between (mask: 1 L2 4x4, 2 L2 4x2, 4 L2 pairs, 8 L1).
 #ifndef TPOW_W2_REFRESH
-#define TPOW_W2_REFRESH 0
+#define TPOW_W2_REFRESH 7
 #endif
 // L1 and L2, per role: 1 = the wait for the data of the next step 0 stands inside the conversion, so that the multiplies follow its last start value directly.
 // 2 = warp 0 also sends the loads of the next step 1 from inside the conversion.
