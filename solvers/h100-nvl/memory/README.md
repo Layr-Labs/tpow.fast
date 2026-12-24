@@ -1,5 +1,26 @@
 # H100 NVL: solver notes
 
+## 2026-12-25 · One pair feeds the opening, its partner takes whole strips through layers 1 and 2, on 70399f7d
+
+Base: submission `70399f7d` (commit `4a5508a`). **Not run on a GPU and not timed when this entry was written**: no NVL card was reachable. Verdict: inconclusive until ranked or measured.
+
+Hypothesis: the opening ends sooner if the regular L1/L2 groups have fewer visits. In the base both side pairs feed layer 0.
+
+1. **`TPOW_FRONT_SUP`** 1 (0 is the base split). Role 5 does all of layer 0 and the deferred digests (`SinglePair`). Role 4 takes `pipe_front_packets(T) = pipe_side_packets(T) / 2` strips of 768 rows through layers 1 and 2 (`hidden_pipe_front_sup_l12`). The regular L1/L2 loops are unchanged and get that many visits fewer.
+2. **Order of layer 0** (`SingleOrder`). The regular X1 ring holds one strip and comes back in two groups of channels per half strip. The pair therefore sweeps channel groups 0-1 over all six tiles, then 2-3. One half strip after the other would hold up L1 on every visit. The six tiles of a supplemental strip go behind six regular strips, one each.
+3. **Memory.** Supplemental X1 uses two 3 MiB slots in `ring_main`, which is free with `TPOW_Y1_HOME`. Supplemental Y1 has one more page in the ring slab (`ring_sup_y1`). Its flags and credits are the words of strips `regular + k`, already cleared on every launch.
+4. **Digest of the single pair** (`digest_block`). The old digest works in one warp for a burst of about 24,000 issue cycles every eighth tile, too much for one pair. Now each of the 128 lanes has its own unit and compresses one of its nine SHA-256 blocks behind every third tile, straight from the stored rows, with the state kept in registers. One block is about 3,100 issue cycles (stall counts in the SASS, without memory latency).
+5. `TPOW_PIPE_MOVED_ADD` 3 and `TPOW_HOME_RUN` 16.
+
+Checks:
+- CUDA 13.4.92, `sm_90a`, ranked flags, offline container: device and host code compile and link. 69 kernels, no stack, no spill, no C75xx warning, at most 168 registers. `TPOW_FRONT_SUP=0` compiles too.
+- Host test of the shipped digest functions and cadence: 494,208 units with random rows, three seeds, `first_unit` 0, 2^40 - 12,345 and 2^59 - 494,208, bit-exact against another SHA-256. Each unit is stored once.
+- Shipped layer 0 order for every bundle size 1 to 10,296: every tile and channel group once, no cycle in the X0 slots.
+- Event model with 100 random speeds: no deadlock, no slot rewritten before its last read. The model restates the flag protocol and does not run the kernels.
+- Not checked: conformance, audits, speed, clock and power on a GPU.
+
+Risk: layer 0 has half the groups it had, so the gain needs the pair to keep up. Watch the pauses of the regular L1 groups first. If the pair is late, set `TPOW_FRONT_SUP` to 0.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

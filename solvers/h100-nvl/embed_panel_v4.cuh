@@ -289,8 +289,85 @@ constexpr int embed_panel_v4_smem_bytes() {
     return kXSlots * 128 * 64 + (16 / CN) * 256 * 64 + 256 + (16 / CN) * 1024;
 }
 
+// Order of the work when one pair feeds the whole opening. Layer 1 reads both halves of a strip at the
+// same time and returns the ring in halves of the channels, so the pair sweeps channel groups 0 and 1
+// over all six tiles, then 2 and 3. Rows first would leave layer 1 waiting for a third of every visit.
+// The tiles of supplemental strip k follow the regular strips start(k)..start(k)+5, one each, half of
+// the channels behind each half strip. The first starts at once and the last leaves its pair one strip of time.
+struct SingleOrder {
+    static constexpr unsigned kTiles = 6u, kEndVisits = 76u;
+    struct Op {
+        unsigned strip, tile, step, chunk, region, half;
+        bool extra, first, last;    // first: ring credit needed, last: flag raised behind it
+    };
+    unsigned regular, extra;
+    // Two words, so that hardly anything stays in registers beside the sums: regular strip | first regular strip of
+    // the current supplemental one << 16, supplemental strip | position in the strip << 16.
+    unsigned at, pos;
+
+    __host__ __device__ constexpr SingleOrder(unsigned regular_, unsigned extra_)
+        : regular(regular_), extra(extra_), at(0u), pos(0u) {}
+    __host__ __device__ constexpr unsigned strip() const { return at & 0xffffu; }
+    __host__ __device__ constexpr unsigned next() const { return at >> 16; }
+    __host__ __device__ constexpr unsigned sup() const { return pos & 0xffffu; }
+    __host__ __device__ constexpr unsigned u() const { return pos >> 16; }
+    __host__ __device__ constexpr unsigned start(unsigned k) const {
+        return k == 0u ? 0u : k * (regular - kEndVisits) / (extra - 1u);
+    }
+    __host__ __device__ constexpr bool has_extra() const { return sup() < extra && strip() >= next(); }
+    // Source tiles in front of this strip.
+    __host__ __device__ constexpr unsigned step() const {
+        return kTiles * (strip() + sup()) + (has_extra() ? strip() - next() : 0u);
+    }
+    __host__ __device__ constexpr void next_strip() {
+        unsigned k = sup(), n = next();
+        if (has_extra() && strip() - n == kTiles - 1u) {
+            ++k;
+            if (k < extra) n = start(k);
+        }
+        at = (strip() + 1u) | (n << 16);
+        pos = k;
+    }
+    // Source tiles, in the order of their slots.
+    __host__ __device__ constexpr unsigned source_tile() const {
+        return u() < kTiles ? kTiles * strip() + u() : kTiles * (regular + sup()) + (strip() - next());
+    }
+    __host__ __device__ constexpr void next_source() {
+        pos += 1u << 16;
+        if (u() == kTiles + unsigned(has_extra())) next_strip();
+    }
+    // Sweeps of one tile over one group of channels.
+    __host__ __device__ constexpr Op op() const {
+        const unsigned len = 12u + 2u * unsigned(has_extra());
+        const unsigned region = unsigned(u() >= len), v = u() - region * len;
+        if (v >= 12u) {
+            const unsigned tile = strip() - next(), chunk = 2u * region + (v - 12u);
+            return {sup(), tile, step() + kTiles, chunk, region, 0u, true, tile == 0u && chunk == 0u, tile == kTiles - 1u && chunk == 3u};
+        }
+        const unsigned half = v / 6u, lane = v % 3u;
+        return {strip(), 3u * half + lane, step() + 3u * half + lane, 2u * region + (v / 3u) % 2u, region, half, false, v % 6u == 0u, lane == 2u};
+    }
+    __host__ __device__ constexpr void next_op() {
+        pos += 1u << 16;
+        if (u() == 24u + 4u * unsigned(has_extra())) next_strip();
+    }
+};
+// A single pair has no time for a digest that keeps one warp busy and three waiting. All 128 lanes take one unit each
+// and compress one of its nine blocks behind every third tile, straight from the stored rows.
+constexpr unsigned kDigestPeriod = 30u, kDigestBlocks = 9u, kDigestLanes = 128u;
+static_assert(3u * kDigestBlocks <= kDigestPeriod);
+__device__ void digest_block(const DeferredDigest& prev, unsigned unit, unsigned block, uint32_t (&state)[8]);
+
+// Flags and credits of supplemental strip k: the words of strip regular + k, which no regular strip uses.
+constexpr unsigned kExtraWords = 16u;
+constexpr size_t kExtraStripBytes = size_t(768) * 4096u;
+struct ExtraStrips {
+    unsigned regular, count;
+    int8_t* ring;       // two strips of 3 MiB
+};
+
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false, bool SinglePair = false>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -300,9 +377,10 @@ embed_panel_v4_body(
     int M_rows,
     int M_tiles,
     int x0_row_base,
-    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {})
+    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {}, ExtraStrips extra_strips = {})
 {
     using namespace detail;
+    static_assert(!SinglePair || (NearX && OnlineChunks == 4 && TPOW_EMB_RING > 0));
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2 || OnlineChunks == 4));
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4 || TPOW_EMB_RING == 8);
@@ -314,8 +392,8 @@ embed_panel_v4_body(
     constexpr uint32_t W_OFF = kXSlots * A;
     constexpr uint32_t BAR = W_OFF + NC * B, BIAS_OFF = BAR + 256;
     static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
-    const int first = OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
-    const int stride = OnlineChunks ? 2 : gridDim.x / CN;
+    const int first = SinglePair ? 0 : OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
+    const int stride = SinglePair ? 1 : OnlineChunks ? 2 : gridDim.x / CN;
     if (first >= M_tiles) return;
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -362,8 +440,10 @@ embed_panel_v4_body(
 #if TPOW_EMB_FASTPRG
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
+        SingleOrder order(extra_strips.regular, extra_strips.count);
+        uint32_t digest_state[8];
         for (int step = 0; step < n_steps; ++step) {
-            const int mt = OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
+            const int mt = SinglePair ? int(order.source_tile()) : OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
@@ -400,7 +480,15 @@ embed_panel_v4_body(
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
                              :: "r"(full_bar + slot * 8) : "memory");
             }
-            if constexpr (OnlineChunks) {
+            if constexpr (SinglePair) {
+                const unsigned phase = unsigned(step) % kDigestPeriod;
+                if (prev.input && phase % 3u == 0u && phase < 3u * kDigestBlocks) {
+                    const unsigned unit = ((unsigned(step) / kDigestPeriod) * 2u + unsigned(col)) * kDigestLanes + unsigned(tid - 256);
+                    // Eight units of the bundle before for every tile of this one.
+                    if (unit < 8u * unsigned(M_tiles)) digest_block(prev, unit, phase / 3u, digest_state);
+                }
+                order.next_source();
+            } else if constexpr (OnlineChunks) {
                 if (prev.input) {
                     const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
                     auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
@@ -417,21 +505,48 @@ embed_panel_v4_body(
         // Fill each group of channels over three tiles. On odd turns
         // reverse the groups of weights and biases to match the L1 order.
         // Keep each source until the final sweep.
+        SingleOrder order(extra_strips.regular, extra_strips.count);
         #pragma unroll 1
-        for (int serial=0; serial<n_steps*chunks; ++serial) {
-            const int turn=serial/(rows*chunks), lane=serial%rows;
-            const int step=turn*rows+lane;
-            const int chunk=serial/rows%chunks;
-            const int seq=serial/rows;
-            const int wp=(chunk ^ ((turn&1) ? chunks-1 : 0)) * (NC/chunks);
+        for (int serial=0; SinglePair ? order.strip() < extra_strips.regular : serial<n_steps*chunks; ++serial) {
+            SingleOrder::Op op{};
+            if constexpr (SinglePair) op = order.op();
+            // The compiler would otherwise keep every field of the operation beside the sums.
+            auto again = [&]() {
+                asm volatile("" : "+r"(order.at), "+r"(order.pos));
+                return order.op();
+            };
+            const int turn=SinglePair ? int(op.strip) : serial/(rows*chunks), lane=SinglePair ? int(op.tile%3u) : serial%rows;
+            const int step=SinglePair ? int(op.step) : turn*rows+lane;
+            const int chunk=SinglePair ? int(op.chunk) : serial/rows%chunks;
+            const int seq=SinglePair ? int(4u*op.strip+op.chunk) : serial/rows;
+            // The channels of a supplemental strip stay in their natural places.
+            const int wp=(chunk ^ (((turn&1) && !op.extra) ? chunks-1 : 0)) * (NC/chunks);
             const unsigned slot = unsigned(step) & unsigned(kXSlots-1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
             if (chunk==0) {
                 wait_parity(full_bar + slot * 8, phase);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             }
+            const bool needs_credit = op.first && op.strip >= (op.extra ? 2u : 1u);
             auto acquire_output = [&]() {
-                if constexpr (OnlineChunks) {
+                if constexpr (SinglePair) {
+                    // A region of the regular ring returns 2 rows x 16 readers, a supplemental slot its two readers.
+                    if (needs_credit) {
+                        if (tid == 0) {
+                            const SingleOrder::Op o = again();
+                            const uint32_t* credit = consumed + (o.extra ? kExtraWords * (extra_strips.regular + o.strip - 2u)
+                                                                         : 2u * (2u * (o.strip - 1u) + o.region) + o.half);
+                            const unsigned goal = o.extra ? 2u : 32u;
+                            unsigned count;
+                            do {
+                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                             : "=r"(count) : "l"(credit) : "memory");
+                                if (count != goal) asm volatile("nanosleep.u32 256;" ::: "memory");
+                            } while (count != goal);
+                        }
+                        asm volatile("barrier.sync 5, 256;" ::: "memory");
+                    }
+                } else if constexpr (OnlineChunks) {
                     // Each output region needs 2 rows x 16 reader returns.
                     if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
                         if (tid==0) {
@@ -450,11 +565,20 @@ embed_panel_v4_body(
 #if __CUDACC_VER_MAJOR__ < 13
             acquire_output();
 #endif
-            const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
+            const int tile_out=SinglePair ? int(op.tile) : OnlineChunks ? 3*first+lane : first+step*stride;
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
             int8_t* dst0 = y_panel
                 + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            // Distance of the two panels of a store group and of the two halves of a panel.
+            unsigned panel_gap = 1048576u, half_gap = 12288u;
+            if constexpr (SinglePair) {
+                if (op.extra) {
+                    dst0 += (extra_strips.ring - y_panel) + ptrdiff_t((op.strip & 1u) * unsigned(kExtraStripBytes));
+                    panel_gap = tpow_schedule::kActStride;
+                    half_gap = 4096u;
+                }
+            }
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
@@ -463,7 +587,7 @@ embed_panel_v4_body(
             #pragma unroll 1
             for (int p = 0; p < p_lim; ++p) {
 #if TPOW_FRONT_HOME
-                if constexpr (NearX) {
+                if constexpr (NearX) if (!op.extra) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
                     dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
@@ -514,7 +638,8 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (SinglePair) base_r0 = dst0 + (g>>1)*panel_gap + (g&1)*half_gap;
+                    else if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -543,9 +668,31 @@ embed_panel_v4_body(
 #endif
                 }
                 b_tile += 256;
-                if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
+                if constexpr (!NearX || SinglePair) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
+            if constexpr (SinglePair) {
+                const SingleOrder::Op o = again();
+                if (o.last || o.chunk == 3u) {
+                    asm volatile("barrier.sync 4, 256;" ::: "memory");
+                    if (tid == 0) {
+                        if (o.last && o.extra) {
+                            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                         :: "l"(produced + kExtraWords * (extra_strips.regular + o.strip)) : "memory");
+                        } else if (o.last) {
+                            // The second column owns the first two steps on odd turns.
+                            const unsigned pub = 2u * (4u * o.strip + o.chunk) + ((unsigned(col) ^ o.strip) & 1u);
+                            asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                         :: "l"(produced + 2u * pub + o.half), "r"(1u) : "memory");
+                        }
+                        if (o.chunk == 3u) {
+                            const unsigned back = (o.step & unsigned(kXSlots - 1)) * 8u;
+                            asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(empty_bar + back) : "memory");
+                            asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(rem_empty_base + back) : "memory");
+                        }
+                    }
+                }
+                order.next_op();
+            } else if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
