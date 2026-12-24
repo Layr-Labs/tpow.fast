@@ -7,6 +7,7 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#include "cuda_compat.cuh"
 #include <cute/arch/mma_sm90_gmma.hpp>
 
 #include <cstdint>
@@ -27,9 +28,6 @@
 #endif
 #ifndef TPOW_EMB_U8S8
 #define TPOW_EMB_U8S8 1 // 1: unsigned X0 (x^0x80) + U8xS8 IGMMA on K=64 L0 (-2.1 W embed power; -128*rowsum(W0)*Q_MUL folded in w0_apply_perm_kernel)
-#endif
-#ifndef TPOW_SURG_L0_L1_PIPE
-#define TPOW_SURG_L0_L1_PIPE 0 // 1: drop dead c[128] zero-init before ScaleOut::Zero WGMMA + strip dead packed_units in reduce_digest + TPOW_POLL_L1=2
 #endif
 
 namespace tpow_embed_v4 {
@@ -54,8 +52,7 @@ inline int make_tmap_sw64(CUtensorMap* out_tmap, const void* ptr,
                           CUtensorMapL2promotion l2p = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
-    cudaError_t err = cudaGetDriverEntryPointByVersion(
-        "cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status);
+    cudaError_t err = tpow_driver_entry("cuTensorMapEncodeTiled", &fn, &status);
     if (err != cudaSuccess || !fn || status != cudaDriverEntryPointSuccess) {
         std::fprintf(stderr, "embed_panel_v4: cuTensorMapEncodeTiled v12000 unavailable (%s)\n",
                      cudaGetErrorString(err));
@@ -168,7 +165,7 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
 __device__ __forceinline__ void tma_load_cta(
     uint32_t dst, const CUtensorMap* map, int32_t c0, int32_t c1, uint32_t bar, uint64_t hint) {
     asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "cp.async.bulk.tensor.2d." TPOW_LOCAL_SHARED ".global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
         "[%0], [%1, {%2, %3}], [%4], %5;"
         :: "r"(dst), "l"(map), "r"(c0), "r"(c1), "r"(bar), "l"(hint) : "memory");
 }
@@ -199,15 +196,9 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #endif
 }
 
-#ifndef TPOW_PRMT_OPT
-#define TPOW_PRMT_OPT 0
-#endif
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-#if TPOW_PRMT_OPT
-    return __byte_perm(__byte_perm(a, b, 0x3270), __byte_perm(c, d, 0x3270), 0x5713);
-#else
-    return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
-#endif
+    return __byte_perm(__byte_perm(a, b, tpow_schedule::kPackAB),
+                       __byte_perm(c, d, tpow_schedule::kPackCD), tpow_schedule::kPackMerge);
 }
 
 } // namespace detail
@@ -264,8 +255,10 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
         for (unsigned word = 0; word < 4u; ++word) {
             const unsigned i = lane + word * readers;
             uint4 v = readback[word];
+#if !TPOW_WARP_ZERO
             asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
                          :: "l"(src+i), "r"(0u), "l"(policy) : "memory");
+#endif
             const uint32_t u = start + word, f = lane;
             const uint32_t c0 = tpow_schedule::head_pair_col(f);
             const uint32_t q = detail::pack_top(
@@ -290,7 +283,7 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false, bool JoinEarly = false>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -300,7 +293,8 @@ embed_panel_v4_body(
     int M_rows,
     int M_tiles,
     int x0_row_base,
-    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {})
+    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {},
+    uint32_t* epochs = nullptr)
 {
     using namespace detail;
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2 || OnlineChunks == 4));
@@ -433,9 +427,11 @@ embed_panel_v4_body(
             auto acquire_output = [&]() {
                 if constexpr (OnlineChunks) {
                     // Each output region needs 2 rows x 16 reader returns.
-                    if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
+                    constexpr int distance = chunks * (NearX ? int(tpow_schedule::kX1Banks) : 1);
+                    constexpr int span = NearX && tpow_schedule::kX1Full ? chunks : chunks/2;
+                    if (seq>=distance && lane==0 && (seq % span==0)) {
                         if (tid==0) {
-                            const uint32_t* credit=consumed+2*((seq-chunks)/(chunks/2))+first;
+                            const uint32_t* credit=consumed+2*((seq-distance)/span)+first;
                             unsigned count;
                             do {
                                 asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
@@ -465,7 +461,7 @@ embed_panel_v4_body(
 #if TPOW_FRONT_HOME
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
+                    const unsigned q = x1_base(unsigned(r0) / 192u, tpow_schedule::x1_bank(turn) + 4*chunk + 2*col + p);
                     dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
                 }
@@ -475,18 +471,6 @@ embed_panel_v4_body(
                 const uint64_t db0 = kDescHi | uint64_t(db_lo);
                 const uint64_t db2 = kDescHi | uint64_t(db_lo + 2u);
                 db_lo += B >> 4;
-#if TPOW_SURG_L0_L1_PIPE
-                uint32_t c[128];
-                if constexpr (ACC_OFFSET != 0u) {
-                    #pragma unroll
-                    for (auto& v : c) v = ACC_OFFSET;
-                    #pragma unroll
-                    for (auto& v : c) cute::warpgroup_fence_operand(v);
-                } else {
-                    #pragma unroll
-                    for (auto& v : c) asm volatile("" : "=r"(v));
-                }
-#else
                 uint32_t c[128]{};
                 if constexpr (ACC_OFFSET != 0u) {
                     #pragma unroll
@@ -494,7 +478,6 @@ embed_panel_v4_body(
                 }
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
-#endif
                 cute::warpgroup_arrive();
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
@@ -545,12 +528,37 @@ embed_panel_v4_body(
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
+            // A release from each writer covers both of its warp groups.
+            // Retire each source slot separately on its last sweep.
+            constexpr bool half = adjacent && TPOW_X1_HALF;
+            constexpr bool full = NearX && tpow_schedule::kX1Full;
+            const bool publish = lane == rows-1 && (full ? chunk == chunks-1 : (!half || (seq & 1)));
+            if (publish || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
+                // The two groups of 192 rows have both completed here.
+                // Keep the first visit and all second halves on their usual words.
+                using Early = tpow_schedule::EarlyEpoch;
+                if constexpr (JoinEarly) {
+                    static_assert(NearX && OnlineChunks == 4 && half && !full && rows == 3 && CN == 2);
+                    if (publish && Early::joint(turn, chunk) && tid < 2)
+                        asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                     :: "l"(epochs + Early::at(first, tid)) : "memory");
+                }
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
-                        if (lane==rows-1) {
-                            if constexpr (adjacent) {
+                        if (publish && (!JoinEarly || !Early::joint(turn, chunk))) {
+                            if constexpr (NearX && tpow_schedule::kX1Progress) {
+                                static_assert(half && !full);
+                                const unsigned word = tpow_schedule::x1_progress_word(first, col);
+                                asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                             :: "l"(produced+word),
+                                                "r"(tpow_schedule::x1_half_epoch(seq)) : "memory");
+                            } else if constexpr (half) {
+                                const unsigned word = full ? tpow_schedule::x1_full_word(seq, first)
+                                                           : tpow_schedule::x1_half_word(seq, first);
+                                asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                             :: "l"(produced+word) : "memory");
+                            } else if constexpr (adjacent) {
                                 // The second column owns the first two steps on odd turns.
                                 const int pub = 2*seq + (col ^ (turn & 1));
                                 asm volatile("st.release.gpu.global.u32 [%0], %1;"
@@ -666,18 +674,6 @@ embed_panel_v4_body(
                 const uint64_t db0 = kDescHi | uint64_t(db_lo);
                 const uint64_t db2 = kDescHi | uint64_t(db_lo + 2u);
                 db_lo += B >> 4;
-#if TPOW_SURG_L0_L1_PIPE
-                uint32_t c[128];
-                if constexpr (ACC_OFFSET != 0u) {
-                    #pragma unroll
-                    for (auto& v : c) v = ACC_OFFSET;
-                    #pragma unroll
-                    for (auto& v : c) cute::warpgroup_fence_operand(v);
-                } else {
-                    #pragma unroll
-                    for (auto& v : c) asm volatile("" : "=r"(v));
-                }
-#else
                 uint32_t c[128]{};
                 if constexpr (ACC_OFFSET != 0u) {
                     #pragma unroll
@@ -685,7 +681,6 @@ embed_panel_v4_body(
                 }
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
-#endif
                 cute::warpgroup_arrive();
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
