@@ -793,6 +793,239 @@ embed_panel_v4_body(
 #endif
 }
 
+#if defined(TPOW_FRONT_RECLAIM) && TPOW_FRONT_RECLAIM
+// 3-WG 192-row L0 producer on role == 5 (2 SMs on uGPU_A):
+// - All 384 threads generate 768 rows (1 strip = 48 KiB) of X0 via 2 SHA-256 PRG blocks/thread
+//   + st.async.shared::cluster into peer CTA (expect_tx = 24,576 B), synced by 1 barrier.cluster/strip.
+// - All 3 WGs run 64x256x64 U8xS8 WGMMA across (chunk=0..3, pair=0..1, p=0..1, r_in_pair=0..1).
+// - Zero STG.128! Each WG stages 4 KiB SW64 blocks in 3 independent SMEM buffers (3*3*4096 = 36 KiB)
+//   and fires 1D cp.async.bulk.global.shared::cta.bulk_group (L2::evict_first) with 1 barrier.sync
+//   per g-group and cp.async.bulk.wait_group.read 1 (0 read-wait stalls, 100% race-free).
+// - Writes into 2-strip uGPU_A-homed X1 ring (x1_base(rq, col16, strip & 1u)) with credit check on
+//   sup_cons_done at strip >= 2 && (chunk & 1u) == 0u.
+__device__ __forceinline__ void
+embed_panel_v4_3wg_tma_body(
+    const EmbedInput* __restrict__ input,
+    const CUtensorMap* tmap_w0,
+    const uint32_t* __restrict__ b0_adj,
+    int8_t* __restrict__ y_panel,
+    unsigned main_steps,
+    uint32_t* produced,
+    uint32_t* consumed)
+{
+    using namespace detail;
+    constexpr uint32_t kX0Bytes  = 768u * 64u;       // 49,152 B (1 full strip = 4 rq x 192 rows)
+    constexpr uint32_t kW0Bytes  = 8u * 256u * 64u;  // 131,072 B (8 W0 panels per CTA)
+    constexpr uint32_t kW0Off    = kX0Bytes;         // 49,152
+    constexpr uint32_t kBarOff   = kW0Off + kW0Bytes;// 180,224 (256 B: x0_bar@+0, w_bar@+8, FastPrgRegs@+16)
+    constexpr uint32_t kBiasOff  = kBarOff + 256u;   // 180,480 (8,192 B: 8 * 256 * 4)
+    constexpr uint32_t kTmaOff   = 189440u;          // 1024B-aligned >= 188,672; + 3*3*4096 = 226,304 <= 231,520
+    static_assert(kBiasOff + 8192u <= kTmaOff && (kTmaOff & 1023u) == 0u);
+    static_assert(kTmaOff + 9u * 4096u <= 231520u);
+    static_assert(sizeof(FastPrgRegs) <= 240u);
+
+    const unsigned col = blockIdx.x & 1u;
+    const unsigned tid = threadIdx.x;
+    const unsigned wg = tid >> 7u;
+    const unsigned lane_in_wg = tid & 127u;
+    const unsigned warp_in_wg = lane_in_wg >> 5u;
+    const unsigned gid = (tid & 31u) >> 2u;
+    const unsigned t = tid & 3u;
+
+    extern __shared__ __align__(1024) uint8_t smem[];
+    const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const uint32_t x0_bar = base + kBarOff;
+    const uint32_t w_bar  = x0_bar + 8u;
+    auto* fpr_smem = reinterpret_cast<FastPrgRegs*>(smem + kBarOff + 16u);
+
+    auto output_panel = [&](unsigned p) -> unsigned {
+        return (p >> 1u) * 4u + 2u * col + (p & 1u);
+    };
+
+    auto* cached = reinterpret_cast<uint32_t*>(smem + kBiasOff);
+    for (unsigned j = tid; j < 8u * 256u; j += 384u) {
+        const uint32_t bv = b0_adj[output_panel(j >> 8u) * 256u +
+                                   ((j & 240u) | ((j & 12u) >> 1u) | ((j & 2u) << 2u) | (j & 1u))];
+        cached[j ^ 1u] = bv;
+    }
+
+    if (tid == 0u) {
+        *fpr_smem = make_fast_prg(*input);
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(x0_bar) : "memory");
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(w_bar) : "memory");
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                     :: "r"(w_bar), "r"(kW0Bytes) : "memory");
+        #pragma unroll
+        for (unsigned p = 0u; p < 8u; ++p)
+            tma_load_cta(base + kW0Off + p * 16384u, tmap_w0, 0, int32_t(output_panel(p) * 256u),
+                         w_bar, 0x14F0000000000000ULL);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+
+    if (main_steps == 0u) {
+        asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+        return;
+    }
+
+    uint32_t rem_x0_bar;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_x0_bar) : "r"(x0_bar), "r"(col ^ 1u));
+    constexpr uint64_t kDescHi = (2ull << 62) | (32ull << 32);
+
+    unsigned tma_buf = 0u;
+
+    #pragma unroll 1
+    for (unsigned strip = 0u; strip < main_steps; ++strip) {
+        // Ensure both CTAs retired all WGMMA reads of previous strip's X0 before overwriting.
+        if (strip > 0u) {
+            asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+        }
+        // Phase A: Generate 768 rows (1 strip) of X0 across all 768 cluster threads (2 blocks/thread).
+        // Keep FPR + X0 addressing strictly inside this scope so 0 extra regs stay live across c[128].
+        {
+            const unsigned my_row = col * 384u + tid;
+            const unsigned my_off = my_row * 64u;
+            const unsigned my_sw  = my_off ^ ((my_off >> 3u) & 48u);
+            uint32_t rem_sw;
+            asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_sw) : "r"(base + my_sw), "r"(col ^ 1u));
+            const FastPrgRegs fpr = *fpr_smem;
+            const unsigned blk0 = strip * 1536u + my_row * 2u;
+            uint32_t w0[8]{}, w1[8]{};
+            if (blk0 < fpr.blocks) fast_prg_block(fpr, fpr.first + blk0, w0);
+            if (blk0 + 1u < fpr.blocks) fast_prg_block(fpr, fpr.first + blk0 + 1u, w1);
+#if TPOW_EMB_U8S8
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                w0[k] ^= 0x80808080u;
+                w1[k] ^= 0x80808080u;
+            }
+#endif
+            *reinterpret_cast<uint4*>(smem + my_sw)           = make_uint4(w0[0], w0[1], w0[2], w0[3]);
+            *reinterpret_cast<uint4*>(smem + (my_sw ^ 16u))   = make_uint4(w0[4], w0[5], w0[6], w0[7]);
+            *reinterpret_cast<uint4*>(smem + (my_sw ^ 32u))   = make_uint4(w1[0], w1[1], w1[2], w1[3]);
+            *reinterpret_cast<uint4*>(smem + (my_sw ^ 48u))   = make_uint4(w1[4], w1[5], w1[6], w1[7]);
+            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+                         :: "r"(rem_sw),         "r"(w0[0]), "r"(w0[1]), "r"(w0[2]), "r"(w0[3]), "r"(rem_x0_bar) : "memory");
+            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+                         :: "r"(rem_sw ^ 16u),   "r"(w0[4]), "r"(w0[5]), "r"(w0[6]), "r"(w0[7]), "r"(rem_x0_bar) : "memory");
+            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+                         :: "r"(rem_sw ^ 32u),   "r"(w1[0]), "r"(w1[1]), "r"(w1[2]), "r"(w1[3]), "r"(rem_x0_bar) : "memory");
+            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+                         :: "r"(rem_sw ^ 48u),   "r"(w1[4]), "r"(w1[5]), "r"(w1[6]), "r"(w1[7]), "r"(rem_x0_bar) : "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        asm volatile("barrier.sync 3, 384;" ::: "memory");
+        if (tid == 0u) {
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 24576;"
+                         :: "r"(x0_bar) : "memory");
+        }
+        wait_parity(x0_bar, strip & 1u);
+        if (strip == 0u) wait_parity(w_bar, 0u);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+
+        // Phase B: 3-WG WGMMA + 3-buffer 1-barrier TMA Store across 4 chunks x 2 pairs.
+        const unsigned turn = strip & 1u;
+        #pragma unroll 1
+        for (unsigned chunk = 0u; chunk < 4u; ++chunk) {
+            const unsigned wp = (chunk ^ (turn ? 3u : 0u)) * 2u;
+            #pragma unroll 1
+            for (unsigned pair = 0u; pair < 2u; ++pair) {
+                #pragma unroll 1
+                for (unsigned p = 0u; p < 2u; ++p) {
+                    const uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + kW0Off + (wp + p) * 16384u) >> 4u) | (1u << 16u), 0);
+                    const uint64_t db0 = kDescHi | uint64_t(db_lo);
+                    const uint64_t db2 = kDescHi | uint64_t(db_lo + 2u);
+                    const uint32_t* b_tile = cached + (wp + p) * 256u;
+                    const unsigned col16 = 4u * chunk + 2u * col + p;
+                    #pragma unroll 1
+                    for (unsigned rp = 0u; rp < 2u; ++rp) {
+                        const unsigned rq = 2u * pair + rp;
+                        const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + rq * 12288u + wg * 4096u) >> 4u) | (1u << 16u), 0);
+                        const uint64_t da0 = kDescHi | uint64_t(da_lo);
+                        const uint64_t da2 = kDescHi | uint64_t(da_lo + 2u);
+
+                        uint32_t c[128];
+                        #pragma unroll
+                        for (auto& v : c) asm volatile("" : "=r"(v));
+                        cute::warpgroup_arrive();
+                        mma_64x256x32(da0, db0, c, false, std::make_index_sequence<128>{});
+                        mma_64x256x32(da2, db2, c, true,  std::make_index_sequence<128>{});
+                        cute::warpgroup_commit_batch();
+
+                        // Hide 2-strip X1 ring credit check behind the first WGMMA of each half-strip.
+                        if (p == 0u && rp == 0u && (chunk & 1u) == 0u && strip >= 2u) {
+                            if (tid == 0u) {
+                                const uint32_t* credit = consumed + 2u * (2u * (strip - 2u) + (chunk >> 1u)) + pair;
+                                unsigned count;
+                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                             : "=r"(count) : "l"(credit) : "memory");
+                                while (count != 32u) {
+                                    asm volatile("nanosleep.u32 64;" ::: "memory");
+                                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                                 : "=r"(count) : "l"(credit) : "memory");
+                                }
+                            }
+                            asm volatile("barrier.sync 5, 384;" ::: "memory");
+                        }
+
+                        cute::warpgroup_wait<0>();
+                        #pragma unroll
+                        for (auto& v : c) cute::warpgroup_fence_operand(v);
+
+                        const unsigned q_blk = x1_base(rq, col16, turn) + wg * 6u;
+                        const unsigned xvec_off = wire::xvec<64>(warp_in_wg * 16u + gid, t);
+                        const unsigned wg_tma_base = base + kTmaOff + wg * (3u * 4096u);
+                        #pragma unroll
+                        for (int g = 0; g < 4; ++g) {
+                            uint32_t o0[4], o1[4];
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                uint4 z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t];
+                                const uint32_t b0 = z.y, b1 = z.x, b2 = z.w, b3 = z.z;
+                                const int a = g * 32 + j * 8;
+                                o0[j] = pack_top(c[a + 0] * kQMul + b0, c[a + 1] * kQMul + b1,
+                                                 c[a + 4] * kQMul + b2, c[a + 5] * kQMul + b3);
+                                o1[j] = pack_top(c[a + 2] * kQMul + b0, c[a + 3] * kQMul + b1,
+                                                 c[a + 6] * kQMul + b2, c[a + 7] * kQMul + b3);
+                            }
+                            const uint32_t stage_ptr = wg_tma_base + tma_buf * 4096u;
+                            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                                         :: "r"(stage_ptr + xvec_off),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]) : "memory");
+                            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                                         :: "r"(stage_ptr + xvec_off + 512u),"r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]) : "memory");
+                            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                            asm volatile("barrier.sync %0, 128;" :: "r"(6u + wg) : "memory");
+                            if (lane_in_wg == 0u) {
+                                uint64_t tma_pol;
+                                asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(tma_pol));
+                                int8_t* gdst = y_panel + size_t(q_blk + (unsigned(g >> 1) << 8u) + unsigned(g & 1) * 3u) * 4096ull;
+                                asm volatile("cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], 4096, %2;\n"
+                                             "cp.async.bulk.commit_group;\n"
+                                             "cp.async.bulk.wait_group.read 1;"
+                                             :: "l"(gdst), "r"(stage_ptr), "l"(tma_pol) : "memory");
+                            }
+                            tma_buf = (tma_buf == 2u) ? 0u : (tma_buf + 1u);
+                        }
+                    }
+                }
+                if (lane_in_wg == 0u) {
+                    asm volatile("cp.async.bulk.wait_group 0;\nfence.proxy.async.global;" ::: "memory");
+                }
+                asm volatile("barrier.sync 4, 384;" ::: "memory");
+                if (tid == 0u) {
+                    const unsigned seq = 4u * strip + chunk;
+                    const unsigned pub = 2u * seq + (col ^ turn);
+                    asm volatile("st.release.gpu.global.u32 [%0], 1;"
+                                 :: "l"(produced + 2u * pub + pair) : "memory");
+                }
+            }
+        }
+    }
+    asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+}
+#endif
+
 template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0>
 __global__ void __launch_bounds__(384, 1) __cluster_dims__(2, 1, 1)
 embed_panel_v4_kernel(

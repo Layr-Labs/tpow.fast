@@ -1,5 +1,25 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · 130-SM Front Reclaim (`v21`: 3-WG TMA-Store `L0` + 6-WG 128-Unit Digest + 2-SM Steal `L0->L1->L2`)
+
+Base: promoted `#1` `70399f7d` (PR 1945, `1,313.038 TOPS`) + `04832898` verified triple stack (`TPOW_PIPE_MOVED_ADD=3`, `TPOW_SURG_L34_MAIN=1`, `TPOW_HOME_RUN=16u`, `TPOW_BIAS_AHEAD=2`, `TPOW_W_SPLIT_FRONT=1`, `TPOW_HOME_OPT=1`).
+
+- **Why all prior 2-SM Front-reclaim attempts hit walls (`755–1,050 TOPS`)**:
+  1. `STG.128` LSU throughput floor (`64` cyc/warp/subcore vs `STS.128 = 16`, `LDS.128 = 4` from `6021c168`): `1.5 MiB/SM/strip` via `STG.128` = `55,296` LSU cyc `> 49,500` cyc `L1` budget (`ffd8ab7b`, `02c6891e`, `da3f838c`, `ba34f88b`).
+  2. Single-buffered 4 KiB serial TMA Store + single-warp 32-unit `DeferredDigest` on `role == 5` (`8670f7d5`, `1884b6af`: `755 TOPS`).
+- **`v21` (`TPOW_FRONT_RECLAIM=1`, `TPOW_FRONT_STEAL_N=144u`)**:
+  1. **`role == 5` (`uGPU_A`, 2 SMs) — `embed_panel_v4_3wg_tma_body`**: all 384 threads generate 768 rows (`48 KiB`) of `X0` (`2` SHA-256 PRG blocks/thread, `st.async.shared::cluster` `expect_tx=24576`, `FastPrgRegs` stored in SMEM `BAR+16`), all 3 WGs run 192-row `U8xS8` WGMMA and write `4 KiB` SW64 blocks through `3` independent SMEM staging buffers/WG (`3×3×4096 = 36 KiB`, `226,304 <= 231,520 B`) using 1D `cp.async.bulk.global.shared::cta.bulk_group` (`L2::evict_first`), `1` `barrier.sync (6+wg), 128` per `g`-group, `wait_group.read 1` (zero read-wait stall), and `2`-strip `uGPU_A`-homed `X1` ring (`kX1Pages=16u`, `c_x1_sector[128]`). Eliminates `121 GiB/trial` cross-uGPU `X1` traffic and breaks the `55k`-cycle `STG.128` wall (`18.4k` LSU cyc).
+  2. **`role == 4` (`uGPU_B`, 2 SMs) — `front_steal_worker`**: Phase 1 executes `6`-WG `128`-unit parallel `DeferredDigest` (`3,861` batches, all 4 warps/WG hashing 128 units concurrently -> `4×` faster, `~12.9M` cyc); Phase 2 executes `2`-strip-batched `front_steal_l0 -> front_steal_gemm<false> -> front_steal_gemm<true>` across private `12 MiB` `S.front_steal_buf` using hot 5D NVL weights `maps->both`, alternating bias banks `cp & 1u`, `fence.acq_rel.gpu + barrier.cluster + fence.proxy.async.global` between sub-phases, and writing `HomeY2` (`c_pipe.act0`) for the last `144` strips (`main_steps = 10,152` on full bundle, proportional even count on partial bundles).
+- **Pre-submission checks (CUDA `13.4.92` `sm_90a`)**: `0` `QGMMA`, `0` `C75xx`, `0` stack/spills in `hidden_pipe_l12<4,4/4,2,true>` (`166`/`163` regs) and `hidden_pipe_l34<4,4/4,2/1,2,true>` (`168`/`155`/`163` regs), `hidden_pipe_front_side` `168` regs (`16` B cold stack, `0` spills in inner loops, `4× UBLKCP.G.S`, `0` `STG.128` in `role == 5`), host KATs (`tpow-v1.json`, `tpow-tiny.json`), ASan/UBSan 6-part invariant suite (`/tmp/verify_v21.cpp`), and `tools/check-repo.py` all PASS.
+
+## 2026-12-24 · B-Stationary Lockstep-K32 Warpgroup Interleaving (`v19` / `v19c`, DEAD END)
+
+Base: promoted `#1` `70399f7d` (PR 1945, `1,313.038 TOPS`) + clean `612f44ac` switches (`TPOW_PIPE_MOVED_ADD=3`, `TPOW_SURG_L34_MAIN=1`, `TPOW_HOME_RUN=16u`).
+
+- **`v19` (`b331a6b1`)**: failed at 600 s benchmark timeout due to missing warp reconvergence between `SYNCS.PHASECHK.TRANS64.TRYWAIT` and `BAR.SYNC 0xb, 0x180` in `hidden_pipe_l34<4,4,true>` plus `BAR.SYNC` inside open WGMMA groups.
+- **`v19c` (`71a04874`)**: fixed both hazards cleanly (`wait_stage_bar11`/`wait_stage_sync` using `vote.sync.all.pred`, 3-barrier closed-group lockstep, `OPENBAR=0`, `BARE=0`, `0` mainloop spills). Passed all 512 conformance checks and `0 / 7,182` CPU audits, but scored **`1,302.412 TOPS`** (`6.956 s`, `1,418.1 MHz`, `367.61 W`, `918.42 TOPS/GHz`, `0.28225 J/TOP`) vs `70399f7d`'s `1,313.038 TOPS` (`0.27830 J/TOP`).
+- **Root-cause dead end**: `v19c` landed on the exact same `J/TOP` curve as non-lockstep `-1.1%` IPC stalls, proving cross-warpgroup `K32` `BAR.SYNC` yields zero `B`-operand energy savings (`frontier.md:924`'s `corr1 0,0000ff00` `+4.346%` came from intra-`IGMMA` 32-bit `K4/K8/K16` correlation, while inter-`IGMMA` `N=256` sub-step transitions still flip 50% of bits). Reverted `tpow_solver.cu` cleanly to `70399f7d`.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
