@@ -33,7 +33,7 @@
 #define TPOW_LAP_C64_ZVRAM 1
 #endif
 #ifndef TPOW_FULL_WRAP960
-#define TPOW_FULL_WRAP960 0
+#define TPOW_FULL_WRAP960 1
 #endif
 #ifndef TPOW_PAR32_ROUNDS
 #define TPOW_PAR32_ROUNDS 11
@@ -495,10 +495,10 @@ static_assert(TPOW_NVL5D_L2P == 0 || TPOW_NVL5D_L2P == 64 || TPOW_NVL5D_L2P == 1
 #define TPOW_WIRE4_K16 16     // Intra-quartet physical k^16 (logical^2) diagonal column weight
 #endif
 #ifndef TPOW_WIRE4_K8
-#define TPOW_WIRE4_K8 4       // Physical k^8 (q^8) column weight
+#define TPOW_WIRE4_K8 0       // Physical k^8 (q^8) column weight (0.00 W on H100 NVL)
 #endif
 #ifndef TPOW_WIRE4_K4
-#define TPOW_WIRE4_K4 2       // Physical k^4 (q^4) column weight
+#define TPOW_WIRE4_K4 0       // Physical k^4 (q^4) column weight (0.00 W on H100 NVL)
 #endif
 #ifndef TPOW_WIRE4_W4
 #define TPOW_WIRE4_W4 1       // 1: also refine layer 3 (W4 rows-only) with 4-color S_4; 0: layers 0..2 only
@@ -534,7 +534,7 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #define TPOW_SURG_L4_SUP 0    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
 #endif
 #ifndef TPOW_SURG_L34_MAIN
-#define TPOW_SURG_L34_MAIN 0  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
+#define TPOW_SURG_L34_MAIN 1  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
 #endif
 static_assert(0 <= TPOW_UA_HEAD_RING && TPOW_UA_HEAD_RING <= 1);
 static_assert(0 <= TPOW_L4_X1_SPLIT && TPOW_L4_X1_SPLIT <= 3);
@@ -751,7 +751,7 @@ __device__ __forceinline__ void reduce_digest(DeferredDigest& prev, unsigned run
 #define TPOW_RF_BANK_SWAP 1   // 1: even/odd bias pair swap in b1..b4 -> 0/128 Q_MUL IMAD RF bank conflicts
 #endif
 #ifndef TPOW_KOFF_DUAL
-#define TPOW_KOFF_DUAL 1      // 1: 50/50 mov.b32 + lop3.b32 -> UR dual-pipe st=1 kOffset refill (REG:154/158, STACK:0)
+#define TPOW_KOFF_DUAL 0      // 0: pure zero-RF-read mov.b32 kOffset refill (removes LOP3 RF-read dynamic power in L1/L2)
 #endif
 #ifndef TPOW_QUAD_PERM
 #define TPOW_QUAD_PERM 2      // 2: fast 64x64 cp.async bmma + 128T uint2 quad_fast_u8<1024>; 1: 64T quad1024_u8; 0: chain1024_u8
@@ -925,8 +925,8 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #endif
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
-// Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 2
+// Balance the supplemental pairs against the regular groups, as in PR 1435 & PR 1956.
+#define TPOW_PIPE_MOVED_ADD 3
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -1081,7 +1081,7 @@ constexpr size_t kHomePage = size_t(2) << 20;
 // the same pattern are put side by side in sixes. The six 4 KiB blocks of a panel lie kHomeStride apart, one per handle, so
 // kHomeRun strip pairs share six handles.
 #ifndef TPOW_HOME_RUN
-#define TPOW_HOME_RUN 64u
+#define TPOW_HOME_RUN 16u
 #endif
 constexpr unsigned kHomeRun = TPOW_HOME_RUN, kHomeRunLog = __builtin_ctz(TPOW_HOME_RUN);
 static_assert((kHomeRun & (kHomeRun - 1u)) == 0u);
