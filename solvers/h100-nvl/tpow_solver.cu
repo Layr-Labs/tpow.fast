@@ -33,7 +33,7 @@
 #define TPOW_LAP_C64_ZVRAM 1
 #endif
 #ifndef TPOW_FULL_WRAP960
-#define TPOW_FULL_WRAP960 0
+#define TPOW_FULL_WRAP960 1
 #endif
 #ifndef TPOW_PAR32_ROUNDS
 #define TPOW_PAR32_ROUNDS 11
@@ -495,10 +495,10 @@ static_assert(TPOW_NVL5D_L2P == 0 || TPOW_NVL5D_L2P == 64 || TPOW_NVL5D_L2P == 1
 #define TPOW_WIRE4_K16 16     // Intra-quartet physical k^16 (logical^2) diagonal column weight
 #endif
 #ifndef TPOW_WIRE4_K8
-#define TPOW_WIRE4_K8 4       // Physical k^8 (q^8) column weight
+#define TPOW_WIRE4_K8 0       // Physical k^8 (q^8) column weight (0.00 W on H100 NVL)
 #endif
 #ifndef TPOW_WIRE4_K4
-#define TPOW_WIRE4_K4 2       // Physical k^4 (q^4) column weight
+#define TPOW_WIRE4_K4 0       // Physical k^4 (q^4) column weight (0.00 W on H100 NVL)
 #endif
 #ifndef TPOW_WIRE4_W4
 #define TPOW_WIRE4_W4 1       // 1: also refine layer 3 (W4 rows-only) with 4-color S_4; 0: layers 0..2 only
@@ -534,7 +534,7 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #define TPOW_SURG_L4_SUP 0    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
 #endif
 #ifndef TPOW_SURG_L34_MAIN
-#define TPOW_SURG_L34_MAIN 0  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
+#define TPOW_SURG_L34_MAIN 1  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
 #endif
 static_assert(0 <= TPOW_UA_HEAD_RING && TPOW_UA_HEAD_RING <= 1);
 static_assert(0 <= TPOW_L4_X1_SPLIT && TPOW_L4_X1_SPLIT <= 3);
@@ -750,6 +750,9 @@ __device__ __forceinline__ void reduce_digest(DeferredDigest& prev, unsigned run
 #ifndef TPOW_RF_BANK_SWAP
 #define TPOW_RF_BANK_SWAP 1   // 1: even/odd bias pair swap in b1..b4 -> 0/128 Q_MUL IMAD RF bank conflicts
 #endif
+#ifndef TPOW_SPLIT_CLEAR
+#define TPOW_SPLIT_CLEAR 3     // start values that really use both pipes. 1: routed L3, 2: routed L4, 4: the other L3 kernels
+#endif
 #ifndef TPOW_KOFF_DUAL
 #define TPOW_KOFF_DUAL 1      // 1: 50/50 mov.b32 + lop3.b32 -> UR dual-pipe st=1 kOffset refill (REG:154/158, STACK:0)
 #endif
@@ -925,8 +928,8 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #endif
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
-// Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 2
+// Balance the supplemental pairs against the regular groups, as in PR 1435 & PR 1956.
+#define TPOW_PIPE_MOVED_ADD 3
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -1081,7 +1084,7 @@ constexpr size_t kHomePage = size_t(2) << 20;
 // the same pattern are put side by side in sixes. The six 4 KiB blocks of a panel lie kHomeStride apart, one per handle, so
 // kHomeRun strip pairs share six handles.
 #ifndef TPOW_HOME_RUN
-#define TPOW_HOME_RUN 64u
+#define TPOW_HOME_RUN 16u
 #endif
 constexpr unsigned kHomeRun = TPOW_HOME_RUN, kHomeRunLog = __builtin_ctz(TPOW_HOME_RUN);
 static_assert((kHomeRun & (kHomeRun - 1u)) == 0u);
@@ -1447,6 +1450,28 @@ __device__ __forceinline__ void set_koff_pair(uint32_t& a, uint32_t& b, uint32_t
     }
 }
 
+// ptxas folds the lop3 above back into a move, so a long run of start values goes to one pipe at two cycles each. As in turn_reset32 "zero" is always 0, which only
+// the launch geometry says: the table then gives kOffset whatever "any" holds. ((table & 0x33) == 0x22: the result follows the third operand wherever the second is 0.)
+constexpr unsigned split_table(int k) {
+    constexpr unsigned char t[12] = {0x26, 0x2a, 0x2e, 0x62, 0x6a, 0x6e, 0xa2, 0xa6, 0xae, 0xe2, 0xe6, 0xea};
+    return t[k % 12];
+}
+template<int K>
+__device__ __forceinline__ void set_koff_split(uint32_t& a, uint32_t& b, uint32_t any, uint32_t zero) {
+    static_assert((split_table(K) & 0x33u) == 0x22u);
+    asm volatile("mov.b32 %0, %1;" : "=r"(a) : "n"(kOffset));
+    asm volatile("lop3.b32 %0, %1, %2, %3, %4;" : "=r"(b) : "r"(any), "r"(zero), "n"(kOffset), "n"(split_table(K)));
+}
+// Pairs From, From + 2, ... of v. Every five times twelve pairs have a table and an "any" of their own, because ptxas turns a repeated one into a copy.
+template<int From, int To, int Table = 0>
+__device__ __forceinline__ void split_range(uint32_t* v, const uint32_t (&any)[5], uint32_t zero) {
+    if constexpr (From < To) {
+        static_assert(Table < 60);
+        set_koff_split<Table>(v[From], v[From + 1], any[Table / 12], zero);
+        split_range<From + 2, To, Table + 1>(v, any, zero);
+    }
+}
+
 // A performance event nobody listens to. ptxas does not move instructions across it.
 __device__ __forceinline__ void phase_fence() { asm volatile("pmevent 0;" ::: "memory"); }
 template<bool Pinned> __device__ __forceinline__ uint32_t mul_q(uint32_t c, uint32_t b) {
@@ -1472,7 +1497,7 @@ template<bool Pinned> __device__ __forceinline__ uint32_t pack_top_p(uint32_t a,
     return z;
 }
 
-template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, int BiasPairs = 4, bool YPolEN = false, int EpiRefill4 = 0, bool LateThread = false, bool Homed = false, bool PreDst = false, int LoadMask = 1, int Early = 0, int Pause = 0>
+template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, int BiasPairs = 4, bool YPolEN = false, int EpiRefill4 = 0, bool LateThread = false, bool Homed = false, bool PreDst = false, int LoadMask = 1, int Early = 0, int Pause = 0, bool Split = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr,
                                          uint64_t y_pol_in = 0ull, uint32_t rkoff = 0u, uint32_t koff_smem = 0u) {
@@ -1488,6 +1513,7 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
         ? (y + act_offset_tile_sel<WideAct>(unsigned(col) >> 7, unsigned(row)) + unsigned(r & ~63) * 128u + wire::xvec<64>(r & 63, lane))
         : nullptr;
 #endif
+    const uint32_t split_zero = Split ? threadIdx.y : 0u;
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         uint32_t v[2][16];
@@ -1505,6 +1531,11 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                 v[i][j * 2 + 1] = early ? mul_q<Pause != 0>(c[a + 1]) : mul_q<Pause != 0>(c[a + 1], b1_val);
                 if constexpr (Preload && EpiRefill4 == 0) {
                     set_koff_pair<false, UseGprKoff>(next[a], next[a + 1], rkoff);
+                } else if constexpr (Preload && EpiRefill4 == 2 && Split) {
+                    if ((j & LoadMask) != 0) {      // the bias pair is different for every j
+                        if (i == 0) set_koff_split<0>(next[a], next[a + 1], b.x, split_zero);
+                        else        set_koff_split<4>(next[a], next[a + 1], b.y, split_zero);
+                    }
                 } else if constexpr (Preload && EpiRefill4 == 2) {
                     if ((j & LoadMask) != 0) set_koff_pair<false, UseGprKoff>(next[a], next[a + 1], rkoff);
                 }
@@ -3025,6 +3056,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
         if (tid < 32 && elected && have_next) early_t1();
     }
     constexpr int kPerRed = kSplit / 16;
+    constexpr bool kSplitL4 = Routed && (TPOW_SPLIT_CLEAR & 2) != 0;
 #if TPOW_W16_HEAD & 1
     constexpr int kExtra = Routed ? 3 : (kSplit >= 16 ? (kSplit - 16) / 16 : 0);
 #else
@@ -3057,10 +3089,10 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
             // Delay resetting next[0..15] (which alias h[0..15]) until after all 8 REDG.E.ADD.64 issue.
             const int base_e = 16 + idx * kExtra;
             #pragma unroll
-            for (int j = 0; j + 1 < kExtra; j += 2) {
+            for (int j = 0; j + 1 < kExtra && !kSplitL4; j += 2) {
                 set_koff_pair<true, UseGprKoff>(next[base_e + j], next[base_e + j + 1], rkoff);
             }
-            if constexpr ((kExtra & 1) != 0) {
+            if constexpr ((kExtra & 1) != 0 && !kSplitL4) {
                 set_koff_one<true, UseGprKoff>(next[base_e + kExtra - 1], rkoff);
             }
         } else {
@@ -3075,8 +3107,13 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     }
     if constexpr (kSplit >= 16 && (kSplit % 16) == 0) {
         #pragma unroll
-        for (int i = 0; i < 16; i += 2) {
+        for (int i = 0; i < 16 && !kSplitL4; i += 2) {
             set_koff_pair<true, UseGprKoff>(next[i], next[i + 1], rkoff);
+        }
+        if constexpr (kSplitL4) {
+            const uint64_t d = reinterpret_cast<uint64_t>(dst);
+            const uint32_t any[5] = {unsigned(tid), unsigned(d), unsigned(d >> 32), unsigned(lane), unsigned(tile_row)};
+            split_range<0, 16 + 16 * kExtra>(next, any, threadIdx.y);
         }
     }
     // The following regular Y3 credit also hands off these reductions to L3.
@@ -5347,7 +5384,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
                 } else {
                     epilogue<true, false, kUseGprKoffH0, kFirstBiasPairsL3, (TPOW_Y3_EN_PURE != 0), 2, kAltMid || (TPOW_JIT_ZERO && kRouted && !TPOW_UA_HEAD_RING), false, kY3Slm,
-                             (kRouted && __CUDACC_VER_MAJOR__ >= 13) ? 3 : 1, kPeelL3 ? TPOW_EARLY_L3 : 0, kPeelL3 ? TPOW_PAUSE_L3 : 0>(
+                             (kRouted && __CUDACC_VER_MAJOR__ >= 13) ? 3 : 1, kPeelL3 ? TPOW_EARLY_L3 : 0, kPeelL3 ? TPOW_PAUSE_L3 : 0, (TPOW_SPLIT_CLEAR & (kRouted ? 1 : 4)) != 0>(
                         c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
                         first_bias, next, epi_pol3, rkoff, base + kHeadBarOffset + 16);
                 }

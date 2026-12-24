@@ -1,5 +1,33 @@
 # H100 NVL: solver notes
 
+## 2026-12-25 · Start values of L3 and L4 on both pipes (`TPOW_SPLIT_CLEAR`)
+
+Base: submission `70399f7d` (commit `4a5508a`, 1313.038 TOPS). **Static result only: this tree has not been timed on any GPU.** CUDA 13.4.92, `sm_90a`.
+
+What was wrong: `TPOW_KOFF_DUAL` writes half of the start values as `lop3(0, kOffset, 0, 0xcc)` so that they use the second pipe. ptxas folds that back into a move, so the
+routed L3 and L4 bodies ended in long runs of `IMAD.MOV` at stall 2. L1 and L2 do not have this, because `turn_reset32` hides the constant behind `threadIdx.y`.
+
+Change: the same hidden form in `epilogue()` (bit 1, routed L3) and in the reductions of L4 (bit 2, routed L4). Default 3. Bit 4 covers the L3 bodies of the 4x2 and 1x2 kernels; it
+compiles without stack but is off. Each `LOP3` needs operands and a table of its own, since ptxas turns a repeated one into a copy.
+
+| `hidden_pipe_l34<4,4>`, one warp, after the last multiply of a visit | L3 before | L3 after | L4 before | L4 after |
+|---|---:|---:|---:|---:|
+| Instructions on the walked path | 417 | 418 | 120 | 121 |
+| Sum of stall counts on that path | 588 | 540 | 240 | 188 |
+| Start values written: `IMAD.MOV` / `MOV` / `LOP3` | 80/16/0 | 45/3/48 | 77/19/0 | 45/3/48 |
+| Stall of those 96 writes | 153 | 96 | 153 | 103 |
+
+This saves issue cycles, not instructions. The logic form reads two registers where the move reads none, so do not expect less power from it.
+
+Checks: 168 registers, no stack, no spill, no C75xx in any kernel. The code of every other pipelined kernel is byte-identical to the base. A walk over the machine code shows kOffset in all
+128 sums (R24 to R151) at the back-edge of L3 and L4; copies with a wrong constant, a wrong table or a wrong special register fail it.
+
+Dead ends of the same session (static, not timed):
+- `turn_epilogue` for the routed L3 (`TPOW_TURN_L3_MASK=1`, made to work with the packed Y1 layout): 40 bytes of stack with 10 bias pairs. The only variant without stack
+  (8 pairs, `C0C1L2L3H0C2C3L4L5H1C4C5L6L7H2C6C7H3`) grew from 417 to 452 instructions and from 588 to 682 stall cycles. Reverted.
+- The multiply loops have little left: eight products with two uniform additions each. The long address code runs on the issuing warp only.
+- The spinning producer waits were left alone. A pause there was slower before ([refill phase](refillphaseresult.md)).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
