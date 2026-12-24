@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Split request for step one of layer 4, with the W5 multicast
+
+Base: the tree of PR `3f768891`. Added: `TPOW_L4_X1_SPLIT=2` from submission `cedaa520`. Speed of the two together: not timed when this entry was written.
+
+- **What changes.** In the routed `4x4` layer-4 body, WG0 no longer requests three quarters of the next step-one X in one go. WG2 requests rows 0..95 of both panels, WG1 requests rows 96..191 of the upper panel.
+- **Memory.** The three new barriers are the first 24 bytes of bias bank 1 (230,464..230,487). The W5 vote of `TPOW_W5_MCAST` is at 231,512..231,519. No byte is shared.
+- **Order with the W5 multicast.** Row zero writes W5 after four votes that WG2 has read rows 128..191 of step 15. WG1 overwrites those rows only after the heads of all four row peers and its own head are done. Rows 0..95 do not touch W5. No wait of visit i depends on a later event, so there is no cycle.
+- **Lanes 32..127 of WG0** no longer wait for the stage-one barrier in step one. They cannot run ahead to step three, because the products of step two need the first warp, which has waited for WG1 at barrier 7.
+- **Checks.** CUDA 13.4.92, `sm_90a`: 168 registers in this kernel as before, no stack, no spill, no C75xx. With `TPOW_L4_X1_SPLIT=0` all 72 kernels have the code of the base. An event model of the 16 blocks (150 random timings per setting) found no deadlock and no race. It did find one when any of the new waits was taken out. The model is not a run on a GPU.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
