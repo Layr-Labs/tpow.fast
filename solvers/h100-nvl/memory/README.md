@@ -1,5 +1,1062 @@
 # H100 NVL: solver notes
 
+## Page runs of 16, one reset load in eight, one more packet to the regular groups, writers sleep between two polls, an eleventh early bias pair, a shorter end of the run, input strips near their readers, a short pause in the input kernel, one page of input strips per step, weight halves from every row, layer 3's input line in one register, layer 4's next tile starts behind the head products, the order at the end of a tile in layers 1 and 2, the order at the end of a tile in layer 3, step loops of layers 1 and 2 written out by four, no time hint in the waits of the embedding and of layers 1 and 2, 2026-12-24 UTC
+
+Base: submission `8fb7b4d1-3a94-4806-a958-26f854cfc060` (0x471), used complete. It is a tree of about the speed of our tree before it, not a faster one: over that tree it reads **+0.066 % +- 0.042** in one short block, four trials of each. The tree before it is this one without the two parts in the last two rows of the table; it reads **+0.460 % +- 0.015** over the promoted record
+`d5bbaeea-8617-47ae-aca2-939360b9111a` (1306.368 TOPS) on one H100 NVL (8 mirrored rounds) and **+0.360 % +- 0.027** on a second one (6 rounds).
+The base reads +0.216 % +- 0.018 in an earlier block. The base `8fb7b4d1` was not timed beside this tree; the tree before this one reads about +0.244 % +- 0.023 over it, worked out from two blocks on one card. Over the tree before this one this tree reads +0.066 % +- 0.042. So short a block shows a difference of about 0.06 %, not one of the size we expect from these parts, so we do not claim that it is faster. **This tree is not known to be faster than the tree before this one.** It is a different tree of about the same speed, and we file it for its hosted reading.
+
+**Our own parts.** Three. **The order at the end of a tile in layers 1 and 2**: which part of the conversion follows which, the two rows converted together and the start values as plain moves. The idea of such a list, its pauses, the fixed multiplies and the wait inside the conversion are LotorSec's (`2bb6ce16`). On our card it read +0.074 % +- 0.018 over the same tree without it (block B). **The same list in layer 3**, with the wait for the next step 0 inside it. Alone it reads +0.048 % +- 0.010 over the tree without it (block E). In a block of mixes of seven parts (block F) it read +0.035 % +- 0.009, if the parts add up; half of those arms carry a part that costs 3 %, and without them it reads +0.009 % +- 0.015. In an earlier block, beside a list in layer 4, it read -0.010 % +- 0.023. Taken together these readings put the gain of the list in layer 3 near +0.03 %, so the one from block E is probably a little high. **New in this tree:** step loops of layers 1 and 2 written out by four; no time hint in the waits of the embedding and of layers 1 and 2 (not ours: the setting of vitsalis `a1d905eb`). Both parts were read in a block of mixes (block H), the missing hint there in all layers. The four parts that read above zero in that block read +0.002 % +- 0.017 together on another card (block I), so none of them is known to add speed. Here the hint is left out only in the embedding and in layers 1 and 2. That this is the better place is a guess, not a reading. Beside the tree before this one the whole tree reads +0.066 % +- 0.042 (block J). The rule for this block was fixed before the reading: a tree that reads lower than that tree by more than two errors is not filed. We claim no gain for the new parts. Every other part of this tree that is meant to add speed is published by others, and the table names each source.
+
+| Part | Change | Why the output cannot change | From |
+|---|---|---|---|
+| Page runs of 16 | `TPOW_HOME_RUN 16u`, was 64u: the homed buffer uses 32 MiB handles | Every virtual page still owns one physical page; only the grouping changes | layout 0xChqrles `7055ff16`; the length 16 is published by akki-rock05 in `9fb4f456`, we reached it separately |
+| One reset load in eight | The square kernel of layer 2 loads an eighth of its start values from shared memory, not a quarter | The rest is the same constant from a register; each of the 128 values is set exactly once | LotorSec `f5631050`; first on this base 0x471 `e4b5f3b4` |
+| One more packet to the regular groups | `TPOW_PIPE_MOVED_ADD 2`, was 1: 308 side packets in a full bundle, not 309 | Every visit is still computed once; the split was counted for all closing lengths | LotorSec `f165c736`, AbdelStark `9a9fb54f` |
+| Writers sleep between two polls | A writer of the Y1 or Y3 ring that finds it full sleeps up to 512 ns, by the number of missing credits | Only the retry path changes; the acquire load after the sleep decides | toufic0710 `b20a3800`, LotorSec `f165c736` |
+| An eleventh early bias pair | The square kernels of layers 1 and 2 keep eleven of the 32 bias pairs of a lane in registers, not ten | The same bias words from the same place, read earlier | 0x471 `8017e240` |
+| A shorter end of the run | The host fetches the CPU's share shortly before the last long bundle ends, so that the short last bundle is queued when the GPU gets there; it polls the last events instead of blocking; the column distances of W2 to W4 are computed beside the channel search | The kernels are the same. The point where CPU and GPU meet is still the number of units the CPU reports when it is stopped; time decides only when it is asked, and that wait ends at the latest with the event of the long bundle | 0xChqrles `6ea03289`; the end of the wait at that event is our addition, akki-rock05 `9fb4f456` polls the same event without an early fetch |
+| Input strips near their readers | The ring between the embedding and layer 1 lies in eight 2 MiB pages. Each column of 256 channels uses the 4 KiB pieces whose cache half is the one of the blocks that read it; which half that is, is measured at start | Writer and reader use the same table; a wrong measurement costs time, not output. The table gives every piece a place of its own for each of the 256 possible results of the measurement (counted). The pages overlap the ring that layers 3 and 4 use for their side strips, as the base's input ring does: the two halves of a bundle use it in turn, one launch behind the other | toufic0710 `e746f44e`, LotorSec `54ca3416`; eight pages: 0x471 `d5f90580` |
+| A short pause in the input kernel | The writing groups of the embedding sleep 64 ns after each panel, so that their stores spread out | No address and no guard depends on it | Rian-T `8f092798` |
+| One page of input strips per step | The table of the near input pages is ordered by step, so the copies of one pair of steps touch one 2 MiB page for all four row tiles, not four | The new order is a permutation of the same 64 places; writer and reader use the one table | 0x471 `05fee160` |
+| Weight halves from every row | `TPOW_W4WAY 1`: in layers 1 and 2 each of the four rows of a cluster sends a 16 KiB half of a weight panel for every step, where two rows sent 32 KiB | The same bytes reach the same places; every sender waits for the credits of all seven receivers of its slot | akki-rock05 `9fb4f456` |
+| Layer 3's input line in one register | The square and middle kernels of layer 3 form the address of the input strips once per visit and change it for each step with a small constant, not from all its parts each time | The same addresses: old and new form were compared for every strip, row, column and step, 7,907,328 values, none differs | 0x471 `9d481ea1` |
+| Layer 4's next tile starts behind the head products | The products of the next tile's step 0 stand directly behind the head products; warp eight sends step 1, and the credits of slot one return in two parts | The same products on the same start values; the later part of the credits waits until the head has read what lies in that slot | 0x471 `57b5e67c`, after 0x471 `41862121` and LotorSec `54ca3416` |
+| The order at the end of a tile in layers 1 and 2 | Both rows of four bias pairs are converted together, and start values go into registers whose sums were just converted. Short pauses stand between the parts, and the wait for the next step 0 stands inside the conversion, before the last start values | The list is checked at compile time: every part once, each load before its sums, each sum before its store and before its register is set again | the idea of a list, the pauses, the fixed multiplies and the wait inside the conversion: LotorSec `2bb6ce16`; this order, the two rows together and the start values as plain moves: ours |
+| The order at the end of a tile in layer 3 | The list of layers 1 and 2 in layer 3's conversion, with the wait for the next step 0 inside it and eight bias pairs in registers, not nine | The list is checked at compile time as in layers 1 and 2 | the idea of a list: LotorSec `2bb6ce16`; its use in layer 3: ours |
+| Step loops of layers 1 and 2 written out by four | The compiler writes four steps per turn of the step loop, not two, in the square and 4x2 kernels, so that parity and slot addresses are constants there | The same steps in the same order; only the loop around them differs | ours |
+| No time hint in the waits of the embedding and of layers 1 and 2 | There `mbarrier.try_wait` goes without its optional time hint of 10 ms; layers 3 and 4 keep the hint | The wait still ends only when the phase of the barrier is complete; the hint only bounds how long a thread may be suspended between two looks | the setting: vitsalis `a1d905eb`, there in all layers; the hint came from newjordan `29e99a41` |
+
+**Ours** in this table: the list of parts at the end of a tile in layers 1 and 2; the list of parts at the end of a tile in layer 3; step loops of layers 1 and 2 written out by four. **Published by others**, each with its source in the last column: page runs of 16; one reset load in eight; one more packet to the regular groups; writers sleep between two polls; an eleventh early bias pair; a shorter end of the run; input strips near their readers; a short pause in the input kernel; one page of input strips per step; weight halves from every row; Layer 3's input line in one register; Layer 4's next tile starts behind the head products; no time hint in the waits of the embedding and of layers 1 and 2; the idea of such a list, the pauses, the fixed multiplies and the wait in it.
+
+### Timed and left out
+
+| Tried | Reading, % |
+|---|---|
+| The order at the end of a tile also in layer 4 (ours) | -0.065 +- 0.018 |
+| All 128 start values of layers 1 and 2 as copies of one register that is loaded from shared memory (ours) | -0.059 +- 0.019 |
+| Layer 1's output handed over right after the last store of a visit, not behind the next tile's first products (after toufic0710 `ba21c9a8`) | -0.037 +- 0.018 |
+| Normal, not low, L2 priority for the stores to the two rings, with pauses at other places in the input kernel (the priority was published before by akki-rock05 `ee557b63`; the pauses are ours. The entry of the tree before this one in `memory/README.md` calls the whole row ours, which is wrong) | -3.08 +- 0.01 |
+| The three head products of layer 4 between the regular steps (LotorSec `f0ef965e`), on the tree before this one | -0.017 +- 0.010 |
+| The narrow groups of layers 2 and 3 as two rows by one column, so that both blocks read one copy of the weights (ours) | -0.087 +- 0.024 |
+| Normal L2 priority for the stores to the two rings, without other pauses (akki-rock05 `ee557b63`) | -0.070 +- 0.024 |
+| Both together | -0.107 +- 0.025 |
+| Fixed order of the three groups of warps in steps 1 to 12 of layer 4 (ours) | -0.075 +- 0.024 |
+| Layer 4's weights from four blocks of a column, 16 KiB each (after 0xChqrles, layers 1 and 2, and 0x471 `25ecc36c`) | -0.047 +- 0.024 |
+| The two changes of row eight and another order of the groups of warps in layers 3 and 4 (ours) | -0.295 +- 0.024 |
+| Layer 4's first panel of input asked for half a step earlier, with a request and a flag of its own (ours, after dadon `fa7fc20d`) | -10.667 +- 0.024 |
+| A leaner step loop in layer 4 (ours), in the mixes of block H | +0.003 +- 0.017 |
+| Layer 4's request at the end of a tile compiled for later visits only (0x471 `00a383a8`), in the mixes of block H | +0.013 +- 0.017 |
+| No time hint in the waits for a filled stage, in all layers (the setting of vitsalis `a1d905eb`), in the mixes of block H | +0.019 +- 0.017 |
+| The step loop of layer 3 written out by four (ours), in the mixes of block H | -0.039 +- 0.017 |
+| Another rate for the clocked weight copy of 0xChqrles `895c06a6`: 144 bytes per clock, not 112 (the rate: ours), in the mixes of block H | -0.019 +- 0.017 |
+| A weighted counter for layer 3's output, so that layer 4 asks for its first two steps before the whole row is there (espitau `d984ad83`), in the mixes of block H | -0.040 +- 0.017 |
+
+### Checks
+
+26 lengths, 58 runs, against the record's binary: 58 of 58 runs equal. With random sleeps in every layer: not run on this tree. Every kernel of the embedding and of layers 1 and 2 is equal, instruction by instruction, to that of one tree, every other kernel to that of the tree before this one; the two halves ran together only without sleeps. On each of these two trees 0 of 39 runs differ (36 of 823,680 units, 3 of 4,194,304). Refused starts: 0 of 26 runs differ, and the log shows the second path was taken (run in an earlier form of this tree, without most of the parts above). CUDA 13.4.92, `sm_90a`: no stack, no C75xx, at most 168 registers.
+
+## L2 and L3 reset groups, 2026-12-23 UTC
+
+[Change the source of 32 of 128 resets](quarterreset.md).
+L1 keeps its existing pattern. I checked the
+actual moves generated by CUDA 13.4.92.
+
+## One L1 loop result, 2026-12-23 UTC
+
+[1305.577 TOPS with a single middle loop](longmiddleresult.md).
+The first trial reached 1313.639. All audits
+passed. The spread reached 0.820 percent.
+
+## Successor columns result, 2026-12-23 UTC
+
+[1303.074 TOPS with the extra column cost](columncostresult.md).
+All audits passed. The clock fell 11.35 MHz
+against PR 1442. The original assignment
+remains the control.
+
+## Twelve early pairs result, 2026-12-23 UTC
+
+[1307.616 TOPS for twelve pairs](trials1420to1444.md#run-38e40cb4).
+All audits passed. The two smaller clusters
+retained more pairs and scored below PR 1442.
+
+## Known L2 readers result, 2026-12-23 UTC
+
+[1309.657 TOPS with direct role decoding](trials1420to1444.md#run-ac1b38c8).
+All audits passed. The two versions were
+within 0.140 TOPS at equal median clocks.
+
+## Bias reuse result, 2026-12-23 UTC
+
+[1309.797 TOPS retaining eight side bias pairs](fixedsidebiasresult.md).
+All audits passed. The minimum of 1308.447
+and final-three mean of 1309.654 were the
+strongest through this run.
+
+## Direct partial sums result, 2026-12-23 UTC
+
+[1308.047 TOPS using direct partial sums](trials1420to1444.md#run-679f2ec3).
+All audits passed. The closing trials were
+close to PR 1410. The median trailed by 2.062.
+
+## Closing work split result, 2026-12-23 UTC
+
+[1308.009 TOPS with an extra regular strip](trials1420to1444.md#run-a05ced20).
+All audits passed. The first measured trial
+cleared the promotion level and the median
+fell short by 4.891 TOPS.
+
+## Two-dimensional opening result, 2026-12-23 UTC
+
+[1304.545 TOPS with sixteen rows per request](trials1420to1444.md#run-f5424351).
+All audits passed. The larger scratch buffer
+and wide row layout lost 5.564 against PR 1410.
+
+## Mapped closing result, 2026-12-23 UTC
+
+[1298.221 TOPS using the same map for the final halves](trials1420to1444.md#run-6ef552e3).
+All audits passed. The dense control was faster
+in every trial.
+
+## Compact opening result, 2026-12-23 UTC
+
+[1308.579 TOPS with a compact four-dimensional box](trials1420to1444.md#run-5442ac51).
+All audits passed. The final three averaged
+1308.501 and the best trial was 1312.707.
+
+## Single page opening result, 2026-12-23 UTC
+
+[1308.478 TOPS with all eight blocks on one page](trials1420to1444.md#run-f5addfa3).
+All audits passed and only the first timed trial
+reached the required rate.
+
+## Wide row result, 2026-12-23 UTC
+
+[1306.455 TOPS with two wide rows per block](trials1420to1444.md#run-bb8fc6b6).
+All audits passed. The first two averaged 1305.932
+and the final three 1307.212.
+
+## Three-dimensional weight result, 2026-12-23 UTC
+
+[1308.449 TOPS with the three-dimensional map](trials1420to1444.md#run-9e45759c).
+All audits passed. The first two averaged 1312.112
+and the final three 1305.528.
+
+## Early arrivals result, 2026-12-23 UTC
+
+[1305.139 TOPS with eleven earlier arrivals](trials1420to1444.md#run-94ca208e).
+All audits passed. The second half of the run
+slowed down and the median fell 3.665 TOPS
+below PR 1427.
+
+## Opening stores result, 2026-12-23 UTC
+
+[1308.020 TOPS with two eviction hints removed](trials1420to1444.md#run-5acd1b5c).
+All audits passed. The combined change lost
+2.089 TOPS against PR 1410.
+
+## Output before the poll result, 2026-12-23 UTC
+
+[1308.804 TOPS with the earlier Y1 publication](trials1420to1444.md#run-51125aed).
+All audits passed. The final three averaged
+1308.437 against 1308.438 on PR 1410.
+
+## Neighboring output planes result, 2026-12-23 UTC
+
+[1308.397 TOPS with one page per handle](trials1420to1444.md#run-cb1f3264).
+All audits passed. The first trial met the target.
+Setup exceeded 6.5 seconds and the median fell
+1.712 TOPS below PR 1410.
+
+## Weight phase code result, 2026-12-23 UTC
+
+[1309.829 TOPS with the original geometry](weightcoderesult.md).
+The final three averaged 1308.784 TOPS. Only
+the first trial cleared the promotion rate.
+
+## Single line coordinate result, 2026-12-23 UTC
+
+[1309.282 TOPS with the line map](trials1420to1444.md#run-da9ab2f2).
+The first trial reached 1315.575 but only one
+trial cleared the threshold. All audits passed.
+
+## Complete groups of pages result, 2026-12-23 UTC
+
+[1305.010 TOPS at 48 grids](trials1420to1444.md#run-2c94480a).
+All audits passed. The larger batch fell behind
+the 39-grid control on both the official median
+and the final three trials.
+
+## Second input bank result, 2026-12-23 UTC
+
+[1307.419 TOPS with two banks](trials1420to1444.md#run-efaf30fc).
+All audits passed. The second bank lost 2.690 TOPS
+against PR 1410. I kept its single bank.
+
+## Four consecutive steps from one producer result, 2026-12-23 UTC
+
+[1307.577 TOPS with four-step groups](trials1393to1419.md#run-b1fa8c4e).
+All audits passed. None of the five runs reached
+the target. I reverted to two steps per writer.
+
+## Bias retention in the middle workers result, 2026-12-23 UTC
+
+[1306.575 TOPS with thirteen and twelve early pairs](trials1393to1419.md#run-3578f041).
+All audits passed. The first run alone cleared
+the target. The median and the last three trials
+both trailed PR 1410.
+
+## Two pages per output handle result, 2026-12-23 UTC
+
+[1309.693 TOPS with two pages per handle](twopagesresult.md).
+All audits passed. The first trial reached 1316.146
+but the last three averaged 1306.254. I kept the
+original placement for the middle workers test.
+
+## Separate returns by position result, 2026-12-23 UTC
+
+[1309.034 TOPS with rotating positions](trials1393to1419.md#run-e5e7421e).
+All audits passed. The first run alone reached
+the promotion threshold. I kept PR 1410 as the
+control for the next placement experiment.
+
+## Input producer progress result, 2026-12-23 UTC
+
+[1306.880 TOPS with four cumulative counts](trials1393to1419.md#run-59ce2bed).
+All audits passed. The measured median and
+last three average both fell below PR 1410.
+
+## Two adjacent sweeps result, 2026-12-23 UTC
+
+[1309.254 TOPS with two shorter producer sweeps](trials1393to1419.md#run-15980075).
+All audits passed. The measured median was
+0.855 TOPS below PR 1410. The lower register
+count could still help with larger changes.
+
+## Strip origin result, 2026-12-23 UTC
+
+[1307.399 TOPS with an expanded origin table](trials1393to1419.md#run-9f6a77b4).
+All audits passed. The first measured trial
+exceeded the promotion rate. The median fell
+2.710 TOPS below PR 1410.
+
+## Four ordinary closing weight sources, 2026-12-23 UTC
+
+[1306.600 TOPS with four 16 KiB sends](trials1393to1419.md#run-25ecc36c).
+All audits passed. The loss of 2.843 TOPS
+against PR 1407 argues for retaining the
+two ordinary weight senders.
+
+## Adjacent input panel result, 2026-12-23 UTC
+
+[1310.109 TOPS with one publisher per pair of steps](adjacentinputsresult.md).
+All audits passed. This is the highest measured
+median in the snapshot through PR 1410. It is
+2.791 TOPS below the promotion requirement.
+
+## Paired embedding sweep result, 2026-12-23 UTC
+
+[1307.880 TOPS with eight sweeps and four publications](trials1393to1419.md#run-ed6c6e5f).
+All audits passed. The late average was lower
+than in both PR 1404 and PR 1405. I dropped
+this arrangement.
+
+## Last packet synchronization result, 2026-12-23 UTC
+
+[1307.373 TOPS with fewer direct waits](trials1393to1419.md#run-649bbf08).
+All audits passed. The median and the final-three
+mean fell against PR 1407. I dropped this change.
+
+## Balanced senders result, 2026-12-23 UTC
+
+[1309.443 TOPS with one request per sender in each phase](pairedsendersresult.md).
+All audits passed. The two runs on equal packets
+differ by only 0.037 TOPS in the median and
+0.008 in their final-three means.
+
+## Equal packet sizes result, 2026-12-23 UTC
+
+[1309.406 TOPS with two 56 KiB packets](evenpanelsresult.md).
+All audits passed. The median improved on PR 1398.
+The last three trials averaged 1308.092 TOPS,
+close to its 1308.145.
+
+## Eight input sweeps result, 2026-12-23 UTC
+
+[1308.439 TOPS with eight publications](trials1393to1419.md#run-c795a479).
+All audits passed. The late mean of 1308.183
+and the median are close to PR 1398. I kept
+that run as the four-sweep reference.
+
+## Four sweeps with a cached first panel at 56 grids result, 2026-12-23 UTC
+
+[1307.170 TOPS with the first line held](trials1393to1419.md#run-7c786d8a).
+The median dropped by 0.893 from PR 1402.
+I kept the direct address calculation.
+
+## Larger batch with four embedding sweeps result, 2026-12-23 UTC
+
+[1308.063 TOPS with 56 grids](trials1393to1419.md#run-d9db827a).
+All audits passed. The larger batch lowered
+the median by 0.734 TOPS from PR 1398, with
+a smaller spread.
+
+## Four opening senders result, 2026-12-23 UTC
+
+[1306.751 TOPS with four 16 KiB weight senders](trials1393to1419.md#run-a26e7ca6).
+All audits passed. The shorter opening body
+lost 0.308 TOPS to PR 1395. I kept its original
+two senders for the next test.
+
+## Embedding quarter reuse result, 2026-12-23 UTC
+
+[1306.921 TOPS with two active quarter slots](trials1393to1419.md#run-b27c052c).
+The first rate exceeded the target. All audits
+passed. I reverted the tighter reuse after a
+drop of 1.876 TOPS from PR 1398.
+
+## Four embedding sweeps result, 2026-12-23 UTC
+
+[1308.797 TOPS with two half returns](trials1393to1419.md#run-5ca45c90).
+All audits passed. The last three rates
+averaged 1308.145. It missed promotion by
+4.103 TOPS.
+
+## Embedding product overlap result, 2026-12-23 UTC
+
+[1308.476 TOPS after the writer gate move](trials1393to1419.md#run-14dd1b34).
+The first rate reached 1315.322 and all audits
+passed. No demonstrated gain over PR 1392.
+
+## Eight-page groups result, 2026-12-23 UTC
+
+[1307.873 TOPS with 16 MiB handles](trials1393to1419.md#run-8078a530).
+All 7182 audits passed. The first rate cleared
+the target. The last three averaged 1307.330.
+
+## Larger batch result, 2026-12-23 UTC
+
+[1307.059 TOPS with 56 grids and 696 handles](trials1393to1419.md#run-149fcc85).
+All audits passed. The spread was 0.2170 percent.
+The final three rates averaged 1307.957 TOPS.
+
+## First layer-three line result, 2026-12-23 UTC
+
+[1307.076 TOPS with one line calculation per visit](trials1393to1419.md#run-f09f0bda).
+The first rate was 1314.842. The five-trial
+median fell 1.809 below PR 1392. All audits passed.
+
+## Six matching activation runs result, 2026-12-23 UTC
+
+[1308.885 TOPS with grouped pages and nine bias pairs](grouprunsresult.md).
+All audits passed. The first trial cleared the
+threshold and the median missed by 4.015 TOPS.
+This set a new personal best.
+
+## Constant projection result, 2026-12-23 UTC
+
+[1298.502 TOPS with two vectors per outer thread](trials1299to1390.md#run-9382f6b4).
+All audits passed. The 7.998 TOPS loss
+against PR 1376 ruled out this change.
+
+## Last full opening result, 2026-12-23 UTC
+
+[1305.448 TOPS with the extra overlap](trials1299to1390.md#run-74263dfa).
+All audits passed. The result gained
+2.900 TOPS on PR 1381. The 65-grid
+control still led it by 1.052.
+
+## Projection box result, 2026-12-23 UTC
+
+[1304.505 TOPS with the extra map](trials1299to1390.md#run-4bea144c).
+All audits passed. The shorter
+compiled sequence lost 1.995
+TOPS against PR 1376. Keep
+the original projection load.
+
+## Full batch join result, 2026-12-23 UTC
+
+[1302.548 TOPS at 66 grids](trials1299to1390.md#run-5a93eb03).
+All audits passed. CPU use reached
+1.98310 cores but the median lost
+3.952 TOPS against PR 1376.
+I kept the 65-grid baseline.
+
+## Thirteen pairs result, 2026-12-23 UTC
+
+[1306.177 TOPS on the opening test](trials1299to1390.md#run-acf5446e).
+All audits passed. The two opening
+layers gave up 0.323 against PR 1376
+in this run. Keep ten pairs for now.
+
+## Late lane result, 2026-12-23 UTC
+
+[1306.500 TOPS with ten early pairs](trials1299to1390.md#run-68bd6d2a).
+All audits passed. The result
+exceeded PR 1177 by 0.132, short
+of the required improvement.
+It was 0.359 below PR 1365.
+
+## Joined gate result, 2026-12-23 UTC
+
+[1300.143 TOPS with the shared join](trials1299to1390.md#run-2b34ca7b).
+All audits passed. The fastest trial
+trailed the slowest of PR 1365, so
+I retained the one-way arrival.
+
+## Packet planes result, 2026-12-23 UTC
+
+[1304.731 TOPS with plane indices](trials1299to1390.md#run-fea75732).
+All audits passed. The median fell
+1.627 from PR 1348. I reverted
+the changed maps.
+
+## Bias retention result, 2026-12-23 UTC
+
+[1306.859 TOPS with seven early pairs](trials1299to1390.md#run-895c6bf0).
+All audits passed. The median rose
+0.501 relative to PR 1348 while the
+last three rates averaged 0.207 less.
+I kept it as the ring control.
+
+## Closing weight layout result, 2026-12-23 UTC
+
+[1302.500 TOPS with the phase on V](trials1299to1390.md#run-21b5570c).
+The median trailed PR 1348 by 3.858.
+All audits passed. I restored the
+two-dimensional closing map.
+
+## Opening weight layout result, 2026-12-23 UTC
+
+[1303.786 TOPS with the phase on V](trials1299to1390.md#run-d7cba9d0).
+The median trailed PR 1348 by 2.572.
+All audits passed. I restored the
+old W1 and W2 placement.
+
+## Late multicast result, 2026-12-23 UTC
+
+[1306.155 TOPS with the 19 KiB cap](trials1299to1390.md#run-20b96d5f).
+All audits passed. The median was
+0.099 below PR 1350. I restored
+the earlier requests and returns.
+
+## Projection issue result, 2026-12-23 UTC
+
+[1306.254 TOPS with the elected W5 request](trials1299to1390.md#run-defb9f75).
+All audits passed. The shorter
+instruction sequence was within
+0.104 TOPS of PR 1348 and
+missed promotion.
+
+## Contiguous closing result, 2026-12-23 UTC
+
+[1306.358 TOPS with the 32 MiB map](trials1299to1390.md#run-1958a044).
+All audits passed. The last three
+averaged 1307.511. The median
+missed promotion. I kept this
+as a control for the W5 issuer.
+
+## Two-dimensional closing result, 2026-12-23 UTC
+
+[1302.715 TOPS with sparse W3 and W4](trials1299to1390.md#run-e94f16c4).
+All audits passed. The result
+missed promotion. I reverted
+the extended span, page sampling
+and extra packing.
+
+## Read credit result, 2026-12-23 UTC
+
+[1304.841 TOPS with warp nine](trials1299to1390.md#run-46734db1).
+All audits passed. The median
+was 2.562 below PR 1198 and missed
+promotion. I restored the earlier
+credit schedule.
+
+## Input publication result, 2026-12-23 UTC
+
+[1304.358 TOPS with separate writers](trials1299to1390.md#run-d6169671).
+All audits passed. The median
+was 3.045 below PR 1198 and missed
+promotion. I restored the earlier
+publication and acquisition code.
+
+## Projection multicast result, 2026-12-23 UTC
+
+[1305.325 TOPS with four-reader W5](trials1299to1390.md#run-8cf713d2).
+All audits passed. The median was
+2.262 below PR 1209 and missed
+promotion. I restored individual
+projection requests.
+
+## Y1 placement result, 2026-12-23 UTC
+
+[1303.767 TOPS with Y1 near its writer](trials1299to1390.md#run-2ff84c87).
+All audits passed. The median
+lost 3.636 TOPS against PR 1198
+and missed promotion. I restored
+the original Y1 layout.
+
+## Y3 placement result, 2026-12-23 UTC
+
+[1304.355 TOPS with regular Y3 near its producer](trials1299to1390.md#run-46c2e300).
+All audits passed. The median fell
+3.048 below PR 1198. The observed
+clock dip makes attribution harder.
+I restored the dense layout.
+
+## Projection exchange result, 2026-12-23 UTC
+
+[1306.482 TOPS with an exchange](trials1299to1390.md#run-a4c7aa61).
+The median was 0.152 below
+PR 1326. All audits passed
+and the score missed promotion.
+I restored the projection path
+of PR 1198.
+
+## Side read result, 2026-12-23 UTC
+
+[1306.634 TOPS with cyclic copies](trials1299to1390.md#run-637486ea).
+The median was 0.266 above the
+leader and 0.953 below PR 1209.
+It missed the promotion threshold.
+The final three averaged 1306.789.
+
+## Closing weight page result, 2026-12-23 UTC
+
+[1302.822 TOPS with selected pages](trials1299to1390.md#run-5892f6c5).
+All audits passed. The median fell
+4.581 TOPS below PR 1198 and the
+last three trials averaged 1299.596.
+I returned to linear weight loads.
+
+## Sorted activation result, 2026-12-22 UTC
+
+[1304.737 TOPS with sorted pages](trials1299to1390.md#run-eae5564b).
+All audits passed. The five timed
+rates declined in order and the
+last three averaged 1303.340.
+I restored the PR 1198 activation
+buffer.
+
+## Late rank result, 2026-12-22 UTC
+
+[1305.262 TOPS with six pairs](trials1299to1390.md#run-cbbc2fc0).
+All audits passed. The sixth
+pair did not improve timing.
+I restored the PR 1198 closing
+worker.
+
+## Mapped five-pair result, 2026-12-22 UTC
+
+[1306.461 TOPS with the packed coordinates](trials1299to1390.md#run-46ffa219).
+The median cleared the current
+leader by 0.093 TOPS and missed
+promotion. I kept it as the
+control for six pairs.
+
+## Opening panel result, 2026-12-22 UTC
+
+[1304.768 TOPS with two half panels](trials1299to1390.md#run-03d17f05).
+All audits passed. The timing
+did not support transferring
+the older split to PR 1209.
+I restored the full boxes.
+
+## Layer three edge result, 2026-12-22 UTC
+
+[1305.094 TOPS on the two narrow paths](trials1299to1390.md#run-216f226e).
+All audits passed. The median
+of each isolated reordering was
+below PR 1198. I restored the
+earlier order.
+
+## Opening row transfer result, 2026-12-22 UTC
+
+[1305.001 TOPS on the split opening](trials1299to1390.md#run-d84b500c).
+All audits passed. The larger
+opening code failed to improve
+the measured median or the mean
+of the last three trials. I kept
+the original opening from PR 1198.
+
+## Layer four handoff result, 2026-12-22 UTC
+
+[1305.067 TOPS with two early row packets](trials1222to1296.md#run-af9ec309).
+All audits passed. The isolated
+closing schedule did better than
+the four-layer version but fell
+short of PR 1198. I restored the
+old visit order.
+
+## Closing lookahead result, 2026-12-22 UTC
+
+[1304.091 TOPS with two nonzero phase indices](trials1222to1296.md#run-2ed318f7).
+All audits passed. I reverted
+the change and kept the full visit
+index on both sides.
+
+## Opening lookahead result, 2026-12-22 UTC
+
+[1305.797 TOPS from the shorter opening](trials1222to1296.md#run-11c8e021).
+The lower instruction count
+did not help. All audits passed.
+I restored the PR 1198 opening.
+
+## Y1 handoff result, 2026-12-22 UTC
+
+[1300.077 TOPS with the lookahead in warp four](trials1222to1296.md#run-b8363a7d).
+All audits passed. The middle
+group did worse with both jobs.
+I restored the original issuer.
+
+## Opening panel coordinates result, 2026-12-22 UTC
+
+[1303.009 TOPS with one row per panel](trials1222to1296.md#run-07c1a452).
+All audits passed. The shorter
+instruction sequence was slower
+in the ranked test. I restored
+the five-dimensional opening maps.
+
+## Closing panel coordinates result, 2026-12-22 UTC
+
+[1304.337 TOPS with one varying coordinate](trials1222to1296.md#run-49c2bf15).
+All audits passed. The shorter
+address calculation recovered
+3.397 TOPS over PR 1278. I restored
+the faster linear closing layout.
+
+## Closing weight layout result, 2026-12-22 UTC
+
+[1300.940 TOPS with interleaved weight panels](trials1222to1296.md#run-466cee9f).
+All audits passed. The final three
+averaged 1301.533, so I reverted
+the layout.
+
+## Y2 page layout result, 2026-12-22 UTC
+
+[1306.723 TOPS with one ordinary allocation](trials1222to1296.md#run-5f606e18).
+All five trials were within
+1.105 TOPS. I retained the
+faster 65-grid parent.
+
+## Mid-conversion request result, 2026-12-22 UTC
+
+[1299.612 TOPS with the earlier request](trials1222to1296.md#run-446aad48).
+I restored the original L2 timing
+after the last three trials averaged
+1299.191.
+
+## Step six destination result, 2026-12-22 UTC
+
+[1305.346 TOPS with the early address](trials1222to1296.md#run-a09a87ef).
+I restored the original address
+calculation after the final three
+averaged 1305.721.
+
+## Panel coordinate result, 2026-12-22 UTC
+
+[1306.551 TOPS on the three-dimensional map](trials1222to1296.md#run-ec4d2d33).
+The final three averaged 1306.597.
+I retained the original weight path.
+
+## Packed projection result, 2026-12-22 UTC
+
+[1305.654 TOPS with the shared allocation](trials1222to1296.md#run-1de4b2ff).
+Saving 402 MiB did not lift the
+four-strip path above PR 1198.
+I restored the longer buffer.
+
+## Explicit projection handoff result, 2026-12-22 UTC
+
+[1304.708 TOPS for the four-strip handoff](trials1222to1296.md#run-c7264430).
+The final three trials averaged
+1302.651. I kept the original array
+as the control and the handoff for
+the packed storage experiment.
+
+## Independent vector reset result, 2026-12-22 UTC
+
+[1304.193 TOPS with sixteen addresses](trials1222to1296.md#run-d61e7b95).
+Despite reducing the square opening
+body by 96 instructions, this
+finished 3.210 below PR 1198.
+I restored the shared address.
+
+## Opening collector result, 2026-12-22 UTC
+
+[1305.546 TOPS with collection by warpgroup one](trials1222to1296.md#run-66e92b8a).
+At equal median clocks this
+finished 1.857 below PR 1198.
+I restored the original issuer
+and collector.
+
+## Packing by register destination result, 2026-12-22 UTC
+
+[1306.020 TOPS with per-word selectors](trials1222to1296.md#run-6541b72e).
+The median difference of 0.085
+against PR 1239 was small compared
+with the spread. I reverted the
+specialized packing.
+
+## Adjacent projection pages result, 2026-12-22 UTC
+
+[1304.033 TOPS for the adjacent pair of projection pages](trials1222to1296.md#run-9124881e).
+I restored the contiguous array
+without the extra placement copy.
+The final three trials averaged
+1304.673.
+
+## Packing on the three-source closing path result, 2026-12-22 UTC
+
+[1306.105 TOPS for the common byte selector](trials1222to1296.md#run-48b34c03).
+The final three averaged 1306.238.
+I restored the original packer
+for the next comparison.
+
+## Two opening transfer warps result, 2026-12-22 UTC
+
+[1304.886 TOPS for separate weight and activation issuers](trials1222to1296.md#run-03b831dd).
+I restored one issuer after the
+last three trials averaged 1305.156.
+
+## Opening coordinate result, 2026-12-22 UTC
+
+[1305.678 TOPS for the packed opening indices](trials1222to1296.md#run-cd6ac717).
+The final three averaged 1306.167.
+I restored the calculation of the
+indices in the elected lane.
+
+## Early W1 result, 2026-12-22 UTC
+
+[1305.538 TOPS with an early W1 transfer](trials1222to1296.md#run-30f4f1af).
+The final three trials averaged
+1305.867. I restored the original
+opening schedule on both layers.
+
+## Early W2 result, 2026-12-22 UTC
+
+[1305.614 TOPS with the low W2 panel sent first](trials1222to1296.md#run-27b2e3a2).
+All audits passed. The earlier
+copy fell short of PR 1198 by
+1.789 TOPS. I retained the
+regular L2 refill.
+
+## Six strips result, 2026-12-22 UTC
+
+[1305.830 TOPS with six moved strips](trials1222to1296.md#run-7c3f4bd5).
+I restored the PR 1198 allocation.
+The median and the average of
+trials three through five both
+favored the parent.
+
+## Shared projection starts result, 2026-12-22 UTC
+
+[1302.684 TOPS with three vector reads](trials1222to1296.md#run-e33c9a5d).
+The first twelve values were
+correct. I restored scalar
+initialization after the loss
+of 4.719 TOPS against PR 1198.
+
+## Four early multicasts result, 2026-12-22 UTC
+
+[1305.409 TOPS with the four balanced packets](trials1222to1296.md#run-fb31a02f).
+All audits passed. The shorter
+longest copy did not improve
+the measured rate. I retained
+the original PR 1198 sizes.
+
+## Four pairs on L3 result, 2026-12-22 UTC
+
+[1305.086 TOPS with the middle warpgroup queuing four pairs](trials1222to1296.md#run-99b34878).
+All audits passed. The side
+change did not improve the
+median. I restored the wait
+at the end of each step.
+
+## Full-height L3 input result, 2026-12-22 UTC
+
+[1305.618 TOPS with the larger activation box](trials1161to1220.md#run-2a55b437).
+I restored bulk copies for both
+narrow routes after checking the
+five trials and all 511 files.
+
+## Partial input retention result, 2026-12-22 UTC
+
+[1306.103 TOPS with the fractional policy](trials1161to1220.md#run-a40a5759).
+I dropped the policy change. The
+first call reached 1312.906 but
+the last three averaged 1304.680.
+
+## Ten closing bands result, 2026-12-22 UTC
+
+[1305.810 TOPS on the earlier return](trials1161to1220.md#run-7c4905c7).
+The first trial reached 1313.363.
+The last three averaged 1303.738.
+I retained the original return
+for subsequent tests.
+
+## Twelve opening bands result, 2026-12-22 UTC
+
+[1305.977 TOPS at 0.1555 percent spread](trials1161to1220.md#run-cf493ff7).
+I kept the ten band prefix for
+the first exchange. Both the
+median and later mean trailed
+PR 1198.
+
+## Fourteen overlapping bands result, 2026-12-22 UTC
+
+[1294.661 TOPS with the smaller closing ring](trials1161to1220.md#run-e188a0f5).
+The full run lost 12.742 TOPS
+relative to PR 1198. I rejected
+the later closing handoff.
+
+## Mapped release result, 2026-12-22 UTC
+
+[1305.432 TOPS across the official run](trials1161to1220.md#run-b513db2b).
+The earlier WG0 release on the
+mapped closing worker trailed
+both controls. I kept PR 1198.
+
+## Warp shuffle result, 2026-12-22 UTC
+
+[1305.306 TOPS with checked bias routing](trials1161to1220.md#run-30727c02).
+I dropped the warp shuffles.
+The last three trials averaged
+1303.360 despite the higher clock.
+
+## Inner refill result, 2026-12-22 UTC
+
+[1306.004 TOPS on the inner suspension test](trials1161to1220.md#run-71800a97).
+I restored the original polling loop
+after both the median and the later
+trials trailed PR 1198.
+
+## Upper weight distribution result, 2026-12-22 UTC
+
+[1307.587 TOPS with all 7182 audits passing](threeupperresult.md).
+The median improved on PR 1198 by
+0.184 TOPS. The last three trials
+averaged 0.150 lower.
+
+## Early 8 KiB result, 2026-12-22 UTC
+
+[1306.850 TOPS with 0.1082% spread](trials1161to1220.md#run-aa5bf298).
+I kept the 12 KiB activation slices
+of PR 1198 after this run trailed
+by 0.553 TOPS.
+
+## Weight row result, 2026-12-22 UTC
+
+[1305.447 TOPS, all audits passed](trials1161to1220.md#run-d2d9eb6c).
+I restored the original opening map.
+The wider rows trailed PR 1198.
+
+## Wider input map result, 2026-12-22 UTC
+
+[1307.394 TOPS, all audits passed](trials1161to1220.md#run-906b6a2b).
+The first rate exceeded the promotion
+threshold. The median nearly matched
+PR 1198 with a wider spread.
+
+## Projection loads result, 2026-12-22 UTC
+
+[1306.262 TOPS, all audits passed](trials1161to1220.md#run-403a09fa).
+I dropped the vector reset changes.
+Both intervals trailed PR 1198.
+
+## Eight shared resets result, 2026-12-22 UTC
+
+[1306.622 TOPS, all audits passed](trials1161to1220.md#run-9bf79d9e).
+The median took 4.142 ms longer than
+PR 1198. I restored the original
+resets in the first three layers.
+
+## Midpoint copy result, 2026-12-22 UTC
+
+[1306.873 TOPS, all audits passed](trials1161to1220.md#run-06b89e20).
+The first trial reached 1312.269.
+I restored the original order after
+the later mean and median both
+trailed PR 1198.
+
+## Upper commit result, 2026-12-22 UTC
+
+[1307.003 TOPS, all audits passed](trials1161to1220.md#run-2ac2e707).
+I restored barrier nine to follow
+both commits. PR 1198 still leads
+on the median and the later mean
+between these two schedules.
+
+## Gate before W5 result, 2026-12-22 UTC
+
+[1307.403 TOPS, all audits passed](gatebeforeresult.md).
+The final three trials averaged
+1307.442 TOPS. I retained the earlier
+release as the next control.
+
+## Immediate row result, 2026-12-22 UTC
+
+[1290.755 TOPS, all audits passed](trials1161to1220.md#run-01b5e641).
+Direct publication took 87.313 ms
+longer on the median than PR 1185.
+I kept the deferred row protocol.
+
+## Regular wait result, 2026-12-22 UTC
+
+[1297.481 TOPS, all audits passed](trials1161to1220.md#run-f2679cdc).
+The median took 50.928 ms longer
+than PR 1185. I restored the earlier
+return in both readers.
+
+## Warp sharing result, 2026-12-22 UTC
+
+[1301.874 TOPS, all audits passed](trials1161to1220.md#run-5d21aa8f).
+Despite complete removal of late
+loads on the two fixed opening bodies,
+the final three rates averaged
+1299.119 TOPS. I reverted this change.
+
+## Opening prefix result, 2026-12-22 UTC
+
+[1304.644 TOPS with twelve pairs](trials1161to1220.md#run-36daa293).
+All audits passed. The median time
+increased by 15.964 ms versus PR 1181.
+The mean of the final three trials
+also declined. I dropped this prefix.
+
+## Sixteen passes result, 2026-12-22 UTC
+
+[1306.389 TOPS, all audits passed](trials1161to1220.md#run-606ba8d4).
+The median took 3.316 ms longer than
+PR 1185 and fell short of promotion.
+I restored the eight passes.
+
+## Row credit result, 2026-12-22 UTC
+
+[1303.431 TOPS, all audits passed](trials1161to1220.md#run-cf91972f).
+The two reduced sets of arrivals
+worked correctly. The median took
+22.428 ms longer than PR 1181.
+I restored the original returns.
+
+## Three held L4 pairs, 2026-12-22 UTC
+
+[1305.550 TOPS, all audits passed](trials1161to1220.md#run-5de0f3a9).
+I dropped the extra register
+retention. PR 1181 stayed ahead
+by 11.148 ms.
+
+## Sixteen-quad assignment result, 2026-12-22 UTC
+
+[1307.014 TOPS, all audits passed](trials1161to1220.md#run-49a5e251).
+The full local assignment had lower
+median power than PR 1181 and took
+3.377 ms longer by median. I kept
+the original pair rule as the control.
+
+## Ten plus two on the mapped layout, 2026-12-22 UTC
+
+[1306.610 TOPS, all audits passed](trials1161to1220.md#run-446fc10e).
+One trial reached 1313.134 TOPS.
+The median missed promotion by
+33.218 ms. I kept PR 1181 as the
+control for the next test.
+
+## Two warps on the promoted worker, 2026-12-22 UTC
+
+[1305.305 TOPS, all audits passed](trials1161to1220.md#run-1a154a00).
+Splitting the polls gave no measured
+gain on the PR 1177 worker. I dropped
+the split for the next comparison.
+
+## Eight retained pairs result, 2026-12-22 UTC
+
+[1307.651 TOPS, 0.5304% spread](eightkeptresult.md).
+The best measured median so far beat
+the promoted worker by 1.283 TOPS.
+The 50 basis point gate required
+another 5.249 TOPS. I kept this
+as the mapped-weight control.
+
+## Writer retry result, 2026-12-22 UTC
+
+[1303.772 TOPS, all audits passed](trials1161to1220.md#run-7dc416f0).
+Adding a delay after a failed writer
+poll took 8.459 ms longer than PR 1160.
+I dropped the change.
+
+## Paired load result, 2026-12-22 UTC
+
+[1304.803 TOPS, all audits passed](trials1161to1220.md#run-30f0bbef).
+I dropped the single-warp paired load.
+It took 2.968 ms longer than PR 1160
+and 1.971 ms longer than PR 1175.
+
+## Separate barrier result, 2026-12-22 UTC
+
+[1305.174 TOPS, 0.2145% spread](trials1161to1220.md#run-7d11b0e2).
+The two-warp version with a dedicated
+barrier eleven passed all audits and
+finished 0.997 ms behind PR 1160.
+I kept it as the two-warp control.
+
+## Online input placement result, 2026-12-22 UTC
+
+[1304.351 TOPS, 0.2480% spread](trials1161to1220.md#run-a3ae8fe3).
+One trial reached 1306.562 TOPS. The
+median lagged PR 1160 by 5.374 ms,
+but beat PR 1169 by 1.238 TOPS.
+I kept the dense layout for now.
+
+## Two-warp poll failure, 2026-12-22 UTC
+
+[No score on the first warm-up](trials1161to1220.md#run-c2c16011).
+I found a conflict between my new
+barrier six and the existing slot zero
+release. I retired the change and
+restored the synchronization of PR 1160.
+
+## Mapped input and credit result, 2026-12-22 UTC
+
+[1303.113 TOPS, 0.0777% spread](trials1161to1220.md#run-18a8ca08).
+The regular 4D layout with the reader
+changes took 11.974 ms longer than
+PR 1160. I went back to PR 1160 for
+the next timing experiment.
+
+## Issuer wait with mapped activation rings result, 2026-12-22 UTC
+
+[1303.355 TOPS, 0.2465% spread](trials1161to1220.md#run-38f07d2e).
+The two-map layout with the explicit
+wait lagged PR 1156 by 1.156 TOPS at a
+slightly higher clock. I moved on to
+the single-transfer regular panels.
+
+## Row notification result, 2026-12-22 UTC
+
+[1303.652 TOPS, 0.2678% spread](trials1161to1220.md#run-b67f93f2).
+Moving another three notifications
+raised the median time by 9.102 ms.
+I kept the warp assignment of PR 1160
+as the control on dense rings.
+
+## Row pair and issuer wait result, 2026-12-22 UTC
+
+[1304.197 TOPS, 0.2924% spread](trials1161to1220.md#run-e47f4a4c).
+The paired kernel reduced estimated
+payload but lost 6.194 ms by median
+to PR 1160. I kept its original narrow
+routes for the row notification test.
+
+## Explicit issuer wait result, 2026-12-22 UTC
+
+[1305.361 TOPS with zero audit failures](issuerwaitresult.md).
+The run improved on PR 1145 by 1.310
+TOPS. Its median missed promotion by
+2.799 ms. I kept the explicit final
+wait and both notification changes.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
