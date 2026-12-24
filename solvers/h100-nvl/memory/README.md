@@ -1,5 +1,38 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Quad orders after the LAP, P0 lane pairs, X3 priority on Mid and side
+
+Base: the tree of the next entry with `TPOW_EMB_NAP=64`. Speed: not timed, and this tree has not run on a GPU yet. Verdict: open.
+
+| Macro | Now | Meaning |
+|---|---:|---|
+| `TPOW_WIRE4_PASSES` | 2 | After the LAP, in `perm_graph`: best of the 24 orders inside each quad, 4 colors of 256 quads per pass, 8 launches. Kernel of `fd873ea6` |
+| `TPOW_WIRE4_K32` / `K16` / `K8` / `K4` | 12 / 16 / 4 / 2 | Column weights 32, 16, 8 and 4 bytes apart in the packed K. K32 follows `TPOW_LAP_KW` (`fd873ea6`: 16). `TPOW_WIRE4_W4=1` adds W4 by rows only |
+| `TPOW_P0_K16` | 1 | On `S.side`, one block after the chain kernel: pairs the 32 finished W1 paths over lanes l and l^16. All K+32 edges stay |
+| `TPOW_L3_X_KEEP_ALL` | 1 | `evict_unchanged` also on the X3 reads of Mid 4x2 and of the regular side pairs. Needs `TPOW_L3_X_KEEP` |
+
+- X3: a regular strip has five readers (three Main clusters, one Mid, one side pair), so one `evict_first` read lowered the lines for the others. Y2 is stored with `evict_first`, so unchanged lines still leave first. The supplemental strips have one reader: reads 1 to 7 stay `evict_normal`, the eighth stays `evict_first`.
+- Open question: the LAP does not score the 16, 8 and 4 byte pairs. WIRE4 lowers its own sum, and may give back some of the row and K+32 sum that the LAP reached. Time `TPOW_WIRE4_PASSES=0` against 2 before trusting it.
+- CUDA 13.4.92, `sm_90a`: 69 kernels, at most 168 registers, no stack, no spill, no C75xx. `refine_wire_4color_kernel` 32 registers, `p0_k16_pair_match_kernel` 40, Mid L34 155, side L34 163. With the three levers off all 67 kernels are byte-identical to the base. With `TPOW_WIRE4_K32=16` both new kernels are byte-identical to `fd873ea6`. Mid and side L34 differ from the base in two policy constants each.
+- CPU emulation of the two new kernels on synthetic distance tables: valid permutations, no pass raises its sum, the 32 W1 paths survive whole.
+
+## 2026-12-24 · Front weight, L3 clearing and L0 levers of fd873ea6 on c00964dc + LAP
+
+Base: `c00964dc` with the LAP refinement of the row orders (`TPOW_LAP_VCYCLE=1`, Q1+V1, `TPOW_LAP_KW=12`). Levers taken from dadon's `fd873ea6`. Speed of this tree: not timed when this entry was written, and not yet run on a GPU.
+
+| Macro | Now | Base | Meaning |
+|---|---:|---:|---|
+| `TPOW_LINEAR_FRONT_W` | 1 | 0 | W1 and W2 in Front come from `S.layers[1..2].w` through one linear 2D map. No paired copy in `S.raw_w` and no phase probe. The next W2 block is refreshed in L2 |
+| `TPOW_L3_ZERO_PART` | 1 | 0 | L3 clears each strip of `S.part` at step 12, before it publishes the Y3 that L4 needs. The digests only read |
+| `TPOW_L3_X_KEEP` | 1 | 0 | `evict_unchanged` on the X3 reads of the routed 4x4 L3 (no flag in `fd873ea6`) |
+| `TPOW_SURG_L0_L1_PIPE` | 1 | 0 | No zero-init of accumulators that the first L0 multiply overwrites, no packed-row branches in `reduce_digest` |
+| `TPOW_Y1_SLM` | 1 | 0 | L1 keeps its two store bases in 16 free bytes of shared memory |
+| `TPOW_KEEP_L1`, `TPOW_KEEP_L2` | 12 | 10 | Bias pairs that need no load in the conversion |
+
+- Why the clearing is safe: Front, with the deferred digest that reads the previous bundle, joins `S.stream` before L3 starts. In L3 every clearing thread passes a block barrier before the release that L4 acquires. Paths outside the pipe clear with a memset before layer 4.
+- Not taken: `TPOW_WIRE4_PASSES`, `TPOW_P0_K16_MATCH`, the single slab. `S.lap` stays behind `S.pipe_ring` and `S.pipe_y3_sync`.
+- CUDA 13.4.92, `sm_90a`: at most 168 registers, no stack, no spill, no C75xx. With all levers off and 10 pairs, all 68 kernels are byte-identical to the base. With them on, all kernels shared with `fd873ea6` are byte-identical to it except the side `hidden_pipe_l34<1,2>`, which matches too once the unused `EarlyT1` lambda is taken out of `fd873ea6`.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
