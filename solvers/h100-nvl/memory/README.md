@@ -1,5 +1,22 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · Front weight, L3 clearing and L0 levers of fd873ea6 on c00964dc + LAP
+
+Base: `c00964dc` with the LAP refinement of the row orders (`TPOW_LAP_VCYCLE=1`, Q1+V1, `TPOW_LAP_KW=12`). Levers taken from dadon's `fd873ea6`. Speed of this tree: not timed when this entry was written, and not yet run on a GPU.
+
+| Macro | Now | Base | Meaning |
+|---|---:|---:|---|
+| `TPOW_LINEAR_FRONT_W` | 1 | 0 | W1 and W2 in Front come from `S.layers[1..2].w` through one linear 2D map. No paired copy in `S.raw_w` and no phase probe. The next W2 block is refreshed in L2 |
+| `TPOW_L3_ZERO_PART` | 1 | 0 | L3 clears each strip of `S.part` at step 12, before it publishes the Y3 that L4 needs. The digests only read |
+| `TPOW_L3_X_KEEP` | 1 | 0 | `evict_unchanged` on the X3 reads of the routed 4x4 L3 (no flag in `fd873ea6`) |
+| `TPOW_SURG_L0_L1_PIPE` | 1 | 0 | No zero-init of accumulators that the first L0 multiply overwrites, no packed-row branches in `reduce_digest` |
+| `TPOW_Y1_SLM` | 1 | 0 | L1 keeps its two store bases in 16 free bytes of shared memory |
+| `TPOW_KEEP_L1`, `TPOW_KEEP_L2` | 12 | 10 | Bias pairs that need no load in the conversion |
+
+- Why the clearing is safe: Front, with the deferred digest that reads the previous bundle, joins `S.stream` before L3 starts. In L3 every clearing thread passes a block barrier before the release that L4 acquires. Paths outside the pipe clear with a memset before layer 4.
+- Not taken: `TPOW_WIRE4_PASSES`, `TPOW_P0_K16_MATCH`, the single slab. `S.lap` stays behind `S.pipe_ring` and `S.pipe_y3_sync`.
+- CUDA 13.4.92, `sm_90a`: at most 168 registers, no stack, no spill, no C75xx. With all levers off and 10 pairs, all 68 kernels are byte-identical to the base. With them on, all kernels shared with `fd873ea6` are byte-identical to it except the side `hidden_pipe_l34<1,2>`, which matches too once the unused `EarlyT1` lambda is taken out of `fd873ea6`.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
