@@ -1,5 +1,13 @@
 # H100 NVL: solver notes
 
+## Tile end of dce19632 on 2b2a6c8f, 2026-12-25 UTC
+
+[Two public trees joined, checked without a GPU](tileendunion.md).
+I put patternrecognition9-del's list of parts for the end of a tile
+(layers 1, 2 and 3) on zereraz's tree with the split opening weights
+and the better page groups. The file also has run-to-run spread and
+trial position numbers from the public ranked runs.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
