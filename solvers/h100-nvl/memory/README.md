@@ -1,5 +1,16 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · B-Stationary Lockstep-K32 Warpgroup Interleaving (`v19`, `TPOW_BSTATIONARY_K32=15`)
+
+Base: promoted `#1` `70399f7d` (PR 1945, `1,313.038 TOPS`) + clean `612f44ac` switches (`TPOW_PIPE_MOVED_ADD=3`, `TPOW_SURG_L34_MAIN=1`, `TPOW_HOME_RUN=16u`).
+
+- **Mechanism**: Across the interior K-stages (`t = 2..13` in L1/L2/L3; `t = 2..11` in L4 Main), synchronize all three warpgroups (`WG0`, `WG1`, `WG2`) on unused named barrier `11` (`barrier.sync 11, 384;`) before every `K=32` WGMMA (`IGMMA.64x256x32.S8.S8`) so all 3 warpgroups dispatch the identical shared-memory weight slice `W_k` back-to-back across the 4 SM sub-partitions (`B`-stationary on `2/3` of all interior transitions: ~50.7% of all L1/L2/L3 WGMMAs and ~42.2% of all L4 WGMMAs).
+- **Zero-bubble boundaries**: Skip trailing `warpgroup_wait<0>() + release_stage` at `t = 1`, retire `t - 1` via `warpgroup_wait<1>() + release_stage` mid-stage after `k = 3`, issue `t + 1` TMA after `k = 4`, and re-establish `WG2 -> WG1 -> WG0` epilogue stagger at `t = 14` (L1/L2/L3) / `t = 12` (L4) using unused named barriers `8` (`256`) and `12` (`256`).
+- **Verification**:
+  - Multi-CTA concurrency simulator (720/720 adversarial interleavings across L1/L2, L3, L4): 0 deadlocks, 0 SMEM races, 0 barrier phase leaks.
+  - Exact CUDA 13.4.92 `sm_90a` build + SASS audit: 0 errors, 0 `C75xx` warnings, 0 `QGMMA`, `<= 168` regs across all kernels, 0 mainloop spills (`BAR.SYNC.DEFER_BLOCKING 0xb, 0x180` directly between consecutive `IGMMA.64x256x32.S8.S8` with 0 extra `WARPGROUP.DEPBAR` drains).
+  - Host KATs (`tpow-v1.json` 8/8, `tpow-tiny.json` 8/8) + `check-repo.py` OK.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
