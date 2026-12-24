@@ -42,7 +42,7 @@
 #define TPOW_TILES_PER_BLOCK 128
 #endif
 #ifndef TPOW_LAYER_BATCH_K
-#define TPOW_LAYER_BATCH_K 65
+#define TPOW_LAYER_BATCH_K 39
 #endif
 #ifndef TPOW_CONTIG_L13
 #define TPOW_CONTIG_L13 0
@@ -154,6 +154,30 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
 constexpr unsigned kY1Prefix = 10u;
+// The second half of X1 and the initial half use their ordinary flags.
+// For subsequent first halves, add both column publications to the
+// output row counter. Only the next half can run ahead of this output.
+// Each nonfinal block publishes three, more than those two increments.
+// No future half can be published while a block owes the reuse check,
+// since its step-seven return is required to overwrite this half.
+struct OpeningEpoch {
+    static constexpr unsigned stride = 32u;
+    static constexpr unsigned inputs = 2u, outputs = 48u, readers = 16u;
+    static constexpr unsigned period = inputs + outputs + readers;
+    SCHED_HD static constexpr unsigned start(unsigned visit, unsigned count) {
+        return period * visit + (visit + 1u < count ? inputs : 0u);
+    }
+    SCHED_HD static constexpr unsigned read(unsigned visit, unsigned count) {
+        return start(visit, count) + outputs;
+    }
+    SCHED_HD static constexpr unsigned word(unsigned pair, unsigned r) {
+        return stride * (2u * pair + r);
+    }
+    SCHED_HD static constexpr bool shared(unsigned visit, unsigned sweep) {
+        return visit != 0u && sweep == 1u;
+    }
+};
+
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;
