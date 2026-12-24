@@ -1,5 +1,21 @@
 # H100 NVL: solver notes
 
+## 2026-12-24 · B-Stationary Lockstep-K32 Warpgroup Interleaving (`v19c`, `TPOW_BSTATIONARY_K32=15`)
+
+Base: promoted `#1` `70399f7d` (PR 1945, `1,313.038 TOPS`) + clean `612f44ac` switches (`TPOW_PIPE_MOVED_ADD=3`, `TPOW_SURG_L34_MAIN=1`, `TPOW_HOME_RUN=16u`).
+
+- **Deadlock root-cause from `v19` (`b331a6b1`, 600 s benchmark timeout)**:
+  1. SASS inspection of `hidden_pipe_l34<4,4,true>` showed `ptxas 13.4.92` emitting `BAR.SYNC.DEFER_BLOCKING 0xb, 0x180` directly after per-lane `SYNCS.PHASECHK.TRANS64.TRYWAIT P3 ...; @!P3 BRA cold;` with zero `WARPSYNC`/`BSYNC` reconvergence on the cold-return edge (`BRA 0x94a0` -> `BAR.SYNC 0xb`). Any mid-warp TMA completion split the warp into two separate `BAR 11` arrivals, corrupting the barrier phase on large runs.
+  2. `v19` also placed `BAR.SYNC 0xb, 0x180` inside open `WARPGROUP.ARRIVE ... IGMMA ... gsb0` windows (`OPENBAR = 64`), whereas Hopper `wgmma` pipelines should close batches before CTA `barrier.sync`.
+  3. Tried `v19b` (8 separate `warpgroup_arrive`/`commit` per stage + `warpgroup_wait<4>`), which eliminated open barriers but spilled `da/db` descriptors out of uniform registers (`HOTSP=12`, 32 B stack in `l34<4,4,true>`).
+- **Fix in `v19c` (3-Barrier Lockstep + `vote.sync.all` Warp-Converged Waits)**:
+  - `wait_stage_bar11` / `wait_stage_sync`: fuse `mbarrier.try_wait.parity` with `vote.sync.all.pred a, p, 0xffffffff; @!a bra again;` so all 32 lanes are hardware-guaranteed converged before `barrier.sync 11, 384;` (verified `WARPSYNC.ALL; VOTE.ALL; @!P BRA; BAR.SYNC 0xb, 0x180` at every lockstep stage entry in CUDA 13.4.92 SASS).
+  - 3-barrier lockstep per stage (`k = 0`, `k = 4`, `k = 5`), closing every WGMMA batch (`warpgroup_commit_batch()`) before `BAR 11` and reopening with `warpgroup_arrive()` after `BAR 11`, with `warpgroup_wait<1>() + release_stage(t - 1, s ^ 1)` after `k = 0..3` and `issue(iter, t + 1)` after `k = 4`: `OPENBAR = 0`, `BARE = 0`, `0` mainloop spills, and `WG0`/`WG1`/`WG2` dispatch `[W_0..W_3]`, `[W_4]`, `[W_5..W_7]` in `K=32` lockstep across `t = 2..13` (L1/L2/L3) and `t = 2..11` (L4 Main).
+  - Clean `EXIT14` / `EXIT12` re-stagger using uniform `bra.uni` guards on unused named barriers `8` (`256`) and `12` (`256`).
+- **Verification**:
+  - Exact CUDA 13.4.92 `sm_90a` build + SASS audit: 0 errors, 0 `C75xx` warnings, 0 `QGMMA`, `<= 168` regs across all kernels, `0 B` stack on `l12<4,4,true>` / `l12<4,2,true>` / `front_side` / `l34<1,2,true>` / `l34<4,2,true>` and `8 B` cold epilogue-only stack on `l34<4,4,true>` (`0` mainloop spills), `OPENBAR = 0`, `BARE = 0`.
+  - Host KATs (`tpow-v1.json` 8/8, `tpow-tiny.json` 8/8) + `check-repo.py` OK.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

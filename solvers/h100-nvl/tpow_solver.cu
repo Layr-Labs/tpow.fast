@@ -1,3 +1,8 @@
+// B-Stationary Lockstep-K32 Warpgroup Interleaving across WG0/WG1/WG2 (bitmask: 1=L1, 2=L2, 4=L3, 8=L4).
+#ifndef TPOW_BSTATIONARY_K32
+#define TPOW_BSTATIONARY_K32 15
+#endif
+static_assert(0 <= TPOW_BSTATIONARY_K32 && TPOW_BSTATIONARY_K32 <= 15);
 // Producers that wait for free ring space sleep between two looks at the counter. From toufic0710 b20a3800, form of LotorSec f165c736.
 #ifndef TPOW_PRODUCER_NAP
 #define TPOW_PRODUCER_NAP 0
@@ -534,7 +539,7 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #define TPOW_SURG_L4_SUP 0    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
 #endif
 #ifndef TPOW_SURG_L34_MAIN
-#define TPOW_SURG_L34_MAIN 0  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
+#define TPOW_SURG_L34_MAIN 1  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
 #endif
 static_assert(0 <= TPOW_UA_HEAD_RING && TPOW_UA_HEAD_RING <= 1);
 static_assert(0 <= TPOW_L4_X1_SPLIT && TPOW_L4_X1_SPLIT <= 3);
@@ -925,8 +930,8 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #endif
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
-// Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 2
+// Balance the supplemental pairs against the regular groups, as in PR 1435 / PR 1964.
+#define TPOW_PIPE_MOVED_ADD 3
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -1081,7 +1086,7 @@ constexpr size_t kHomePage = size_t(2) << 20;
 // the same pattern are put side by side in sixes. The six 4 KiB blocks of a panel lie kHomeStride apart, one per handle, so
 // kHomeRun strip pairs share six handles.
 #ifndef TPOW_HOME_RUN
-#define TPOW_HOME_RUN 64u
+#define TPOW_HOME_RUN 16u
 #endif
 constexpr unsigned kHomeRun = TPOW_HOME_RUN, kHomeRunLog = __builtin_ctz(TPOW_HOME_RUN);
 static_assert((kHomeRun & (kHomeRun - 1u)) == 0u);
@@ -1331,6 +1336,33 @@ __device__ __forceinline__ void wait_empty(unsigned bar, int parity) {
     asm volatile("{ .reg .pred p;\n"
                  "again: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
                  "@!p bra again; }" :: "r"(bar), "r"(parity) : "memory");
+}
+
+// Warp-converged mbarrier waits: vote.sync.all guarantees all 32 lanes exit together
+// so ptxas cannot split early/late lanes across a subsequent CTA barrier.sync.
+__device__ __forceinline__ void wait_stage_sync(unsigned bar, unsigned parity) {
+    asm volatile("{ .reg .pred p, a;\n"
+                 "again:\n"
+#if TPOW_READY_SLEEP
+                 "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 10000000;\n"
+#else
+                 "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+#endif
+                 "vote.sync.all.pred a, p, 0xffffffff;\n"
+                 "@!a bra again; }" :: "r"(bar), "r"(parity) : "memory");
+}
+
+__device__ __forceinline__ void wait_stage_bar11(unsigned bar, unsigned parity) {
+    asm volatile("{ .reg .pred p, a;\n"
+                 "again:\n"
+#if TPOW_READY_SLEEP
+                 "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 10000000;\n"
+#else
+                 "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+#endif
+                 "vote.sync.all.pred a, p, 0xffffffff;\n"
+                 "@!a bra again;\n"
+                 "barrier.sync 11, 384; }" :: "r"(bar), "r"(parity) : "memory");
 }
 
 __device__ __forceinline__ uint64_t descriptor(unsigned start) {
@@ -4297,6 +4329,9 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     if constexpr ((kJoin & 2) != 0) { if (tid < 32 && elected && my_steps > 0u) issue_step(0u, 1u); }
     if constexpr ((kJoin & 1) != 0) { if (my_steps > 0u) wait_stage(ready, 0u); }
     constexpr int kGate = kRole4 == 0 ? TPOW_GATE_L1 : kRole4 == 1 ? TPOW_GATE_L2 : kRole4 == 2 ? TPOW_GATE_MID : kRole4 == 3 ? TPOW_GATE_SIDE : 0;
+    constexpr bool kBStatL12 = Front && (__CUDACC_VER_MAJOR__ >= 13) &&
+        ((kRouted && Role == 1 && ((TPOW_BSTATIONARY_K32 & 1) != 0)) ||
+         (((kRouted && Role == 0) || !kRouted) && ((TPOW_BSTATIONARY_K32 & 2) != 0)));
     unsigned home_fix = 0u;
     if constexpr (Front) {
         home_fix = home_cta(((cta_meta >> 4) & 15u) * 2u, (cta_meta >> 2) & 3u);
@@ -4552,16 +4587,172 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                     } \
                 } \
             } \
-            cute::warpgroup_wait<0>(); \
-            for (auto& v : c) cute::warpgroup_fence_operand(v); \
-            if (!(kAdd14 != 0 && t == 14u && wg == 2)) \
-            release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 8u * (t & 2u), s); \
+            if constexpr (!kBStatL12) { \
+                cute::warpgroup_wait<0>(); \
+                for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                if (!(kAdd14 != 0 && t == 14u && wg == 2)) \
+                release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 8u * (t & 2u), s); \
+            } else if (t != 1u) { \
+                cute::warpgroup_wait<0>(); \
+                for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                if (!(kAdd14 != 0 && t == 14u && wg == 2)) \
+                release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 8u * (t & 2u), s); \
+            } \
             if constexpr (kEarlyBias != 0) { \
                 if (t == 13u && kAdd13 != 0) { add_bias<kAdd13>(c, unsigned(__cvta_generic_to_shared(tile_bias)) + (tid & 3u) * 8u); for (auto& v : c) cute::warpgroup_fence_operand(v); } \
                 if (t == 14u && kAdd14 != 0) { add_bias<kAdd14>(c, unsigned(__cvta_generic_to_shared(tile_bias)) + (tid & 3u) * 8u); for (auto& v : c) cute::warpgroup_fence_operand(v); } \
             } \
         } while (0)
-        if constexpr (kPeel) {
+#define TPOW_L12_STAGE_LOCKSTEP(t_) do { \
+            const unsigned t = (t_); \
+            const int s = int(t & 1u); \
+            wait_stage_bar11(ready + 8 * s, (t / kStages) & 1u); \
+            for (auto& v : c) cute::warpgroup_fence_operand(v); \
+            cute::warpgroup_arrive(); \
+            const unsigned start_slab = (unsigned(s) * kStageBytes) / 16u; \
+            uint64_t da = (2ull << 62 | 32ull << 32) | ax; \
+            uint64_t db = high | bw; \
+            advance_ss(da, db, start_slab, start_slab); \
+            for (int j = 0; j < 4; ++j) { \
+                if (j == 2) advance_ss(da, db, 254, 512); \
+                else if (j != 0) advance_ss(da, db, 2, 512); \
+                mma(da, db, c, true, std::make_index_sequence<128>{}); \
+            } \
+            cute::warpgroup_commit_batch(); \
+            cute::warpgroup_wait<1>(); \
+            release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 8u * ((t - 1u) & 2u), s ^ 1); \
+            advance_ss(da, db, 3326, 2048); \
+            asm volatile("bar.warp.sync 0xffffffff; barrier.sync 11, 384;" ::: "memory"); \
+            cute::warpgroup_arrive(); \
+            mma(da, db, c, true, std::make_index_sequence<128>{}); \
+            cute::warpgroup_commit_batch(); \
+            if (tid < 32 && elected) issue_step(iter, t + 1u); \
+            asm volatile("bar.warp.sync 0xffffffff; barrier.sync 11, 384;" ::: "memory"); \
+            cute::warpgroup_arrive(); \
+            for (int j = 1; j < 4; ++j) { \
+                if (j == 2) advance_ss(da, db, 254, 512); \
+                else advance_ss(da, db, 2, 512); \
+                mma(da, db, c, true, std::make_index_sequence<128>{}); \
+            } \
+            cute::warpgroup_commit_batch(); \
+            if constexpr (kEarlyDst) { if (t == TPOW_EARLY_T) { early_dst(); warm_dst(); } } \
+            if constexpr (kBorrow != 0u && kBorrow < 14u) { \
+                if (t == kBorrow) { \
+                    for (int j = 0; j < kFirstBiasPairs; ++j) { \
+                        unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
+                        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
+                    } \
+                } \
+            } \
+            if constexpr (Front && Role != 1) { \
+                if (t + 2u == kY1Prefix && tid < 32u && elected) { \
+                    wait_stage(ready + 8u, ((kY1Prefix - 1u) / 2u) & 1u); \
+                    asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
+                                 :: "l"(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u)) : "memory"); \
+                } \
+            } \
+            if constexpr (Front && M == 4 && N == 4 && Role == 1) { \
+                if (tid < 64u && elected) { \
+                    constexpr unsigned chunks = kFrontChunks, per = 16u / chunks; \
+                    const unsigned q = iter * chunks + t / per, pair = (cta_meta >> 3) & 1u; \
+                    if ((t & (per - 1u)) == per - 2u) { \
+                        if (tid >= 32u && ((t & 7u) == 6u)) { \
+                            wait_stage(ready + 8u, 1u); \
+                            asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
+                                :: "l"(c_pipe.sup_cons_done + 2u * (q / (chunks / 2u)) + pair) : "memory"); \
+                        } \
+                        if constexpr (TPOW_POLL_L1 == 0) { \
+                            if (q + 1u < my_steps * chunks && tid < 32u) \
+                                pipe_wait_ge<kFrontWriters, 0u, true>(c_pipe.sup_prod_done + 2u * (q + 1u) + pair); \
+                        } else { \
+                            IPC_FEED4(); \
+                        } \
+                    } \
+                } \
+            } \
+        } while (0)
+#define TPOW_L12_STAGE_EXIT14() do { \
+            const unsigned t = 14u; \
+            if (wg != 2) { \
+                cute::warpgroup_wait<0>(); \
+                for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 0u, 1); \
+            } \
+            if (tid < 32 && elected) { \
+                issue_step(iter, 15u); \
+                if constexpr (Front && Role == 1) { \
+                    if (iter) y1_epoch_wait<false>(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u), iter - 1u); \
+                    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" :: "r"(ready + 8u) : "memory"); \
+                } \
+            } \
+            asm volatile("bar.warp.sync 0xffffffff; { .reg .pred p; setp.ne.u32 p, %0, 1; @p bra.uni skip8_12; barrier.sync 8, 256; skip8_12: }" :: "r"(wg) : "memory"); \
+            asm volatile("{ .reg .pred p; setp.ne.u32 p, %0, 0; @p bra.uni skip12_12; barrier.sync 12, 256; skip12_12: }" :: "r"(wg) : "memory"); \
+            wait_stage_sync(ready + 0u, 1u); \
+            for (auto& v : c) cute::warpgroup_fence_operand(v); \
+            cute::warpgroup_arrive(); \
+            uint64_t da = (2ull << 62 | 32ull << 32) | ax; \
+            uint64_t db = high | bw; \
+            for (int i = 0; i < 2; ++i) { \
+                for (int j = 0; j < 4; ++j) { \
+                    if (j == 0 && i == 1) advance_ss(da, db, 3326, 2048); \
+                    else if (j == 2) advance_ss(da, db, 254, 512); \
+                    else if (j != 0) advance_ss(da, db, 2, 512); \
+                    mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                } \
+                cute::warpgroup_commit_batch(); \
+                if (i == 0) { \
+                    if (wg == 2) { \
+                        cute::warpgroup_wait<1>(); \
+                        release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 0u, 1); \
+                    } \
+                    cute::warpgroup_arrive(); \
+                } \
+            } \
+            if (wg == 2) asm volatile("barrier.arrive 8, 256;" ::: "memory"); \
+            if (wg == 1) asm volatile("barrier.arrive 12, 256;" ::: "memory"); \
+            if constexpr (kBorrow == 14u) { \
+                for (int j = 0; j < kFirstBiasPairs; ++j) { \
+                    unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
+                    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
+                } \
+            } \
+            if constexpr (Front && M == 4 && N == 4 && Role == 1) { \
+                if (tid < 64u && elected) { \
+                    constexpr unsigned chunks = kFrontChunks, per = 16u / chunks; \
+                    const unsigned q = iter * chunks + 14u / per, pair = (cta_meta >> 3) & 1u; \
+                    if (tid >= 32u) { \
+                        wait_stage(ready + 8u, 1u); \
+                        asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
+                            :: "l"(c_pipe.sup_cons_done + 2u * (q / (chunks / 2u)) + pair) : "memory"); \
+                    } else { \
+                        if constexpr (TPOW_POLL_L1 == 0) { \
+                            if (q + 1u < my_steps * chunks) \
+                                pipe_wait_ge<kFrontWriters, 0u, true>(c_pipe.sup_prod_done + 2u * (q + 1u) + pair); \
+                        } else { \
+                            IPC_FEED4(); \
+                        } \
+                    } \
+                } \
+            } else if constexpr (Front && Role != 1) { \
+                if (tid < 32u && elected && iter + 1u < my_steps) { \
+                    y1_epoch_wait<true>(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u), iter + 1u); \
+                } \
+            } \
+            if (wg != 2) { \
+                cute::warpgroup_wait<0>(); \
+                for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 16u, 0); \
+            } \
+        } while (0)
+        if constexpr (kBStatL12) {
+            static_assert(kAdvL12 && kJoin == 0 && kGate == 0 && kAdd13 == 0 && kAdd14 == 0 && TPOW_W16_ISSUE == 0);
+            TPOW_L12_STAGE_INLINE(0u);
+            TPOW_L12_STAGE_INLINE(1u);
+            #pragma unroll 2
+            for (unsigned tt = 2u; tt < 14u; ++tt) TPOW_L12_STAGE_LOCKSTEP(tt);
+            TPOW_L12_STAGE_EXIT14();
+            TPOW_L12_STAGE_INLINE(15u);
+        } else if constexpr (kPeel) {
             TPOW_L12_STAGE_INLINE(0u);
             TPOW_L12_STAGE_INLINE(1u);
             #pragma unroll 2
@@ -4591,6 +4782,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             #pragma unroll 4
             for (unsigned tt = 0; tt < 16; ++tt) TPOW_L12_STAGE_INLINE(tt);
         }
+#undef TPOW_L12_STAGE_EXIT14
+#undef TPOW_L12_STAGE_LOCKSTEP
 #undef TPOW_L12_STAGE_INLINE
 
         const bool is_L1_e = (M == 4 && N == 2) ? false : ((Role >= 0 ? Role != 0 : (cta_meta & 1u) != 0u));
@@ -5166,6 +5359,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
 #endif
 
             constexpr bool kY3Slm = (TPOW_Y3_SLM != 0) && (M == 4 || Regular == 1);
+            constexpr bool kBStatL3 = ((TPOW_BSTATIONARY_K32 & 4) != 0) && kPeelL3;
             uint4 hv;
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
             uint32_t l3_head_off = 0u;
@@ -5308,14 +5502,116 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             asm volatile("" : "+l"(y_pre)); \
                         } \
                     } \
-                    cute::warpgroup_wait<0>(); \
-                    for (auto& v : c) cute::warpgroup_fence_operand(v); \
-                    release_stage<M, N, kRouted, kLivePairL34, kAltMid, (TPOW_W4WAY & 2) != 0>(release + 8u * (t & 2u), s); \
+                    if constexpr (!kBStatL3) { \
+                        cute::warpgroup_wait<0>(); \
+                        for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                        release_stage<M, N, kRouted, kLivePairL34, kAltMid, (TPOW_W4WAY & 2) != 0>(release + 8u * (t & 2u), s); \
+                    } else if (t != 1u) { \
+                        cute::warpgroup_wait<0>(); \
+                        for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                        release_stage<M, N, kRouted, kLivePairL34, kAltMid, (TPOW_W4WAY & 2) != 0>(release + 8u * (t & 2u), s); \
+                    } \
                     if constexpr (kPeelL3 && TPOW_EARLY_L3 != 0) { \
                         if (t == 13u) { add_bias<TPOW_EARLY_L3>(c, unsigned(__cvta_generic_to_shared(tile_bias)) + (tid & 3u) * 8u); for (auto& v : c) cute::warpgroup_fence_operand(v); } \
                     } \
                 } while (0)
-                if constexpr (kPeelL3) {
+#define TPOW_L3_STAGE_LOCKSTEP(t_) do { \
+                    const unsigned t = (t_); \
+                    const int s = int(t & 1u); \
+                    wait_stage_bar11(ready + 8 * s, (t / kStages) & 1u); \
+                    for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                    cute::warpgroup_arrive(); \
+                    const unsigned start_slab = (unsigned(s) * kStageBytes) / 16u; \
+                    uint64_t da = (2ull << 62 | 32ull << 32) | ax; \
+                    uint64_t db = high | bw; \
+                    advance_ss(da, db, start_slab, start_slab); \
+                    for (int j = 0; j < 4; ++j) { \
+                        if (j == 2) advance_ss(da, db, 254, 512); \
+                        else if (j != 0) advance_ss(da, db, 2, 512); \
+                        mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                    } \
+                    cute::warpgroup_commit_batch(); \
+                    cute::warpgroup_wait<1>(); \
+                    release_stage<M, N, kRouted, kLivePairL34, kAltMid, (TPOW_W4WAY & 2) != 0>(release + 8u * ((t - 1u) & 2u), s ^ 1); \
+                    advance_ss(da, db, 3326, 2048); \
+                    asm volatile("bar.warp.sync 0xffffffff; barrier.sync 11, 384;" ::: "memory"); \
+                    cute::warpgroup_arrive(); \
+                    mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                    cute::warpgroup_commit_batch(); \
+                    if (tid < 32 && elected) issue_l3(iter, t + 1u); \
+                    asm volatile("bar.warp.sync 0xffffffff; barrier.sync 11, 384;" ::: "memory"); \
+                    cute::warpgroup_arrive(); \
+                    for (int j = 1; j < 4; ++j) { \
+                        if (j == 2) advance_ss(da, db, 254, 512); \
+                        else advance_ss(da, db, 2, 512); \
+                        mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                    } \
+                    cute::warpgroup_commit_batch(); \
+                    if constexpr (TPOW_JIT_ZERO && kRouted) { \
+                        if constexpr (TPOW_FRONT_HOME && TPOW_UA_HEAD_RING) { \
+                            if (t == 3u && wg == 1 && iter >= kHeadLag) \
+                                pack_head_line_ua(iter - kHeadLag, cta_meta, tid, base, l3_head_off, l3_head8_off); \
+                        } else { \
+                            if (t == 3u && wg == 1 && iter >= kHeadLag) finish_head_line(hv, iter - kHeadLag, cta_meta, tid, base); \
+                        } \
+                    } \
+                    if constexpr (TPOW_L3_ZERO_PART && !TPOW_UA_HEAD_RING) { \
+                        if (t == 12u && wg == 1 && (tid & 127u) < 96u) { \
+                            zero_part_line(part, 4u * iter + ((cta_meta >> 2) & 3u), (cta_meta >> 4) & 15u, tid); \
+                        } \
+                    } \
+                } while (0)
+#define TPOW_L3_STAGE_EXIT14() do { \
+                    if (wg != 2) { \
+                        cute::warpgroup_wait<0>(); \
+                        for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                        release_stage<M, N, kRouted, kLivePairL34, kAltMid, (TPOW_W4WAY & 2) != 0>(release + 0u, 1); \
+                    } \
+                    if (tid < 32 && elected) { \
+                        issue_l3(iter, 15u); \
+                        if (iter >= 1u) y3_epoch_wait<false>(c_pipe.y3_prod + kY3CounterStride * ((cta_meta >> 2) & 3u), iter - 1u); \
+                        asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" :: "r"(ready + 8u) : "memory"); \
+                    } \
+                    asm volatile("bar.warp.sync 0xffffffff; { .reg .pred p; setp.ne.u32 p, %0, 1; @p bra.uni skip8_l3; barrier.sync 8, 256; skip8_l3: }" :: "r"(wg) : "memory"); \
+                    asm volatile("{ .reg .pred p; setp.ne.u32 p, %0, 0; @p bra.uni skip12_l3; barrier.sync 12, 256; skip12_l3: }" :: "r"(wg) : "memory"); \
+                    wait_stage_sync(ready + 0u, 1u); \
+                    for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                    cute::warpgroup_arrive(); \
+                    uint64_t da = (2ull << 62 | 32ull << 32) | ax; \
+                    uint64_t db = high | bw; \
+                    for (int i = 0; i < 2; ++i) { \
+                        for (int j = 0; j < 4; ++j) { \
+                            if (j == 0 && i == 1) advance_ss(da, db, 3326, 2048); \
+                            else if (j == 2) advance_ss(da, db, 254, 512); \
+                            else if (j != 0) advance_ss(da, db, 2, 512); \
+                            mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                        } \
+                        cute::warpgroup_commit_batch(); \
+                        if (i == 0) { \
+                            if (wg == 2) { \
+                                cute::warpgroup_wait<1>(); \
+                                release_stage<M, N, kRouted, kLivePairL34, kAltMid, (TPOW_W4WAY & 2) != 0>(release + 0u, 1); \
+                            } \
+                            cute::warpgroup_arrive(); \
+                        } \
+                    } \
+                    if (wg == 2) asm volatile("barrier.arrive 8, 256;" ::: "memory"); \
+                    if (wg == 1) asm volatile("barrier.arrive 12, 256;" ::: "memory"); \
+                    if (wg != 2) { \
+                        cute::warpgroup_wait<0>(); \
+                        for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                        release_stage<M, N, kRouted, kLivePairL34, kAltMid, (TPOW_W4WAY & 2) != 0>(release + 16u, 0); \
+                    } \
+                } while (0)
+                if constexpr (kBStatL3) {
+                    static_assert(kAdvL3 && TPOW_EARLY_L3 == 0 && (M == 4 || Regular == 1));
+                    TPOW_L3_STAGE_INLINE(0u);
+                    TPOW_L3_STAGE_INLINE(1u);
+                    #pragma unroll 2
+                    for (unsigned tt = 2u; tt < 14u; ++tt) TPOW_L3_STAGE_LOCKSTEP(tt);
+                    TPOW_L3_STAGE_EXIT14();
+                    TPOW_L3_STAGE_INLINE(15u);
+                } else if constexpr (kPeelL3) {
                     TPOW_L3_STAGE_INLINE(0u);
                     TPOW_L3_STAGE_INLINE(1u);
                     TPOW_L3_STAGE_INLINE(2u);
@@ -5330,6 +5626,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     #pragma unroll 4
                     for (unsigned tt = 0u; tt < 16u; ++tt) TPOW_L3_STAGE_INLINE(tt);
                 }
+#undef TPOW_L3_STAGE_EXIT14
+#undef TPOW_L3_STAGE_LOCKSTEP
 #undef TPOW_L3_STAGE_INLINE
 
                 const bool is_sup_e = (Regular >= 0) ? (Regular == 0) : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false);
@@ -5580,6 +5878,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
             constexpr bool kHeadUblkDefer = TPOW_HEAD_OPT && TPOW_HEAD_WGMMA && !TPOW_HEAD_REDG &&
                                             TPOW_HEAD_UBLK_OPT && TPOW_HEAD_UBLK_DEFER;
             constexpr bool kSupTurn = (TPOW_SURG_L4_SUP != 0) && (M == 1 && N == 2) && (TPOW_HEAD_REDG != 0) && (__CUDACC_VER_MAJOR__ >= 13);
+            constexpr bool kBStatL4 = ((TPOW_BSTATIONARY_K32 & 8) != 0) && kRouted && (TPOW_L4_TURN != 0) && (TPOW_HEAD_REDG != 0) && (__CUDACC_VER_MAJOR__ >= 13);
 
 #if TPOW_BIAS_PERSIST
             constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_KEEP_L4 : 6) : 4;
@@ -5903,19 +6202,21 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             cute::warpgroup_wait<2>(); \
                             if (iter + 1u < my_steps_l4) vote_x1_early(release, 1u); \
                         } \
-                        cute::warpgroup_wait<0>(); \
-                        if constexpr (kLow1) { \
-                            if (wg != 1 && iter + 1u < my_steps_l4) vote_x1_early(release, unsigned(wg)); \
-                            if constexpr ((TPOW_L4_X1_SPLIT & 2) != 0) { \
-                                if (wg != 2 && iter + 1u < my_steps_l4) vote_x1_rows(release); \
+                        if constexpr (!(kBStatL4 && (Phase) == 18u)) { \
+                            cute::warpgroup_wait<0>(); \
+                            if constexpr (kLow1) { \
+                                if (wg != 1 && iter + 1u < my_steps_l4) vote_x1_early(release, unsigned(wg)); \
+                                if constexpr ((TPOW_L4_X1_SPLIT & 2) != 0) { \
+                                    if (wg != 2 && iter + 1u < my_steps_l4) vote_x1_rows(release); \
+                                } \
                             } \
-                        } \
-                        for (auto& v : c) cute::warpgroup_fence_operand(v); \
-                        if constexpr ((Phase) == 13u) { \
-                            if (wg == 0) return_h4_low(release); \
-                            else release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release, 1); \
-                        } else { \
-                            if (t != 15) release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release + 8u * (t & 2u), s); \
+                            for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                            if constexpr ((Phase) == 13u) { \
+                                if (wg == 0) return_h4_low(release); \
+                                else release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release, 1); \
+                            } else { \
+                                if (t != 15) release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release + 8u * (t & 2u), s); \
+                            } \
                         } \
                         if constexpr (kRouted && (Phase) == 13u && TPOW_EARLY_L4 != 0) { \
                             add_bias<TPOW_EARLY_L4>(c, unsigned(__cvta_generic_to_shared(tile_bias)) + (tid & 3u) * 8u); for (auto& v : c) cute::warpgroup_fence_operand(v); \
@@ -5930,8 +6231,101 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         } \
                     } \
                 } while (0)
+#define TPOW_L4_STAGE_LOCKSTEP(t_) do { \
+                    const unsigned t = (t_); \
+                    const int s = int(t & 1u); \
+                    wait_stage_bar11(ready + 8 * s, (t / kStages) & 1u); \
+                    for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                    cute::warpgroup_arrive(); \
+                    const unsigned start_slab = (unsigned(s) * kStageBytes + kPanelBytes) / 16u; \
+                    uint64_t da = (2ull << 62 | 32ull << 32) | ax; \
+                    uint64_t db = high | bw; \
+                    advance_ss(da, db, start_slab, start_slab); \
+                    for (int j = 0; j < 4; ++j) { \
+                        if (j == 2) advance_ss(da, db, 254, 512); \
+                        else if (j != 0) advance_ss(da, db, 2, 512); \
+                        mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                    } \
+                    cute::warpgroup_commit_batch(); \
+                    cute::warpgroup_wait<1>(); \
+                    release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release + 8u * ((t - 1u) & 2u), s ^ 1); \
+                    advance_ss(da, db, -3842, -5120); \
+                    asm volatile("bar.warp.sync 0xffffffff; barrier.sync 11, 384;" ::: "memory"); \
+                    cute::warpgroup_arrive(); \
+                    mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                    cute::warpgroup_commit_batch(); \
+                    if (tid < 32 && elected) issue_l4(iter, t + 1u); \
+                    asm volatile("bar.warp.sync 0xffffffff; barrier.sync 11, 384;" ::: "memory"); \
+                    cute::warpgroup_arrive(); \
+                    for (int j = 1; j < 4; ++j) { \
+                        if (j == 2) advance_ss(da, db, 254, 512); \
+                        else advance_ss(da, db, 2, 512); \
+                        mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                    } \
+                    cute::warpgroup_commit_batch(); \
+                    if constexpr (TPOW_JIT_ZERO && kRouted && !TPOW_UA_HEAD_RING) { \
+                        if (t + 2u == kY3Prefix && tid < 32u && iter != 0u) \
+                            asm volatile("barrier.sync 5, 384;" ::: "memory"); \
+                    } \
+                    if (t + 2u == kY3Prefix && tid < 32 && elected) { \
+                        wait_stage(ready + 8u, ((kY3Prefix - 1u) / 2u) & 1u); \
+                        asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
+                                     :: "l"(c_pipe.y3_prod + kY3CounterStride * ((cta_meta >> 2) & 3u)) : "memory"); \
+                    } \
+                } while (0)
+#define TPOW_L4_STAGE_EXIT12() do { \
+                    if (wg != 2) { \
+                        cute::warpgroup_wait<0>(); \
+                        for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                        release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release + 16u, 1); \
+                    } \
+                    if (tid < 32 && elected) issue_l4(iter, 13u); \
+                    asm volatile("bar.warp.sync 0xffffffff; { .reg .pred p; setp.ne.u32 p, %0, 1; @p bra.uni skip8_l4; barrier.sync 8, 256; skip8_l4: }" :: "r"(wg) : "memory"); \
+                    asm volatile("{ .reg .pred p; setp.ne.u32 p, %0, 0; @p bra.uni skip12_l4; barrier.sync 12, 256; skip12_l4: }" :: "r"(wg) : "memory"); \
+                    wait_stage_sync(ready + 0u, 0u); \
+                    for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                    cute::warpgroup_arrive(); \
+                    uint64_t da = (2ull << 62 | 32ull << 32) | ax; \
+                    uint64_t db = high | bw; \
+                    advance_ss(da, db, kPanelBytes / 16u, kPanelBytes / 16u); \
+                    for (int i = 0; i < 2; ++i) { \
+                        for (int j = 0; j < 4; ++j) { \
+                            if (j == 0 && i == 1) advance_ss(da, db, -3842, -5120); \
+                            else if (j == 2) advance_ss(da, db, 254, 512); \
+                            else if (j != 0) advance_ss(da, db, 2, 512); \
+                            mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                        } \
+                        cute::warpgroup_commit_batch(); \
+                        if (i == 0) { \
+                            if (wg == 2) { \
+                                cute::warpgroup_wait<1>(); \
+                                release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release + 16u, 1); \
+                            } \
+                            cute::warpgroup_arrive(); \
+                        } \
+                    } \
+                    if (wg == 2) asm volatile("barrier.arrive 8, 256;" ::: "memory"); \
+                    if (wg == 1) asm volatile("barrier.arrive 12, 256;" ::: "memory"); \
+                    if (wg != 2) { \
+                        cute::warpgroup_wait<0>(); \
+                        for (auto& v : c) cute::warpgroup_fence_operand(v); \
+                        release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release + 0u, 0); \
+                    } \
+                } while (0)
 
-                if constexpr (kRouted) {
+                if constexpr (kBStatL4) {
+                    static_assert(kAdvL4 && TPOW_W16_ISSUE == 0 && TPOW_PIPE_W5_TMA != 0);
+                    TPOW_L4_STAGE_INLINE(0u, (TPOW_WGMMA_BATCH8 == 2), 17u);
+                    TPOW_L4_STAGE_INLINE(1u, (TPOW_WGMMA_BATCH8 == 2), 18u);
+                    #pragma unroll 2
+                    for (unsigned tt = 2u; tt < 12u; ++tt) {
+                        TPOW_L4_STAGE_LOCKSTEP(tt);
+                    }
+                    TPOW_L4_STAGE_EXIT12();
+                    TPOW_L4_STAGE_INLINE(13u, false, 13u);
+                    TPOW_L4_STAGE_INLINE(14u, (TPOW_WGMMA_BATCH8 == 2), 14u);
+                    TPOW_L4_STAGE_INLINE(15u, false, 15u);
+                } else if constexpr (kRouted) {
                     if constexpr (TPOW_L4_TURN != 0) {
                         TPOW_L4_STAGE_INLINE(0u, (TPOW_WGMMA_BATCH8 == 2), 17u);
                         TPOW_L4_STAGE_INLINE(1u, (TPOW_WGMMA_BATCH8 == 2), 18u);
@@ -5957,6 +6351,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         TPOW_L4_STAGE_INLINE(tt, (TPOW_WGMMA_BATCH8 == 2) && ((tt & 3u) != 3u), 16u);
                     }
                 }
+#undef TPOW_L4_STAGE_EXIT12
+#undef TPOW_L4_STAGE_LOCKSTEP
 #undef TPOW_L4_STAGE_INLINE
 #undef W16_POST
 #undef W16_LATE
