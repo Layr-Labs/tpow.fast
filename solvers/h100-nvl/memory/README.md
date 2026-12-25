@@ -1,5 +1,13 @@
 # H100 NVL: solver notes
 
+## 2026-12-25 · Deferred reader and bias load experiments
+
+[Check the format once per four units](deferred_group.md). On CUDA
+13.4.92 the packed path went from 68 to 43 instruction slots with no
+spills. The Linux arm64 worker linked and host checks passed. The
+separate bias experiments left the defaults unchanged. H100 correctness
+and performance remain unmeasured.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

@@ -649,72 +649,48 @@ __device__ __forceinline__ void reduce_digest(DeferredDigest& prev, unsigned run
     const unsigned f = (lane & 7u) | ((lane & 24u) << 2) | ((lane & 96u) >> 2);
     const unsigned c = tpow_schedule::head_pair_col(f);
     const unsigned word = tpow_schedule::head_pair_word(f);
-    uint4* src = reinterpret_cast<uint4*>(prev.partials) + (begin + start) * 128u + f;
     uint64_t policy;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    const uint32_t b0 = prev.bias[c], b1 = prev.bias[c + 1];
-    const uint32_t b2 = prev.bias[c + 2], b3 = prev.bias[c + 3];
-    uint4 values[4];
-    #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        uint4& v = values[j];
-#if TPOW_SURG_L0_L1_PIPE
-        if constexpr (TPOW_JIT_ZERO != 0) {
-            if (begin + start + j < prev.packed_units) {
-                v.y = v.z = v.w = 0u;
-                asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-                             : "=r"(v.x) : "l"(prev.packed + (begin + start + j) * 128u + f), "l"(policy) : "memory");
-            } else
-            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-#if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
-                         : "l"(::head_raw_vec_ptr(prev.partials, begin + start + j, prev.packed_units, f)), "l"(policy) : "memory");
-#else
-                         : "l"(reinterpret_cast<uint4*>(prev.partials) + size_t(::raw_head_unit(begin + start + j, prev.packed_units)) * 128u + f), "l"(policy) : "memory");
-#endif
-        } else {
-            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                         : "l"(reinterpret_cast<uint4*>(prev.partials) + size_t(begin + start + j) * 128u + f), "l"(policy) : "memory");
-        }
-#else
-        if (begin + start + j < prev.packed_units) {
-            v.y = v.z = v.w = 0u;
+    // packed_head_units ends on a 48-unit strip. A four-unit phase
+    // cannot straddle that boundary, even when a 32-unit run does.
+    if (TPOW_JIT_ZERO && begin + start < prev.packed_units) {
+        uint32_t words[4];
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
             asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-                         : "=r"(v.x) : "l"(prev.packed + (begin + start + j) * 128u + f), "l"(policy) : "memory");
-        } else
-        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "=r"(words[j]) : "l"(prev.packed + (begin + start + j) * 128u + f), "l"(policy) : "memory");
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) sy[start + j][word] = words[j];
+    } else {
+        const uint32_t b0 = prev.bias[c], b1 = prev.bias[c + 1];
+        const uint32_t b2 = prev.bias[c + 2], b3 = prev.bias[c + 3];
+        uint4 values[4];
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const unsigned u = begin + start + j;
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
-                     : "l"(::head_raw_vec_ptr(prev.partials, begin + start + j, prev.packed_units, f)), "l"(policy) : "memory");
+            const uint4* src = ::head_raw_vec_ptr(prev.partials, u, prev.packed_units, f);
 #else
-                     : "l"(reinterpret_cast<uint4*>(prev.partials) + size_t(::raw_head_unit(begin + start + j, prev.packed_units)) * 128u + f), "l"(policy) : "memory");
+            const uint4* src = reinterpret_cast<uint4*>(prev.partials) + size_t(::raw_head_unit(u, prev.packed_units)) * 128u + f;
 #endif
-#endif
-    }
-    #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        const uint4 v = values[j];
-        if constexpr (!TPOW_JIT_ZERO && !TPOW_L3_ZERO_PART)
-        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
-                     :: "l"(src + 128u * j), "r"(0u), "l"(policy) : "memory");
-#if TPOW_SURG_L0_L1_PIPE
-        if constexpr (TPOW_JIT_ZERO != 0) {
-            if (begin + start + j < prev.packed_units) sy[start + j][word] = v.x;
-            else sy[start + j][word] = detail::pack_top(
-                v.x * kQMul + b0, v.y * kQMul + b1,
-                v.z * kQMul + b2, v.w * kQMul + b3);
-        } else {
+            uint4& v = values[j];
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(src), "l"(policy) : "memory");
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            if constexpr (!TPOW_JIT_ZERO && !TPOW_L3_ZERO_PART) {
+                uint4* dst = reinterpret_cast<uint4*>(prev.partials) + (begin + start + j) * 128u + f;
+                asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
+                             :: "l"(dst), "r"(0u), "l"(policy) : "memory");
+            }
+            const uint4 v = values[j];
             sy[start + j][word] = detail::pack_top(
                 v.x * kQMul + b0, v.y * kQMul + b1,
                 v.z * kQMul + b2, v.w * kQMul + b3);
         }
-#else
-        if (begin + start + j < prev.packed_units) sy[start + j][word] = v.x;
-        else sy[start + j][word] = detail::pack_top(
-            v.x * kQMul + b0, v.y * kQMul + b1,
-            v.z * kQMul + b2, v.w * kQMul + b3);
-#endif
     }
     if (phase + 1u != kRunPeriod) return;
     asm volatile("barrier.sync 8, 128;" ::: "memory");
