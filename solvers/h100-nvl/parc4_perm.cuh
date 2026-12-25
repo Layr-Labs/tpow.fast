@@ -3724,6 +3724,481 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
     }
 }
 
+__host__ __device__ constexpr unsigned wire_k32_path_q(unsigned pid, unsigned s, bool reverse) {
+    const unsigned base = ((pid >> 3) << 7) | ((pid & 7u) << 1);
+    return reverse
+        ? (base + (((s >> 1) ^ 1u) << 4) + ((s & 1u) ^ 1u))
+        : (base + ((s >> 1) << 4) + (s & 1u));
+}
+
+__host__ __device__ constexpr unsigned wire_k32_color_pid(unsigned block_x, unsigned color) {
+    const unsigned blk = block_x >> 1;
+    const unsigned sub = (0x74526130u >> (((color << 1) | (block_x & 1u)) << 2)) & 7u;
+    return (blk << 3) | sub;
+}
+
+// Exact 4-color 16-quartet K32-column-path S_4 Viterbi DP (layers 0..2).
+// Every K32 path has length 16 and zero internal left/right/K8/K4 collisions; the 4-coloring
+// {0,3}, {1,6}, {2,5}, {4,7} on (pid & 7) guarantees complete cross-path independence.
+template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
+__global__ void __launch_bounds__(256)
+refine_wire_k32_path_dp_kernel(const uint8_t* __restrict__ dist,
+                               const uint8_t* __restrict__ column_dist,
+                               uint16_t* __restrict__ perm,
+                               unsigned color) {
+    const unsigned tid   = threadIdx.x;
+    const unsigned warp  = tid >> 5;
+    const unsigned lane  = tid & 31u;
+    const unsigned layer = blockIdx.y; // 0..2
+    const bool reverse   = (layer == 2u);
+    const unsigned pid   = wire_k32_color_pid(blockIdx.x, color);
+
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const uint8_t* cols = column_dist + (size_t(layer) << 24);
+
+    __shared__ uint64_t s_qv[16];
+    __shared__ uint32_t s_u[16][24];
+    __shared__ uint8_t  s_dc[15][16];
+    __shared__ uint8_t  s_par[15][24];
+    __shared__ uint32_t s_dp[2][24];
+
+    if (tid < 16u) {
+        const unsigned q = wire_k32_path_q(pid, tid, reverse);
+        s_qv[tid] = *reinterpret_cast<const uint64_t*>(p + q * 4u);
+    }
+    __syncthreads();
+
+    // 1. Compute exact unary costs U[s][0..23] (2 steps per warp across 8 warps).
+    #pragma unroll
+    for (unsigned step_i = 0u; step_i < 2u; ++step_i) {
+        const unsigned s = warp + step_i * 8u;
+        const unsigned q = wire_k32_path_q(pid, s, reverse);
+        const uint64_t qv_self = s_qv[s];
+        const unsigned left    = (q & ~63u) | ((q + 62u) & 63u);
+        const unsigned right   = (q & ~63u) | ((q + 2u) & 63u);
+        const uint64_t qv_left  = *reinterpret_cast<const uint64_t*>(p + left * 4u);
+        const uint64_t qv_right = *reinterpret_cast<const uint64_t*>(p + right * 4u);
+
+        const unsigned j = (lane >> 2) & 3u;
+        const unsigned i = lane & 3u;
+        const uint16_t vj = uint16_t(qv_self >> (16u * j));
+        const size_t row_off = size_t(vj) * 4096u;
+        const uint16_t nb_r = (lane < 16u)
+            ? uint16_t(qv_left  >> (16u * i))
+            : uint16_t(qv_right >> (16u * i));
+        const uint32_t d_row_nb = __ldg(rows + row_off + nb_r);
+        const uint32_t d_l_id  = d_row_nb;
+        const uint32_t d_l_rot = __shfl_sync(0xffffffffu, d_row_nb, (j << 2) | ((i + 3u) & 3u));
+        const uint32_t d_r_id  = __shfl_sync(0xffffffffu, d_row_nb, 16u | (j << 2) | i);
+        const uint32_t d_r_rot = __shfl_sync(0xffffffffu, d_row_nb, 16u | (j << 2) | ((i + 1u) & 3u));
+        uint32_t my_link = 11u * (d_l_rot + d_r_rot) + 3u * (d_l_id + d_r_id);
+
+        if constexpr (W_K8 > 0u || W_K4 > 0u) {
+            uint32_t d_k84 = 0u;
+            if (lane < 16u) {
+                if constexpr (W_K8 > 0u) {
+                    const uint64_t qv_k8 = *reinterpret_cast<const uint64_t*>(p + (q ^ 8u) * 4u);
+                    d_k84 = W_K8 * __ldg(cols + row_off + uint16_t(qv_k8 >> (16u * i)));
+                }
+            } else {
+                if constexpr (W_K4 > 0u) {
+                    const uint64_t qv_k4 = *reinterpret_cast<const uint64_t*>(p + (q ^ 4u) * 4u);
+                    d_k84 = W_K4 * __ldg(cols + row_off + uint16_t(qv_k4 >> (16u * i)));
+                }
+            }
+            const uint32_t d_partner = __shfl_xor_sync(0xffffffffu, d_k84, 16);
+            my_link += d_k84 + d_partner;
+        }
+
+        uint32_t raw_int = 0u;
+        if (j < i) {
+            const uint16_t vb = uint16_t(qv_self >> (16u * i));
+            if (lane < 16u) {
+                raw_int = __ldg(rows + row_off + vb);
+            } else if constexpr (W_K16 > 0u) {
+                raw_int = __ldg(cols + row_off + vb);
+            }
+        }
+        const unsigned lo_ab = (j < i) ? j : i;
+        const unsigned hi_ab = (j < i) ? i : j;
+        const unsigned pair_idx = (lo_ab << 2) | hi_ab;
+        const uint32_t my_dr = __shfl_sync(0xffffffffu, raw_int, pair_idx);
+        uint32_t my_dc = 0u;
+        if constexpr (W_K16 > 0u) my_dc = __shfl_sync(0xffffffffu, raw_int, 16u | pair_idx);
+
+        const unsigned ori = (lane < 24u) ? lane : 0u;
+        const unsigned p0 = wire_s4_idx(ori, 0u), p1 = wire_s4_idx(ori, 1u);
+        const unsigned p2 = wire_s4_idx(ori, 2u), p3 = wire_s4_idx(ori, 3u);
+        const uint32_t c_link =
+            __shfl_sync(0xffffffffu, my_link, (p0 << 2) | 0u) +
+            __shfl_sync(0xffffffffu, my_link, (p1 << 2) | 1u) +
+            __shfl_sync(0xffffffffu, my_link, (p2 << 2) | 2u) +
+            __shfl_sync(0xffffffffu, my_link, (p3 << 2) | 3u);
+        const uint32_t c_row_int =
+            35u * __shfl_sync(0xffffffffu, my_dr, (p0 << 2) | p1) +
+            31u * __shfl_sync(0xffffffffu, my_dr, (p1 << 2) | p2) +
+            34u * __shfl_sync(0xffffffffu, my_dr, (p2 << 2) | p3) +
+            24u * __shfl_sync(0xffffffffu, my_dr, (p3 << 2) | p0);
+        uint32_t c_k16 = 0u;
+        if constexpr (W_K16 > 0u) {
+            c_k16 = W_K16 * (__shfl_sync(0xffffffffu, my_dc, (p0 << 2) | p2) +
+                             __shfl_sync(0xffffffffu, my_dc, (p1 << 2) | p3));
+        }
+        if (lane < 24u) s_u[s][lane] = c_link + c_row_int + c_k16;
+    }
+
+    // 2. Load the 15x16 pairwise K32 column distance tables (240 threads = 15*16).
+    if (tid < 240u) {
+        const unsigned s = tid >> 4;
+        const unsigned a = (tid >> 2) & 3u;
+        const unsigned b = tid & 3u;
+        const uint16_t va = uint16_t(s_qv[s] >> (16u * a));
+        const uint16_t vb = uint16_t(s_qv[s + 1u] >> (16u * b));
+        s_dc[s][(a << 2) | b] = __ldg(cols + size_t(va) * 4096u + vb);
+    }
+    __syncthreads();
+
+    // 3. Exact 16-step Viterbi DP in warp 0 (lanes 0..23 = state o2).
+    if (warp == 0u) {
+        if (lane < 24u) s_dp[0][lane] = s_u[0][lane];
+        __syncwarp();
+        const unsigned q0 = wire_s4_idx(lane < 24u ? lane : 0u, 0u);
+        const unsigned q1 = wire_s4_idx(lane < 24u ? lane : 0u, 1u);
+        const unsigned q2 = wire_s4_idx(lane < 24u ? lane : 0u, 2u);
+        const unsigned q3 = wire_s4_idx(lane < 24u ? lane : 0u, 3u);
+        for (unsigned s = 0u; s < 15u; ++s) {
+            uint32_t best = 0xffffffffu;
+            if (lane < 24u) {
+                const uint8_t* dc = s_dc[s];
+                #pragma unroll 4
+                for (unsigned o1 = 0u; o1 < 24u; ++o1) {
+                    const unsigned p0 = wire_s4_idx(o1, 0u), p1 = wire_s4_idx(o1, 1u);
+                    const unsigned p2 = wire_s4_idx(o1, 2u), p3 = wire_s4_idx(o1, 3u);
+                    const uint32_t e = W_K32 * (uint32_t(dc[(p0 << 2) | q0]) + uint32_t(dc[(p1 << 2) | q1]) +
+                                                uint32_t(dc[(p2 << 2) | q2]) + uint32_t(dc[(p3 << 2) | q3]));
+                    const uint32_t cand = ((s_dp[s & 1u][o1] + e) << 5) | o1;
+                    if (cand < best) best = cand;
+                }
+                s_par[s][lane] = uint8_t(best & 31u);
+                s_dp[(s + 1u) & 1u][lane] = (best >> 5) + s_u[s + 1u][lane];
+            }
+            __syncwarp();
+        }
+        const uint32_t end_key = (lane < 24u) ? ((s_dp[1][lane] << 5) | lane) : 0xffffffffu;
+        const uint32_t win_end = __reduce_min_sync(0xffffffffu, end_key);
+        if (lane == 0u) {
+            // Compute identity path cost to ensure strict improvement before writing.
+            uint32_t id_cost = s_u[0][0];
+            for (unsigned s = 0u; s < 15u; ++s) {
+                const uint8_t* dc = s_dc[s];
+                id_cost += s_u[s + 1u][0] + W_K32 * (uint32_t(dc[0]) + uint32_t(dc[5]) + uint32_t(dc[10]) + uint32_t(dc[15]));
+            }
+            if ((win_end >> 5) < id_cost) {
+                unsigned cur = win_end & 31u;
+                for (int s = 15; s >= 0; --s) {
+                    if (cur != 0u) {
+                        const uint64_t qv = s_qv[s];
+                        const uint64_t nv0 = (qv >> (16u * wire_s4_idx(cur, 0u))) & 0xffffull;
+                        const uint64_t nv1 = (qv >> (16u * wire_s4_idx(cur, 1u))) & 0xffffull;
+                        const uint64_t nv2 = (qv >> (16u * wire_s4_idx(cur, 2u))) & 0xffffull;
+                        const uint64_t nv3 = (qv >> (16u * wire_s4_idx(cur, 3u))) & 0xffffull;
+                        *reinterpret_cast<uint64_t*>(p + wire_k32_path_q(pid, unsigned(s), reverse) * 4u) =
+                            nv0 | (nv1 << 16) | (nv2 << 32) | (nv3 << 48);
+                    }
+                    if (s > 0) cur = s_par[s - 1][cur];
+                }
+            }
+        }
+    }
+}
+
+// Exact 2-color 32-quartet row-cycle circular S_4 Viterbi DP (layers 0..3, including W4).
+// All K32 column edges cross between parity=0 and parity=1; an exact K4/K8 cycle-energy check
+// guarantees strict monotonicity on layers 0..2 and global cycle optimality on layer 3 (W4).
+template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
+__global__ void __launch_bounds__(256)
+refine_wire_row_cycle_dp_kernel(const uint8_t* __restrict__ dist,
+                                const uint8_t* __restrict__ column_dist,
+                                uint16_t* __restrict__ perm,
+                                unsigned parity) {
+    const unsigned tid   = threadIdx.x;
+    const unsigned warp  = tid >> 5;
+    const unsigned lane  = tid & 31u;
+    const unsigned blk   = blockIdx.x; // 0..15
+    const unsigned layer = blockIdx.y; // 0..3
+    const bool has_col   = (layer < 3u) && (column_dist != nullptr);
+    const bool reverse   = (layer == 2u);
+
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const uint8_t* cols = has_col ? (column_dist + (size_t(layer) << 24)) : nullptr;
+
+    __shared__ uint64_t s_qv[32];
+    __shared__ uint32_t s_u[32][24];
+    __shared__ uint32_t s_uext[32][24];
+    __shared__ uint8_t  s_dr[32][16];
+    __shared__ uint8_t  s_par[31][24];
+    __shared__ uint32_t s_dp[8][2][24];
+    __shared__ uint32_t s_best_cost[24];
+    __shared__ uint8_t  s_best_last[24];
+    __shared__ uint8_t  s_win_ori[32];
+
+    if (tid < 32u) {
+        const unsigned q = blk * 64u + 2u * tid + parity;
+        s_qv[tid] = *reinterpret_cast<const uint64_t*>(p + q * 4u);
+    }
+    __syncthreads();
+
+    // 1. Compute unary costs U[s][0..23] and external-only U_ext[s][0..23] (4 steps per warp).
+    #pragma unroll
+    for (unsigned step_i = 0u; step_i < 4u; ++step_i) {
+        const unsigned s = warp + step_i * 8u;
+        const unsigned q = blk * 64u + 2u * s + parity;
+        const uint64_t qv_self = s_qv[s];
+        const unsigned j = (lane >> 2) & 3u;
+        const unsigned i = lane & 3u;
+        const uint16_t vj = uint16_t(qv_self >> (16u * j));
+        const size_t off = size_t(vj) * 4096u;
+
+        uint32_t my_k32 = 0u, my_k48 = 0u;
+        if (has_col) {
+            if constexpr (W_K32 > 0u) {
+                const unsigned same = q ^ 1u;
+                const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
+                const int delta     = (!internal && reverse) ? -49 : 15;
+                const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
+                const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
+                const uint64_t qv_same  = *reinterpret_cast<const uint64_t*>(p + same * 4u);
+                const uint64_t qv_other = valid ? *reinterpret_cast<const uint64_t*>(p + other * 4u) : 0ull;
+                uint32_t d_k32 = 0u;
+                if (lane < 16u) d_k32 = __ldg(cols + off + uint16_t(qv_same >> (16u * i)));
+                else if (valid) d_k32 = __ldg(cols + off + uint16_t(qv_other >> (16u * i)));
+                my_k32 = W_K32 * (d_k32 + __shfl_xor_sync(0xffffffffu, d_k32, 16));
+            }
+            if constexpr (W_K8 > 0u || W_K4 > 0u) {
+                uint32_t d_k84 = 0u;
+                if (lane < 16u) {
+                    if constexpr (W_K8 > 0u) d_k84 = W_K8 * __ldg(cols + off + uint16_t(s_qv[s ^ 4u] >> (16u * i)));
+                } else {
+                    if constexpr (W_K4 > 0u) d_k84 = W_K4 * __ldg(cols + off + uint16_t(s_qv[s ^ 2u] >> (16u * i)));
+                }
+                my_k48 = d_k84 + __shfl_xor_sync(0xffffffffu, d_k84, 16);
+            }
+        }
+
+        uint32_t raw_int = 0u;
+        if (j < i) {
+            const uint16_t vb = uint16_t(qv_self >> (16u * i));
+            if (lane < 16u) raw_int = __ldg(rows + off + vb);
+            else if (has_col && W_K16 > 0u) raw_int = __ldg(cols + off + vb);
+        }
+        const unsigned lo_ab = (j < i) ? j : i;
+        const unsigned hi_ab = (j < i) ? i : j;
+        const unsigned pair_idx = (lo_ab << 2) | hi_ab;
+        const uint32_t my_dr = __shfl_sync(0xffffffffu, raw_int, pair_idx);
+        const uint32_t my_dc = (has_col && W_K16 > 0u) ? __shfl_sync(0xffffffffu, raw_int, 16u | pair_idx) : 0u;
+
+        const unsigned ori = (lane < 24u) ? lane : 0u;
+        const unsigned p0 = wire_s4_idx(ori, 0u), p1 = wire_s4_idx(ori, 1u);
+        const unsigned p2 = wire_s4_idx(ori, 2u), p3 = wire_s4_idx(ori, 3u);
+        const uint32_t c_row_int =
+            35u * __shfl_sync(0xffffffffu, my_dr, (p0 << 2) | p1) +
+            31u * __shfl_sync(0xffffffffu, my_dr, (p1 << 2) | p2) +
+            34u * __shfl_sync(0xffffffffu, my_dr, (p2 << 2) | p3) +
+            24u * __shfl_sync(0xffffffffu, my_dr, (p3 << 2) | p0);
+        const uint32_t c_k16 = (has_col && W_K16 > 0u)
+            ? W_K16 * (__shfl_sync(0xffffffffu, my_dc, (p0 << 2) | p2) +
+                       __shfl_sync(0xffffffffu, my_dc, (p1 << 2) | p3)) : 0u;
+        const uint32_t c_k32 =
+            __shfl_sync(0xffffffffu, my_k32, (p0 << 2) | 0u) +
+            __shfl_sync(0xffffffffu, my_k32, (p1 << 2) | 1u) +
+            __shfl_sync(0xffffffffu, my_k32, (p2 << 2) | 2u) +
+            __shfl_sync(0xffffffffu, my_k32, (p3 << 2) | 3u);
+        const uint32_t c_k48 =
+            __shfl_sync(0xffffffffu, my_k48, (p0 << 2) | 0u) +
+            __shfl_sync(0xffffffffu, my_k48, (p1 << 2) | 1u) +
+            __shfl_sync(0xffffffffu, my_k48, (p2 << 2) | 2u) +
+            __shfl_sync(0xffffffffu, my_k48, (p3 << 2) | 3u);
+        if (lane < 24u) {
+            const uint32_t c_ext = c_row_int + c_k16 + c_k32;
+            s_uext[s][lane] = c_ext;
+            s_u[s][lane] = c_ext + c_k48;
+        }
+    }
+
+    // 2. Load the 32x16 pairwise row distance tables (2 passes of 256 threads = 512 entries).
+    #pragma unroll
+    for (unsigned k = 0u; k < 2u; ++k) {
+        const unsigned idx = tid + k * 256u;
+        const unsigned s = idx >> 4;
+        const unsigned a = (idx >> 2) & 3u;
+        const unsigned b = idx & 3u;
+        const uint16_t va = uint16_t(s_qv[s] >> (16u * a));
+        const uint16_t vb = uint16_t(s_qv[(s + 1u) & 31u] >> (16u * b));
+        s_dr[s][(a << 2) | b] = __ldg(rows + size_t(va) * 4096u + vb);
+    }
+    __syncthreads();
+
+    // 3. Circular Viterbi DP across all 24 start states s0 (3 start states per warp).
+    constexpr uint32_t kInf = 0x03ffffffu;
+    const unsigned q0 = wire_s4_idx(lane < 24u ? lane : 0u, 0u);
+    const unsigned q1 = wire_s4_idx(lane < 24u ? lane : 0u, 1u);
+    const unsigned q2 = wire_s4_idx(lane < 24u ? lane : 0u, 2u);
+    const unsigned q3 = wire_s4_idx(lane < 24u ? lane : 0u, 3u);
+    for (unsigned pass = 0u; pass < 3u; ++pass) {
+        const unsigned s0 = warp + pass * 8u;
+        if (lane < 24u) s_dp[warp][0][lane] = (lane == s0) ? s_u[0][s0] : kInf;
+        __syncwarp();
+        for (unsigned s = 0u; s < 31u; ++s) {
+            if (lane < 24u) {
+                const uint8_t* dr = s_dr[s];
+                uint32_t best = 0xffffffffu;
+                #pragma unroll 4
+                for (unsigned o1 = 0u; o1 < 24u; ++o1) {
+                    const uint32_t prev = s_dp[warp][s & 1u][o1];
+                    if (prev >= kInf) continue;
+                    const unsigned p0 = wire_s4_idx(o1, 0u), p1 = wire_s4_idx(o1, 1u);
+                    const unsigned p2 = wire_s4_idx(o1, 2u), p3 = wire_s4_idx(o1, 3u);
+                    const uint32_t e =
+                        3u * (uint32_t(dr[(p0 << 2) | q0]) + uint32_t(dr[(p1 << 2) | q1]) +
+                              uint32_t(dr[(p2 << 2) | q2]) + uint32_t(dr[(p3 << 2) | q3])) +
+                       11u * (uint32_t(dr[(p0 << 2) | q1]) + uint32_t(dr[(p1 << 2) | q2]) +
+                              uint32_t(dr[(p2 << 2) | q3]) + uint32_t(dr[(p3 << 2) | q0]));
+                    const uint32_t cand = ((prev + e) << 5) | o1;
+                    if (cand < best) best = cand;
+                }
+                s_dp[warp][(s + 1u) & 1u][lane] = (best >> 5) + s_u[s + 1u][lane];
+            }
+            __syncwarp();
+        }
+        uint32_t close_key = 0xffffffffu;
+        if (lane < 24u) {
+            const uint32_t prev = s_dp[warp][1][lane];
+            if (prev < kInf) {
+                const uint8_t* dr = s_dr[31];
+                const unsigned c0 = wire_s4_idx(s0, 0u), c1 = wire_s4_idx(s0, 1u);
+                const unsigned c2 = wire_s4_idx(s0, 2u), c3 = wire_s4_idx(s0, 3u);
+                const uint32_t e =
+                    3u * (uint32_t(dr[(q0 << 2) | c0]) + uint32_t(dr[(q1 << 2) | c1]) +
+                          uint32_t(dr[(q2 << 2) | c2]) + uint32_t(dr[(q3 << 2) | c3])) +
+                   11u * (uint32_t(dr[(q0 << 2) | c1]) + uint32_t(dr[(q1 << 2) | c2]) +
+                          uint32_t(dr[(q2 << 2) | c3]) + uint32_t(dr[(q3 << 2) | c0]));
+                close_key = ((prev + e) << 5) | lane;
+            }
+        }
+        const uint32_t best_close = __reduce_min_sync(0xffffffffu, close_key);
+        if (lane == 0u) {
+            s_best_cost[s0] = best_close >> 5;
+            s_best_last[s0] = uint8_t(best_close & 31u);
+        }
+    }
+    __syncthreads();
+
+    // 4. Reconstruct optimal cycle for the winning s0 in warp 0 (one fast replay for s_par).
+    if (warp == 0u) {
+        const uint32_t k0 = (lane < 24u) ? ((s_best_cost[lane] << 5) | lane) : 0xffffffffu;
+        const uint32_t best_s0_key = __reduce_min_sync(0xffffffffu, k0);
+        const unsigned win_s0 = best_s0_key & 31u;
+        if (lane < 24u) s_dp[0][0][lane] = (lane == win_s0) ? s_u[0][win_s0] : kInf;
+        __syncwarp();
+        for (unsigned s = 0u; s < 31u; ++s) {
+            if (lane < 24u) {
+                const uint8_t* dr = s_dr[s];
+                uint32_t best = 0xffffffffu;
+                #pragma unroll 4
+                for (unsigned o1 = 0u; o1 < 24u; ++o1) {
+                    const uint32_t prev = s_dp[0][s & 1u][o1];
+                    if (prev >= kInf) continue;
+                    const unsigned p0 = wire_s4_idx(o1, 0u), p1 = wire_s4_idx(o1, 1u);
+                    const unsigned p2 = wire_s4_idx(o1, 2u), p3 = wire_s4_idx(o1, 3u);
+                    const uint32_t e =
+                        3u * (uint32_t(dr[(p0 << 2) | q0]) + uint32_t(dr[(p1 << 2) | q1]) +
+                              uint32_t(dr[(p2 << 2) | q2]) + uint32_t(dr[(p3 << 2) | q3])) +
+                       11u * (uint32_t(dr[(p0 << 2) | q1]) + uint32_t(dr[(p1 << 2) | q2]) +
+                              uint32_t(dr[(p2 << 2) | q3]) + uint32_t(dr[(p3 << 2) | q0]));
+                    const uint32_t cand = ((prev + e) << 5) | o1;
+                    if (cand < best) best = cand;
+                }
+                s_par[s][lane] = uint8_t(best & 31u);
+                s_dp[0][(s + 1u) & 1u][lane] = (best >> 5) + s_u[s + 1u][lane];
+            }
+            __syncwarp();
+        }
+        if (lane == 0u) {
+            unsigned cur = s_best_last[win_s0];
+            s_win_ori[31] = uint8_t(cur);
+            for (int s = 30; s >= 0; --s) {
+                cur = s_par[s][cur];
+                s_win_ori[s] = uint8_t(cur);
+            }
+        }
+        __syncwarp();
+
+        // 5. Exact cycle energy comparison (lanes 0..31 = steps s = 0..31), including exact updated K4/K8.
+        const unsigned s = lane;
+        const unsigned os = s_win_ori[s];
+        const unsigned on = s_win_ori[(s + 1u) & 31u];
+        const uint8_t* dr = s_dr[s];
+        const unsigned a0 = wire_s4_idx(os, 0u), a1 = wire_s4_idx(os, 1u), a2 = wire_s4_idx(os, 2u), a3 = wire_s4_idx(os, 3u);
+        const unsigned b0 = wire_s4_idx(on, 0u), b1 = wire_s4_idx(on, 1u), b2 = wire_s4_idx(on, 2u), b3 = wire_s4_idx(on, 3u);
+        uint32_t e_new = s_uext[s][os]
+            + 3u * (uint32_t(dr[(a0 << 2) | b0]) + uint32_t(dr[(a1 << 2) | b1]) +
+                    uint32_t(dr[(a2 << 2) | b2]) + uint32_t(dr[(a3 << 2) | b3]))
+           + 11u * (uint32_t(dr[(a0 << 2) | b1]) + uint32_t(dr[(a1 << 2) | b2]) +
+                    uint32_t(dr[(a2 << 2) | b3]) + uint32_t(dr[(a3 << 2) | b0]));
+        uint32_t e_old = s_uext[s][0]
+            + 3u * (uint32_t(dr[0]) + uint32_t(dr[5]) + uint32_t(dr[10]) + uint32_t(dr[15]))
+           + 11u * (uint32_t(dr[1]) + uint32_t(dr[6]) + uint32_t(dr[11]) + uint32_t(dr[12]));
+        if (has_col) {
+            const uint64_t qvs = s_qv[s];
+            if constexpr (W_K4 > 0u) {
+                const unsigned s4 = s ^ 2u;
+                if (s < s4) {
+                    const uint64_t qv4 = s_qv[s4];
+                    const unsigned o4 = s_win_ori[s4];
+                    #pragma unroll
+                    for (unsigned k = 0u; k < 4u; ++k) {
+                        const uint16_t u_new = uint16_t(qvs >> (16u * wire_s4_idx(os, k)));
+                        const uint16_t v_new = uint16_t(qv4 >> (16u * wire_s4_idx(o4, k)));
+                        const uint16_t u_old = uint16_t(qvs >> (16u * k));
+                        const uint16_t v_old = uint16_t(qv4 >> (16u * k));
+                        e_new += W_K4 * uint32_t(__ldg(cols + size_t(u_new) * 4096u + v_new));
+                        e_old += W_K4 * uint32_t(__ldg(cols + size_t(u_old) * 4096u + v_old));
+                    }
+                }
+            }
+            if constexpr (W_K8 > 0u) {
+                const unsigned s8 = s ^ 4u;
+                if (s < s8) {
+                    const uint64_t qv8 = s_qv[s8];
+                    const unsigned o8 = s_win_ori[s8];
+                    #pragma unroll
+                    for (unsigned k = 0u; k < 4u; ++k) {
+                        const uint16_t u_new = uint16_t(qvs >> (16u * wire_s4_idx(os, k)));
+                        const uint16_t v_new = uint16_t(qv8 >> (16u * wire_s4_idx(o8, k)));
+                        const uint16_t u_old = uint16_t(qvs >> (16u * k));
+                        const uint16_t v_old = uint16_t(qv8 >> (16u * k));
+                        e_new += W_K8 * uint32_t(__ldg(cols + size_t(u_new) * 4096u + v_new));
+                        e_old += W_K8 * uint32_t(__ldg(cols + size_t(u_old) * 4096u + v_old));
+                    }
+                }
+            }
+        }
+        const uint32_t tot_new = __reduce_add_sync(0xffffffffu, e_new);
+        const uint32_t tot_old = __reduce_add_sync(0xffffffffu, e_old);
+        if (tot_new < tot_old && os != 0u) {
+            const uint64_t qv = s_qv[s];
+            const uint64_t nv0 = (qv >> (16u * a0)) & 0xffffull;
+            const uint64_t nv1 = (qv >> (16u * a1)) & 0xffffull;
+            const uint64_t nv2 = (qv >> (16u * a2)) & 0xffffull;
+            const uint64_t nv3 = (qv >> (16u * a3)) & 0xffffull;
+            *reinterpret_cast<uint64_t*>(p + (blk * 64u + 2u * s + parity) * 4u) =
+                nv0 | (nv1 << 16) | (nv2 << 32) | (nv3 << 48);
+        }
+    }
+}
+
 #if TPOW_LAP_ACTIVE
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 0
