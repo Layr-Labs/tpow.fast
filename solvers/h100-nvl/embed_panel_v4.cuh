@@ -514,7 +514,7 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*(kX1PanelSectors*4096u) + (g&1)*12288u;
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
