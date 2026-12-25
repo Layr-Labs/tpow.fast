@@ -462,11 +462,15 @@ embed_panel_v4_body(
             asm("" : "+r"(p_lim));
             #pragma unroll 1
             for (int p = 0; p < p_lim; ++p) {
+                int next_sector = 0;
 #if TPOW_FRONT_HOME
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
+                    using Sectors = tpow_schedule::InterleavedTriplets;
+                    const unsigned group = unsigned(r0) / 64u % 3u;
+                    next_sector = Sectors::delta(q, group);
+                    dst0 = y_panel + Sectors::row(q, group) * 4096u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
                 }
 #endif
@@ -514,7 +518,7 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576 + (g&1)*next_sector*4096;
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
