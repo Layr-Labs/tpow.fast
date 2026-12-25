@@ -7,6 +7,7 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
+#include "cuda_compat.cuh"
 #include <cute/arch/mma_sm90_gmma.hpp>
 
 #include <cstdint>
@@ -54,8 +55,7 @@ inline int make_tmap_sw64(CUtensorMap* out_tmap, const void* ptr,
                           CUtensorMapL2promotion l2p = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
-    cudaError_t err = cudaGetDriverEntryPointByVersion(
-        "cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status);
+    cudaError_t err = tpow_driver_entry("cuTensorMapEncodeTiled", &fn, &status);
     if (err != cudaSuccess || !fn || status != cudaDriverEntryPointSuccess) {
         std::fprintf(stderr, "embed_panel_v4: cuTensorMapEncodeTiled v12000 unavailable (%s)\n",
                      cudaGetErrorString(err));
@@ -168,7 +168,7 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
 __device__ __forceinline__ void tma_load_cta(
     uint32_t dst, const CUtensorMap* map, int32_t c0, int32_t c1, uint32_t bar, uint64_t hint) {
     asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "cp.async.bulk.tensor.2d." TPOW_LOCAL_SHARED ".global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
         "[%0], [%1, {%2, %3}], [%4], %5;"
         :: "r"(dst), "l"(map), "r"(c0), "r"(c1), "r"(bar), "l"(hint) : "memory");
 }
@@ -290,7 +290,12 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false>
+// Reserve the second consumer warpgroup for the independent trailing rows.
+// The input producer still owns every PRG block of the ordinary visits.
+struct FullEmbedding {
+    static constexpr bool active = false;
+};
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false, class Work = FullEmbedding>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -300,7 +305,7 @@ embed_panel_v4_body(
     int M_rows,
     int M_tiles,
     int x0_row_base,
-    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {})
+    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {}, Work work = {})
 {
     using namespace detail;
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2 || OnlineChunks == 4));
@@ -312,8 +317,8 @@ embed_panel_v4_body(
     constexpr int BM = 128, BN = 256, NC = 16 / CN;
     constexpr uint32_t A = BM * 64, B = BN * 64;
     constexpr uint32_t W_OFF = kXSlots * A;
-    constexpr uint32_t BAR = W_OFF + NC * B, BIAS_OFF = BAR + 256;
-    static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
+    constexpr uint32_t BAR = W_OFF + (Work::active ? 2 : NC) * B, BIAS_OFF = BAR + 256;
+    static_assert(Work::active || BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
     const int first = OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
     const int stride = OnlineChunks ? 2 : gridDim.x / CN;
     if (first >= M_tiles) return;
@@ -339,12 +344,17 @@ embed_panel_v4_body(
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(full_bar + s * 8) : "memory");
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 2;" :: "r"(empty_bar + s * 8) : "memory");
         }
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(weights) : "memory");
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(weights), "r"(NC * B) : "memory");
-        #pragma unroll
-        for (int p = 0; p < NC; ++p)
-            tma_load_cta(base + W_OFF + p * B, tmap_w0, 0, output_panel(p) * BN, weights, 0x14F0000000000000ULL);
+        if constexpr (Work::active) {
+            static_assert(NearX && OnlineChunks == 4 && kXSlots == 8);
+            work.init(weights);
+        } else {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(weights) : "memory");
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(weights), "r"(NC * B) : "memory");
+            #pragma unroll
+            for (int p = 0; p < NC; ++p)
+                tma_load_cta(base + W_OFF + p * B, tmap_w0, 0, output_panel(p) * BN, weights, 0x14F0000000000000ULL);
+        }
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
@@ -353,7 +363,24 @@ embed_panel_v4_body(
     asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_full_base)  : "r"(full_bar),  "r"(col ^ 1));
     asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_empty_base) : "r"(empty_bar), "r"(col ^ 1));
     const int n_steps = (M_tiles - first + stride - 1) / stride;
-    if (wg == 2) {
+    if constexpr (Work::active) {
+        if (wg == 2) {
+            // Complete the deferred work on WG2 before taking the
+            // independent products. The host only defers whole bundles.
+            if (prev.input) {
+                for (int step=0; step<n_steps+3*int(work.extra); ++step) {
+                    asm volatile("barrier.sync 3, 128;" ::: "memory");
+                    const unsigned run = (step/kRunPeriod)*4u + 2u*first + col;
+                    auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
+                    reduce_digest(prev, run, unsigned(step%kRunPeriod), sy, unsigned(tid-256));
+                }
+            }
+            work.hidden(base, unsigned(2 * first + col));
+        } else {
+            work.embed(base, tmap_w0, cached, y_panel, full_bar, rem_empty_base,
+                       produced, consumed, unsigned(first), unsigned(col), input, rem_full_base);
+        }
+    } else if (wg == 2) {
         const unsigned q = unsigned(tid - 256) + unsigned(col) * 128u;
         const unsigned off = q * 32u;
         const unsigned sw_off = off ^ ((off >> 3) & 48u);
