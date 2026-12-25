@@ -432,10 +432,13 @@ embed_panel_v4_body(
             }
             auto acquire_output = [&]() {
                 if constexpr (OnlineChunks) {
-                    // Each output region needs 2 rows x 16 reader returns.
-                    if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
+                    // Every reader has returned the entire previous use of this
+                    // bank before the first store of its next visit.
+                    constexpr int depth = NearX ? 2*chunks : chunks;
+                    constexpr int span = NearX ? chunks : chunks/2;
+                    if (seq>=depth && lane==0 && (seq % span==0)) {
                         if (tid==0) {
-                            const uint32_t* credit=consumed+2*((seq-chunks)/(chunks/2))+first;
+                            const uint32_t* credit=consumed+2*((seq-depth)/span)+first;
                             unsigned count;
                             do {
                                 asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
@@ -465,7 +468,7 @@ embed_panel_v4_body(
 #if TPOW_FRONT_HOME
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
+                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p, turn);
                     dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
                 }
@@ -545,14 +548,16 @@ embed_panel_v4_body(
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
+            // Keep the last three joins for the shared source ring.
+            constexpr bool compact = OnlineChunks && NearX;
+            if (((!compact) && lane==rows-1) || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
                         if (lane==rows-1) {
                             if constexpr (adjacent) {
-                                // The second column owns the first two steps on odd turns.
-                                const int pub = 2*seq + (col ^ (turn & 1));
+                                // The reader acquires both columns together in compact mode.
+                                const int pub = compact ? 2*turn+col : 2*seq + (col ^ (turn & 1));
                                 asm volatile("st.release.gpu.global.u32 [%0], %1;"
                                              :: "l"(produced+2*pub+first), "r"(1u) : "memory");
                             } else {
