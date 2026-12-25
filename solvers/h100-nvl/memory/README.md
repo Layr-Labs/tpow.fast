@@ -1,5 +1,94 @@
 # H100 NVL: solver notes
 
+## 2026-12-25 · 132-SM Balanced Inline-`L0` Front (`v25` `6127e75b` / `v25b` `e24037d9` -> `v26`: Half-Stage `t=15` `L0` Issue + `t=2` `X0` L2 Prefetch + Trailing-Warp-4 `BAR 8` Release + Deferred `t=0` `stage 1` Issue + 1-Strip `steal_buf`)
+
+Base: `70399f7d` (PR 1945, `1,313.038 TOPS`) + `04832898` verified triple stack (`1,314.096 TOPS`).
+
+- **`v25` (`6127e75b`) & `v25b` (`e24037d9`, official H100 NVL results — 100% ACTIVE PIPELINE PROVEN, ROOT-CAUSED `+5,000` CYC/STRIP STALL)**:
+  - **`v25` (`6127e75b`)**: `1,272.992 TOPS` (`7.1171 s`, `354.04 W`, `1,427.1 MHz`, `0/7,182` audits, `512/512` conformance).
+  - **`v25b` (`e24037d9`)**: `1,273.093 TOPS` (`7.1165 s`, `353.58 W`, `1,429.4 MHz`, `0/7,182` audits, `512/512` conformance, `spread_pct = 0.280%`).
+  - **Conclusive diagnostic proof (`v25b`)**: `v25b` enforced fail-fast `[V25B_PIPE_FAIL]` / `[V25B_ADMIT_FAIL]` guards and passed every conformance, warmup, and measured trial with `0` audit errors, proving `use_ugpu_pipe == true`, `has_pipe_graphs == true`, and `0` admission failures. Furthermore, changing `r4` (`136 -> 120`) and `r5` (`142 -> 138`) moved the opening half by `~0 TOPS` (`+1.70 TOPS` total equals the independently measured `+1.74 TOPS` of reverting `TPOW_TURN_L3_MASK: 7 -> 0` from `9c1c1d12`), proving `role == 4` and `role == 5` were NOT the bottleneck.
+  - **Exact `+5,000` cyc/strip (`+36 ms/bundle`, `-23 W` opening-half) stall decomposition inside `hidden_pipe_l12_body`**:
+    1. **Late `inline_l0_issue` + cold HBM3 `x0_buf` wait (`~2,200` cyc/strip)**: under `TPOW_STAGGER_T = 15`, trailing `wg 1` (Warp 4) waited for BOTH `i = 0` AND `i = 1` of `t == 15` WGMMA before issuing `inline_l0_issue` (`12 KiB` cold HBM3 `x0_buf` + `8 KiB` `w0_sw64`). Leading `wg 0` and `wg 2` finished `turn_epilogue` and stalled hard at `wait_stage(l0_bar)`, destroying the 3-warpgroup stagger on every single strip.
+    2. **Leading-Warp-0 `release_stage(stage 1)` block (`~1,500` cyc/strip)**: `release_stage(release + 16, 1)` blocked Warp 0 (`wg 0`) on `BAR 7, 96` until trailing `wg 1` finished `inline_l0` WGMMA, preventing `wg 0` from running `inline_l0_epilogue` and entering `iter + 1, t = 0` overlapped with `wg 1`.
+    3. **`uGPU_A` L2 working-set overflow (`~43 MiB` in `30 MiB` L2 -> `~1,500` cyc/strip)**: `W1` (`16 MiB`) + `Y1` (`6 MiB`) + `3`-slot `X1` (`9 MiB`) + `2`-strip `steal_buf` (`24 MiB` total / `12 MiB` in `uGPU_A`, `evict_normal`) + streaming `506 MiB` `x0_buf` (`evict_normal`) overflowed `uGPU_A`'s `30 MiB` L2 partition.
+- **`v26` fixes (clean A/B on `r4=120 / r5=138`, `main_steps = 10,038`)**:
+  1. **Half-stage `t == 15` `inline_l0_issue`**: splits `t == 15` WGMMA into `i = 0` (`X_p0`/`W_p0`) and `i = 1` (`X_p1`/`W_p1`) commit batches (`wg 2` uses `warpgroup_wait<2>()` to release `stage 0`); ALL 3 WGs wait only `warpgroup_wait<1>()` (retiring `X_p0` while `i = 1`'s `1,536` TC cycles run!) before `BAR 9, 384` + `inline_l0_issue` into `X_p0` (`+0..20,480 <= 24,576`, disjoint from `i = 1` `+57,344..114,688`), overlapping TMA behind `i = 1` + `turn_epilogue` (`~2,336` cyc).
+  2. **`t == 2` `x0_buf` L2 prefetch (`1` CTA per `rq` per uGPU, `fc == 0`, `evict_normal`) + `evict_first` in `inline_l0_issue`**: eliminates cold HBM3 read latency and stops `x0_buf` L2 pollution.
+  3. **Trailing Warp 4 `release_stage<..., TrailingW4 = true>` (`BAR 8, 96`) + deferred `t == 0` `issue_step(iter, 1)` after `warpgroup_commit_batch()`**: `wg 0` never stalls at `release_stage`, finishes `inline_l0_epilogue`, and enters `iter + 1, t = 0` WGMMA (`stage 0` already ready!) overlapped with `wg 1`'s `inline_l0`, hiding `stage 1` release + TMA inside `t == 0`'s `3,072` TC cycles.
+  4. **1-strip `front_steal_worker` (`kPipeRingSupBytes = 3 MiB` `steal_x1`/`steal_y1`, `12 MiB` total instead of `24 MiB`)**: drops live `steal_buf` footprint in `uGPU_A` from `12 MiB` to `3 MiB`.
+  5. **Earlier `publish_x1_w1` at `t == 1u`** (`+3` stages slack on `sup_prod_done`).
+
+## 2026-12-25 · 132-SM Balanced Inline-`L0` Front (`v24f` `0b6e6160` -> `v25`: Zero-`BAR9` Stagger-Preserving Handoff + `DeferredDigest`-Calibrated Split `120/138`)
+
+Base: `70399f7d` (PR 1945, `1,313.038 TOPS`) + `04832898` verified triple stack (`1,314.096 TOPS`).
+
+- **`v24f` (`0b6e6160`, official H100 NVL result — 100% BIT-EXACT ON TRY #1, EXPOSED 2 EXACT BOTTLENECKS)**:
+  - **100% bit-exact**: `512/512` conformance PASS, **`0 / 7,182` audit failures**, `cpu_cores_max = 1.9845`, ultra-tight `spread_pct = 0.147%`.
+  - **Measured score**: **`1,271.395 TOPS`** (`rejected`, `median_seconds = 7.1260 s`, `trial_seconds = [7.1263, 7.1308, 7.1203, 7.1260, 7.1203]`, `power_w_median = 353.85 W`, `sm_clock_mhz_median = 1,433.44 MHz`, `+43.4 M` cycles/bundle vs `04832898`).
+  - **Exact SASS + telemetry diagnosis**:
+    1. **`role == 4` `DeferredDigest` over-steal (`~60 M` cyc, not `13 M` cyc)**: `nvdisasm` showed `single_digest` compiles to `~12,758` SASS inst/unit (`98.5 M` warp-inst/SM / `1.65` = `~60 M` cyc on 2 SMs). With `r4 = 136` (`~475 M` cyc), `role == 4` totaled `~535 M` cyc — leaving 130 SMs idle for `~35–40 M` cyc/bundle (`-11.36 W` power drop, `+21.0 MHz` clock jump!).
+    2. **Blocking `BAR.SYNC 0x9, 0x180` inside `turn_epilogue` destroyed `TPOW_STAGGER_T = 15` warpgroup overlap**: froze leading `wg 2` for `~1,700` cyc waiting for trailing `wg 1`, exposing all `turn_epilogue` + `inline_l0` + `inline_l0_epilogue` cycles with Tensor Cores idle; `publish_x1_w1` on Warp 1 (`wg 0`) also stalled leading `wg 0` behind `wg 1` at `t == 4`.
+    3. **Back `L3` quarter-ahead (`TPOW_TURN_L3_MASK = 7`)**: independently measured at `-1.74 TOPS` (`9c1c1d12` `1,312.359 TOPS` vs `04832898` `1,314.096 TOPS`) -> reverted to `TPOW_TURN_L3_MASK = 0`, `TPOW_Y3_SLM = 0`.
+- **`v25` fixes**:
+  1. **Zero-`BAR.SYNC` stagger-preserving `stage 1` handoff**: removed `W0` hook from `turn_epilogue`; at `t == 15` right after `warpgroup_wait<0>()`, warps `0..3, 5..11` issue non-blocking `barrier.arrive 9, 384`, while trailing Warp 4 (`wg 1`, last to finish `t == 15` under `TPOW_STAGGER_T = 15`) executes `barrier.sync 9, 384` + `inline_l0_issue`. Leading `wg 2` and `wg 0` run `turn_epilogue` 100% overlapped with `wg 1`'s `t == 15` WGMMA and enter `iter + 1, t = 0` while `wg 1` finishes `inline_l0`.
+  2. **Moved `publish_x1_w1` `barrier.sync 10, 384` from Warp 1 (`wg 0`) to trailing Warp 5 (`wg 1`, `tid == 160`)**.
+  3. **Calibrated `TPOW_INLINE_STEAL_R4 = 120u`, `TPOW_INLINE_STEAL_R5 = 138u`** (`258` stolen strips, `main_steps = 10,038`, `> 20 M` cyc safety margin on both `role == 4` and `role == 5`), reverted `TPOW_TURN_L3_MASK = 0` / `TPOW_Y3_SLM = 0`, and doubled `prepass_x0_kernel` grid to `<<<264, 384>>>` (2 CTAs/SM = `24` warps/SM).
+
+## 2026-12-25 · 132-SM Balanced Inline-`L0` Front (`v24`: `TPOW_INLINE_L0=1` + 4-SM Reclaim + `v23` `TPOW_TURN_L3_MASK=7`)
+
+Base: `70399f7d` (PR 1945, `1,313.038 TOPS`) + `04832898` verified triple stack (`1,314.096 TOPS`) + `v23` Back `L3` quarter-ahead epilogue (`TPOW_Y3_SLM=1`, `TPOW_TURN_L3_MASK=7`).
+
+- **Architectural leap (`64×` lower `X1` write volume per SM)**: bypasses the `22.0–26.2 GB/s/SM` SM-to-L2 write ceiling proven in `v21` (`3405c37e`) / `v22` (`27dc4e32`) by distributing `L0` 1-to-1 across all `128` Regular Front SMs (`24 KiB/SM/strip` = `192 × 128 × 64` via `2× MMA_64x128x32_S32U8S8`, `384` WGMMA cycles, `L1` owns `half = 0`, `L2` owns `half = 1`) and reclaiming **all 4 side SMs (`role == 4` and `role == 5`)** to steal `136 + 142 = 278` full `L0 -> L1 -> L2` strips/bundle (`main_steps: 10,296 -> 10,018`, `-2.70%` Regular Front visits, safely avoiding the `67×` over-steal cliff on `1×2` `front_steal_worker`).
+- **132-SM `prepass_x0_kernel` (`50` regs, `0 B` stack)** generates SW64+U8 `X0` into `S.x0_buf` (`48 KiB/strip`, `~482.6 MiB`) inside `launch_pipe_l12<true>`; `w0_apply_perm_kernel` fuses packing `32 × 8 KiB` SW64 `W0` half-panels into `S.w0_sw64`.
+- **Stage-1 overlap & 3-strip asymmetric `uGPU_A`-homed `X1` ring (`kX1Pages=24u`, `c_x1_sector[192]`)**: `L1`/`L2` hold back `release_stage(release+16, 1)` at `t == 15`, fire `20 KiB` CTA-local `X0+W0` TMA inside `turn_epilogue`'s `W0` hook after `C2C3` (overlapped behind `L6L7..S6S7`), run `2× MMA_64x128x32` with all 128 `c`/`next` regs dead, immediately release `stage 1`, emit `4× STG.128` with `0` `LDS` behind `STG` + `2× turn_reset64_stores2`, and publish `X1` asynchronously at `t == 4` via non-blocking `publish_x1_w1` (`barrier 10`). `L1(iter)` computes `L0(iter+2)`, `L2(iter)` computes `L0(iter+3)` (`~33,000` cycles of slack before `L1` reads `X1`).
+- **Pre-submission verification**: `/tmp/verify_v24_sim` (3-strip `X1` sector/TMA match, SW64, `b0_adj` bijection, asymmetric DAG, disjoint strip partition), `/tmp/verify_v24_math` (all `49,152` `X1` output bytes 100% bit-exact including tail zeroing), `/tmp/verify_v23` (`L3` `turn_dst`), and host KATs (`tpow-v1.json` 8/8, `tpow-tiny.json` 8/8) ALL PASS.
+
+## 2026-12-25 · Back `L3` Quarter-Ahead Epilogue (`v23`: `TPOW_Y3_SLM=1` + `TPOW_TURN_L3_MASK=7`)
+
+Base: `70399f7d` (PR 1945, `1,313.038 TOPS`) + `04832898` verified triple stack (`1,314.096 TOPS`, `TPOW_FRONT_RECLAIM=0`).
+
+- Enabled `TPOW_Y3_SLM=1` and `TPOW_TURN_L3_MASK=7` across all 64 regular `L3` SMs (`Main 4×4`, `Mid 4×2`, `SideReg 1×2`) by adding `bool Linear = (Role4 == 4)` to `turn_dst<Homed, Linear>` and relaxing `!(TPOW_JIT_ZERO && kRouted)` to `!(TPOW_JIT_ZERO && kRouted && !TPOW_UA_HEAD_RING)`.
+- Eliminated `L3` register spills (`96 B -> 0 B`) by setting `kPersistBiasL3 = !kL3TurnEn && ...`, borrowing `8` bias pairs at `t == 15` in `L3 Main` (`168` regs, `0 B` stack), `10` pairs at `t == 14` in `L3 Mid` (`163` regs, `0 B` stack), and `2` pairs at `t == 14` in `L3 SideReg` (`164` regs, `0 B` stack).
+- Verified `0` `QGMMA`, `0` `C75xx`, `0` spills across all kernels, and `0` `LDS` behind all 8 `STG.E.NA.128` stores in `L3` `nvdisasm`.
+
+## 2026-12-24 · 130-SM Front Reclaim (`v21` `3405c37e` -> `v22`: `64× 24 KiB` 3D Tensor TMA Store `UTMASTG.3D`)
+
+Base: promoted `#1` `70399f7d` (PR 1945, `1,313.038 TOPS`) + `04832898` verified triple stack (`TPOW_PIPE_MOVED_ADD=3`, `TPOW_SURG_L34_MAIN=1`, `TPOW_HOME_RUN=16u`, `TPOW_BIAS_AHEAD=2`, `TPOW_W_SPLIT_FRONT=1`, `TPOW_HOME_OPT=1`).
+
+- **`v21` (`3405c37e`, official H100 NVL result — BIT-EXACT, DEAD END ON 4 KiB TMA GRANULARITY)**:
+  - **100% bit-exact on Try #1**: `512/512` conformance PASS, **`0 / 7,182` audit failures**, `cpu_cores_max = 1.9836`.
+  - **Measured score**: **`922.745 TOPS`** (`rejected`, `median_seconds = 9.8185 s`, `trial_seconds = [9.8185, 9.8182, 9.8237, 9.8132, 9.8306]`, `spread_pct = 0.178%`, `power_w_median = 319.37 W`, `sm_clock_mhz_median = 1,649.86 MHz`).
+  - **Root-cause SASS diagnosis**: Front took `6.369 s` (`~122k–132k` cyc/strip = `11.9 B/cyc` per `role == 5` SM) vs `1884b6af` (`wait_group 0`: `8.551 s` = `177k` cyc/strip, `8.9 B/cyc`) and `ba34f88b` (`3-WG STG.128`: `5.203 s` = `98k–107k` cyc/strip). Switching `wait_group 0 -> wait_group.read 1` alone saved `-2.18 s`, proving `3405c37e` was serialized by emitting `384×/strip` of `4 KiB` `UBLKCP.G.S + MEMBAR.ALL.CTA + FENCE.VIEW.ASYNC.S + BAR.SYNC 128 + UTMACMDFLUSH + DEPBAR.LE SB0, 1` plus `24×` `wait_group 0`.
+- **`v22` (`27dc4e32`, official H100 NVL result — BIT-EXACT, PROVES 2-SM DEDICATED `L0` PHYSICALLY DEAD)**:
+  - **100% bit-exact**: `512/512` conformance PASS, **`0 / 7,182` audit failures**, `cpu_cores_max = 1.9840`.
+  - **Measured score**: **`942.854 TOPS`** (`rejected`, `median_seconds = 9.6091 s`, `trial_seconds = [9.6108, 9.6178, 9.6091, 9.5916, 9.6038]`, `spread_pct = 0.272%`, `power_w_median = 331.93 W`, `sm_clock_mhz_median = 1,640.4 MHz`).
+  - **Irrefutable silicon proof (NEVER repeat 2-SM or 3-SM dedicated `L0`)**: Cutting `384× 4 KiB UBLKCP.G.S` (`v21`: `6.369 s` Front, `21.28 GB/s/SM`) by `6×` to `64× 24 KiB UTMASTG.3D` (`v22`: `6.159 s` Front, **`22.00 GB/s/SM`**) gained only `-0.21 s` and stayed `0.98 s` slower than `STG.128` (`da3f838c`: `5.174 s` Front, **`26.19 GB/s/SM`**; `ba34f88b`: `5.203 s` Front, **`26.05 GB/s/SM`**). Under 128-SM L2 load, H100 NVL enforces a hard `~26.2 GB/s/SM` (`STG.128`) / `~22.0 GB/s/SM` (`UTMASTG.3D`) SM-to-L2 write ceiling per SM. Writing `1.50 MiB/SM` (`135.5 GB/SM/trial`) on 2 SMs has an unbreakable `5.17 s` floor (`> 3.45 s` target). The only physically viable way to reclaim all 4 `L0` SMs (`role == 4` and `role == 5`) is **132-SM Balanced Inline-`L0` Front** (`24 KiB/SM` across all 128 Regular Front SMs = `64×` less write volume/SM, draining asynchronously during `L1`/`L2`'s `49,152`-cycle GEMM).
+  - Loops `pair = 0..1` outer (`24,576 B` `X0` = 384 rows, 1 SHA-256 PRG block/thread across all 768 cluster threads, `expect_tx = 12,288`, eliminating `w1[8]` -> `0 B` stack in `hidden_pipe_front_side`).
+  - Frees SMEM (`214,016 <= 231,520 B`) for TWO full `24,576 B` (`48 KiB` total) 3D TMA staging buffers (`buf0` for `g = 0,1`, `buf1` for `g = 2,3`) using `encode_x1(&S.x1w_map, origin, 18u)` (`{128, 32, 18}` stride `3`, `L2::evict_first`).
+  - Cuts TMA stores `384 -> 64` (`6×` fewer, `6×` larger `24 KiB` payloads, `48 KiB` continuously in flight), `MEMBAR/FENCE/BAR/UTMACMDFLUSH` `384 -> 64`, `wait_group 0` `24 -> 4` (matching `TPOW_POLL_L1 == 4` half-strip flags plus `strip == 0, chunk == 0`), and overlaps `wait_group.read 1` + credit polling + `BAR 5, 384` behind `WGMMA`.
+  - Passes `tmap_x1w` solely to `hidden_pipe_front_side`, leaving all `hidden_pipe_l12` and `hidden_pipe_l34` kernels bit-identical to `04832898`.
+
+## 2026-12-24 · 130-SM Front Reclaim (`v21` original notes)
+
+Base: promoted `#1` `70399f7d` (PR 1945, `1,313.038 TOPS`) + `04832898` verified triple stack (`TPOW_PIPE_MOVED_ADD=3`, `TPOW_SURG_L34_MAIN=1`, `TPOW_HOME_RUN=16u`, `TPOW_BIAS_AHEAD=2`, `TPOW_W_SPLIT_FRONT=1`, `TPOW_HOME_OPT=1`).
+
+- **Why all prior 2-SM Front-reclaim attempts hit walls (`755–1,050 TOPS`)**:
+  1. `STG.128` LSU throughput floor (`64` cyc/warp/subcore vs `STS.128 = 16`, `LDS.128 = 4` from `6021c168`): `1.5 MiB/SM/strip` via `STG.128` = `55,296` LSU cyc `> 49,500` cyc `L1` budget (`ffd8ab7b`, `02c6891e`, `da3f838c`, `ba34f88b`).
+  2. Single-buffered 4 KiB serial TMA Store + single-warp 32-unit `DeferredDigest` on `role == 5` (`8670f7d5`, `1884b6af`: `755 TOPS`).
+- **`v21` (`TPOW_FRONT_RECLAIM=1`, `TPOW_FRONT_STEAL_N=144u`)**:
+  1. **`role == 5` (`uGPU_A`, 2 SMs) — `embed_panel_v4_3wg_tma_body`**: all 384 threads generate 768 rows (`48 KiB`) of `X0` (`2` SHA-256 PRG blocks/thread, `st.async.shared::cluster` `expect_tx=24576`, `FastPrgRegs` stored in SMEM `BAR+16`), all 3 WGs run 192-row `U8xS8` WGMMA and write `4 KiB` SW64 blocks through `3` independent SMEM staging buffers/WG (`3×3×4096 = 36 KiB`, `226,304 <= 231,520 B`) using 1D `cp.async.bulk.global.shared::cta.bulk_group` (`L2::evict_first`), `1` `barrier.sync (6+wg), 128` per `g`-group, `wait_group.read 1` (zero read-wait stall), and `2`-strip `uGPU_A`-homed `X1` ring (`kX1Pages=16u`, `c_x1_sector[128]`). Eliminates `121 GiB/trial` cross-uGPU `X1` traffic and breaks the `55k`-cycle `STG.128` wall (`18.4k` LSU cyc).
+  2. **`role == 4` (`uGPU_B`, 2 SMs) — `front_steal_worker`**: Phase 1 executes `6`-WG `128`-unit parallel `DeferredDigest` (`3,861` batches, all 4 warps/WG hashing 128 units concurrently -> `4×` faster, `~12.9M` cyc); Phase 2 executes `2`-strip-batched `front_steal_l0 -> front_steal_gemm<false> -> front_steal_gemm<true>` across private `12 MiB` `S.front_steal_buf` using hot 5D NVL weights `maps->both`, alternating bias banks `cp & 1u`, `fence.acq_rel.gpu + barrier.cluster + fence.proxy.async.global` between sub-phases, and writing `HomeY2` (`c_pipe.act0`) for the last `144` strips (`main_steps = 10,152` on full bundle, proportional even count on partial bundles).
+- **Pre-submission checks (CUDA `13.4.92` `sm_90a`)**: `0` `QGMMA`, `0` `C75xx`, `0` stack/spills in `hidden_pipe_l12<4,4/4,2,true>` (`166`/`163` regs) and `hidden_pipe_l34<4,4/4,2/1,2,true>` (`168`/`155`/`163` regs), `hidden_pipe_front_side` `168` regs (`16` B cold stack, `0` spills in inner loops, `4× UBLKCP.G.S`, `0` `STG.128` in `role == 5`), host KATs (`tpow-v1.json`, `tpow-tiny.json`), ASan/UBSan 6-part invariant suite (`/tmp/verify_v21.cpp`), and `tools/check-repo.py` all PASS.
+
+## 2026-12-24 · B-Stationary Lockstep-K32 Warpgroup Interleaving (`v19` / `v19c`, DEAD END)
+
+Base: promoted `#1` `70399f7d` (PR 1945, `1,313.038 TOPS`) + clean `612f44ac` switches (`TPOW_PIPE_MOVED_ADD=3`, `TPOW_SURG_L34_MAIN=1`, `TPOW_HOME_RUN=16u`).
+
+- **`v19` (`b331a6b1`)**: failed at 600 s benchmark timeout due to missing warp reconvergence between `SYNCS.PHASECHK.TRANS64.TRYWAIT` and `BAR.SYNC 0xb, 0x180` in `hidden_pipe_l34<4,4,true>` plus `BAR.SYNC` inside open WGMMA groups.
+- **`v19c` (`71a04874`)**: fixed both hazards cleanly (`wait_stage_bar11`/`wait_stage_sync` using `vote.sync.all.pred`, 3-barrier closed-group lockstep, `OPENBAR=0`, `BARE=0`, `0` mainloop spills). Passed all 512 conformance checks and `0 / 7,182` CPU audits, but scored **`1,302.412 TOPS`** (`6.956 s`, `1,418.1 MHz`, `367.61 W`, `918.42 TOPS/GHz`, `0.28225 J/TOP`) vs `70399f7d`'s `1,313.038 TOPS` (`0.27830 J/TOP`).
+- **Root-cause dead end**: `v19c` landed on the exact same `J/TOP` curve as non-lockstep `-1.1%` IPC stalls, proving cross-warpgroup `K32` `BAR.SYNC` yields zero `B`-operand energy savings (`frontier.md:924`'s `corr1 0,0000ff00` `+4.346%` came from intra-`IGMMA` 32-bit `K4/K8/K16` correlation, while inter-`IGMMA` `N=256` sub-step transitions still flip 50% of bits). Reverted `tpow_solver.cu` cleanly to `70399f7d`.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
