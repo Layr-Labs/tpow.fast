@@ -153,7 +153,12 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
+// The four row groups use 20 positions each with 12 shared.
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
+constexpr unsigned kY1Prefix = 12u;
+#else
 constexpr unsigned kY1Prefix = 10u;
+#endif
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;
