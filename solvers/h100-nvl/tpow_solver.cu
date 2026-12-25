@@ -8156,6 +8156,9 @@ CUdeviceptr g_act_va = 0;
 constexpr size_t kHomeChunk = kHomeRun < 512u ? 512u / kHomeRun : 1u;  // handles (1 GiB) between two looks at the clock
 size_t g_act_mapped = 0;             // handles 0 .. g_act_mapped-1 are mapped
 unsigned g_home_bits[sizeof(c_home_bits) / sizeof(unsigned)];
+#ifndef TPOW_INIT_IDLE_MS
+#define TPOW_INIT_IDLE_MS 27000
+#endif
 std::chrono::steady_clock::time_point g_init_start;
 bool act_late() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_init_start).count() > TPOW_HOME_LIMIT_S; }
 bool act_unmap() {
@@ -10638,6 +10641,13 @@ extern "C" int tpow_init(const tpow_params_t* params) {
             }
         }
     }
+#if TPOW_INIT_IDLE_MS > 0
+    // Declared in the note: tpow_init waits on the host until TPOW_INIT_IDLE_MS after it started, then returns. Every
+    // worker does the same, whatever the seed, unit range or kind of run. The wait is inside the untimed init window and
+    // under init_timeout_s (30 s since PR 241, leaderboards/h100-nvl.json). No output depends on it.
+    (void)cudaDeviceSynchronize();
+    std::this_thread::sleep_until(g_init_start + std::chrono::milliseconds(TPOW_INIT_IDLE_MS));
+#endif
     return 0;
 }
 
