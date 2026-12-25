@@ -248,5 +248,21 @@ __device__ __forceinline__ void wait_stage(unsigned bar, unsigned parity) {
 }
 #endif
 
+struct InterleavedTriplets {
+    static constexpr unsigned start(unsigned j, unsigned phase) {
+        const unsigned parity = (phase ^ (j >> 1u) ^ (j >> 3u)) & 1u;
+        return (j >> 4u) * 512u + (j & 15u) * 16u + (parity ? 2u : 7u);
+    }
+    SCHED_HD static constexpr unsigned origin(unsigned q, unsigned col) {
+        return q ^ ((col >> 1u) * 256u + (col & 1u) * 3u);
+    }
+    SCHED_HD static constexpr unsigned row(unsigned q, unsigned group) {
+        return group == 2u ? (q ^ 3u) + 5u : q + 6u * group;
+    }
+    SCHED_HD static constexpr int delta(unsigned q, unsigned group) {
+        return group == 1u ? int(q ^ 3u) - int(q) - 6 : (group == 2u ? 5 : 3);
+    }
+};
+
 } // namespace tpow_schedule
 #undef SCHED_HD
