@@ -432,6 +432,24 @@ embed_panel_v4_body(
             }
             auto acquire_output = [&]() {
                 if constexpr (OnlineChunks) {
+#if TPOW_X1_WHOLE_ACTIVE
+                    if constexpr (NearX) {
+                        // Dual-bank whole-visit credit: wait once before sweep 0 of turn >= 2 for bank (turn & 1).
+                        if (turn >= 2 && chunk == 0 && lane == 0) {
+                            if (tid == 0) {
+                                const uint32_t* credit = consumed + 2 * (turn - 2) + first;
+                                unsigned count;
+                                do {
+                                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                                 : "=r"(count) : "l"(credit) : "memory");
+                                    if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                                } while (count != 32);
+                            }
+                            asm volatile("barrier.sync 5, 256;" ::: "memory");
+                        }
+                        return;
+                    }
+#endif
                     // Each output region needs 2 rows x 16 reader returns.
                     if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
                         if (tid==0) {
@@ -465,7 +483,7 @@ embed_panel_v4_body(
 #if TPOW_FRONT_HOME
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
+                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p, unsigned(turn) & 1u);
                     dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
                 }
@@ -545,6 +563,23 @@ embed_panel_v4_body(
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
+#if TPOW_X1_WHOLE_ACTIVE
+            if constexpr (OnlineChunks && NearX) {
+                if (chunk == chunks - 1) {
+                    asm volatile("barrier.sync 4, 256;" ::: "memory");
+                    if (tid == 0) {
+                        if (lane == rows - 1) {
+                            asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                         :: "l"(produced + 4 * turn + 2 * col + first), "r"(1u) : "memory");
+                        }
+                        asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
+                                     :: "r"(empty_bar + slot * 8) : "memory");
+                        asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
+                                     :: "r"(rem_empty_base + slot * 8) : "memory");
+                    }
+                }
+            } else
+#endif
             if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
