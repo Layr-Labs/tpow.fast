@@ -466,7 +466,8 @@ embed_panel_v4_body(
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
+                    const unsigned band = (2u * unsigned(lane) + unsigned(wg)) % 3u;
+                    dst0 = y_panel + (q + (band == 2u ? 256u : 16u * band))*4096u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
                 }
 #endif
@@ -514,7 +515,9 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+                        base_r0 = dst0 + ((g>>1)*64u + (g&1)*4u)*4096u;
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -545,7 +548,9 @@ embed_panel_v4_body(
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
+            // The first layer reads only the two half completions.
+            // Keep the first strip for the initial single-column request.
+            if ((lane==rows-1 && (!adjacent || (chunk & 1) || seq==0)) || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
