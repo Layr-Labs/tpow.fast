@@ -1,0 +1,805 @@
+// Host replay for the three-warpgroup opening, no CUDA device required.
+// Compile with the flags recorded in memory/README.md.
+#include "../wire_layout.h"
+#include "../schedule.cuh"
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <algorithm>
+#include <array>
+#include <random>
+#include <vector>
+#ifdef NDEBUG
+#error Keep assertions enabled
+#endif
+using namespace tpow_schedule;
+
+static constexpr unsigned visits_max = 39*264;
+static unsigned extra_visits(unsigned count) { return 2u*(count/(2u*72u)); }
+static void cover() {
+    unsigned short hit[visits_max*6]{};
+    for (unsigned n=1;n<=visits_max;++n) {
+        const unsigned d=extra_visits(n), v=n-d;
+        assert(v>0 && d<=142 && d%2==0);
+        unsigned tickets=0;
+        for (unsigned worker=0;worker<4;++worker)
+            for(unsigned index=worker*64;index<6*64*d;index+=1+((index&63u)==63u?3u*64u:0u)) {
+                const unsigned group=index>>6;
+                assert((group&3u)==worker);
+                assert((index&63u)==tickets%64);
+                assert(((index>>5)&1)==((index&63u)>=32));
+                const unsigned panel=index&31u;
+                assert(act_offset_64(0,128*group)+panel*kActStride==act_offset_64(panel,128*group));
+                ++tickets;
+            }
+        assert(tickets==384*d);
+        // Exactly the tail intervals omitted from the regular launch.
+        for (unsigned worker=0;worker<4;++worker)
+            for(unsigned g=worker;g<d*6;g+=4) {
+                unsigned group=6*v+g;
+                assert(group<n*6 && hit[group]!=n);
+                hit[group]=n;
+                for(unsigned p=0;p<32;++p) {
+                    const size_t a=act_offset_64(p,128*g);
+                    assert(a+16384<=size_t(d)*3145728u);
+                    assert(a+16383==act_offset_64(p,128*g+127)+127);
+                }
+            }
+        for(unsigned g=6*v;g<n*6;++g) assert(hit[g]==n);
+        for(unsigned k=0;k<48;++k) {
+            unsigned valid=(n-1)*48+k+1;
+            assert((valid+47u)/48==n);
+            assert(768*v+768*d>=16*valid && 768*n-16*valid<768);
+        }
+    }
+    const unsigned d=extra_visits(visits_max), v=visits_max-d;
+    std::vector<uint8_t> digest(12*visits_max);
+    for(unsigned w=0;w<4;++w) {
+        for(unsigned step=0;step<3*v+3*d;++step) {
+            unsigned run=(step/8)*4+w, phase=step%8;
+            assert(!digest[8*run+phase]++);
+        }
+    }
+    assert(std::count(digest.begin(),digest.end(),1)==int(digest.size()));
+    std::printf("All %u visit counts and %zu digest phases OK\n",visits_max,digest.size());
+}
+
+static void w_routes() {
+    uint64_t checked = 0;
+    for (unsigned phase : {0x83a5u,0x7c5au}) {
+        for(unsigned layer=0;layer<2;++layer)
+            for(unsigned p=0;p<32;++p)
+                for(unsigned j=0;j<32;++j) {
+                    unsigned col=j>>1, y=OpeningPhase::y(p,col,layer,OpeningPhase::pack(phase));
+                    for(unsigned q=0;q<4;++q) {
+                        unsigned z=(col&2u)|(j&1u),w=((col&4u)>>1u)+(q&1u);
+                        unsigned v=((p<<2u)|((col&8u)>>2u))+(q>>1u);
+                        unsigned block=y*128+z*16384+w*65536+v*262144;
+                        for(unsigned row=0;row<128;++row) for(unsigned r=0;r<32;r+=16) {
+                            unsigned off=wire::panel_byte<32>((j&1)*128+row,32*q+r);
+                            unsigned i=off>>4;
+                            unsigned a=(((phase>>(p>>1))^(0x6996u>>col)^layer)&1u)
+                                |((col&1u)<<1u)|(((col&2u)|((i>>8)&1u))<<2u)
+                                |((((col&4u)>>1u)|((i>>9)&1u))<<4u)
+                                |(((p<<2u)|((col&8u)>>2u)|((i>>10)&1u))<<6u);
+                            assert(block+off%4096==4096*a+(i&255)*16);
+                            assert((wire::mma_step<32,128>(q)*16+off%4096==q*4096+(i&255)*16));
+                            ++checked;
+                        }
+                    }
+                }
+    }
+    for(unsigned i=0;i<4096;++i) assert(wire::logical(wire::packed(i))==i);
+    std::printf("SW32 weight vectors %llu and all wire orders OK\n",(unsigned long long)checked);
+}
+
+
+// The left and right regions in a virtual plane are determined by one
+// vote per pair. Compare to the centered addresses in turn_dst and y_pre.
+static unsigned line(unsigned strip,unsigned panel,unsigned q,unsigned vote) {
+    unsigned off = ((panel&1u)<<7)|((panel&2u)<<5)|((panel>>2)<<8)|(q<<11)|((strip&1u)<<13);
+    return off | (((__builtin_popcount(off & (0xaa000u>>7u))+vote)&1u)<<5);
+}
+static void sectors() {
+    unsigned count=0;
+    for(unsigned s=0;s<32;++s) for(unsigned vote=0;vote<2;++vote) {
+        bool seen[6][512]{};
+        for(unsigned g=0;g<6;++g) for(unsigned m=0;m<2;++m) {
+            unsigned u=(2*g+m)%12, q=u/3;
+            for(unsigned j=0;j<32;++j) for(unsigned h=0;h<2;++h) {
+                unsigned plane=2*(u%3)+h;
+                unsigned sector=line(s,j,q,vote)/32;
+                assert(sector<512 && !seen[plane][sector]);
+                seen[plane][sector]=true;
+                constexpr int span=32<<20;
+                int center=int(line(s,j&~1u,q,vote)*128)+2*(u%3)*span+span/2;
+                int target=center+(h?span/2:-span/2)+(j&1)*16384;
+                assert(target==int(plane*span+4096*sector));
+                ++count;
+            }
+        }
+    }
+    std::printf("Final Y2 placement %u sectors OK\n", count);
+}
+static void pipeline() {
+    unsigned steps=0;
+    int staged[3]={-1,-1,-1};
+    unsigned phases[3]{};
+    for (unsigned tile=0;tile<128;++tile) {
+        auto issue=[&](unsigned p) {
+            assert(staged[p%3]<0 && p<32);
+            staged[p%3]=int(p);
+        };
+        issue(0);issue(1);issue(2);
+        for (unsigned p=0;p<32;++p) {
+            unsigned s=p%3;
+            assert(staged[s]==int(p));
+            unsigned phase=(p/3u ^ (s==2u ? 0u : (tile&31u)))&1u;
+            assert(phase==(phases[s]++&1u));
+            if(p) staged[(p-1)%3]=-1;  // wait_group 1
+            if (p>0 && p<30) issue(p+2u);
+            ++steps;
+        }
+        staged[31%3]=-1; // wait_group 0
+    }
+    // Compare the panel-major consumer with the two former consumers,
+    // including odd-turn order, X0 lifetime and exactly one release.
+    unsigned reads=0;
+    for(unsigned f=0;f<2;++f) for(unsigned col=0;col<2;++col) {
+        unsigned wcount[2]{}, slots[8]{}, free[8]{};
+        for (unsigned turn=0;turn<visits_max;++turn) {
+            unsigned pubs=0, mask[6]{};
+            for(unsigned tt=0;tt<8;++tt) {
+                unsigned t=8*turn+tt, sweep=t/2;
+                unsigned p=tt^((turn&1u)?6u:0u);
+                assert(((wcount[t%2]++)&1)==((t>>1)&1));
+                for(unsigned sub=0;sub<6;++sub) {
+                    unsigned step=turn*3+sub/2, slot=step&7;
+                    if(tt==0 && !(sub&1)) { assert(slots[slot]==free[slot]); ++slots[slot]; }
+                    assert(slots[slot]==1+free[slot] && slots[slot]==1+step/8);
+                    unsigned before=3*f+sub/2;
+                    unsigned origin=before*128+(sub&1)*64, row=origin/192;
+                    assert(row==2*f+sub/3 && (origin/64)%3==sub%3);
+                    unsigned which=4*(sweep&3)+2*col+(t&1);
+                    assert(which==4*(tt/2)+2*col+(p&1));
+                    assert(p==(2*((tt/2)^((turn&1)?3:0))+(t&1)));
+                    assert(!(mask[sub]&(1u<<p)));
+                    mask[sub]|=1u<<p;
+                    if(tt==7 && (sub&1)) ++free[slot];
+                    ++reads;
+                }
+                if(tt&1) {
+                    unsigned pub=2*sweep+(col^(turn&1));
+                    assert(pub/8==turn && pub%8==(tt&6)+(col^(turn&1)));
+                    ++pubs;
+                }
+            }
+            assert(pubs==4);
+            for(unsigned m:mask) assert(m==255);
+        }
+    }
+    std::printf("Helper phases %u and embedding reads %u OK\n",steps,reads);
+}
+
+
+// Map the four accumulator words from a lane to the two 8-row banks.
+// Check both bias layouts against the original per-element conversion.
+static void finish() {
+    constexpr uint32_t m=0x9e3779b1u, seed=0x002a8000;
+    std::mt19937 gen(404155);
+    unsigned total=0;
+    for (unsigned mode=0;mode<2;++mode) for(unsigned sim=0;sim<64;++sim) {
+        uint32_t b[128], prior[128], packed[128];
+        for(unsigned j=0;j<128;++j) {
+            b[j]=gen();
+            prior[j^1]=b[j]-(mode?m*seed:0u);
+        }
+        for(unsigned j=0;j<128;++j) {
+            unsigned k=(j&112u)|((j&12u)>>1)|((j&2u)<<2)|(j&1u);
+            packed[j^1]=b[k];
+        }
+        bool seen[8192]{};
+        for(unsigned tid=0;tid<128;++tid) {
+            unsigned lane=tid&3, row=(tid>>5)*16+(tid&31)/4;
+            unsigned vec=wire::xvec<64>(row,lane);
+            for(unsigned h=0;h<2;++h) for(unsigned j=0;j<4;++j)
+                for(unsigned i=0;i<2;++i) for(unsigned u=0;u<4;++u) {
+                    unsigned N=64*h+16*j+2*lane+(u/2)*8+(u&1);
+                    unsigned val=mode ? prior[N^1] : packed[64*h+16*j+4*lane+(u^1)];
+                    uint32_t c=gen()&((1u<<27)-1u);
+                    c-=(1u<<26);
+                    unsigned packed_byte=((c+(mode?seed:0u))*m+val)>>24;
+                    assert(packed_byte==(c*m+b[N])>>24);
+                    unsigned offset=4096*h+vec+i*512+4*j+u;
+                    unsigned logical=wire::packed(N);
+                    unsigned expect=(logical/64)*4096+(row+8*i)*64+(logical&63);
+                    expect^=(expect>>3)&48;
+                    assert(offset==expect && !seen[offset]);
+                    seen[offset]=true;
+                    ++total;
+                }
+        }
+    }
+    std::printf("Converted %u bytes through both bias layouts OK\n",total);
+}
+
+static int decode(unsigned v) {
+    return int(v&127u)-int(v&128u);
+}
+// Start with an unpermuted input, store all paired weights using the
+// native SW32 scatter and read the virtual descriptor at each K step.
+// Test both integer matrices and their connecting quantization.
+static void numeric() {
+    std::mt19937 gen(34976);
+    std::array<int,4096> x{},row{},canonical{},staged{};
+    std::array<int,4096> packed{};
+    std::vector<uint8_t> mem(32u<<20);
+    const unsigned phase=0x9ca5;
+    for(unsigned k=0;k<4096;++k) {
+        x[k]=decode(gen());
+        packed[wire::packed(k)]=x[k];
+    }
+    for(unsigned layer=0;layer<2;++layer) {
+        for(unsigned n=0;n<4096;++n) {
+            unsigned c=n/256, j=n/128;
+            for(unsigned k=0;k<4096;++k) {
+                unsigned v=gen()&255;
+                row[k]=decode(v);
+                unsigned l=wire::packed(k), p=l/128;
+                unsigned off=wire::panel_byte<32>(n%256,l%128);
+                unsigned tag=(off>>12);
+                unsigned side=((phase>>(p>>1))^(0x6996u>>c)^layer)&1;
+                unsigned block=((c&1)<<1)|side|(((c&2)|(tag&1))<<2)
+                    |((((c&4)>>1)|((tag>>1)&1))<<4)
+                    |(((p<<2)|((c&8)>>2)|(tag>>2))<<6);
+                mem[(block<<12)+(off&4095)]=uint8_t(v);
+            }
+            int64_t ref=0;
+            for(unsigned k=0;k<4096;++k) ref+=int64_t(x[k])*row[k];
+            int a=0x2a8000;
+            for(unsigned p=0;p<32;++p) {
+                unsigned y=OpeningPhase::y(p,c,layer,OpeningPhase::pack(phase));
+                unsigned z=(c&2)|(j&1),w=(c&4)>>1,v=(p<<2)|((c&8)>>2);
+                for(unsigned q=0;q<4;++q) {
+                    unsigned start=y*128+z*16384+(w+(q&1))*65536+(v+(q>>1))*262144;
+                    for(unsigned l=0;l<32;++l) {
+                        unsigned i=(n&127)*32+l;
+                        int wt=decode(mem[start+(i^((i>>3)&16))]);
+                        a+=packed[128*p+32*q+l]*wt;
+                    }
+                }
+            }
+            assert(a==ref+0x2a8000);
+            unsigned b=gen(),m=0x9e3779b1u;
+            canonical[n]=decode((uint32_t(ref)*m+b)>>24);
+            staged[wire::packed(n)]=decode((uint32_t(a)*m+(b-m*0x2a8000u))>>24);
+            assert(staged[wire::packed(n)]==canonical[n]);
+        }
+        packed=staged;
+        x=canonical;
+    }
+    std::puts("8192 exact K4096 dot products and quantized outputs OK");
+}
+
+// Model every interleaving of the two panel boundaries. The producer
+// actions at the start of 0,3,6 precede their own barrier. In particular
+// 0 creates a future slot before waiting for a different, current slot.
+// For readiness only count productions through a completed panel. This
+// is conservative because slot 2 comes from 6 (or the final prelude).
+static void coupled() {
+    constexpr int n=visits_max, end=8*n, off=24;
+    auto created=[](int s) { return s<3 ? s-3 : 8*(s/3-1)+3*(s%3); };
+    auto consumed=[](int s) { return 8*(s/3)+7; };
+    int done=0;
+    for (int i=-3;i<end;++i) {
+        const unsigned t=unsigned(i), pos=t&7, turn=t>>3;
+        if(i<0 || (pos%3u==0 && turn+1u<n)) {
+            int s=i<0 ? i+3 : int((turn+1)*3u+pos/3u);
+            assert(s==done++ && created(s)==i);
+            if(s>=8) assert(consumed(s-8)<i);
+        }
+    }
+    assert(done==3*n);
+    unsigned long long cases=0;
+    unsigned pieces[2]{}, waits[2]{};
+    for(int turn=0;turn<n;++turn) {
+        bool ready[2][3]{};
+        unsigned total[2]{};
+        for(unsigned pos=0;pos<8;++pos) {
+            const unsigned cut=pos%3u==0 ? 4u : 3u;
+            const int i=8*turn+int(pos);
+            unsigned before=0;
+            for(unsigned wg=0;wg<2;++wg)
+                for(unsigned sub=wg?cut:0;sub<(wg?6u:cut);++sub) {
+                    assert(!(before&(1u<<sub)));
+                    before|=1u<<sub;
+                    int s=3*turn+int(sub/2);
+                    assert(created(s)<i && i<=consumed(s));
+                    if(s+8<3*n) assert(created(s+8)>consumed(s));
+                    if((pos==0 && !(sub&1u)) || (pos==1 && sub==3)) {
+                        assert(!ready[wg][sub/2]);
+                        ready[wg][sub/2]=true;
+                        ++waits[wg];
+                    }
+                    assert(ready[wg][sub/2]);
+                    ++total[wg];
+                }
+            assert(before==63);
+        }
+        assert(total[0]==27 && total[1]==21);
+        pieces[0]+=total[0]; pieces[1]+=total[1];
+    }
+    assert(waits[0]==n*2 && waits[1]==n*2);
+    std::printf("Panel split %u+%u with %u readiness checks OK\n",
+                pieces[0],pieces[1],waits[0]+waits[1]);
+    std::vector<uint64_t> seen(end+4);
+    seen[0]=uint64_t(1)<<off;
+    for(int a=-3;a<=end;++a) for(int b=std::max(-3,a-off); b<=std::min(end,a+off);++b) {
+        if(!(seen[a+3]&(uint64_t(1)<<(b-a+off)))) continue;
+        ++cases;
+        if(a==end && b==end) continue;
+        auto allow=[&](int i,int j) {
+            if(i==end) return false;
+            if(i<0) return true;
+            if(i%8==0 && j<=created(3*(i/8)+2)) return false;
+            if(i%8%3==0 && i/8+1<n) {
+                int s=(i/8+1)*3+i%8/3;
+                if(s>=8 && j<=consumed(s-8)) return false;
+            }
+            return true;
+        };
+        bool canA=allow(a,b),canB=allow(b,a);
+        assert(canA||canB);
+        assert(std::abs(a-b)<off);
+        if(canA) seen[a+4]|=uint64_t(1)<<(b-a+off-1);
+        if(canB) seen[a+3]|=uint64_t(1)<<(b-a+off+1);
+    }
+    assert(seen.back()&(uint64_t(1)<<off));
+    for(unsigned q=0;q<256;++q) {
+        unsigned offset=q*32, swizzle=offset^((offset>>3)&48u);
+        assert(swizzle<8192 && (swizzle^16u)<8192);
+        for(unsigned j=0;j<2;++j) {
+            unsigned addr=swizzle^(j*16);
+            assert((addr^((addr>>3)&48u))==offset+j*16);
+        }
+    }
+    std::printf("Checked %llu pairs of panel boundaries with %d steps per block\n",cases,done);
+}
+
+// Two X0 slabs and two W0 pairs per CTA. The X0 prepass writes
+// global addresses and the online writer targets shared memory.
+static void staged_input() {
+    const unsigned max_d=142, n=visits_max-extra_visits(visits_max);
+    static_assert(49152+65536+256+8192 <= 122*1024);
+    static_assert(122*1024+3*32768+512 <= 226*1024);
+    assert(n==visits_max-max_d);
+    for (unsigned id=0;id<256;++id) {
+        assert((id&128u)*32u==4096u*(id/128u));
+        unsigned row=((id>>1u)&112u)|((id>>2u)&7u);
+        assert(row==(id/128u)*64u+(id/32u%4u)*16u+id%32u/4u);
+    }
+    unsigned long long count=0;
+    for (unsigned f=0;f<2;++f) for (unsigned col=0;col<2;++col) {
+        struct Buffer { int tag=-1; unsigned posts=0, reads=0; };
+        Buffer slab[2],wp[2];
+        auto copy=[&](unsigned turn){
+            if (turn>=n) return;
+            Buffer& r=slab[turn&1];
+            if (turn>=2) assert(r.reads==48 && r.tag==int(turn)-2);
+            r.reads=0; r.tag=int(turn);
+            assert((r.posts++&1u)==((turn>>1)&1u));
+            size_t a=(2*turn+f)*24576u;
+            assert(a+24576<=size_t(n)*49152u);
+            for(unsigned tile=0;tile<3;++tile) {
+                unsigned i=(6*turn+3*f+tile)*256;
+                assert(size_t(i)*32==a+8192*tile);
+                assert((i+255)*32u<size_t(n)*49152u);
+            }
+        };
+        auto post=[&](unsigned pair){
+            Buffer& w=wp[pair&1];
+            if(w.tag>=0) {
+                assert((w.tag^int(pair))==2);
+                // The first pairs are replaced after one use. Later
+                // pairs also serve the opening of the return sweep.
+                assert(w.reads==12u*(w.posts==1?1u:2u));
+            }
+            w.tag=int(pair);w.reads=0;
+            assert((w.posts++&1u)==(pair>>1));
+        };
+        copy(0); post(0); copy(1); post(1);
+        for(unsigned turn=0;turn<n;++turn) {
+            Buffer& r=slab[turn&1];
+            assert(r.tag==int(turn) && ((r.posts-1)&1u)==((turn>>1)&1u));
+            unsigned pubs=0, seen[6]{};
+            for(unsigned chunk=0;chunk<4;++chunk) {
+                unsigned pair=chunk^((turn&1)?3u:0u);
+                Buffer& w=wp[pair&1];
+                assert(w.tag==int(pair) && ((w.posts-1)&1u)==(pair>>1));
+                for(unsigned lane=0;lane<3;++lane)
+                    for(unsigned p=0;p<2;++p)
+                        for(unsigned wg=0;wg<2;++wg) {
+                            unsigned slot=3*(turn&1u)+lane;
+                            assert(slot*8192+wg*4096+4096<=49152);
+                            unsigned input=(6*turn+3*f+lane)*128+wg*64;
+                            unsigned row=2*f+(2*lane+wg)/3;
+                            assert(input/192==turn*4+row);
+                            unsigned wanted=(4*chunk+2*col+p)^((turn&1)?12u:0u);
+                            assert(4*w.tag+2*col+p==wanted);
+                            unsigned idx=lane*2+wg, bit=1u<<(2*pair+p);
+                            assert(!(seen[idx]&bit));
+                            seen[idx]|=bit;
+                            ++r.reads; ++w.reads; ++count;
+                        }
+                unsigned writer=2*(4*turn+chunk)+(col^(turn&1));
+                assert(writer/8==turn && (writer&7u)==2*chunk+(col^(turn&1)));
+                ++pubs;
+                if(chunk<2) post(pair^2);
+                if(chunk==3) copy(turn+2);
+            }
+            assert(pubs==4);
+            for(auto x:seen) assert(x==255);
+        }
+    }
+    // SW64 permutes 16-byte vectors inside every tile. Include both
+    // limits and a point on each side of the largest group boundary.
+    for(unsigned t:{0u,1u,2u,3u,6*n-2,6*n-1}) {
+        bool hit[512]{};
+        for(unsigned q=0;q<256;++q) for(unsigned j=0;j<2;++j) {
+            unsigned global=(t*256u+q)*32u;
+            unsigned local=q*32u;
+            unsigned dst=global^((global>>3u)&48u)^(j*16u);
+            unsigned ref=local^((local>>3u)&48u)^(j*16u);
+            assert(dst==8192*t+ref && ref<8192 && !hit[ref/16]);
+            hit[ref/16]=true;
+        }
+    }
+    std::printf("Staged X0 and W0 checked %llu embedding products and both phases\n",count);
+}
+
+
+// Publisher sweeps, a single pair of flags per consumer visit,
+// separately credited halves and both physical X1 slots.
+static void x1_slots() {
+    unsigned reads=0, flags=0;
+    for(unsigned ph=0;ph<2;++ph) {
+        int at[16*512]{};
+        auto start=[&](unsigned i) {
+            unsigned j=(i&~63u)+(i&15u)*4u+((i>>4u)&3u);
+            unsigned p=j>>3u;
+            return p*512u+(j&7u)*32u+4u+(((ph^j^(j>>2))&1u)<<3u);
+        };
+        for(unsigned v=0;v<2;++v) for(unsigned r=0;r<4;++r)
+            for(unsigned n=0;n<16;++n) {
+                unsigned i=64*v+16*r+n, q=start(i);
+                assert(q/512==8*v+n/2);
+                for(unsigned z=0;z<12;++z) {
+                    unsigned sector=q+(z&1u)*256u+(z>>1)*3u;
+                    assert(sector/512==q/512 && sector<16*512);
+                    assert(!at[sector]);
+                    assert((__builtin_popcount(sector&0xabu)&1u)==ph);
+                    at[sector]=int(12*i+z+1);
+                }
+            }
+        for(unsigned v=0;v<2;++v) for(unsigned f=0;f<2;++f)
+            for(unsigned sub=0;sub<6;++sub) {
+                unsigned row=2*f+sub/3u;
+                for(unsigned c=0;c<2;++c) for(unsigned a=0;a<4;++a)
+                    for(unsigned p=0;p<2;++p) {
+                        unsigned col=4*a+2*c+p;
+                        unsigned i=64u*v+row*16u+col;
+                        for(unsigned h=0;h<4;++h) {
+                            unsigned sector=start(i)+(sub%3)*6u+(h>>1)*256u+(h&1u)*3u;
+                            unsigned tx=(col^(v?12u:0u))*2u;
+                            unsigned idx=64*v+row*16u+((tx^(v?24u:0u))>>1u);
+                            unsigned z=(sub%3)*2u+(h&1u), rank=(h>>1u)*2u+z/3u;
+                            assert(sector==start(idx)+(rank>>1u)*256u+(rank&1u)*9u+3u*(z%3u));
+                            assert(at[sector]==int(12*i+2*z+(h>>1u)+1));
+                            at[sector]=0;
+                            ++reads;
+                        }
+                    }
+            }
+        for(int x:at) assert(!x);
+    }
+    for(unsigned v=0;v<visits_max;++v) for(unsigned f=0;f<2;++f) {
+        unsigned ix=v?2*(8*(v-1)+14u):12u;
+        assert(ix%4u==0);
+        for(unsigned col=0;col<2;++col) {
+            unsigned last=ix+2u*(col^(v&1u))+f;
+            for(unsigned c=0;c<4;++c) {
+                unsigned seq=4*v+c;
+                unsigned pub=2u*(2*seq+(col^(v&1u)))+f;
+                assert(pub<=last && last<16*visits_max);
+                if(c==3) assert(pub==last);
+                if(seq>=8 && !(c&1u)) {
+                    unsigned ret=2*((seq-8)/2)+f;
+                    assert(ret==2*(2*(v-2)+c/2)+f);
+                    // The credit belongs to the last use of this
+                    // same bank, before the next consumer wait.
+                    unsigned q=8*(v-2)+(c?7u:3u);
+                    assert(ret==2*(q/4)+f);
+                }
+                ++flags;
+            }
+        }
+    }
+    std::printf("Two X1 turns, %u routed sectors and %u ordered flags OK\n",reads,flags);
+}
+
+
+// The single-return protocol uses only the last publication of each
+// writer. A reader returns after the final transfer into shared memory.
+// Simulate early writers that fill both free banks before any returns.
+static void x1_complete() {
+    unsigned reads=0, flags=0, free_posts=0;
+    for(unsigned f=0;f<2;++f) {
+        std::vector<uint8_t> ready(4*visits_max), retired(2*visits_max);
+        struct Bank { unsigned tag=~0u, sets=0; };
+        Bank live[2][2];
+        unsigned released[2][8]{};
+        auto produce=[&](unsigned v, unsigned col) {
+            Bank& b=live[v%2][col];
+            if(v>=2) {
+                unsigned credit=2*((4*v-8)/4)+f;
+                assert(retired[credit]==32 && b.tag==v-2);
+            }
+            b.tag=v; b.sets=0;
+            unsigned joins=0;
+            for(unsigned c=0;c<4;++c) for(unsigned lane=0;lane<3;++lane) {
+                unsigned step=v*3+lane, slot=step&7u;
+                assert(released[col][slot]==step/8);
+                for(unsigned group=0;group<2;++group) for(unsigned p=0;p<2;++p) {
+                    unsigned wp=2*(c^((v&1u)?3u:0u))+p;
+                    assert(4*c+2*col+p==((4*(wp/2)+2*col+(wp&1u))^((v&1u)?12u:0u)));
+                    ++b.sets;
+                }
+                if (c==3u) {
+                    ++joins;
+                    if (lane==2u) {
+                        unsigned i=2*(2*v+col)+f;
+                        assert(b.sets==48 && i<4*visits_max && !ready[i]);
+                        ready[i]=1; ++flags;
+                    }
+                    ++released[col][slot];
+                }
+            }
+            assert(joins==3);
+        };
+        for(unsigned v=0;v<2;++v) for(unsigned col=0;col<2;++col) produce(v,col);
+        for(unsigned v=0;v<visits_max;++v) {
+            unsigned base=v?4u*((v-1)+1u):0u;
+            assert(!(base&3u) && ready[base+f] && ready[base+2u+f]);
+            for(unsigned r=0;r<32;++r) {
+                for(auto& b:live[v&1u]) assert(b.tag==v && b.sets==48);
+                for(unsigned t=0;t<16;++t) {
+                    ++reads;
+                    if(t==14u) {
+                        // This warp has acquired the t=15 transfer barrier.
+                        ++retired[2*v+f];
+                        ++free_posts;
+                    }
+                }
+                if (r<31u) assert(retired[2*v+f]<32);
+            }
+            if(v+2<visits_max) for(unsigned col:{1u,0u}) produce(v+2,col);
+        }
+    }
+    assert(reads==visits_max*64*16 && flags==visits_max*4 && free_posts==visits_max*64);
+    std::printf("Whole X1 readiness %u, reader transfers %u, credits %u OK\n",flags,reads,free_posts);
+}
+
+
+// Check reuse of the private A subtiles in the second shared stage.
+// Each group's t15 A includes two 8192-byte slices. Model each
+// permutation of retirement, including the two new asynchronous posts.
+static void inline_refills() {
+    constexpr unsigned panel=57344u, width=114688u;
+    std::array<int,3> order{0,1,2};
+    unsigned tests=0;
+    do {
+        std::vector<int> data(width,-3);
+        bool done[3]{};
+        auto owner=[](unsigned offset) {
+            unsigned off=offset%panel;
+            return off>=24576u ? 3u : off/8192u;
+        };
+        auto copy=[&](unsigned wg,unsigned dst,unsigned src,unsigned size) {
+            assert(dst%1024==0 && dst+size<=width && size%16==0);
+            for(unsigned k=0;k<size;++k) {
+                unsigned i=dst+k;
+                assert(done[wg] && owner(i)==wg && data[i]==-3);
+                data[i]=int(src+k);
+            }
+        };
+        for(unsigned wg:order) {
+            for(unsigned i=0;i<width;++i) {
+                if(owner(i)==wg || owner(i)==3u) assert(data[i]==-3);
+            }
+            done[wg]=true;
+            if(wg==2) {
+                copy(2,16384u,12288u,8192u);
+                copy(2,panel+16384u,4096u,8192u);
+            }
+            if(wg==0) copy(0,0u,0u,4096u);
+            // Each reader must finish t15 and wait on the common
+            // signal. WG0 also consumes its own signal.
+            for(unsigned reader=0;reader<3;++reader) if(done[reader] && done[2]) {
+                unsigned a=reader ? panel+12288u+4096u*reader : 0u;
+                for(unsigned i=0;i<4096;++i) {
+                    unsigned j=i^((i>>3u)&48u);
+                    assert(data[a+j]==int(reader*4096u+j));
+                }
+                for(unsigned i=0;i<8192;++i)
+                    assert(data[16384u+i]==int(12288u+i));
+                ++tests;
+            }
+        }
+        assert(std::count(data.begin(),data.end(),-3)==int(width-20480u));
+    } while(std::next_permutation(order.begin(),order.end()));
+
+    for(unsigned total=1; total<=visits_max; ++total) {
+        unsigned n4=total<264u ? 0u : (total*120u/visits_max)&~1u;
+        unsigned n5=total<264u ? 0u : (total*138u/visits_max)&~1u;
+        unsigned n=total-n4-n5;
+        assert(n>0 && n<=total && n+2*((n4+n5)/2)==total);
+        for(unsigned role=0;role<2;++role) {
+            // Role 0 here denotes L1, role 1 denotes L2.
+            unsigned d=2+role, prime=std::min(n,d);
+            unsigned shared=prime, local=0, published=prime;
+            for(unsigned it=0; it+d<n;++it) {
+                unsigned target=it+d;
+                assert((shared&1u)==(role^(it&1u)));
+                assert((local&1u)==(it&1u));
+                if(target>=3u) {
+                    assert((target-3u)%3u==target%3u);
+                    assert(target-3u<=it);
+                }
+                ++shared; ++local;
+                // Publication is at t4 of the next visit of that worker.
+                assert(it+1<n && it+1+(role?2u:1u)==target);
+                assert(published==target);
+                ++published;
+            }
+            assert(shared==n && local==n-prime && published==n);
+        }
+    }
+
+    for(unsigned bit=0;bit<2;++bit) {
+        unsigned seen[24u*512u]{};
+        for(unsigned slot=0;slot<3; ++slot) for(unsigned hp=0;hp<32;++hp)
+            for(unsigned row=0;row<4;++row) {
+                unsigned j=slot*64u+(hp/2u)*4u+row;
+                unsigned start=(j/8)*512u+(j&7u)*32u+4u+(((j^(j>>2)^bit)&1u)<<3);
+                for(unsigned wg=0;wg<3;++wg) for(unsigned h=0;h<2;++h) {
+                    unsigned z=2*wg+h, writer=start+256*(hp&1u)+6*wg+3*h;
+                    unsigned rank=2*(hp&1u)+z/3;
+                    unsigned reader=start+(rank>>1)*256u+(rank&1u)*9u+3*(z%3u);
+                    assert(writer==reader && writer<24u*512u && !seen[writer]++);
+                    assert((__builtin_popcount(writer&0xabu)&1u)==bit);
+                }
+            }
+    }
+    std::printf("Checked %u private stage reads, 6 retirement orders, two phases and %u visit counts\n",tests,visits_max);
+}
+
+// Model a producer that is allowed to fill any currently available
+// half. A consumer starts only after both halves have been published.
+static void x1_three_halves() {
+    unsigned reads=0, flags=0, credits=0;
+    for(unsigned f=0;f<2;++f) {
+        std::vector<uint8_t> ready(4*visits_max), retired(4*visits_max);
+        unsigned slots[3][2][2][8]{};
+        unsigned next=0;
+        auto fill=[&]() {
+            while(next<2*visits_max) {
+                unsigned v=next/2, b=next%2, seq=4*v+2*b;
+                unsigned q=2*((seq>=6?seq-6:0)/2)+f;
+                if(seq>=6 && retired[q]!=32) break;
+                if(next>=3) assert(q==2*(next-3)+f);
+                for(unsigned col:{1u,0u}) {
+                    for(unsigned r=0;r<2;++r)
+                        for(unsigned ch=0;ch<2;++ch) for(unsigned p=0;p<2;++p) {
+                            unsigned c=8*b+4*ch+2*col+p;
+                            unsigned i=64*(v%3)+(2*f+r)*16u+c;
+                            unsigned j=((i&~63u)+(i%16u)*4+((i>>4)&3u))%96u;
+                            assert(j/32==next%3 && j%32==((c&7u)*4+2*f+r));
+                            unsigned& tag=slots[j/32][col][r][c&7u];
+                            assert(tag==(next>=3?next-2:0));
+                            tag=next+1;
+                        }
+                    if(b==1) {
+                        unsigned i=4*v+2*col+f;
+                        assert(!ready[i]); ready[i]=1; ++flags;
+                    }
+                }
+                ++next;
+            }
+        };
+        fill();
+        for(unsigned v=0;v<visits_max;++v) {
+            assert(ready[4*v+f] && ready[4*v+2+f]);
+            for(unsigned b=0;b<2;++b) {
+                unsigned s=2*v+b;
+                assert(next==std::min(s+3,2*visits_max));
+                for(unsigned r=0;r<32;++r) {
+                    for(unsigned t=8*b;t<8*b+8;++t) {
+                        unsigned kt=t^((v&1u)?14u:0u);
+                        unsigned x=kt^((v&1u)?12u:0u);
+                        unsigned j=(64*(v%3)+4*x+2*f+r/16)%96;
+                        assert(j/32==s%3 && x/8==b);
+                        assert(slots[j/32][(x>>1)&1u][r/16][x&7u]==s+1);
+                        ++reads;
+                    }
+                    // Credit after the last transfer, which is checked
+                    // from t6 or t14 by the returning warp.
+                    unsigned q=8*v+(8*b+6)/2;
+                    ++retired[2*(q/4)+f]; ++credits;
+                    if(r<31 && s+3<2*visits_max) {
+                        unsigned old=next; fill(); assert(next==old);
+                    }
+                }
+                assert(retired[2*s+f]==32);
+                fill();
+            }
+        }
+        assert(next==2*visits_max);
+    }
+    assert(reads==visits_max*64*16 && flags==visits_max*4 && credits==visits_max*128);
+    std::printf("Three half-slots, %u starts, %u reader transfers and %u returns OK\n",flags,reads,credits);
+}
+
+// The earliest possible reuse schedule with one cumulative counter
+// per pair per bank. Each reader is represented by one return.
+static void x1_epochs() {
+    unsigned messages=0,reads=0,publications=0,top=0;
+    for(unsigned n: {1u,2u,3u,4u,5u,17u,263u,264u,265u,visits_max-1u,visits_max}) {
+        unsigned counters[128]{}, stamp[128][2]{};
+        auto word=[](unsigned v,unsigned p){return 32*((v&1u)*2+p);};
+        auto prior=[](unsigned v){return (v&~1u)*32u;};
+        auto write=[&](unsigned v,unsigned p) {
+            unsigned k=word(v,p);
+            assert(k<128u && k%32==0 && counters[k]==prior(v));
+            unsigned order=(v^p)&1u;
+            for(unsigned j : {order,order^1u}) {
+                // Both publishers can pass the previous-visit test,
+                // even if the second observes the first publication.
+                assert(counters[k]>=prior(v) && counters[k]<prior(v)+32u);
+                assert(stamp[k][j]==(v>=2?v-1:0u));
+                stamp[k][j]=v+1;
+                counters[k]+=16u;
+                ++publications;
+            }
+            assert(counters[k]==prior(v)+32u);
+        };
+        for(unsigned v=0;v<std::min(n,2u);++v) for(unsigned p=0;p<2;++p) write(v,p);
+        for(unsigned v=0;v<n;++v) for(unsigned p:{1u,0u}) {
+            unsigned k=word(v,p);
+            for(unsigned r=0;r<32;++r) {
+                unsigned goal=prior(v)+32u;
+                assert(counters[k]>=goal && counters[k]<prior(v+2));
+                assert(stamp[k][0]==v+1 && stamp[k][1]==v+1);
+                // Even if all others have returned, this reader
+                // holds the bank across all 16 transfers.
+                for(unsigned t=0;t<16;++t) {
+                    unsigned c=(t^((v&1)?2u:0u))>>1&1u;
+                    assert(stamp[k][c]==v+1);
+                    ++reads;
+                }
+                ++counters[k]; ++messages;
+                assert((counters[k]>=prior(v+2))==(r==31));
+                top=std::max(top,counters[k]);
+            }
+            if(v+2<n) write(v+2,p);
+        }
+        // The non-front pair uses a word per eight column pairs.
+        constexpr unsigned stride=(visits_max+31u)&~31u;
+        constexpr unsigned reserved=(stride/8u+63u)&~31u;
+        assert(128u<=reserved && (n+7u)/8u<=reserved);
+    }
+    assert(top==329472u && 16u*messages==reads && publications*16==messages);
+    std::printf("Four cumulative words, %u publications, %u reads, %u returns, max %u OK\n",
+                publications,reads,messages,top);
+}
+
+int main() { x1_epochs(); x1_three_halves(); inline_refills(); x1_complete(); x1_slots(); staged_input(); coupled(); numeric(); cover(); w_routes(); sectors(); pipeline(); finish(); }
