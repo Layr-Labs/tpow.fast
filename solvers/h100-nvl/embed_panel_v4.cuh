@@ -290,7 +290,8 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0,
+          bool NearX = false, bool HalfPosts = false>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -414,6 +415,7 @@ embed_panel_v4_body(
         constexpr int chunks = OnlineChunks ? OnlineChunks : 1;
         constexpr int rows = OnlineChunks ? 3 : 1;
         static_assert(!OnlineChunks || kXSlots >= 3);
+        static_assert(!HalfPosts || (chunks == 4 && rows == 3 && kXSlots == 8));
         // Fill each group of channels over three tiles. On odd turns
         // reverse the groups of weights and biases to match the L1 order.
         // Keep each source until the final sweep.
@@ -466,7 +468,8 @@ embed_panel_v4_body(
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
+                    const unsigned band = (2u * unsigned(lane) + unsigned(wg)) % 3u;
+                    dst0 = y_panel + (q + (band == 2u ? 256u : 16u * band))*4096u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
                 }
 #endif
@@ -514,7 +517,9 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+                        base_r0 = dst0 + ((g>>1)*64u + (g&1)*4u)*4096u;
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -545,7 +550,31 @@ embed_panel_v4_body(
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
+            if constexpr (HalfPosts) {
+                // Sweep zero supplies the first scalar wait. Each odd sweep
+                // then publishes both sweeps of its half to the vector wait.
+                if (lane == rows-1 && (seq == 0 || (chunk & 1))) {
+                    asm volatile("barrier.sync 4, 256;" ::: "memory");
+                    // Read tid here to avoid keeping it live across WGMMA.
+                    // Reusing the prologue value spills on CUDA 13.4.
+                    unsigned writer;
+                    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(writer));
+                    if (writer == 0) {
+                        const int pub = 2*seq + (col ^ (turn & 1));
+                        asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                     :: "l"(produced+2*pub+first), "r"(1u) : "memory");
+                    }
+                    // The final join covers all three X0 reads. Lanes 0..2
+                    // each return one slot to both blocks of the pair.
+                    if (chunk == chunks-1 && writer < rows) {
+                        const unsigned freed = (turn * rows + writer) & (kXSlots-1);
+                        asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
+                                     :: "r"(empty_bar+freed*8) : "memory");
+                        asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
+                                     :: "r"(rem_empty_base+freed*8) : "memory");
+                    }
+                }
+            } else if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
