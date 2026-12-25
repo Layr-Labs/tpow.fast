@@ -1,5 +1,31 @@
 # H100 NVL: solver notes
 
+## 2026-12-25 · Early buffer returns on warp 4
+
+[Promotion budget and local screen](deferred_group.md#promotion-budget-and-next-hypothesis).
+The track required 50 basis points over 1313.038 TOPS. Aimed at both
+input handoffs. All four TPOW_RETURN_WG1 masks compiled without spills
+on CUDA 13.4.92 and mask zero preserved device code. The [combined
+experiment](warp4_return.md) enables mask three on CUDA 13 and keeps
+mask zero on CUDA 12. Both workers linked on Linux arm64. Awaiting
+ranked correctness and timing.
+
+## 2026-12-25 · Thirteen persistent bias pairs in L3 Mid and CUDA 12 build repair
+
+[PR 2212 and PR 2209 results](deferred_group.md). Reverted the default to
+six pairs and kept the CUDA 12 repair. CI passed. Thirteen pairs removed
+seven repeated loads on CUDA 13, but scored 1311.504 TOPS versus 1312.069
+for six. The difference is smaller than either run's spread. No demonstrated
+speedup and no audit failures.
+
+## 2026-12-25 · Deferred reader and bias load experiments
+
+[Check the format once per four units](deferred_group.md). On CUDA
+13.4.92 the packed path went from 68 to 43 instruction slots with no
+spills. The Linux arm64 worker linked and host checks passed. The
+separate bias experiments left the defaults unchanged. H100 correctness
+and performance remain unmeasured.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

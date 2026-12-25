@@ -4,10 +4,10 @@
 #endif
 // Wave 19 Opus 5.6 Max proposals (ALL default 0 = exact DPLUS parity):
 #ifndef TPOW_L4_X1_SPLIT
-#define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
+#define TPOW_L4_X1_SPLIT (TPOW_L4_TURN ? 2 : 0)         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 0       // 1: Original combined experiment, 11 L3 Mid pairs and 4 Side pairs
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -16,7 +16,7 @@
 #define TPOW_LOG_L4_CLUSTERS 0     // 1: %clock64/%globaltimer per-cluster logger at top of routed L4 visit loop (last full bundle)
 #endif
 #ifndef TPOW_UA_HEAD_RING
-#define TPOW_UA_HEAD_RING 1
+#define TPOW_UA_HEAD_RING (TPOW_FRONT_HOME && TPOW_L4_TURN)
 #endif
 #ifndef TPOW_JIT_ZERO
 // Use the original per-strip sums, as in AbdelStark PR 1435.
@@ -50,7 +50,7 @@
 #define TPOW_PERM_OVERLAP 1
 #endif
 #ifndef TPOW_Y1_HOME
-#define TPOW_Y1_HOME 1
+#define TPOW_Y1_HOME TPOW_FRONT_HOME
 #endif
 #ifndef TPOW_Y1_WIDE
 #define TPOW_Y1_WIDE 0
@@ -73,7 +73,8 @@
 #endif
 #endif
 #ifndef TPOW_POLL_L1
-#define TPOW_POLL_L1 4
+// The two-chunk CUDA 12 producer needs an individual wait for each chunk.
+#define TPOW_POLL_L1 (__CUDACC_VER_MAJOR__ >= 13 ? 4 : 0)
 #endif
 #ifndef TPOW_SURG_L0_L1_PIPE
 #define TPOW_SURG_L0_L1_PIPE 1
@@ -170,13 +171,11 @@
 #define TPOW_Y1_WIDE 0
 #endif
 #ifndef TPOW_Y1_ROW
-#define TPOW_Y1_ROW 1
-#endif
-#ifndef TPOW_Y1_HOME
-#define TPOW_Y1_HOME 1
+#define TPOW_Y1_ROW TPOW_Y1_HOME
 #endif
 #ifndef TPOW_L4_TURN
-#define TPOW_L4_TURN 1
+// The routed X1 votes require the alternating weight issuers and dense returns.
+#define TPOW_L4_TURN (__CUDACC_VER_MAJOR__ >= 13)
 #endif
 // Regular layer 4: 1 = row zero of each column copies the 8 KiB of W5 into all four rows with one multicast, as soon as WG2 of all four has read its last input there.
 // 0 = every CTA copies its own.
@@ -513,6 +512,7 @@ static_assert(TPOW_P0_K16_MATCH == 0 || TPOW_P0_K16_MATCH == 1);
 #ifndef TPOW_X_TMA128
 #define TPOW_X_TMA128 1       // 1: 128x96 2D TMA for Main 4x4 X1..X4 multicasts; 0: 1D UBLKCP
 #endif
+#define TPOW_FRONT_HOME (__CUDACC_VER_MAJOR__ >= 13 && TPOW_X_TMA128)
 #ifndef TPOW_X_TMA_L2P
 #define TPOW_X_TMA_L2P 128    // 128: L2_128B; 64: L2_64B; 0: NONE
 #endif
@@ -581,7 +581,6 @@ __device__ __forceinline__ void reduce_digest(DeferredDigest&, unsigned, unsigne
 #endif
 // Front-only adaptation of toufic0710 PR 1465 and LotorSec PR 1499.
 // Each of the four row groups needs one bank of sixteen column groups.
-#define TPOW_FRONT_HOME (__CUDACC_VER_MAJOR__ >= 13 && TPOW_X_TMA128)
 #if TPOW_FRONT_HOME
 namespace {
 __constant__ unsigned c_x1_sector[64];
@@ -649,72 +648,48 @@ __device__ __forceinline__ void reduce_digest(DeferredDigest& prev, unsigned run
     const unsigned f = (lane & 7u) | ((lane & 24u) << 2) | ((lane & 96u) >> 2);
     const unsigned c = tpow_schedule::head_pair_col(f);
     const unsigned word = tpow_schedule::head_pair_word(f);
-    uint4* src = reinterpret_cast<uint4*>(prev.partials) + (begin + start) * 128u + f;
     uint64_t policy;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    const uint32_t b0 = prev.bias[c], b1 = prev.bias[c + 1];
-    const uint32_t b2 = prev.bias[c + 2], b3 = prev.bias[c + 3];
-    uint4 values[4];
-    #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        uint4& v = values[j];
-#if TPOW_SURG_L0_L1_PIPE
-        if constexpr (TPOW_JIT_ZERO != 0) {
-            if (begin + start + j < prev.packed_units) {
-                v.y = v.z = v.w = 0u;
-                asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-                             : "=r"(v.x) : "l"(prev.packed + (begin + start + j) * 128u + f), "l"(policy) : "memory");
-            } else
-            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-#if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
-                         : "l"(::head_raw_vec_ptr(prev.partials, begin + start + j, prev.packed_units, f)), "l"(policy) : "memory");
-#else
-                         : "l"(reinterpret_cast<uint4*>(prev.partials) + size_t(::raw_head_unit(begin + start + j, prev.packed_units)) * 128u + f), "l"(policy) : "memory");
-#endif
-        } else {
-            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                         : "l"(reinterpret_cast<uint4*>(prev.partials) + size_t(begin + start + j) * 128u + f), "l"(policy) : "memory");
-        }
-#else
-        if (begin + start + j < prev.packed_units) {
-            v.y = v.z = v.w = 0u;
+    // packed_head_units ends on a 48-unit strip. A four-unit phase
+    // cannot straddle that boundary, even when a 32-unit run does.
+    if (TPOW_JIT_ZERO && begin + start < prev.packed_units) {
+        uint32_t words[4];
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
             asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-                         : "=r"(v.x) : "l"(prev.packed + (begin + start + j) * 128u + f), "l"(policy) : "memory");
-        } else
-        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "=r"(words[j]) : "l"(prev.packed + (begin + start + j) * 128u + f), "l"(policy) : "memory");
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) sy[start + j][word] = words[j];
+    } else {
+        const uint32_t b0 = prev.bias[c], b1 = prev.bias[c + 1];
+        const uint32_t b2 = prev.bias[c + 2], b3 = prev.bias[c + 3];
+        uint4 values[4];
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const unsigned u = begin + start + j;
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
-                     : "l"(::head_raw_vec_ptr(prev.partials, begin + start + j, prev.packed_units, f)), "l"(policy) : "memory");
+            const uint4* src = ::head_raw_vec_ptr(prev.partials, u, prev.packed_units, f);
 #else
-                     : "l"(reinterpret_cast<uint4*>(prev.partials) + size_t(::raw_head_unit(begin + start + j, prev.packed_units)) * 128u + f), "l"(policy) : "memory");
+            const uint4* src = reinterpret_cast<uint4*>(prev.partials) + size_t(::raw_head_unit(u, prev.packed_units)) * 128u + f;
 #endif
-#endif
-    }
-    #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        const uint4 v = values[j];
-        if constexpr (!TPOW_JIT_ZERO && !TPOW_L3_ZERO_PART)
-        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
-                     :: "l"(src + 128u * j), "r"(0u), "l"(policy) : "memory");
-#if TPOW_SURG_L0_L1_PIPE
-        if constexpr (TPOW_JIT_ZERO != 0) {
-            if (begin + start + j < prev.packed_units) sy[start + j][word] = v.x;
-            else sy[start + j][word] = detail::pack_top(
-                v.x * kQMul + b0, v.y * kQMul + b1,
-                v.z * kQMul + b2, v.w * kQMul + b3);
-        } else {
+            uint4& v = values[j];
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(src), "l"(policy) : "memory");
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            if constexpr (!TPOW_JIT_ZERO && !TPOW_L3_ZERO_PART) {
+                uint4* dst = reinterpret_cast<uint4*>(prev.partials) + (begin + start + j) * 128u + f;
+                asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
+                             :: "l"(dst), "r"(0u), "l"(policy) : "memory");
+            }
+            const uint4 v = values[j];
             sy[start + j][word] = detail::pack_top(
                 v.x * kQMul + b0, v.y * kQMul + b1,
                 v.z * kQMul + b2, v.w * kQMul + b3);
         }
-#else
-        if (begin + start + j < prev.packed_units) sy[start + j][word] = v.x;
-        else sy[start + j][word] = detail::pack_top(
-            v.x * kQMul + b0, v.y * kQMul + b1,
-            v.z * kQMul + b2, v.w * kQMul + b3);
-#endif
     }
     if (phase + 1u != kRunPeriod) return;
     asm volatile("barrier.sync 8, 128;" ::: "memory");
@@ -1236,6 +1211,16 @@ constexpr unsigned kY3CounterStride = 32u;
 constexpr size_t kPipeY3SupWords = (size_t(kLayerK) * 32ull + 31ull) & ~31ull;
 constexpr size_t kPipeY3SyncWords = size_t(kY3CounterStride) * 4ull + 2ull * kPipeY3SupWords;
 static_assert(kY3Overlap && 64ull * kPipeMaxSteps < (1ull << 32));
+// CUDA 13 returns input buffers from warp 4 while warp 0 issues transfers.
+// Bit 0 selects L2 (Y1), bit 1 selects L4 (Y3). Each warp elects one lane.
+// Keep the existing next-stage wait, parity and GPU release in that lane.
+#ifndef TPOW_RETURN_WG1
+#define TPOW_RETURN_WG1 (__CUDACC_VER_MAJOR__ >= 13 ? 3 : 0)
+#endif
+static_assert(0 <= TPOW_RETURN_WG1 && TPOW_RETURN_WG1 <= 3);
+constexpr unsigned kY1ReturnTid = (TPOW_RETURN_WG1 & 1) ? 128u : 0u;
+constexpr unsigned kY3ReturnTid = (TPOW_RETURN_WG1 & 2) ? 128u : 0u;
+
 // Retry path only. The sleep grows with the missing credits, at most 512 ns. The exact acquire load below decides.
 __device__ __forceinline__ void producer_nap(unsigned goal, unsigned seen) {
     const unsigned left = goal - seen;
@@ -1944,6 +1929,7 @@ struct PipeRoute44 {
 // The low row bit continues to select the panel within the stage.
 constexpr bool kAlternateWeight = __CUDACC_VER_MAJOR__ >= 13;
 constexpr bool kDenseReturn = kAlternateWeight && TPOW_HOIST_MAPA;
+static_assert(!TPOW_L4_TURN || kDenseReturn, "Routed X1 votes require dense returns");
 
 // Lanes 2, 3 and 4 always send to the other three ranks of
 // the same logical row. The outside pairs cover the two halves
@@ -2701,7 +2687,6 @@ __device__ __forceinline__ void post_x1_early(unsigned base, unsigned meta, unsi
 // Lane of the first warp whose peer is column one of the same row, four bits per rank (routed_return_rank).
 constexpr uint64_t kX1Lane = 0x3322004444552233ull;
 __device__ __forceinline__ void vote_x1_early(unsigned release, unsigned wg) {
-    static_assert(kDenseReturn && TPOW_HOIST_MAPA);
     if ((threadIdx.x & 127u) >= 32u) return;
     if (wg == 2u) asm volatile("barrier.arrive 13, 64;" ::: "memory");
     else if (wg == 1u) {
@@ -2717,7 +2702,6 @@ __device__ __forceinline__ void vote_x1_early(unsigned release, unsigned wg) {
 //   +8:  slices 0 & 2 (rows 0..95 of both panels, disjoint from W5 at +16384..24575) landed
 //   +16: local WG0 release_stage(1) done on col == 3 (closes row in {0,1} self-return gap on empty+24u).
 __device__ __forceinline__ void vote_x1_rows(unsigned release) {
-    static_assert(kDenseReturn && TPOW_HOIST_MAPA);
     constexpr unsigned kX1RowBarRel = kHeadBiasOffset - (kStages * kStageBytes + 8u * kStages);
     static_assert(kX1RowBarRel == 1072u);
     const unsigned l = threadIdx.x & 127u;
@@ -3894,16 +3878,13 @@ static_assert(TPOW_POLL_L1 == 4 && kFrontChunks == 8u &&
     } \
 } while (0)
 #else
-#define IPC_FEED4()                         static_assert(chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4)); \
+#define IPC_FEED4()                         static_assert(TPOW_POLL_L1 == 0 || (chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4))); \
                         constexpr unsigned ahead = TPOW_POLL_L1 == 2 ? 1u : 3u; \
                         if ((q & ahead) == ahead && q+1u < my_steps*chunks && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(q + ahead), pair); \
                         if (iter == 0u && t == 0u && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(ahead - 1u), pair)
 #endif
 // How often L1 looks whether its input is there. Every load of a flag takes 14 cycles from the running multiplies, whatever its ordering.
 // 0 = one load for each eighth of a strip (8 per tile), 2 = one load for both flags of a sweep (4 per tile), 4 = one load per half strip (2 per tile).
-#ifndef TPOW_POLL_L1
-#define TPOW_POLL_L1 4
-#endif
 // Both input columns raise a flag of their own for every sweep: words 2q + pair and 2q + 2 + pair with q even, in one aligned 16-byte vector.
 // The same thread of an input core raises the flags of all its sweeps in order, each behind a barrier of its block, so the flag of a half strip's last sweep covers its first sweep too.
 __device__ __forceinline__ void feed_wait(const uint32_t* sweep, unsigned pair) {
@@ -4291,6 +4272,10 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     constexpr int kAdd14 = kEarlyBias & 255, kAdd13 = kEarlyBias >> 8;
     static_assert((kAdd14 & kAdd13) == 0 && kAdd13 < 256);
     uint2 first_bias[kFirstBiasPairs];
+#else
+    // Per-visit bias loads use the ordinary epilogue without a turn schedule.
+    constexpr int kRole4 = -1, kEarlyBias = 0, kAdd14 = 0, kAdd13 = 0;
+    constexpr unsigned kBorrow = 0;
 #endif
 
     constexpr int kJoin = kRole4 < 0 || turn_len<kRole4 < 0 ? 0 : kRole4>() < 2 ? 0 : kRole4 == 0 ? TPOW_JOIN_L1 : kRole4 == 1 ? TPOW_JOIN_L2 : kRole4 == 2 ? TPOW_JOIN_MID : TPOW_JOIN_SIDE;
@@ -4447,7 +4432,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 } \
             } \
             if constexpr (Front && Role != 1) { \
-                if (t + 2u == kY1Prefix && tid < 32u && elected) { \
+                if (t + 2u == kY1Prefix && unsigned(tid) - kY1ReturnTid < 32u && elected) { \
                     wait_stage(ready + 8u, ((kY1Prefix - 1u) / 2u) & 1u); \
                     asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
                                  :: "l"(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u)) : "memory"); \
@@ -5193,6 +5178,18 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 uint2 first_bias[kFirstBiasPairsL3];
 #endif
 
+// Select the implementation under the same guard as its address helpers.
+#if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
+#define TPOW_PACK_HEAD_STAGE() do { \
+    if (t == 3u && wg == 1 && iter >= kHeadLag) \
+        pack_head_line_ua(iter - kHeadLag, cta_meta, tid, base, l3_head_off, l3_head8_off); \
+} while (0)
+#else
+#define TPOW_PACK_HEAD_STAGE() do { \
+    if (t == 3u && wg == 1 && iter >= kHeadLag) finish_head_line(hv, iter - kHeadLag, cta_meta, tid, base); \
+    if (t == 1u && wg == 1 && iter >= kHeadLag) load_head_line(part, hv, iter - kHeadLag, cta_meta, tid); \
+} while (0)
+#endif
 #define TPOW_L3_STAGE_INLINE(t_) do { \
                     const unsigned t = (t_); \
                     int s = t % kStages; \
@@ -5259,13 +5256,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     } \
                     if (t == TPOW_STAGGER_T && wg == 2) asm volatile("barrier.arrive 4, 256;" ::: "memory"); \
                     if constexpr (TPOW_JIT_ZERO && kRouted) { \
-                        if constexpr (TPOW_FRONT_HOME && TPOW_UA_HEAD_RING) { \
-                            if (t == 3u && wg == 1 && iter >= kHeadLag) \
-                                pack_head_line_ua(iter - kHeadLag, cta_meta, tid, base, l3_head_off, l3_head8_off); \
-                        } else { \
-                            if (t == 3u && wg == 1 && iter >= kHeadLag) finish_head_line(hv, iter - kHeadLag, cta_meta, tid, base); \
-                            if (t == 1u && wg == 1 && iter >= kHeadLag) load_head_line(part, hv, iter - kHeadLag, cta_meta, tid); \
-                        } \
+                        TPOW_PACK_HEAD_STAGE(); \
                     } \
                     if constexpr (TPOW_L3_ZERO_PART && !TPOW_UA_HEAD_RING) { \
                         /* Zero S.part[part_row] during peeled stage t=12 before publishing Y3 credits to L4. */ \
@@ -5331,6 +5322,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     for (unsigned tt = 0u; tt < 16u; ++tt) TPOW_L3_STAGE_INLINE(tt);
                 }
 #undef TPOW_L3_STAGE_INLINE
+#undef TPOW_PACK_HEAD_STAGE
 
                 const bool is_sup_e = (Regular >= 0) ? (Regular == 0) : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false);
                 const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
@@ -5773,7 +5765,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         if (t + 2u == kY3Prefix && tid < 32u && iter != 0u) \
                             asm volatile("barrier.sync 5, 384;" ::: "memory"); \
                     } \
-                    if (t + 2u == kY3Prefix && !is_sup_c && tid < 32 && elected) { \
+                    if (t + 2u == kY3Prefix && !is_sup_c && unsigned(tid) - kY3ReturnTid < 32u && elected) { \
                         wait_stage(ready + 8u, ((kY3Prefix - 1u) / 2u) & 1u); \
                         uint32_t* pc = c_pipe.y3_prod; \
                         asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
