@@ -1,5 +1,61 @@
 # H100 NVL: solver notes
 
+## 2026-12-25 · Routed L4 shuffle, first-step split and persistent closing bias
+
+[Combined compiler screening and rationale](closing_combined.md).
+The CUDA 13 trial keeps eleven L4 and thirteen regular side L3 pairs.
+The two changed kernels have no spills on CUDA 13.4.92.
+
+## 2026-12-25 · Group X0 returns at the final X1 publication
+
+[PR 2244 results and verification](x1_half_posts.md#official-result).
+1309.607 TOPS, zero mismatches, 2.460 TOPS below the control.
+Restored the previous schedule. TPOW_X1_HALF_POSTS=1 enables the
+experiment. The separate [closing shuffle study](closing_shuffle.md)
+reduced static instruction count in L4 without spills on CUDA 13.4.
+It was not part of this submission and has no hardware timing.
+
+## 2026-12-25 · Paired W3 and W4 with 2048-byte rows
+
+[Research, compiler screen and verification](back_weight_rows.md).
+[PR 2232](back_weight_rows.md#official-result-and-decision) scored
+1309.429 TOPS with all audits passing, 2.638 TOPS below PR 2227.
+Restored the linear default with five L4 pairs. The paired map
+remains available with TPOW_BACK_NVL5D=1 on CUDA 13.
+
+## 2026-12-25 · Four-dimensional weight transfers and eight-page Y2 placement
+
+[Implementation, prior work and local comparisons](front4_home8.md).
+Uses the four-page X1 code from PR 2157. CUDA 13 and 12.8 worker links
+and both host vector suites passed. Synthetic placement improved on
+irregular inputs. [PR 2227 results](front4_home8.md#official-result)
+show 1312.067 TOPS with zero mismatches and no demonstrated gain.
+This trial supersedes the
+previous digest, bias and warp-return experiments in the compiled tree.
+
+## 2026-12-25 · Early buffer returns on warp 4
+
+[PR 2219 results](warp4_return.md#official-result). The combined L2 and L4
+return change scored 1311.590 TOPS with zero audit failures. The six-pair
+control scored 1312.069 TOPS. No demonstrated gain. Restored mask zero
+and retained the switches for isolated tests.
+
+## 2026-12-25 · Thirteen persistent bias pairs in L3 Mid and CUDA 12 build repair
+
+[PR 2212 and PR 2209 results](deferred_group.md). Reverted the default to
+six pairs and kept the CUDA 12 repair. CI passed. Thirteen pairs removed
+seven repeated loads on CUDA 13, but scored 1311.504 TOPS versus 1312.069
+for six. The difference is smaller than either run's spread. No demonstrated
+speedup and no audit failures.
+
+## 2026-12-25 · Deferred reader and bias load experiments
+
+[Check the format once per four units](deferred_group.md). On CUDA
+13.4.92 the packed path went from 68 to 43 instruction slots with no
+spills. The Linux arm64 worker linked and host checks passed. The
+separate bias experiments left the defaults unchanged. H100 correctness
+and performance remain unmeasured.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
