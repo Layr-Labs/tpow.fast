@@ -1,5 +1,47 @@
 # H100 NVL: solver notes
 
+## The X1 job moves to another side pair, 2026-12-25 UTC
+
+[Which side pair makes X1](x1pair.md).
+Four of the five pairs on layer 2's half of the card share a GPC with the 4x2 cluster, and that GPC is the slow one of
+the opening. The fifth pair makes X1. Now a pair from the slow GPC makes X1 and the fifth pair computes layer 2.
+Host-side change, all kernels are the same. Base: `8709d82f`.
+Verdict: not run yet.
+
+## Extra PCIe copies on 8709d82f, 2026-12-25 UTC
+
+[What a byte over PCIe costs at 400 W](pcieload.md).
+A cost measurement, not a speedup. Every full bundle also copies 17.1 GB to pinned host memory and 17.1 GB back,
+while the kernels run as before. It decides whether part of layer 2's output could wait in host memory instead of HBM.
+Verdict: dead end. `4e01511d` scored 1305.749 TOPS, exact. 274 GB of copies cost about 6.5 TOPS at unchanged cycles, more than the same bytes cost through HBM.
+
+## CUDA_DISABLE_PERF_BOOST=1, 2026-12-25 UTC
+
+[CUDA no longer asks for the highest performance state](perfboost.md).
+One line at the start of `tpow_init`, everything else is `04832898`. All GPU code is the same.
+The question is whether the driver then lowers the memory or crossbar clock and leaves more power for the cores.
+Verdict: rejected, `63c2cec4` scored 1259.001 TOPS, exact. Every trial lost about 0.3 s. It looks like the clocks climb slowly after the wait at the temperature gate.
+
+## Strips of their own for the L0 producers, 2026-12-25 UTC
+
+[Warpgroup 2 of the four producers takes whole strips through layers 0, 1 and 2](ownstrips.md).
+In the opening the four cores that make X1 use their matrix units for a quarter of the time.
+Their third warpgroup now carries the last strips of each bundle, so the other 128 cores do fewer visits.
+`tpow_init` sets the share with the dummy seed. New file: `front_private.cuh`.
+Base: `04832898`, used complete. Checked on a CPU emulator, no GPU available before the ranked run.
+Three earlier attempts to use these cores were slower: `b11b008f` 1268.584, `da3f838c` 1050.573, `ba34f88b` 1046.983.
+Verdict: rejected, `3decd399` scored 1236.023 TOPS, exact. The opening got slower: 11 percent more cycles per trial in place of 0.67 percent fewer.
+
+## Tile end of dce19632 on 2b2a6c8f, 2026-12-25 UTC
+
+[Two public trees joined, checked without a GPU](tileendunion.md).
+I put patternrecognition9-del's list of parts for the end of a tile
+(layers 1, 2 and 3) on zereraz's tree with the split opening weights
+and the better page groups. The file also has run-to-run spread and
+trial position numbers from the public ranked runs.
+Verdict: rejected, `117d74c3` scored 1309.844 TOPS, exact.
+Its parents scored 1313.3 (`2b2a6c8f`) and 1312.366 (`dce19632`).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
