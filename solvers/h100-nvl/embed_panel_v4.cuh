@@ -466,8 +466,9 @@ embed_panel_v4_body(
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
+                    // TMA swizzles X1 on its way into shared memory.
                     dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
-                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+                         + unsigned(r0 & 63)*64u + unsigned(t)*16u;
                 }
 #endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
