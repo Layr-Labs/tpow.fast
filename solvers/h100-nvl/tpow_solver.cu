@@ -1,3 +1,20 @@
+// Keep the default CUDA 13 configuration of zereraz PR 1964.
+// CUDA 12 uses the older input path, individual flag checks, the
+// in-loop bias reads and the full-size output layout.
+#if __CUDACC_VER_MAJOR__ < 13
+#define TPOW_L4_TURN 0
+#define TPOW_L4_X1_SPLIT 0
+#define TPOW_UA_HEAD_RING 0
+#define TPOW_L3_ZERO_PART 0
+#define TPOW_Y1_HOME 0
+#define TPOW_Y1_SLM 0
+#define TPOW_Y1_ROW 0
+#define TPOW_POLL_L1 0
+#define TPOW_SURG_L0_L1_PIPE 0
+#define TPOW_SM_ROLE 0
+#define TPOW_HOME_RUN 64u
+#define TPOW_SURG_L34_MAIN 0
+#endif
 // Producers that wait for free ring space sleep between two looks at the counter. From toufic0710 b20a3800, form of LotorSec f165c736.
 #ifndef TPOW_PRODUCER_NAP
 #define TPOW_PRODUCER_NAP 0
@@ -534,7 +551,7 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #define TPOW_SURG_L4_SUP 0    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
 #endif
 #ifndef TPOW_SURG_L34_MAIN
-#define TPOW_SURG_L34_MAIN 0  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
+#define TPOW_SURG_L34_MAIN 1  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
 #endif
 static_assert(0 <= TPOW_UA_HEAD_RING && TPOW_UA_HEAD_RING <= 1);
 static_assert(0 <= TPOW_L4_X1_SPLIT && TPOW_L4_X1_SPLIT <= 3);
@@ -925,8 +942,9 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #endif
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
-// Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 2
+// Send one more strip to the large groups, as in LotorSec PR 1951.
+// Use the L3 producer assignment of PR 1964.
+#define TPOW_PIPE_MOVED_ADD 3
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -1081,7 +1099,7 @@ constexpr size_t kHomePage = size_t(2) << 20;
 // the same pattern are put side by side in sixes. The six 4 KiB blocks of a panel lie kHomeStride apart, one per handle, so
 // kHomeRun strip pairs share six handles.
 #ifndef TPOW_HOME_RUN
-#define TPOW_HOME_RUN 64u
+#define TPOW_HOME_RUN 16u
 #endif
 constexpr unsigned kHomeRun = TPOW_HOME_RUN, kHomeRunLog = __builtin_ctz(TPOW_HOME_RUN);
 static_assert((kHomeRun & (kHomeRun - 1u)) == 0u);
@@ -2701,7 +2719,7 @@ __device__ __forceinline__ void post_x1_early(unsigned base, unsigned meta, unsi
 // Lane of the first warp whose peer is column one of the same row, four bits per rank (routed_return_rank).
 constexpr uint64_t kX1Lane = 0x3322004444552233ull;
 __device__ __forceinline__ void vote_x1_early(unsigned release, unsigned wg) {
-    static_assert(kDenseReturn && TPOW_HOIST_MAPA);
+    static_assert(!TPOW_L4_TURN || (kDenseReturn && TPOW_HOIST_MAPA));
     if ((threadIdx.x & 127u) >= 32u) return;
     if (wg == 2u) asm volatile("barrier.arrive 13, 64;" ::: "memory");
     else if (wg == 1u) {
@@ -2717,7 +2735,7 @@ __device__ __forceinline__ void vote_x1_early(unsigned release, unsigned wg) {
 //   +8:  slices 0 & 2 (rows 0..95 of both panels, disjoint from W5 at +16384..24575) landed
 //   +16: local WG0 release_stage(1) done on col == 3 (closes row in {0,1} self-return gap on empty+24u).
 __device__ __forceinline__ void vote_x1_rows(unsigned release) {
-    static_assert(kDenseReturn && TPOW_HOIST_MAPA);
+    static_assert(!TPOW_L4_TURN || (kDenseReturn && TPOW_HOIST_MAPA));
     constexpr unsigned kX1RowBarRel = kHeadBiasOffset - (kStages * kStageBytes + 8u * kStages);
     static_assert(kX1RowBarRel == 1072u);
     const unsigned l = threadIdx.x & 127u;
@@ -3894,7 +3912,7 @@ static_assert(TPOW_POLL_L1 == 4 && kFrontChunks == 8u &&
     } \
 } while (0)
 #else
-#define IPC_FEED4()                         static_assert(chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4)); \
+#define IPC_FEED4()                         static_assert((__CUDACC_VER_MAJOR__ < 13 && TPOW_POLL_L1 == 0) || (chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4))); \
                         constexpr unsigned ahead = TPOW_POLL_L1 == 2 ? 1u : 3u; \
                         if ((q & ahead) == ahead && q+1u < my_steps*chunks && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(q + ahead), pair); \
                         if (iter == 0u && t == 0u && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(ahead - 1u), pair)
@@ -4291,6 +4309,11 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     constexpr int kAdd14 = kEarlyBias & 255, kAdd13 = kEarlyBias >> 8;
     static_assert((kAdd14 & kAdd13) == 0 && kAdd13 < 256);
     uint2 first_bias[kFirstBiasPairs];
+#else
+    // CUDA 12 uses the original conversion inside the loop.
+    constexpr int kRole4 = -1;
+    constexpr unsigned kBorrow = 0u;
+    constexpr int kEarlyBias = 0, kAdd14 = 0, kAdd13 = 0;
 #endif
 
     constexpr int kJoin = kRole4 < 0 || turn_len<kRole4 < 0 ? 0 : kRole4>() < 2 ? 0 : kRole4 == 0 ? TPOW_JOIN_L1 : kRole4 == 1 ? TPOW_JOIN_L2 : kRole4 == 2 ? TPOW_JOIN_MID : TPOW_JOIN_SIDE;
@@ -5193,6 +5216,12 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 uint2 first_bias[kFirstBiasPairsL3];
 #endif
 
+#if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
+#define TPOW_PACK_IN_RING() pack_head_line_ua(iter - kHeadLag, cta_meta, tid, base, l3_head_off, l3_head8_off)
+#else
+// The full-size head storage goes through the original pack path.
+#define TPOW_PACK_IN_RING() static_assert(!TPOW_UA_HEAD_RING)
+#endif
 #define TPOW_L3_STAGE_INLINE(t_) do { \
                     const unsigned t = (t_); \
                     int s = t % kStages; \
@@ -5261,7 +5290,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     if constexpr (TPOW_JIT_ZERO && kRouted) { \
                         if constexpr (TPOW_FRONT_HOME && TPOW_UA_HEAD_RING) { \
                             if (t == 3u && wg == 1 && iter >= kHeadLag) \
-                                pack_head_line_ua(iter - kHeadLag, cta_meta, tid, base, l3_head_off, l3_head8_off); \
+                                TPOW_PACK_IN_RING(); \
                         } else { \
                             if (t == 3u && wg == 1 && iter >= kHeadLag) finish_head_line(hv, iter - kHeadLag, cta_meta, tid, base); \
                             if (t == 1u && wg == 1 && iter >= kHeadLag) load_head_line(part, hv, iter - kHeadLag, cta_meta, tid); \
@@ -5331,6 +5360,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     for (unsigned tt = 0u; tt < 16u; ++tt) TPOW_L3_STAGE_INLINE(tt);
                 }
 #undef TPOW_L3_STAGE_INLINE
+#undef TPOW_PACK_IN_RING
 
                 const bool is_sup_e = (Regular >= 0) ? (Regular == 0) : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false);
                 const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
@@ -8183,6 +8213,186 @@ cudaError_t act_plain() {
     S.act_homed = false;
     return cudaMalloc(&S.act[0], size_t(kLayerK + 1u) * kGridActBytes);
 }
+// Six 16-page handles share one placement decision per page. For two
+// groups, test all 462 ways of dividing their handles evenly, modulo
+// interchanging the groups. Only strict decreases in dissent are kept.
+#if __CUDACC_VER_MAJOR__ >= 13 && TPOW_HOME_RUN == 16u
+// First use the single exchanges of espitau PR 1992.
+struct HomeExchange {
+    static int gain(unsigned a, unsigned b, unsigned first, unsigned second) {
+        const unsigned change = (a ^ b) & (first ^ second);
+        // Where both pairs differ, two mismatches either appear or
+        // disappear. Else the total stays fixed. Return half the gain.
+        return __builtin_popcount(change & (a ^ first))
+             - __builtin_popcount(change & (a ^ second));
+    }
+
+    template<unsigned Pages, size_t N>
+    static unsigned improve(const unsigned char* order, unsigned (&place)[N]) {
+        static_assert(N % 6u == 0 && Pages && Pages <= 32);
+        unsigned pattern[N], vote[N];
+        bool active[N/6];
+        for (size_t h = 0; h < N; ++h) {
+            unsigned word = 0;
+            for (unsigned q = 0; q < Pages; ++q)
+                word |= unsigned(order[h*Pages+q]) << q;
+            pattern[h] = word;
+        }
+        auto refresh = [&](size_t i) {
+            unsigned diff = 0;
+            for (unsigned k = 0; k < 6; ++k)
+                diff |= pattern[place[i+k]] ^ pattern[place[i]];
+            active[i/6] = diff != 0;
+            if (!diff) return;
+            for (unsigned k = 0; k < 6; ++k) {
+                unsigned ones = 0, twos = 0, fours = 0;
+                for (unsigned l = 0; l < 6; ++l) if (k != l) {
+                    const unsigned x = pattern[place[i+l]], carry = ones & x;
+                    fours |= twos & carry;
+                    twos ^= carry;
+                    ones ^= x;
+                }
+                vote[i+k] = fours | (twos & ones);
+            }
+        };
+        for (size_t i = 0; i < N; i += 6) refresh(i);
+
+        unsigned saved = 0;
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            const unsigned start = saved;
+            for (size_t i = 0; i < N; i += 6) {
+                for (size_t j = i+6; j < N && active[i/6]; j += 6) {
+                    if (!active[j/6]) continue;
+                    size_t x = 0, y = 0;
+                    int best = 0;
+                    for (size_t u = i; u < i+6; ++u)
+                        for (size_t v = j; v < j+6; ++v) {
+                            const int d = gain(pattern[place[u]], pattern[place[v]], vote[u], vote[v]);
+                            if (d > best) { best = d; x = u; y = v; }
+                        }
+                    if (!best) continue;
+                    const unsigned tmp = place[x];
+                    place[x] = place[y];
+                    place[y] = tmp;
+                    saved += 2u * unsigned(best);
+                    refresh(i);
+                    refresh(j);
+                }
+            }
+            if (start == saved) break;
+        }
+        return saved;
+    }
+};
+
+struct HomeSix {
+    // At each bit, count the votes in two disjoint subsets of the six.
+    // The high half is for handles crossing to the other group.
+    struct Counters {
+        uint32_t one, two, four;
+        void add(uint32_t x) {
+            uint32_t carry = one & x;
+            four |= two & carry;
+            two ^= carry;
+            one ^= x;
+        }
+        // Per-bit distance to the six-way majority is 0,1,2,3,2,1,0.
+        unsigned cost() const {
+            uint32_t middle = (two | four) & ~(four & (one | two));
+            return __builtin_popcount(one) + 2u * __builtin_popcount(middle);
+        }
+        unsigned joint(const Counters& b) const {
+            auto flip = [](uint32_t x) { return (x << 16) | (x >> 16); };
+            const uint32_t u = flip(b.one), v = flip(b.two), c = one & u;
+            return Counters{one ^ u, two ^ v ^ c,
+                             four | flip(b.four) | (two & v) | ((two | v) & c)}.cost();
+        }
+    };
+    struct Move { Counters bits; unsigned mask; };
+    Move moves[4][20];  // choose 0, 1, 2 or 3 handles
+    unsigned varied, misses, count[4];
+    void refresh(const unsigned* p, const uint32_t* words) {
+        varied = 0;
+        for (int i = 1; i < 6; ++i) varied |= words[p[i]] ^ words[p[0]];
+        misses = 0;
+        if (!varied) return;
+        for (auto& n : count) n = 0;
+        for (unsigned m = 0; m < 64; ++m) {
+            unsigned k = __builtin_popcount(m);
+            if (k > 3) continue;
+            Counters c{};
+            for (int i = 0; i < 6; ++i) c.add(words[p[i]] << (16u * ((m >> i) & 1u)));
+            // Subsets with identical per-page totals have the same cost.
+            // Keep the lowest mask, so bit 5 remains clear whenever possible.
+            unsigned j = 0;
+            for (; j < count[k]; ++j) {
+                const auto& d = moves[k][j].bits;
+                if (d.one == c.one && d.two == c.two && d.four == c.four) break;
+            }
+            if (j == count[k]) moves[k][count[k]++] = {c, m};
+            if (!k) misses = c.cost();
+        }
+    }
+    bool can_improve(const HomeSix& b) const {
+        uint32_t mix = varied & b.varied;
+        if (!mix) return false;
+        // Only a total of 4..8 ones can benefit from a different split.
+        const auto& x = moves[0][0].bits;
+        const auto& y = b.moves[0][0].bits;
+        uint32_t c = x.one & y.one, t = x.two ^ y.two;
+        uint32_t hi = (x.two & y.two) | (t & c);
+        uint32_t eight = (x.four & y.four) | ((x.four | y.four) & hi);
+        return (mix & (x.four | y.four | hi) &
+                ~(eight & ((x.one ^ y.one) | (t ^ c)))) != 0;
+    }
+    template<size_t N>
+    static void refine(const uint8_t* order, unsigned (&place)[N]) {
+        static_assert(N % 6u == 0);
+        static HomeSix group[N/6];
+        uint32_t words[N];
+        for (size_t h = 0; h < N; ++h) {
+            uint32_t word = 0;
+            for (unsigned q = 0; q < 16; ++q) word |= unsigned(order[h*16+q]) << q;
+            words[h] = word;
+        }
+        for (size_t i = 0; i < N; i += 6) group[i/6].refresh(place+i, words);
+        for (int pass = 0; pass < 2; ++pass) {
+            bool improved = false;
+            for (size_t i = 0; i < N; i += 6) {
+                auto& a = group[i/6];
+                for (size_t j = i+6; j < N && a.varied; j += 6) {
+                    auto& b = group[j/6];
+                    // If one group agrees on a bit, it already gives the
+                    // least possible total dissent there across both groups.
+                    if (!a.can_improve(b)) continue;
+                    unsigned best = a.misses + b.misses, left = 0, right = 0;
+                    for (int k = 1; k <= 3; ++k) {
+                        for (unsigned x = 0; x < a.count[k]; ++x) {
+                            const Move& u = a.moves[k][x];
+                            if (k == 3 && (u.mask & 32u)) continue;
+                            for (unsigned y = 0; y < b.count[k]; ++y) {
+                                const Move& v = b.moves[k][y];
+                                unsigned cost = u.bits.joint(v.bits);
+                                if (cost < best) { best = cost; left = u.mask; right = v.mask; }
+                            }
+                        }
+                    }
+                    if (!left) continue;
+                    while (left) {
+                        std::swap(place[i+__builtin_ctz(left)], place[j+__builtin_ctz(right)]);
+                        left &= left-1u;
+                        right &= right-1u;
+                    }
+                    a.refresh(place+i, words);
+                    b.refresh(place+j, words);
+                    improved = true;
+                }
+            }
+            if (!improved) break;
+        }
+    }
+};
+#endif
 // order: probed bit of every owned page, in handle order (null: map the handles as they were created).
 cudaError_t act_map(const uint8_t* order) {
     const CUdeviceptr va = g_act_va;
@@ -8204,11 +8414,6 @@ cudaError_t act_map(const uint8_t* order) {
             if (kind[h] == kinds) head[kinds++] = uint32_t(h);
         }
         auto put = [&](const size_t* six) {
-            for (size_t q = 0; q < kHomeRun; ++q) {
-                unsigned ones = 0;
-                for (unsigned x = 0; x < 6u; ++x) ones += order[six[x] * kHomeRun + q];
-                if (ones < 3u) { const size_t pair = n / 6u * kHomeRun + q; bits[pair >> 5] |= 1u << (pair & 31u); }
-            }
             for (unsigned x = 0; x < 6u; ++x) { used[six[x]] = true; place[n++] = uint32_t(six[x]); }
         };
         size_t six[6]; unsigned m = 0;
@@ -8218,6 +8423,17 @@ cudaError_t act_map(const uint8_t* order) {
         m = 0;
         for (size_t h = 0; h < kActOwn; ++h)  // under six of a kind: any order is correct
             if (!used[h]) { six[m++] = h; if (m == 6u) { put(six); m = 0; } }
+#if __CUDACC_VER_MAJOR__ >= 13 && TPOW_HOME_RUN == 16u
+        HomeExchange::improve<kHomeRun>(order, place);
+        HomeSix::refine(order, place);
+#endif
+        for (size_t j = 0; j < n; j += 6) {
+            for (size_t q = 0; q < kHomeRun; ++q) {
+                unsigned ones = 0;
+                for (unsigned x = 0; x < 6u; ++x) ones += order[place[j+x] * kHomeRun + q];
+                if (ones < 3u) { const size_t pair = j / 6u * kHomeRun + q; bits[pair >> 5] |= 1u << (pair & 31u); }
+            }
+        }
 #ifdef TPOW_HOME_DEBUG
         std::fprintf(stderr, "[home] %zu handles of %zu MiB, %u kinds\n", kActOwn, kHomeHandle >> 20, kinds);
 #endif
@@ -8432,6 +8648,257 @@ int make_model_front_bmma(const SeedWords& sw, cudaStream_t st) {
 }
 
 #if TPOW_PARC4
+#if __CUDACC_VER_MAJOR__ >= 13 && TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+// The 16 quartets with fixed s in each group of four panels form a path
+// under the existing K32 links. The other links go to a different color.
+__device__ __forceinline__ unsigned chain_slot(unsigned group, unsigned color,
+                                                unsigned t, unsigned layer) {
+    const unsigned h = group & 1u;
+    const unsigned s = 4u*h + 2u*((color >> 1)^h) + (color & 1u);
+    const unsigned p = (t >> 2) ^ (layer == 2u ? 3u : 0u);
+    return (group >> 1) * 128u + 32u*p + 16u*((t >> 1)&1u) + 2u*s + (t & 1u);
+}
+
+__global__ void __launch_bounds__(256)
+chain_orders_kernel(const uint8_t* __restrict__ row_table,
+                    const uint8_t* __restrict__ column_table,
+                    uint16_t* __restrict__ perm, unsigned color) {
+    using tpow_parc4::wire_s4_idx;
+    __shared__ unsigned links[16][16], internal[16][16], diag[16][16], kedge[16][16];
+    __shared__ unsigned unary[16][24], pred[16][24], dp[2][24];
+    __shared__ unsigned chosen[16];
+    __shared__ unsigned original_index[16][4];
+    const unsigned tid = threadIdx.x, t = tid >> 4;
+    const unsigned row = (tid >> 2) & 3u, dest = tid & 3u, layer = blockIdx.y;
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = row_table + (size_t(layer) << 24);
+    const uint8_t* cols = column_table + (size_t(layer) << 24);
+    const unsigned q = chain_slot(blockIdx.x, color, t, layer);
+    const unsigned left = (q & ~63u) | ((q+62u)&63u);
+    const unsigned right = (q & ~63u) | ((q+2u)&63u);
+    const unsigned src = p[q*4u + row], sibling = p[q*4u + dest];
+    const unsigned rb = src * 4096u;
+    if (dest == 0u) original_index[t][row] = src;
+    const unsigned rot = __ldg(rows+rb+p[left*4u+((dest+3u)&3u)]) +
+                         __ldg(rows+rb+p[right*4u+((dest+1u)&3u)]);
+    const unsigned id = __ldg(rows+rb+p[left*4u+dest]) + __ldg(rows+rb+p[right*4u+dest]);
+    links[t][4u*row+dest] = 11u*rot + 3u*id +
+        TPOW_WIRE4_K8 * __ldg(cols+rb+p[(q^8u)*4u+dest]) +
+        TPOW_WIRE4_K4 * __ldg(cols+rb+p[(q^4u)*4u+dest]);
+    internal[t][4u*row+dest] = __ldg(rows+rb+sibling);
+    diag[t][4u*row+dest] = TPOW_WIRE4_K16 * __ldg(cols+rb+sibling);
+    if (t != 0u) {
+        const unsigned prev = chain_slot(blockIdx.x, color, t-1u, layer);
+        kedge[t][4u*row+dest] = TPOW_WIRE4_K32 * __ldg(cols+rb+p[prev*4u+dest]);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned v = tid; v < 384u; v += 256u) {
+        const unsigned step = v / 24u, state = v % 24u;
+        unsigned cost = 0;
+        #pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) {
+            const unsigned j = 4u * wire_s4_idx(state, i);
+            const unsigned next = wire_s4_idx(state, (i+1u)&3u);
+            const unsigned coeff = (0x18221f23u >> (8u*i)) & 255u;
+            cost += links[step][j+i] + coeff * internal[step][j+next];
+            if (i < 2u) cost += diag[step][j+wire_s4_idx(state, i+2u)];
+        }
+        unary[step][state] = cost;
+        if (!step) dp[0][state] = cost;
+    }
+    __syncthreads();
+    // Eight lanes per destination, three predecessors per lane.
+    const unsigned state = tid >> 3, rank = tid & 7u;
+    #pragma unroll 1
+    for (unsigned step = 1u; step < 16u; ++step) {
+        if (state < 24u) {
+            unsigned best = 0xffffffffu;
+            #pragma unroll
+            for (unsigned f = 0; f < 3u; ++f) {
+                const unsigned prev = 8u*f + rank;
+                unsigned cost = dp[(step-1u)&1u][prev];
+                #pragma unroll
+                for (unsigned i = 0; i < 4u; ++i) {
+                    const unsigned j = 4u*wire_s4_idx(state,i) + wire_s4_idx(prev,i);
+                    cost += kedge[step][j];
+                }
+                best = min(best, (cost << 5) | prev);
+            }
+            #pragma unroll
+            for (unsigned shift = 4u; shift; shift >>= 1)
+                best = min(best, __shfl_xor_sync(0xffffffffu, best, shift, 8));
+            if (!rank) {
+                pred[step][state] = best & 31u;
+                dp[step&1u][state] = (best >> 5) + unary[step][state];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < 32u) {
+        unsigned base = tid < 16u ? unary[tid][0] : 0u;
+        if (tid && tid < 16u) {
+            #pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) base += kedge[tid][5u*i];
+        }
+        const unsigned current = __reduce_add_sync(0xffffffffu, base);
+        const unsigned score = tid < 24u ? ((dp[1][tid] << 5) | tid) : 0xffffffffu;
+        const unsigned best = __reduce_min_sync(0xffffffffu, score);
+        if (!tid) {
+            unsigned item = best & 31u;
+            #pragma unroll
+            for (int k = 15; k >= 0; --k) {
+                chosen[k] = (best >> 5) < current ? item : 0u;
+                if (k) item = pred[k][item];
+            }
+        }
+    }
+    __syncthreads();
+    if (row == 0u)
+        p[4u*q+dest] = uint16_t(original_index[t][wire_s4_idx(chosen[t],dest)]);
+}
+// Refine each 32-quartet ring with the first quartet fixed. The strong
+// row links join consecutive positions. The K32 terms cross the parity
+// boundary. Check the two remaining column links before committing.
+__global__ void __launch_bounds__(256)
+ring_orders_kernel(const uint8_t* __restrict__ row_table,
+                   const uint8_t* __restrict__ column_table,
+                   uint16_t* __restrict__ perm, unsigned color) {
+    using tpow_parc4::wire_s4_idx;
+    __shared__ unsigned links[32][16], internal[32][16], diag[32][16], edge[32][16];
+    __shared__ unsigned unary[32][24], pred[32][24], dp[2][24];
+    __shared__ unsigned chosen[32], original[32][4], old_score, new_score, accept;
+    const unsigned tid = threadIdx.x, row = (tid >> 2) & 3u, dest = tid & 3u;
+    const unsigned layer = blockIdx.y;
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = row_table + (size_t(layer) << 24);
+    const uint8_t* cols = column_table + (size_t(layer < 3u ? layer : 0u) << 24);
+    const unsigned first = blockIdx.x * 64u + color;
+    #pragma unroll
+    for (unsigned h = 0; h < 2u; ++h) {
+        const unsigned t = (tid >> 4) + 16u*h;
+        const unsigned q = first + 2u*t;
+        const unsigned prev = first + 2u*((t+31u)&31u);
+        const unsigned x = p[q*4u+row], sibling = p[q*4u+dest];
+        const unsigned j = 4u*row+dest, rb = x * 4096u;
+        if (!dest) original[t][row] = x;
+        internal[t][j] = __ldg(rows+rb+sibling);
+        edge[t][j] = __ldg(rows+rb+p[prev*4u+dest]);
+        unsigned link = 0, pair = 0;
+        if (layer < 3u) {
+            const bool reverse = layer == 2u;
+            const bool middle = (((q >> 4)^q)&1u) != 0u;
+            const int delta = (!middle && reverse) ? -49 : 15;
+            const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
+            const bool valid = middle || ((q >> 5)&3u) != (((q&1u)^unsigned(reverse)) ? 3u : 0u);
+            link = __ldg(cols+rb+p[(q^1u)*4u+dest]);
+            if (valid) link += __ldg(cols+rb+p[other*4u+dest]);
+            pair = __ldg(cols+rb+sibling);
+        }
+        links[t][j] = TPOW_WIRE4_K32 * link;
+        diag[t][j] = TPOW_WIRE4_K16 * pair;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned h = 0; h < 3u; ++h) {
+        const unsigned v = tid+256u*h;
+        const unsigned t = v/24u, s = v%24u;
+        unsigned price = 0;
+        #pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) {
+            const unsigned j = 4u*wire_s4_idx(s,i);
+            const unsigned next = wire_s4_idx(s,(i+1u)&3u);
+            const unsigned coeff = (0x18221f23u >> (8u*i)) & 255u;
+            price += links[t][j+i] + coeff * internal[t][j+next];
+            if (i < 2u) price += diag[t][j+wire_s4_idx(s,i+2u)];
+        }
+        unary[t][s] = price;
+        if (t == 0u) dp[0][s] = s ? (1u << 24) : price;
+    }
+    __syncthreads();
+    const unsigned state = tid >> 3, rank = tid & 7u;
+    #pragma unroll 1
+    for (unsigned t = 1u; t < 32u; ++t) {
+        if (state < 24u) {
+            unsigned best = 0xffffffffu;
+            #pragma unroll
+            for (unsigned f = 0; f < 3u; ++f) {
+                const unsigned prev = 8u*f + rank;
+                unsigned cost = dp[(t-1u)&1u][prev];
+                #pragma unroll
+                for (unsigned i = 0; i < 4u; ++i) {
+                    const unsigned x = 4u * wire_s4_idx(state,i);
+                    cost += 3u * edge[t][x+wire_s4_idx(prev,i)];
+                    cost += 11u * edge[t][x+wire_s4_idx(prev,(i+3u)&3u)];
+                }
+                best = min(best, (cost << 5) | prev);
+            }
+            #pragma unroll
+            for (unsigned shift = 4u; shift; shift >>= 1)
+                best = min(best, __shfl_xor_sync(0xffffffffu, best, shift, 8));
+            if (!rank) {
+                pred[t][state] = best & 31u;
+                dp[t&1u][state] = (best >> 5) + unary[t][state];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < 32u) {
+        unsigned base = unary[tid][0];
+        unsigned last = (tid < 24u) ? dp[1][tid] : 0u;
+        #pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) {
+            base += 3u*edge[tid][5u*i] + 11u*edge[tid][4u*i+((i+3u)&3u)];
+            if (tid < 24u)
+                last += 3u*edge[0][4u*i+wire_s4_idx(tid,i)] +
+                        11u*edge[0][4u*i+wire_s4_idx(tid,(i+3u)&3u)];
+        }
+        const unsigned current = __reduce_add_sync(0xffffffffu, base);
+        const unsigned score = tid < 24u ? ((last << 5) | tid) : 0xffffffffu;
+        const unsigned best = __reduce_min_sync(0xffffffffu, score);
+        if (!tid) {
+            unsigned item = best & 31u;
+            old_score = current;
+            new_score = best >> 5;
+            chosen[0] = 0u;
+            #pragma unroll 1
+            for (int k = 31; k > 0; --k) {
+                chosen[k] = item;
+                item = pred[k][item];
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 32u) {
+        unsigned add_old = 0, add_new = 0;
+        if (layer < 3u) {
+            #pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) {
+                const unsigned a = original[tid][i] * 4096u;
+                const unsigned b = original[tid][wire_s4_idx(chosen[tid],i)] * 4096u;
+                #pragma unroll
+                for (unsigned bit = 2u; bit <= 4u; bit <<= 1) {
+                    if (!(tid & bit)) {
+                        const unsigned k = tid^bit;
+                        const unsigned weight = bit == 2u ? TPOW_WIRE4_K4 : TPOW_WIRE4_K8;
+                        add_old += weight * __ldg(cols+a+original[k][i]);
+                        add_new += weight * __ldg(cols+b+original[k][wire_s4_idx(chosen[k],i)]);
+                    }
+                }
+            }
+        }
+        const unsigned before = __reduce_add_sync(0xffffffffu, add_old);
+        const unsigned after = __reduce_add_sync(0xffffffffu, add_new);
+        if (!tid) accept = new_score + after < old_score + before;
+    }
+    __syncthreads();
+    if (tid < 128u && accept) {
+        const unsigned t = tid >> 2;
+        p[4u*(first+2u*t)+dest] = uint16_t(original[t][wire_s4_idx(chosen[t],dest)]);
+    }
+}
+#endif
+
 int make_model_back_perm_direct(cudaStream_t st) {
 #if TPOW_D4_K_WEIGHT > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
     // Column distances of W2..W4, read by the chain construction, which replaces the exchange pass below.
@@ -8565,6 +9032,16 @@ int make_model_back_perm_direct(cudaStream_t st) {
                 CK(cudaGetLastError());
             }
         }
+#if __CUDACC_VER_MAJOR__ >= 13
+        for (unsigned color = 0; color < 4u; ++color) {
+            chain_orders_kernel<<<dim3(16, 3), 256, 0, st>>>(S.dist, col_costs, S.perm, color);
+            CK(cudaGetLastError());
+        }
+        for (unsigned parity = 0; parity < 2u; ++parity) {
+            ring_orders_kernel<<<dim3(16, 4), 256, 0, st>>>(S.dist, col_costs, S.perm, parity);
+            CK(cudaGetLastError());
+        }
+#endif
     }
 #endif
     // Repack W4..W2 + W5 inside perm_graph while S.side drains P0!
