@@ -290,7 +290,7 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
-template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false>
+template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false, bool Front130 = false>
 __device__ __forceinline__ void
 embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
@@ -300,10 +300,13 @@ embed_panel_v4_body(
     int M_rows,
     int M_tiles,
     int x0_row_base,
-    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {})
+    uint32_t* produced, uint32_t* consumed, int feed_pair, DeferredDigest prev = {},
+    int8_t* __restrict__ sup_x1_ring = nullptr, unsigned sup_pkts = 0u,
+    uint32_t* sup_x1_prod = nullptr, uint32_t* sup_x1_cons = nullptr)
 {
     using namespace detail;
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2 || OnlineChunks == 4));
+    static_assert(!Front130 || (OnlineChunks == 4 && NearX && TPOW_EMB_RING > 0));
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4 || TPOW_EMB_RING == 8);
     // Eight slots decouple the next three source tiles from all
@@ -314,8 +317,8 @@ embed_panel_v4_body(
     constexpr uint32_t W_OFF = kXSlots * A;
     constexpr uint32_t BAR = W_OFF + NC * B, BIAS_OFF = BAR + 256;
     static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
-    const int first = OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
-    const int stride = OnlineChunks ? 2 : gridDim.x / CN;
+    const int first = Front130 ? 0 : (OnlineChunks ? feed_pair : blockIdx.x / CN), col = blockIdx.x % CN;
+    const int stride = Front130 ? 1 : (OnlineChunks ? 2 : gridDim.x / CN);
     if (first >= M_tiles) return;
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -362,8 +365,23 @@ embed_panel_v4_body(
 #if TPOW_EMB_FASTPRG
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
+        const int total_visits_130 = M_tiles / 6;
+        const int reg_steps_130 = total_visits_130 - int(sup_pkts);
         for (int step = 0; step < n_steps; ++step) {
-            const int mt = OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
+            int mt;
+            if constexpr (Front130) {
+                const int v_idx = step / 6, tile_in_v = step % 6;
+                int logical_v;
+                if (v_idx < 66 * int(sup_pkts)) {
+                    const int sb = v_idx / 66, lv = v_idx % 66;
+                    logical_v = (lv == 0) ? (reg_steps_130 + sb) : (65 * sb + lv - 1);
+                } else {
+                    logical_v = 65 * int(sup_pkts) + (v_idx - 66 * int(sup_pkts));
+                }
+                mt = 6 * logical_v + tile_in_v;
+            } else {
+                mt = OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
+            }
             const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
 #if TPOW_EMB_FASTPRG
@@ -402,7 +420,9 @@ embed_panel_v4_body(
             }
             if constexpr (OnlineChunks) {
                 if (prev.input) {
-                    const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
+                    const unsigned run = Front130
+                        ? ((unsigned(step) / kRunPeriod) * 2u + unsigned(col))
+                        : ((unsigned(step) / kRunPeriod) * 4u + 2u * unsigned(first) + unsigned(col));
                     auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
                     reduce_digest(prev, run, unsigned(step % kRunPeriod), sy, unsigned(tid - 256));
                 }
@@ -419,11 +439,39 @@ embed_panel_v4_body(
         // Keep each source until the final sweep.
         #pragma unroll 1
         for (int serial=0; serial<n_steps*chunks; ++serial) {
-            const int turn=serial/(rows*chunks), lane=serial%rows;
-            const int step=turn*rows+lane;
-            const int chunk=serial/rows%chunks;
-            const int seq=serial/rows;
-            const int wp=(chunk ^ ((turn&1) ? chunks-1 : 0)) * (NC/chunks);
+            int turn, lane, step, chunk, seq, pair_cur;
+            bool is_sup_v = false;
+            unsigned hp_cur = 0u;
+            if constexpr (Front130) {
+                const int v_idx = serial / 24, rem24 = serial % 24;
+                const int k8 = rem24 / 3;
+                lane = rem24 % 3;
+                const bool in_sb = (v_idx < 66 * int(sup_pkts));
+                const int sb = in_sb ? (v_idx / 66) : int(sup_pkts);
+                const int lv = in_sb ? (v_idx % 66) : (1 + v_idx - 66 * int(sup_pkts));
+                is_sup_v = in_sb && (lv == 0);
+                if (is_sup_v) {
+                    pair_cur = k8 >> 2;
+                    chunk = k8 & 3;
+                    turn = 0;
+                    seq = 0;
+                    hp_cur = 2u * unsigned(sb) + unsigned(pair_cur);
+                } else {
+                    chunk = k8 >> 1;
+                    pair_cur = k8 & 1;
+                    turn = 65 * sb + lv - 1;
+                    seq = turn * chunks + chunk;
+                }
+                step = v_idx * 6 + pair_cur * 3 + lane;
+            } else {
+                turn = serial / (rows * chunks);
+                lane = serial % rows;
+                step = turn * rows + lane;
+                chunk = serial / rows % chunks;
+                seq = serial / rows;
+                pair_cur = first;
+            }
+            const int wp = (chunk ^ ((!is_sup_v && (turn & 1)) ? chunks - 1 : 0)) * (NC / chunks);
             const unsigned slot = unsigned(step) & unsigned(kXSlots-1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
             if (chunk==0) {
@@ -431,7 +479,33 @@ embed_panel_v4_body(
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             }
             auto acquire_output = [&]() {
-                if constexpr (OnlineChunks) {
+                if constexpr (Front130) {
+                    if (is_sup_v) {
+                        if (chunk == 0 && lane == 0 && hp_cur >= 2u) {
+                            if (tid == 0) {
+                                const uint32_t* cptr = sup_x1_cons + (hp_cur - 2u);
+                                unsigned done;
+                                do {
+                                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                                 : "=r"(done) : "l"(cptr) : "memory");
+                                    if (done == 0u) asm volatile("nanosleep.u32 256;" ::: "memory");
+                                } while (done == 0u);
+                            }
+                            asm volatile("barrier.sync 5, 256;" ::: "memory");
+                        }
+                    } else if (seq >= chunks && lane == 0 && (seq % (chunks / 2) == 0)) {
+                        if (tid == 0) {
+                            const uint32_t* credit = consumed + 2 * ((seq - chunks) / (chunks / 2)) + pair_cur;
+                            unsigned count;
+                            do {
+                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                             : "=r"(count) : "l"(credit) : "memory");
+                                if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                            } while (count != 32);
+                        }
+                        asm volatile("barrier.sync 5, 256;" ::: "memory");
+                    }
+                } else if constexpr (OnlineChunks) {
                     // Each output region needs 2 rows x 16 reader returns.
                     if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
                         if (tid==0) {
@@ -447,14 +521,26 @@ embed_panel_v4_body(
                     }
                 }
             };
+            if constexpr (Front130) {
+                acquire_output();
+            } else {
 #if __CUDACC_VER_MAJOR__ < 13
-            acquire_output();
+                acquire_output();
 #endif
-            const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
+            }
+            const int tile_out = Front130 ? (is_sup_v ? lane : (3 * pair_cur + lane))
+                                          : (OnlineChunks ? 3 * first + lane : first + step * stride);
             const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
-            int8_t* dst0 = y_panel
-                + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
-                + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            const unsigned u_serial = __shfl_sync(0xffffffffu, unsigned(serial), 0);
+            const unsigned u_chunk = __shfl_sync(0xffffffffu, unsigned(chunk), 0);
+            const unsigned u_lane = __shfl_sync(0xffffffffu, unsigned(lane), 0);
+            const unsigned u_sup = __shfl_sync(0xffffffffu, unsigned(is_sup_v), 0);
+            const unsigned u_rq = unsigned(r0) / 192u;
+            const unsigned u_band = (2u * u_lane + unsigned(wg)) % 3u;
+            const unsigned u_xvec = wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            int8_t* dst0 = (Front130 && u_sup ? (sup_x1_ring + size_t(hp_cur & 1u) * 1572864u) : y_panel)
+                + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + int(u_chunk)*(32/chunks)), unsigned(r0 & ~63))
+                + u_xvec;
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
@@ -465,9 +551,10 @@ embed_panel_v4_body(
 #if TPOW_FRONT_HOME
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
-                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+                    if (!Front130 || !u_sup) {
+                        const unsigned q = x1_base(u_rq, 4u*u_chunk + 2u*unsigned(col) + unsigned(p));
+                        dst0 = y_panel + (q + (u_band == 2u ? 256u : 16u * u_band))*4096u + u_xvec;
+                    }
                 }
 #endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
@@ -502,7 +589,7 @@ embed_panel_v4_body(
 #if __CUDACC_VER_MAJOR__ >= 13
                 // The shared input and weight are independent of the old
                 // global output. Join the writers only before the first store.
-                if constexpr (OnlineChunks) {
+                if constexpr (OnlineChunks && !Front130) {
                     if (p == 0) acquire_output();
                 }
 #endif
@@ -514,7 +601,10 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+                        if (!Front130 || !u_sup)
+                            base_r0 = dst0 + ((g>>1)*64u + (g&1)*4u)*4096u;
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -543,9 +633,41 @@ embed_panel_v4_body(
 #endif
                 }
                 b_tile += 256;
-                if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
+                if (!NearX || (Front130 && u_sup)) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
+            if constexpr (Front130) {
+                const unsigned v2 = u_serial / 24u, r24 = u_serial % 24u;
+                const unsigned k8_2 = r24 / 3u, ln2 = r24 % 3u;
+                const bool in2 = (v2 < 66u * sup_pkts);
+                const unsigned sb2 = in2 ? (v2 / 66u) : sup_pkts;
+                const unsigned lv2 = in2 ? (v2 % 66u) : (1u + v2 - 66u * sup_pkts);
+                const bool sup2 = in2 && (lv2 == 0u);
+                const unsigned pr2 = sup2 ? (k8_2 >> 2u) : (k8_2 & 1u);
+                const unsigned ch2 = sup2 ? (k8_2 & 3u) : (k8_2 >> 1u);
+                if (ln2 == 2u || ch2 == 3u) {
+                    asm volatile("barrier.sync 4, 256;" ::: "memory");
+                    if (tid == 0) {
+                        if (sup2) {
+                            if (ch2 == 3u && ln2 == 2u) {
+                                asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                             :: "l"(sup_x1_prod + (2u * sb2 + pr2)) : "memory");
+                            }
+                        } else if (ln2 == 2u) {
+                            const unsigned t2 = 65u * sb2 + lv2 - 1u;
+                            const unsigned pub = 2u * (t2 * 4u + ch2) + (unsigned(col) ^ (t2 & 1u));
+                            asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                         :: "l"(produced + 2u * pub + pr2), "r"(1u) : "memory");
+                        }
+                        if (ch2 == 3u) {
+                            const unsigned sl2 = (v2 * 6u + pr2 * 3u + ln2) & 7u;
+                            asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
+                                         :: "r"(empty_bar + sl2 * 8u) : "memory");
+                            asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
+                                         :: "r"(rem_empty_base + sl2 * 8u) : "memory");
+                        }
+                    }
+                }
+            } else if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
