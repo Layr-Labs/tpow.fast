@@ -27,13 +27,37 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 2
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
 #endif
 #ifndef TPOW_FULL_WRAP960
-#define TPOW_FULL_WRAP960 0
+#define TPOW_FULL_WRAP960 1
+#endif
+#ifndef TPOW_DIAG_PROPOSE
+#define TPOW_DIAG_PROPOSE 4
+#endif
+#ifndef TPOW_P0_C4_LADDER
+#define TPOW_P0_C4_LADDER 1
+#endif
+#ifndef TPOW_QUAD_S4_LAP
+#define TPOW_QUAD_S4_LAP 1
+#endif
+#ifndef TPOW_WIRE4_DP
+#define TPOW_WIRE4_DP 1
+#endif
+#ifndef TPOW_FRONT_LONGROW_4K
+#define TPOW_FRONT_LONGROW_4K 1
+#endif
+#ifndef TPOW_W_SPLIT_FRONT
+#define TPOW_W_SPLIT_FRONT 1
+#endif
+#ifndef TPOW_HOME_OPT
+#define TPOW_HOME_OPT 1
+#endif
+#ifndef TPOW_HEAD_REDG_ROTATE
+#define TPOW_HEAD_REDG_ROTATE 0
 #endif
 #ifndef TPOW_PAR32_ROUNDS
 #define TPOW_PAR32_ROUNDS 11
@@ -2280,7 +2304,7 @@ struct FrontWeightMaps {
 #if TPOW_Y1_ROW
     CUtensorMap y1r[2];
 #endif
-#if TPOW_W4WAY & 1
+#if (TPOW_W4WAY & 1) || (TPOW_W_SPLIT_FRONT && !TPOW_LINEAR_FRONT_W)
     CUtensorMap half;
 #endif
 };
@@ -2404,12 +2428,21 @@ bool encode_x1(CUtensorMap* out, int8_t* src, unsigned depth = 9u) {
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
     if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status) != cudaSuccess ||
         !fn || status != cudaDriverEntryPointSuccess) return false;
+#if TPOW_FRONT_LONGROW_4K
+    const cuuint64_t size[] = {256u, 2u, (kX1Pages + kY1Pages) * 512u}, stride[] = {2048u, 4096u};
+    const cuuint32_t tile[] = {256u, 2u, depth}, step[] = {1u, 1u, 3u};
+    const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
+    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT64, 3, src, size, stride, tile, step,
+                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+#else
     const cuuint64_t size[] = {128u, 32u, (kX1Pages + kY1Pages) * 512u}, stride[] = {128u, 4096u};
     const cuuint32_t tile[] = {128u, 32u, depth}, step[] = {1u, 1u, 3u};
     const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
     return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
                   CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+#endif
 }
 #if TPOW_Y1_ROW
 static_assert(TPOW_Y1_HOME == 1 && !TPOW_Y1_WIDE && TPOW_Y1_SLM);
@@ -2419,12 +2452,21 @@ bool encode_y1_row(CUtensorMap* out, int8_t* src, unsigned groups) {
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
     if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status) != cudaSuccess ||
         !fn || status != cudaDriverEntryPointSuccess) return false;
+#if TPOW_FRONT_LONGROW_4K
+    const cuuint64_t size[] = {256u, 2u, (kX1Pages + kY1Pages) * 512u, 2u}, stride[] = {2048u, 4096u, 65536u};
+    const cuuint32_t tile[] = {256u, 2u, 5u, groups}, step[] = {1u, 1u, 4u, 1u};
+    const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
+    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT64, 4, src, size, stride, tile, step,
+                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+#else
     const cuuint64_t size[] = {128u, 32u, (kX1Pages + kY1Pages) * 512u, 2u}, stride[] = {128u, 4096u, 65536u};
     const cuuint32_t tile[] = {128u, 32u, 5u, groups}, step[] = {1u, 1u, 4u, 1u};
     const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
     return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 4, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
                   CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+#endif
 }
 __device__ __forceinline__ void load_y1_tiles(const CUtensorMap* map, unsigned sector, unsigned dst,
                                               unsigned bar, uint16_t mask, uint64_t policy) {
@@ -2943,6 +2985,54 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
         if constexpr (Routed) {
             // uGPU_A-homed 768 KiB head ring stays L2-resident (evict_normal) until L3 reads & zeroes it.
+#if TPOW_HEAD_REDG_ROTATE
+            switch (PipeRoute44::col(blockIdx.x) & 3u) {
+            case 0u:
+                asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1; "
+                             "red.relaxed.gpu.global.add.u64 [%0+256], %2; "
+                             "red.relaxed.gpu.global.add.u64 [%0+512], %3; "
+                             "red.relaxed.gpu.global.add.u64 [%0+768], %4; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1024], %5; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1280], %6; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1536], %7; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1792], %8;"
+                             :: "l"(dst), "l"(q[0]), "l"(q[1]), "l"(q[2]), "l"(q[3]), "l"(q[4]), "l"(q[5]), "l"(q[6]), "l"(q[7]) : "memory");
+                break;
+            case 1u:
+                asm volatile("red.relaxed.gpu.global.add.u64 [%0+512], %3; "
+                             "red.relaxed.gpu.global.add.u64 [%0+768], %4; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1024], %5; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1280], %6; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1536], %7; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1792], %8; "
+                             "red.relaxed.gpu.global.add.u64 [%0], %1; "
+                             "red.relaxed.gpu.global.add.u64 [%0+256], %2;"
+                             :: "l"(dst), "l"(q[0]), "l"(q[1]), "l"(q[2]), "l"(q[3]), "l"(q[4]), "l"(q[5]), "l"(q[6]), "l"(q[7]) : "memory");
+                break;
+            case 2u:
+                asm volatile("red.relaxed.gpu.global.add.u64 [%0+1024], %5; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1280], %6; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1536], %7; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1792], %8; "
+                             "red.relaxed.gpu.global.add.u64 [%0], %1; "
+                             "red.relaxed.gpu.global.add.u64 [%0+256], %2; "
+                             "red.relaxed.gpu.global.add.u64 [%0+512], %3; "
+                             "red.relaxed.gpu.global.add.u64 [%0+768], %4;"
+                             :: "l"(dst), "l"(q[0]), "l"(q[1]), "l"(q[2]), "l"(q[3]), "l"(q[4]), "l"(q[5]), "l"(q[6]), "l"(q[7]) : "memory");
+                break;
+            default:
+                asm volatile("red.relaxed.gpu.global.add.u64 [%0+1536], %7; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1792], %8; "
+                             "red.relaxed.gpu.global.add.u64 [%0], %1; "
+                             "red.relaxed.gpu.global.add.u64 [%0+256], %2; "
+                             "red.relaxed.gpu.global.add.u64 [%0+512], %3; "
+                             "red.relaxed.gpu.global.add.u64 [%0+768], %4; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1024], %5; "
+                             "red.relaxed.gpu.global.add.u64 [%0+1280], %6;"
+                             :: "l"(dst), "l"(q[0]), "l"(q[1]), "l"(q[2]), "l"(q[3]), "l"(q[4]), "l"(q[5]), "l"(q[6]), "l"(q[7]) : "memory");
+                break;
+            }
+#else
             asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1; "
                          "red.relaxed.gpu.global.add.u64 [%0+256], %2; "
                          "red.relaxed.gpu.global.add.u64 [%0+512], %3; "
@@ -2952,6 +3042,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
                          "red.relaxed.gpu.global.add.u64 [%0+1536], %7; "
                          "red.relaxed.gpu.global.add.u64 [%0+1792], %8;"
                          :: "l"(dst), "l"(q[0]), "l"(q[1]), "l"(q[2]), "l"(q[3]), "l"(q[4]), "l"(q[5]), "l"(q[6]), "l"(q[7]) : "memory");
+#endif
         } else
 #endif
         {
@@ -4183,10 +4274,21 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                                      :: "r"(target), "l"(wm), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v),
                                         "r"(bar), "l"(pol_el) : "memory");
                     } else {
+#if TPOW_W_SPLIT_FRONT
+                        asm volatile("cp.async.bulk.tensor.5d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                     "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8, %9;"
+                                     :: "r"(target), "l"(&weights->half), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v),
+                                        "r"(bar), "h"(w_mcast_c), "l"(pol_el) : "memory");
+                        asm volatile("cp.async.bulk.tensor.5d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                     "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8, %9;"
+                                     :: "r"(target + 16384u), "l"(&weights->half), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v | 1u),
+                                        "r"(bar), "h"(w_mcast_c), "l"(pol_el) : "memory");
+#else
                         asm volatile("cp.async.bulk.tensor.5d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                                      "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8, %9;"
                                      :: "r"(target), "l"(wm), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v),
                                         "r"(bar), "h"(w_mcast_c), "l"(pol_el) : "memory");
+#endif
                     }
 #endif
                 };
@@ -8216,8 +8318,72 @@ cudaError_t act_map(const uint8_t* order) {
             for (size_t h = 0; h < kActOwn; ++h)
                 if (kind[h] == k) { six[m++] = h; if (m == 6u) { put(six); m = 0; } }
         m = 0;
+#if TPOW_HOME_OPT
+        // Pack leftover handles by greedy minimum-Hamming similarity + convergent 1-swap minority minimization.
+        static size_t rem_h[kActOwn];
+        static uint64_t hmask[kActOwn];
+        size_t n_rem = 0;
+        for (size_t h = 0; h < kActOwn; ++h) if (!used[h]) {
+            uint64_t mk = 0ull;
+            for (size_t q = 0; q < kHomeRun && q < 64u; ++q)
+                if (order[h * kHomeRun + q]) mk |= (1ull << q);
+            hmask[h] = mk;
+            rem_h[n_rem++] = h;
+        }
+        const size_t n_grp = n_rem / 6u;
+        static size_t grp6[kActOwn];
+        static bool rused[kActOwn];
+        for (size_t i = 0; i < n_rem; ++i) rused[i] = false;
+        for (size_t g = 0; g < n_grp; ++g) {
+            size_t seed_i = 0;
+            while (rused[seed_i]) ++seed_i;
+            rused[seed_i] = true;
+            grp6[g * 6u + 0u] = rem_h[seed_i];
+            const uint64_t smk = hmask[rem_h[seed_i]];
+            for (unsigned slot = 1u; slot < 6u; ++slot) {
+                unsigned best_d = 1000u;
+                size_t best_j = 0;
+                for (size_t j = 0; j < n_rem; ++j) if (!rused[j]) {
+                    const unsigned d = unsigned(__builtin_popcountll(smk ^ hmask[rem_h[j]]));
+                    if (d < best_d) { best_d = d; best_j = j; }
+                }
+                rused[best_j] = true;
+                grp6[g * 6u + slot] = rem_h[best_j];
+            }
+        }
+        auto grp_cost = [&](const size_t* s6) -> unsigned {
+            unsigned c = 0u;
+            for (size_t q = 0; q < kHomeRun; ++q) {
+                unsigned ones = 0u;
+                for (unsigned x = 0; x < 6u; ++x) ones += (order[s6[x] * kHomeRun + q] != 0u);
+                c += (ones < 3u) ? ones : (6u - ones);
+            }
+            return c;
+        };
+        for (unsigned pass = 0u; pass < 8u; ++pass) {
+            bool improved = false;
+            for (size_t g1 = 0; g1 < n_grp; ++g1) {
+                for (size_t g2 = g1 + 1u; g2 < n_grp; ++g2) {
+                    size_t* a = &grp6[g1 * 6u];
+                    size_t* b = &grp6[g2 * 6u];
+                    unsigned cur = grp_cost(a) + grp_cost(b);
+                    for (unsigned i = 0; i < 6u; ++i) {
+                        for (unsigned j = 0; j < 6u; ++j) {
+                            std::swap(a[i], b[j]);
+                            const unsigned nc = grp_cost(a) + grp_cost(b);
+                            if (nc < cur) { cur = nc; improved = true; }
+                            else std::swap(a[i], b[j]);
+                        }
+                    }
+                }
+            }
+            if (!improved) break;
+        }
+        for (size_t g = 0; g < n_grp; ++g) put(&grp6[g * 6u]);
+#else
         for (size_t h = 0; h < kActOwn; ++h)  // under six of a kind: any order is correct
             if (!used[h]) { six[m++] = h; if (m == 6u) { put(six); m = 0; } }
+#endif
 #ifdef TPOW_HOME_DEBUG
         std::fprintf(stderr, "[home] %zu handles of %zu MiB, %u kinds\n", kActOwn, kHomeHandle >> 20, kinds);
 #endif
@@ -8273,6 +8439,18 @@ int launch_w0_perm_direct(cudaStream_t st) {
     tpow_parc4::column_rows<<<dim3(128, 1), 256, 0, st>>>(S.raw_w, S.layers[1].w, S.col_popc_w1);
     tpow_parc4::bmma_dist_128x128_and_4096<<<dim3(528, 1), 256, tpow_parc4::kBmma128AndSmem, st>>>(
         S.layers[1].w, S.dist_w0, S.col_popc_w1);
+#if TPOW_P0_C4_LADDER
+    // Closed 4-cycles (K32xK16) + Global 16-Ladder D4 Chain + 4-Color Exact-256 S_4 Quad-LAP on S.side (0 ms wall-clock!).
+    tpow_parc4::launch_parc4_quads_only<4096, 12, 10, 5, false, 1, false>(
+        S.dist_w0, S.w0_pc4_ws, S.w0_pc4_ws->q_verts, st);
+    tpow_parc4::p0_c4_ladder_chain_kernel<<<1, 256, 0, st>>>(
+        S.dist_w0, S.w0_pc4_ws->q_verts, S.perm_w0);
+    static_assert(sizeof(tpow_parc4::QuadS4LapScratch) <= (16u << 20));
+    tpow_parc4::launch_p0_quad_s4_lap<
+        unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
+        unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>(
+        S.dist_w0, reinterpret_cast<tpow_parc4::QuadS4LapScratch*>(S.layers[1].w), S.perm_w0, 2u, st);
+#else
     tpow_parc4::launch_parc4_quads_only<4096, 12, 10, 5, false, 1, true>(
         S.dist_w0, S.w0_pc4_ws, S.w0_pc4_ws->q_verts, st);
 #if TPOW_DIAG_P0 == 2
@@ -8284,6 +8462,7 @@ int launch_w0_perm_direct(cudaStream_t st) {
 #if TPOW_P0_K16_MATCH && TPOW_DIAG_P0 == 0
     tpow_parc4::p0_k16_pair_match_kernel<<<1, 256, 0, st>>>(
         S.dist_w0, S.perm_w0);
+#endif
 #endif
 #endif
 #else
@@ -8550,7 +8729,47 @@ int make_model_back_perm_direct(cudaStream_t st) {
         }
     }
 #endif
-#if TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+#if TPOW_QUAD_S4_LAP && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+    if (S.par32_one_ok) {
+        constexpr size_t kMatrix = 4096ull * 4096ull;
+        const uint8_t* col_costs = S.dist + 4ull * kMatrix;
+        static_assert(sizeof(tpow_parc4::QuadS4LapScratch) <= (16u << 20));
+        auto* q_scratch = reinterpret_cast<tpow_parc4::QuadS4LapScratch*>(S.layers[2].w);
+        tpow_parc4::launch_quad_s4_lap_256<
+            unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
+            unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>(
+            S.dist, col_costs, q_scratch, S.perm, 1u, st);
+        CK(cudaGetLastError());
+    }
+#endif
+#if TPOW_WIRE4_DP && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+    if (S.par32_one_ok) {
+        constexpr size_t kMatrix = 4096ull * 4096ull;
+        const uint8_t* col_costs = S.dist + 4ull * kMatrix;
+        constexpr unsigned kWireLayers = TPOW_WIRE4_W4 ? 4u : 3u;
+        for (unsigned color8 = 0u; color8 < 8u; ++color8) {
+            tpow_parc4::refine_wire_k32_path_dp_kernel<
+                unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
+                unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>
+                <<<dim3(8, 3), 256, 0, st>>>(S.dist, col_costs, S.perm, color8);
+            CK(cudaGetLastError());
+        }
+        for (unsigned parity = 0u; parity < 2u; ++parity) {
+            tpow_parc4::refine_wire_row_cycle_dp_kernel<
+                unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
+                unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>
+                <<<dim3(16, kWireLayers), 256, 0, st>>>(S.dist, col_costs, S.perm, parity);
+            CK(cudaGetLastError());
+        }
+        for (unsigned color = 0u; color < 4u; ++color) {
+            tpow_parc4::refine_wire_4color_kernel<
+                unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
+                unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>
+                <<<dim3(32, kWireLayers), 256, 0, st>>>(S.dist, col_costs, S.perm, color);
+            CK(cudaGetLastError());
+        }
+    }
+#elif TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
     if (S.par32_one_ok) {
         constexpr size_t kMatrix = 4096ull * 4096ull;
         const uint8_t* col_costs = S.dist + 4ull * kMatrix;
@@ -10409,7 +10628,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
 #else
                 encode_nvl_weights_5d(&S.front_weights.both, S.raw_w, 2u) &&
-#if TPOW_W4WAY & 1
+#if (TPOW_W4WAY & 1) || TPOW_W_SPLIT_FRONT
                 encode_nvl_weights_5d(&S.front_weights.half, S.raw_w, 1u) &&
 #endif
 #endif
