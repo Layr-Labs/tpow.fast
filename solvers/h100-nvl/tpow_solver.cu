@@ -514,7 +514,7 @@ static_assert(TPOW_P0_K16_MATCH == 0 || TPOW_P0_K16_MATCH == 1);
 #define TPOW_X_TMA128 1       // 1: 128x96 2D TMA for Main 4x4 X1..X4 multicasts; 0: 1D UBLKCP
 #endif
 #ifndef TPOW_X_TMA_L2P
-#define TPOW_X_TMA_L2P 128    // 128: L2_128B; 64: L2_64B; 0: NONE
+#define TPOW_X_TMA_L2P 64     // 128: L2_128B; 64: L2_64B (default since this data run); 0: NONE
 #endif
 static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 128);
 #ifndef TPOW_TAIL_FUSE
