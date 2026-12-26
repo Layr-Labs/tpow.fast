@@ -466,8 +466,8 @@ embed_panel_v4_body(
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
-                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+                    const unsigned band = (2u * unsigned(lane) + unsigned(wg)) % 3u;
+                    dst0 = y_panel + (q + (band == 2u ? 256u : 16u * band))*4096u;
                 }
 #endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
@@ -514,7 +514,14 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+                        // The second half toggles one address bit. Use the same
+                        // panel address for both stores and materialize it here.
+                        const unsigned x = wire::xvec<kX1Wire>(unsigned(r0 & 63), unsigned(t));
+                        unsigned physical = (x & 4095u) + ((x & 4096u) << 2u);
+                        if (g & 1u) asm volatile("xor.b32 %0, %0, 64;" : "+r"(physical));
+                        base_r0 = dst0 + (g >> 1u) * 64u * 4096u + physical;
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -534,12 +541,12 @@ embed_panel_v4_body(
                                  :: "l"(base_r0),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]), "l"(ypol0) : "memory");
                     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol1));
                     asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                                 :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]), "l"(ypol1) : "memory");
+                                 :: "l"(base_r0 + (NearX ? 8 * kX1Wire : 512)), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]), "l"(ypol1) : "memory");
 #else
                     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                                  :: "l"(base_r0),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]) : "memory");
                     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                 :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]) : "memory");
+                                 :: "l"(base_r0 + (NearX ? 8 * kX1Wire : 512)), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]) : "memory");
 #endif
                 }
                 b_tile += 256;
