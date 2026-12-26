@@ -3573,13 +3573,17 @@ __host__ __device__ constexpr unsigned wire_s4_idx(unsigned ori, unsigned pos) {
     return (0x00B4D8E4u >> ((pt << 3) + (k << 1))) & 3u;
 }
 
+#ifndef TPOW_K16_CROSS
+#define TPOW_K16_CROSS 4u
+#endif
+
 template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
 __global__ void __launch_bounds__(256)
 refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 8u * TPOW_K16_CROSS + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3637,7 +3641,12 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                     d_k32 = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
-                my_link += W_K32 * (d_k32 + d_other);
+                const uint32_t direct = d_k32 + d_other;
+                my_link += W_K32 * direct;
+#if TPOW_K16_CROSS
+                const uint32_t crossed = __shfl_xor_sync(0xffffffffu, direct, 2);
+                my_link += TPOW_K16_CROSS * crossed;
+#endif
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
