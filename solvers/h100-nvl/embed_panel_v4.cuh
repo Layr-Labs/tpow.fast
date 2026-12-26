@@ -203,7 +203,9 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #define TPOW_PRMT_OPT 0
 #endif
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-#if TPOW_PRMT_OPT
+#if TPOW_PRMT_OPT == 2
+    return __byte_perm(__byte_perm(a, b, 0x7531), __byte_perm(c, d, 0x7531), 0x7531);
+#elif TPOW_PRMT_OPT == 1
     return __byte_perm(__byte_perm(a, b, 0x3270), __byte_perm(c, d, 0x3270), 0x5713);
 #else
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
@@ -466,8 +468,15 @@ embed_panel_v4_body(
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
+#if TPOW_X1_4PAGE
+                    const unsigned sub = unsigned(r0) / 64u % 3u;
+                    const unsigned row_off = (sub == 2u) ? (256u * 4096u) : (sub * 16u * 4096u);
+                    dst0 = y_panel + size_t(q) * 4096u + row_off
+                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#else
                     dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#endif
                 }
 #endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
@@ -514,7 +523,11 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
+#if TPOW_X1_4PAGE
+                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*262144u + (g&1)*16384u;
+#else
                     if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+#endif
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -545,11 +558,12 @@ embed_panel_v4_body(
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
+            const bool do_pub = (lane == rows - 1) && (!OnlineChunks || !adjacent || ((chunk & 1) == 1) || (seq == 0));
+            if (do_pub || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
-                        if (lane==rows-1) {
+                        if (do_pub) {
                             if constexpr (adjacent) {
                                 // The second column owns the first two steps on odd turns.
                                 const int pub = 2*seq + (col ^ (turn & 1));

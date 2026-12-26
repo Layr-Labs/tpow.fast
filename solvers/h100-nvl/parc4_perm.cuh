@@ -139,6 +139,9 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
             // Non-transposed x4 reads return one 32-bit word per lane
             // from each 8x8 b16 matrix. Pair adjacent B row groups.
             uint32_t b0[8], b1[8];
+#if TPOW_SIGN_WEIGHT
+            uint32_t b0s[8], b1s[8];
+#endif
             #pragma unroll
             for (int nj = 0; nj < 8; nj += 2) {
                 const int br = wx * 64 + nj * 8 + (lane & 7) + ((lane >> 4) * 8);
@@ -147,6 +150,12 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
                 asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(b0[nj]), "=r"(b1[nj]), "=r"(b0[nj+1]), "=r"(b1[nj+1])
                              : "r"(addr) : "memory");
+#if TPOW_SIGN_WEIGHT
+                b0s[nj]     = b0[nj]     & 0x80808080u;
+                b1s[nj]     = b1[nj]     & 0x80808080u;
+                b0s[nj + 1] = b0[nj + 1] & 0x80808080u;
+                b1s[nj + 1] = b1[nj + 1] & 0x80808080u;
+#endif
             }
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
@@ -157,6 +166,10 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
                 asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
                              : "r"(addr) : "memory");
+#if TPOW_SIGN_WEIGHT
+                const uint32_t a0s = a0 & 0x80808080u, a1s = a1 & 0x80808080u;
+                const uint32_t a2s = a2 & 0x80808080u, a3s = a3 & 0x80808080u;
+#endif
                 #pragma unroll
                 for (int nj = 0; nj < 8; ++nj) {
                     int* d = acc[mi][nj];
@@ -165,6 +178,12 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
                                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[nj]), "r"(b1[nj]));
+#if TPOW_SIGN_WEIGHT
+                    asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                                 : "r"(a0s), "r"(a1s), "r"(a2s), "r"(a3s), "r"(b0s[nj]), "r"(b1s[nj]));
+#endif
 #else
                     (void)d; (void)a0; (void)a1; (void)a2; (void)a3;
 #endif
@@ -186,7 +205,11 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
     __syncthreads();
 
     auto q8 = [](int v) -> uint8_t {
+#if TPOW_SIGN_WEIGHT
+        int q = (v - 17664) >> 2;
+#else
         int q = (v - 15744) >> 2;
+#endif
         return uint8_t(q < 0 ? 0 : (q > 255 ? 255 : q));
     };
     // The barrier following the population loads retires all stage
@@ -3038,7 +3061,11 @@ column_rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst, uint16_t* 
             const unsigned cd = __byte_perm(c, d, 0x40u + unsigned(j) * 0x11u);
             const unsigned x  = __byte_perm(ab, cd, 0x5410u);
             out[size_t(col + unsigned(j)) * 1024u + (base >> 2) + lane] = x;
+#if TPOW_SIGN_WEIGHT
+            sum[j] += __popc(x) + __popc(x & 0x80808080u);
+#else
             sum[j] += __popc(x);
+#endif
         }
     }
     #pragma unroll
