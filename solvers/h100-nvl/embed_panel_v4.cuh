@@ -203,7 +203,9 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #define TPOW_PRMT_OPT 0
 #endif
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-#if TPOW_PRMT_OPT
+#if TPOW_PRMT_OPT == 2
+    return __byte_perm(__byte_perm(a, b, 0x7531), __byte_perm(c, d, 0x7531), 0x7531);
+#elif TPOW_PRMT_OPT
     return __byte_perm(__byte_perm(a, b, 0x3270), __byte_perm(c, d, 0x3270), 0x5713);
 #else
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
@@ -317,6 +319,11 @@ embed_panel_v4_body(
     const int first = OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
     const int stride = OnlineChunks ? 2 : gridDim.x / CN;
     if (first >= M_tiles) return;
+#if TPOW_COMPACT_FRONT_SYNC
+    if constexpr (OnlineChunks) {
+        produced += unsigned(first);
+    }
+#endif
     extern __shared__ __align__(1024) uint8_t smem[];
     const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     const uint32_t full_bar = base + BAR, empty_bar = full_bar + 64, weights = empty_bar + 64;
@@ -435,6 +442,19 @@ embed_panel_v4_body(
                     // Each output region needs 2 rows x 16 reader returns.
                     if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
                         if (tid==0) {
+#if TPOW_COMPACT_FRONT_SYNC
+                            const unsigned cidx = unsigned((seq - chunks) / (chunks / 2));
+                            unsigned f = unsigned(first);
+                            asm("" : "+r"(f));
+                            const uint32_t* credit = consumed + (f << 5u) + (cidx & 15u);
+                            const unsigned want = 32u * ((cidx >> 4u) + 1u);
+                            unsigned count;
+                            do {
+                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                             : "=r"(count) : "l"(credit) : "memory");
+                                if (count < want) asm volatile("nanosleep.u32 256;" ::: "memory");
+                            } while (count < want);
+#else
                             const uint32_t* credit=consumed+2*((seq-chunks)/(chunks/2))+first;
                             unsigned count;
                             do {
@@ -442,6 +462,7 @@ embed_panel_v4_body(
                                              : "=r"(count) : "l"(credit) : "memory");
                                 if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
                             } while (count != 32);
+#endif
                         }
                         asm volatile("barrier.sync 5, 256;" ::: "memory");
                     }
@@ -465,8 +486,13 @@ embed_panel_v4_body(
 #if TPOW_FRONT_HOME
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
+                    const unsigned s = 2u * unsigned(lane) + unsigned(wg);
+                    unsigned hi = unsigned(s >= 3u);
+                    asm("" : "+r"(hi));
+                    const unsigned grp = 2u * unsigned(first) + hi;
+                    const unsigned band = s - 3u * hi;
+                    const unsigned q = x1_base(grp, 4*chunk + 2*col + p);
+                    dst0 = y_panel + (q + (band == 2u ? 256u : 16u * band))*4096u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
                 }
 #endif
@@ -514,7 +540,9 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+                        base_r0 = dst0 + ((g>>1)*64u + (g&1)*4u)*4096u;
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -552,9 +580,14 @@ embed_panel_v4_body(
                         if (lane==rows-1) {
                             if constexpr (adjacent) {
                                 // The second column owns the first two steps on odd turns.
-                                const int pub = 2*seq + (col ^ (turn & 1));
+                                const unsigned pub = unsigned(2*seq + (col ^ (turn & 1)));
+#if TPOW_COMPACT_FRONT_SYNC
                                 asm volatile("st.release.gpu.global.u32 [%0], %1;"
-                                             :: "l"(produced+2*pub+first), "r"(1u) : "memory");
+                                             :: "l"(produced + 2u * (pub & 15u)), "r"(pub + 1u) : "memory");
+#else
+                                asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                             :: "l"(produced+2u*pub+first), "r"(1u) : "memory");
+#endif
                             } else {
                                 asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                              :: "l"(produced+2*seq+first) : "memory");
