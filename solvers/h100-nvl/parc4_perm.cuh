@@ -169,6 +169,19 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
                     (void)d; (void)a0; (void)a1; (void)a2; (void)a3;
 #endif
                 }
+#if TPOW_BOOTH_SIGN21
+                a0 &= 0x80808080u; a1 &= 0x80808080u; a2 &= 0x80808080u; a3 &= 0x80808080u;
+                #pragma unroll
+                for (int nj = 0; nj < 8; ++nj) {
+                    int* d = acc[mi][nj];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                    asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[nj]), "r"(b1[nj]));
+#endif
+                }
+#endif
             }
         }
         if (p + 1 < 32) {
@@ -186,7 +199,11 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
     __syncthreads();
 
     auto q8 = [](int v) -> uint8_t {
+#if TPOW_BOOTH_SIGN21
+        int q = (v - 17792) >> 2;
+#else
         int q = (v - 15744) >> 2;
+#endif
         return uint8_t(q < 0 ? 0 : (q > 255 ? 255 : q));
     };
     // The barrier following the population loads retires all stage
@@ -3038,7 +3055,11 @@ column_rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst, uint16_t* 
             const unsigned cd = __byte_perm(c, d, 0x40u + unsigned(j) * 0x11u);
             const unsigned x  = __byte_perm(ab, cd, 0x5410u);
             out[size_t(col + unsigned(j)) * 1024u + (base >> 2) + lane] = x;
+#if TPOW_BOOTH_SIGN21
+            sum[j] += __popc(x) + __popc(x & 0x80808080u);
+#else
             sum[j] += __popc(x);
+#endif
         }
     }
     #pragma unroll
@@ -3573,13 +3594,16 @@ __host__ __device__ constexpr unsigned wire_s4_idx(unsigned ori, unsigned pos) {
     return (0x00B4D8E4u >> ((pt << 3) + (k << 1))) & 3u;
 }
 
+#ifndef TPOW_K16_CROSS
+#define TPOW_K16_CROSS 4u
+#endif
 template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
 __global__ void __launch_bounds__(256)
 refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 4u * TPOW_K16_CROSS + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3638,6 +3662,11 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
                 my_link += W_K32 * (d_k32 + d_other);
+                if constexpr (TPOW_K16_CROSS > 0u) {
+                    const uint32_t d_same_x2  = __shfl_xor_sync(0xffffffffu, d_k32, 2);
+                    const uint32_t d_other_x2 = __shfl_xor_sync(0xffffffffu, d_other, 2);
+                    my_link += TPOW_K16_CROSS * (((q & 1u) != (i >> 1)) ? d_same_x2 : d_other_x2);
+                }
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
@@ -4557,6 +4586,163 @@ inline void launch_lap_vcycle(const uint8_t* dist, const uint8_t* column_dist, c
     }
 }
 #endif
+#endif
+
+#if TPOW_W4_SW32_ALIGN
+// Exact 16! x 32^16 W4 SW32 odd-chain symmetry alignment (0 B extra VRAM, 100% invariant on W4 row cost).
+// Even rows r = 256*A + 8*u + l and odd rows r + 4 = 256*A + 8*u + 4 + l share SW32 SMEM bank lines
+// with column offset j <-> j ^ 2 under P3. Reuses expired S.layers[2].w (16 MiB) and S.dist (1 KiB).
+__global__ void __launch_bounds__(256)
+w4_sw32_gather_eo_kernel(const int8_t* __restrict__ raw_w4,
+                         const uint16_t* __restrict__ P3,
+                         const uint16_t* __restrict__ P4,
+                         uint32_t* __restrict__ eo_buf) {
+    __shared__ __align__(16) uint8_t s_row[4096];
+    const unsigned bid = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned is_odd = bid >> 11;
+    const unsigned idx = bid & 2047u;
+    const unsigned ch = idx >> 7, u = (idx >> 2) & 31u, l = idx & 3u;
+    const unsigned row_slot = (ch << 8) | (u << 3) | (is_odd << 2) | l;
+    const unsigned src_row = P4[row_slot];
+    reinterpret_cast<uint4*>(s_row)[tid] =
+        __ldg(reinterpret_cast<const uint4*>(raw_w4 + size_t(src_row) * 4096u) + tid);
+    __syncthreads();
+    uint32_t out_w[4];
+    const uint32_t* P3_2 = reinterpret_cast<const uint32_t*>(P3);
+    #pragma unroll
+    for (unsigned w = 0u; w < 4u; ++w) {
+        const unsigned j2 = (tid * 4u + w) * 2u;
+        const uint32_t p01 = __ldg(P3_2 + j2);
+        const uint32_t p23 = __ldg(P3_2 + j2 + 1u);
+        const uint32_t b0 = s_row[p01 & 0x0fffu];
+        const uint32_t b1 = s_row[p01 >> 16];
+        const uint32_t b2 = s_row[p23 & 0x0fffu];
+        const uint32_t b3 = s_row[p23 >> 16];
+        out_w[w] = is_odd
+            ? (b2 | (b3 << 8) | (b0 << 16) | (b1 << 24))
+            : (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    reinterpret_cast<uint4*>(eo_buf + size_t(bid) * 1024u)[tid] =
+        make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+}
+
+__global__ void __launch_bounds__(256)
+w4_sw32_chain_cost_kernel(const uint32_t* __restrict__ eo_buf,
+                          uint32_t* __restrict__ cost_mat) {
+    __shared__ uint32_t sE[32][17];
+    __shared__ uint32_t sO[32][17];
+    __shared__ uint32_t s_shift[32];
+    const unsigned A = blockIdx.x, B = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned ld_u = tid >> 3, ld_w = (tid & 7u) * 2u;
+    const unsigned s = tid >> 3, u0 = (tid & 7u) * 4u;
+    uint32_t acc = 0u;
+    #pragma unroll 1
+    for (unsigned l = 0u; l < 4u; ++l) {
+        const uint32_t* e_base = eo_buf + size_t(A * 128u + ld_u * 4u + l) * 1024u;
+        const uint32_t* o_base = eo_buf + size_t(2048u + B * 128u + ld_u * 4u + l) * 1024u;
+        #pragma unroll 1
+        for (unsigned blk = 0u; blk < 64u; ++blk) {
+            const uint2 ev = __ldg(reinterpret_cast<const uint2*>(e_base + blk * 16u + ld_w));
+            const uint2 ov = __ldg(reinterpret_cast<const uint2*>(o_base + blk * 16u + ld_w));
+            sE[ld_u][ld_w + 0u] = ev.x; sE[ld_u][ld_w + 1u] = ev.y;
+            sO[ld_u][ld_w + 0u] = ov.x; sO[ld_u][ld_w + 1u] = ov.y;
+            __syncthreads();
+            #pragma unroll
+            for (unsigned du = 0u; du < 4u; ++du) {
+                const unsigned eu = u0 + du;
+                const unsigned ou = (eu + s) & 31u;
+                #pragma unroll
+                for (unsigned kw = 0u; kw < 16u; ++kw) {
+                    const uint32_t d = sE[eu][kw] ^ sO[ou][kw];
+#if TPOW_BOOTH_SIGN21
+                    acc += __popc(d) + __popc(d & 0x80808080u);
+#else
+                    acc += __popc(d);
+#endif
+                }
+            }
+            __syncthreads();
+        }
+    }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    if ((tid & 7u) == 0u) s_shift[s] = (acc << 5) | s;
+    __syncthreads();
+    if (tid < 32u) {
+        const uint32_t best = __reduce_min_sync(0xffffffffu, s_shift[tid]);
+        if (tid == 0u) cost_mat[A * 16u + B] = best;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+w4_sw32_align_apply_kernel(const uint32_t* __restrict__ cost_mat,
+                           uint16_t* __restrict__ P4) {
+    __shared__ uint16_t s_odd[2048];
+    __shared__ int s_cost[17][17];
+    __shared__ uint8_t s_sh[16][16];
+    __shared__ int s_u[17], s_v[17], s_minv[17];
+    __shared__ int s_p[17], s_way[17];
+    __shared__ uint8_t s_used[17];
+    __shared__ uint8_t s_assign[16], s_shift[16];
+    const unsigned tid = threadIdx.x;
+    #pragma unroll
+    for (unsigned k = 0u; k < 8u; ++k) {
+        const unsigned idx = tid + k * 256u;
+        const unsigned ch = idx >> 7, u = (idx >> 2) & 31u, l = idx & 3u;
+        s_odd[idx] = P4[(ch << 8) | (u << 3) | 4u | l];
+    }
+    const uint32_t entry = cost_mat[tid];
+    s_cost[(tid >> 4) + 1u][(tid & 15u) + 1u] = int(entry >> 5);
+    s_sh[tid >> 4][tid & 15u] = uint8_t(entry & 31u);
+    __syncthreads();
+    if (tid == 0u) {
+        for (int i = 0; i <= 16; ++i) { s_u[i] = 0; s_v[i] = 0; s_p[i] = 0; s_way[i] = 0; }
+        for (int i = 1; i <= 16; ++i) {
+            s_p[0] = i;
+            int j0 = 0;
+            for (int j = 0; j <= 16; ++j) { s_minv[j] = 0x3fffffff; s_used[j] = 0u; }
+            do {
+                s_used[j0] = 1u;
+                const int i0 = s_p[j0];
+                int delta = 0x3fffffff, j1 = 0;
+                for (int j = 1; j <= 16; ++j) {
+                    if (!s_used[j]) {
+                        const int cur = s_cost[i0][j] - s_u[i0] - s_v[j];
+                        if (cur < s_minv[j]) { s_minv[j] = cur; s_way[j] = j0; }
+                        if (s_minv[j] < delta) { delta = s_minv[j]; j1 = j; }
+                    }
+                }
+                for (int j = 0; j <= 16; ++j) {
+                    if (s_used[j]) { s_u[s_p[j]] += delta; s_v[j] -= delta; }
+                    else { s_minv[j] -= delta; }
+                }
+                j0 = j1;
+            } while (s_p[j0] != 0);
+            do {
+                const int j1 = s_way[j0];
+                s_p[j0] = s_p[j1];
+                j0 = j1;
+            } while (j0 != 0);
+        }
+        for (int j = 1; j <= 16; ++j) {
+            const int a = s_p[j] - 1, b = j - 1;
+            s_assign[a] = uint8_t(b);
+            s_shift[a] = s_sh[a][b];
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned k = 0u; k < 8u; ++k) {
+        const unsigned idx = tid + k * 256u;
+        const unsigned A = idx >> 7, u = (idx >> 2) & 31u, l = idx & 3u;
+        const unsigned B = s_assign[A];
+        const unsigned v = (u + unsigned(s_shift[A])) & 31u;
+        P4[(A << 8) | (u << 3) | 4u | l] = s_odd[(B << 7) | (v << 2) | l];
+    }
+}
 #endif
 
 } // namespace tpow_parc4
