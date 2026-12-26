@@ -3573,13 +3573,16 @@ __host__ __device__ constexpr unsigned wire_s4_idx(unsigned ori, unsigned pos) {
     return (0x00B4D8E4u >> ((pt << 3) + (k << 1))) & 3u;
 }
 
+// Match the two panel traversal directions at each 512-channel boundary.
+// Quartet parity decides which half of a 32-byte step meets the next step.
+constexpr unsigned kWireCross = __CUDACC_VER_MAJOR__ >= 13 ? 8u : 0u;
 template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
 __global__ void __launch_bounds__(256)
 refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4 + 4u * kWireCross) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3617,7 +3620,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
     const uint32_t d_r_rot = __shfl_sync(0xffffffffu, d_row_nb, 16u | (j << 2) | ((i + 1u) & 3u));
     uint32_t my_link = 11u * (d_l_rot + d_r_rot) + 3u * (d_l_id + d_r_id);
 
-    // 2. Parallel 32-lane load of complete K32 (all 960/layer), K8 (q^8), and K4 (q^4) column distances.
+    // 2. Parallel 32-lane load of K32 distances, K8 (q^8), and K4 (q^4) column distances.
     if constexpr (W_K32 > 0u || W_K8 > 0u || W_K4 > 0u) {
         if (has_col) {
             const size_t col_off = size_t(vj) * 4096u;
@@ -3628,6 +3631,31 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                 const int delta     = (!internal && reverse) ? -49 : 15;
                 const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
                 const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
+#if __CUDACC_VER_MAJOR__ >= 13
+                // The two visits have equal weights. Use doubled distances so
+                // both contributions remain integral even when their sum is odd.
+                static_assert((W_K32 & 1u) == 0u && (kWireCross & 1u) == 0u);
+                const unsigned peer = lane < 16u ? same :
+                    (valid ? other : lap_seam(q, reverse, true));
+                const uint64_t group = *reinterpret_cast<const uint64_t*>(p + peer * 4u);
+                const unsigned last = (16u * i);
+                const uint32_t first = __ldg(cols + col_off + uint16_t(group >> last));
+                uint32_t second = first;
+                if (lane >= 16u && !valid) {
+                    const unsigned down = lap_seam(q, reverse, false);
+                    const uint64_t next = *reinterpret_cast<const uint64_t*>(p + down * 4u);
+                    second = __ldg(cols + col_off + uint16_t(next >> last));
+                }
+                const uint32_t twice = first + second;
+                const uint32_t across = __shfl_xor_sync(0xffffffffu, twice, 16);
+                my_link += (W_K32 / 2u) * (twice + across);
+                if constexpr (kWireCross) {
+                    const unsigned high = (q & 1u) == (i >> 1u) ? 16u : 0u;
+                    const unsigned source = high | (j << 2) | (i ^ 2u);
+                    const uint32_t cross = __shfl_sync(0xffffffffu, twice, source);
+                    my_link += (kWireCross / 2u) * cross;
+                }
+#else
                 const uint64_t qv_same  = *reinterpret_cast<const uint64_t*>(p + same * 4u);
                 const uint64_t qv_other = valid ? *reinterpret_cast<const uint64_t*>(p + other * 4u) : 0ull;
                 uint32_t d_k32 = 0u;
@@ -3638,6 +3666,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
                 my_link += W_K32 * (d_k32 + d_other);
+#endif
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
