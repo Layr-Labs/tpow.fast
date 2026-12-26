@@ -3545,12 +3545,18 @@ joint_exchange(const uint8_t* __restrict__ dist, const uint8_t* __restrict__ col
 }
 
 // Astra Wave #5 Breakthrough #2A: Exact 4-Color Physical-Wire S_4 Refinement.
-// wire_color(q) = ((q ^ (q >> 1)) & 1) | ((((q >> 2) ^ (q >> 3)) & 1) << 1)
-// partitions the 1,024 quartets into 4 independent sets of 256 quartets with zero
-// same-color conflicts across row-chain (left/right), ALL K32 (same/other, forward
-// and L4 reversed-panel), K8 (q^8), K4 (q^4), and intra-quartet K16 (logical^2) edges.
+// The two stages alternate. In a regular sweep, each shared weight
+// slot sees successive column groups 512 logical positions apart.
+// Fold quartet bit 7 into the second color bit so the two ends of
+// each new edge update on separate launches.
+constexpr unsigned kReturnWeight = __CUDACC_VER_MAJOR__ >= 13 ? 8u : 0u;
+__host__ __device__ constexpr unsigned return_neighbor(unsigned q, unsigned lane) {
+    // At either end an out-of-range unsigned result contributes zero.
+    return lane < 16u ? q - 128u : q + 128u;
+}
+
 __host__ __device__ constexpr unsigned wire_color(unsigned q) {
-    return ((q ^ (q >> 1)) & 1u) | ((((q >> 2) ^ (q >> 3)) & 1u) << 1);
+    return ((q ^ (q >> 1)) & 1u) | ((((q >> 2) ^ (q >> 3) ^ (kReturnWeight ? (q >> 7) : 0u)) & 1u) << 1);
 }
 
 __host__ __device__ constexpr unsigned wire_color_quartet(unsigned idx, unsigned color) {
@@ -3559,7 +3565,7 @@ __host__ __device__ constexpr unsigned wire_color_quartet(unsigned idx, unsigned
     const unsigned b1 = idx & 1u;
     const unsigned b0 = b1 ^ c0;
     const unsigned b3 = (idx >> 1) & 1u;
-    const unsigned b2 = b3 ^ c1;
+    const unsigned b2 = b3 ^ c1 ^ (kReturnWeight ? ((idx >> 5) & 1u) : 0u);
     return ((idx & ~3u) << 2) | (b3 << 3) | (b2 << 2) | (b1 << 1) | b0;
 }
 
@@ -3579,7 +3585,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4 + 8u * kReturnWeight) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3618,7 +3624,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
     uint32_t my_link = 11u * (d_l_rot + d_r_rot) + 3u * (d_l_id + d_r_id);
 
     // 2. Parallel 32-lane load of complete K32 (all 960/layer), K8 (q^8), and K4 (q^4) column distances.
-    if constexpr (W_K32 > 0u || W_K8 > 0u || W_K4 > 0u) {
+    if constexpr (W_K32 > 0u || W_K8 > 0u || W_K4 > 0u || kReturnWeight > 0u) {
         if (has_col) {
             const size_t col_off = size_t(vj) * 4096u;
             if constexpr (W_K32 > 0u) {
@@ -3638,6 +3644,17 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
                 my_link += W_K32 * (d_k32 + d_other);
+            }
+            if constexpr (kReturnWeight > 0u) {
+                const unsigned peer = return_neighbor(q, lane);
+                uint32_t d_slot = 0u;
+                if (peer < 1024u) {
+                    const uint64_t vec = *reinterpret_cast<const uint64_t*>(p + peer * 4u);
+                    const auto id = uint16_t(vec >> (16u * i));
+                    d_slot = __ldg(cols + col_off + id);
+                }
+                const uint32_t d_pair = __shfl_xor_sync(0xffffffffu, d_slot, 16);
+                my_link += kReturnWeight * (d_slot + d_pair);
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
