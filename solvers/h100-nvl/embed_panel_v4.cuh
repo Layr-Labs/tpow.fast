@@ -204,7 +204,7 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #endif
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
 #if TPOW_PRMT_OPT
-    return __byte_perm(__byte_perm(a, b, 0x3270), __byte_perm(c, d, 0x3270), 0x5713);
+    return __byte_perm(__byte_perm(a, b, 0x7531), __byte_perm(c, d, 0x7531), 0x7531);
 #else
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
 #endif
@@ -433,9 +433,14 @@ embed_panel_v4_body(
             auto acquire_output = [&]() {
                 if constexpr (OnlineChunks) {
                     // Each output region needs 2 rows x 16 reader returns.
-                    if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
+#if TPOW_X1_HALF_RING3
+                    constexpr int kReuseSeq = 3 * (chunks / 2);
+#else
+                    constexpr int kReuseSeq = chunks;
+#endif
+                    if (seq>=kReuseSeq && lane==0 && (seq % (chunks/2)==0)) {
                         if (tid==0) {
-                            const uint32_t* credit=consumed+2*((seq-chunks)/(chunks/2))+first;
+                            const uint32_t* credit=consumed+2*((seq-kReuseSeq)/(chunks/2))+first;
                             unsigned count;
                             do {
                                 asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
@@ -465,9 +470,47 @@ embed_panel_v4_body(
 #if TPOW_FRONT_HOME
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
+#if TPOW_SIDE_W2_PACKED
+                    // Six 64-row bands form two 192-row groups; avoid r0/192 and %3 to free 1 reg in front_side.
+                    static_assert(BM == 128 && rows == 3);
+                    const unsigned strip = 2u * unsigned(lane) + unsigned(wg);
+                    const unsigned group = strip >= 3u;
+                    const unsigned band = strip - 3u * group;
+#if TPOW_X1_3PAGE
+#if TPOW_X1_HALF_RING3
+                    const unsigned x1_col = 8u * (unsigned(seq >> 1) % 3u) + 4u * (unsigned(chunk) & 1u) + 2u * unsigned(col) + unsigned(p);
+#else
+                    const unsigned x1_col = unsigned(4*chunk + 2*col + p);
+#endif
+                    const unsigned q = (band == 2u)
+                        ? x1_tail(2u * unsigned(first) + group, x1_col)
+                        : x1_base(2u * unsigned(first) + group, x1_col) + 16u * band;
+                    dst0 = y_panel + q * 4096u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#else
+                    const unsigned q = x1_base(2u * unsigned(first) + group, 4*chunk + 2*col + p);
+                    dst0 = y_panel + (q + (band == 2u ? 256u : 16u * band))*4096u
+                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#endif
+#else
+                    const unsigned band = (2u * unsigned(lane) + unsigned(wg)) % 3u;
+#if TPOW_X1_3PAGE
+#if TPOW_X1_HALF_RING3
+                    const unsigned x1_col = 8u * (unsigned(seq >> 1) % 3u) + 4u * (unsigned(chunk) & 1u) + 2u * unsigned(col) + unsigned(p);
+#else
+                    const unsigned x1_col = unsigned(4*chunk + 2*col + p);
+#endif
+                    const unsigned q = (band == 2u)
+                        ? x1_tail(unsigned(r0) / 192u, x1_col)
+                        : x1_base(unsigned(r0) / 192u, x1_col) + 16u * band;
+                    dst0 = y_panel + q * 4096u
+                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#else
+                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
+                    dst0 = y_panel + (q + (band == 2u ? 256u : 16u * band))*4096u
+                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#endif
+#endif
                 }
 #endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
@@ -514,7 +557,9 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+                        base_r0 = dst0 + ((g>>1)*64u + (g&1)*4u)*4096u;
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
