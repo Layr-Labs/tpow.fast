@@ -1,3 +1,24 @@
+// Keep the default CUDA 13 configuration of zereraz PR 1964.
+// CUDA 12 uses the older input path, individual flag checks, the
+// in-loop bias reads and the full-size output layout.
+#if __CUDACC_VER_MAJOR__ < 13
+#define TPOW_L4_TURN 0
+#define TPOW_L4_X1_SPLIT 0
+#define TPOW_UA_HEAD_RING 0
+#define TPOW_L3_ZERO_PART 0
+#define TPOW_Y1_HOME 0
+#define TPOW_Y1_SLM 0
+#define TPOW_Y1_ROW 0
+#define TPOW_Y3_HOME 0
+#define TPOW_W5_UA_HOME 0
+#define TPOW_BACK_4D_SIDE 0
+#define TPOW_POLL_L1 0
+#define TPOW_SURG_L0_L1_PIPE 0
+#define TPOW_SM_ROLE 0
+#define TPOW_HOME_RUN 64u
+#define TPOW_SURG_L34_MAIN 0
+#define TPOW_COOP_L0_IN_L1 0
+#endif
 // Producers that wait for free ring space sleep between two looks at the counter. From toufic0710 b20a3800, form of LotorSec f165c736.
 #ifndef TPOW_PRODUCER_NAP
 #define TPOW_PRODUCER_NAP 0
@@ -27,13 +48,22 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD (__CUDACC_VER_MAJOR__ >= 13 ? 2 : 0)
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
 #endif
 #ifndef TPOW_FULL_WRAP960
 #define TPOW_FULL_WRAP960 0
+#endif
+#ifndef TPOW_COOP_L0_IN_L1
+#define TPOW_COOP_L0_IN_L1 1          // 1: 132-SM full-GEMM Opening (1.00x cooperative L0 inside L1 + dedicated Sup_uA L1 / Sup_uB L2)
+#endif
+#ifndef TPOW_COOP_SUP_PKTS
+#define TPOW_COOP_SUP_PKTS 224u       // Trailing 4-strip packets offloaded to dedicated Sup_uA (L0+L1) / Sup_uB (L2) (~12% anti-tail-stall margin)
+#endif
+#ifndef TPOW_COOP_L0_INLINE
+#define TPOW_COOP_L0_INLINE 1         // 1: __forceinline__ coop_run_l0_tile + coop_gen_x0 (reuses dead c[128] regs, 0 ABI spills)
 #endif
 #ifndef TPOW_PAR32_ROUNDS
 #define TPOW_PAR32_ROUNDS 11
@@ -116,7 +146,9 @@
 // The conversion at the end of a tile as a fixed list of parts, see turn_epilogue. The bias words of a quarter are read one quarter ahead: reads of shared memory queue behind
 // the two stores of a quarter, so a read directly in front of its use would wait for them. 0 = the order of epilogue().
 #ifndef TPOW_TURN_L1
-#if TPOW_BIAS_AHEAD == 2
+#if TPOW_COOP_L0_IN_L1 && (__CUDACC_VER_MAJOR__ >= 13)
+#define TPOW_TURN_L1 L2L3C0C1L4L5S0S1C2C3L6L7S2S3C4C5S4S5C6C7S6S7
+#elif TPOW_BIAS_AHEAD == 2
 #define TPOW_TURN_L1 L2L3C0C1L4L5H0C2C3L6L7H1C4C5H2C6C7H3
 #elif TPOW_BIAS_AHEAD
 #define TPOW_TURN_L1 L2L3C0C1L4L5H0C2C3L6L7H1C4C5R24S5C6C7R36S7
@@ -357,6 +389,12 @@
 #ifndef TPOW_W4WAY
 #define TPOW_W4WAY 0
 #endif
+#ifndef TPOW_W_SPLIT_FRONT
+#define TPOW_W_SPLIT_FRONT (__CUDACC_VER_MAJOR__ >= 13)  // 1: split live Front 5D weight TMA {128,32,2,2,2} -> 2x{128,32,2,2,1} from same issuer (round5_port_split)
+#endif
+#ifndef TPOW_HOME_OPT
+#define TPOW_HOME_OPT 1       // 1: bit-parallel SWAR greedy + 1/2/3-subset local search on act_map 6-handle Y2 L2-home groups
+#endif
 // Pipeline and setup from dadon, PR 880. Fixed peer return from 0x471.
 // Adapted from akki-rock05 b0c27db4 (4730f27c098) and dadon dadd2447.
 // Parent jd29i with dadon dadd2447 N ordering in parallel.
@@ -470,7 +508,31 @@ inline const Api& api() { static const Api a; return a; }
 #ifndef TPOW_BACK_NVL5D
 #define TPOW_BACK_NVL5D 0     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
 #endif
-// Use one tensor map for the two adjacent 16 MiB closing matrices.
+#ifndef TPOW_BACK_4D
+#define TPOW_BACK_4D 0        // 0: contiguous 16 MiB TPOW_LINEAR_BACK_MAP=1 (b1f4979c proved Back 4D is -11.09 TOPS / +2.47 W killer!)
+#endif
+#ifndef TPOW_Y1_UGPU_B
+#define TPOW_Y1_UGPU_B 0      // 0: keep Y1 on uGPU_A (1f1e6ae proved Y1->uGPU_B is -3.42 TOPS on H100 NVL)
+#endif
+#ifndef TPOW_Y2_CS_EF
+#define TPOW_Y2_CS_EF 0       // 0: default afc01865 evict_first; toggleable 1 for STG.E.EF.128
+#endif
+#ifndef TPOW_SIDE_W2_5D
+#define TPOW_SIDE_W2_5D 0     // 0: default afc01865 (c131aff was -3.66T; re-enable only if 1811eb7 validates positive)
+#endif
+#ifndef TPOW_Y3_HOME
+#define TPOW_Y3_HOME 0        // 0: default afc01865 (05f49ec was 1307.2T; BAR 7 fix retained if toggled 1)
+#endif
+#ifndef TPOW_W5_UA_HOME
+#define TPOW_W5_UA_HOME 0     // 0: default afc01865 (toggleable 1 if 10aadca validates positive)
+#endif
+#ifndef TPOW_BACK_4D_SIDE
+#define TPOW_BACK_4D_SIDE 0   // 0: off (TPOW_BACK_4D killed after b1f4979c -11.09 TOPS)
+#endif
+#define TPOW_BACK_4D_ACTIVE (TPOW_BACK_4D && !TPOW_BACK_NVL5D && __CUDACC_VER_MAJOR__ >= 13)
+#define TPOW_Y3_HOME_ACTIVE (TPOW_Y3_HOME && TPOW_FRONT_HOME && TPOW_Y1_ROW && TPOW_X_TMA128 && ((TPOW_L4_X1_SPLIT & 2) != 0) && (TPOW_L4_TURN != 0) && (TPOW_PIPE_L34_SWAP != 0) && (__CUDACC_VER_MAJOR__ >= 13))
+#define TPOW_W5_UA_HOME_ACTIVE (TPOW_W5_UA_HOME && TPOW_FRONT_HOME && TPOW_UA_HEAD_RING && TPOW_HEAD_WGMMA && TPOW_PIPE_W5_TMA && !TPOW_W5_MCAST)
+// Use one tensor map for the two adjacent 16 MiB closing matrices (retained for Side M==1 when TPOW_BACK_4D_SIDE==0).
 #define TPOW_LINEAR_BACK_MAP (!TPOW_BACK_NVL5D && __CUDACC_VER_MAJOR__ >= 13)
 #ifndef TPOW_LINEAR_FRONT_W
 #define TPOW_LINEAR_FRONT_W 0 // 1: 2D linear TMA loads for W1 & W2 in Front (replaces 5D TMA + pair_nvl_weights<false>)
@@ -534,7 +596,7 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #define TPOW_SURG_L4_SUP 0    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
 #endif
 #ifndef TPOW_SURG_L34_MAIN
-#define TPOW_SURG_L34_MAIN 0  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
+#define TPOW_SURG_L34_MAIN 1  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
 #endif
 static_assert(0 <= TPOW_UA_HEAD_RING && TPOW_UA_HEAD_RING <= 1);
 static_assert(0 <= TPOW_L4_X1_SPLIT && TPOW_L4_X1_SPLIT <= 3);
@@ -582,13 +644,27 @@ __device__ __forceinline__ void reduce_digest(DeferredDigest&, unsigned, unsigne
 // Front-only adaptation of toufic0710 PR 1465 and LotorSec PR 1499.
 // Each of the four row groups needs one bank of sixteen column groups.
 #define TPOW_FRONT_HOME (__CUDACC_VER_MAJOR__ >= 13 && TPOW_X_TMA128)
+#define TPOW_COOP_L0_ACTIVE (TPOW_COOP_L0_IN_L1 && TPOW_FRONT_HOME && TPOW_Y1_HOME && TPOW_Y1_ROW)
+__device__ __constant__ uint32_t tpow_back4d_near_a;
+__device__ __constant__ unsigned tpow_front_wphase;
+__device__ __constant__ uint32_t tpow_y3_sec[160];
+__device__ __constant__ uint64_t tpow_w5_ua_ptr[16];
+__device__ __constant__ uint64_t tpow_x1_origin;
 #if TPOW_FRONT_HOME
 namespace {
+#if TPOW_COOP_L0_ACTIVE
+__constant__ unsigned c_x1_sector[128];
+__constant__ int8_t* c_x1_origin;
+__device__ __forceinline__ unsigned x1_base(unsigned row, unsigned col, unsigned bank = 0u) {
+    return c_x1_sector[((bank & 1u) << 6u) | (row << 4u) | col];
+}
+#else
 __constant__ unsigned c_x1_sector[64];
 __constant__ int8_t* c_x1_origin;
 __device__ __forceinline__ unsigned x1_base(unsigned row, unsigned col) {
     return c_x1_sector[row * 16u + col];
 }
+#endif
 #if TPOW_Y1_HOME
 // Ring between layers 1 and 2: 4 row groups x 22 pairs of 128-channel panels, placed like X1. See y1_page for the order.
 __constant__ unsigned c_y1_sector[88];
@@ -602,6 +678,16 @@ __constant__ unsigned c_y1_tail[88];
 __device__ __forceinline__ unsigned y1_tail(unsigned rq, unsigned visit, unsigned pair) {
     return c_y1_tail[rq * 22u + ((visit & 1u) ^ 1u) * 6u + pair];
 }
+#if TPOW_Y3_HOME
+// Regular Y3 ring (4 row groups x 20 pairs = 80 entries, 3.75 MiB) homed on reader uGPU_A in c_x1_origin Pages kX1Pages..kX1Pages+3.
+// tpow_y3_sec[0..79] = base, tpow_y3_sec[80..159] = tail (file-scope __constant__ for zero-spill uniform PTX loads).
+__device__ __forceinline__ unsigned y3_base(unsigned rq, unsigned visit, unsigned pair) {
+    return tpow_y3_sec[rq * 20u + (visit & 1u) * 4u + pair];
+}
+__device__ __forceinline__ unsigned y3_tail(unsigned rq, unsigned visit, unsigned pair) {
+    return tpow_y3_sec[80u + rq * 20u + (visit & 1u) * 4u + pair];
+}
+#endif
 #endif
 #endif
 #if TPOW_UA_HEAD_RING
@@ -612,6 +698,24 @@ __constant__ int8_t* c_head_ring;
 __constant__ unsigned c_head_ring_par;
 __constant__ uint64_t c_head_slot_base[8];
 __constant__ uint32_t c_head_warp_off[48];
+#if TPOW_W5_UA_HOME
+__device__ __forceinline__ void issue_w5_ua_tma(unsigned col, unsigned dst5, unsigned hbar) {
+    asm volatile(
+        "{ .reg .u64 addr, p, pol; .reg .u32 d1; "
+        "  mov.u64 addr, tpow_w5_ua_ptr; "
+        "  mad.wide.u32 addr, %0, 8, addr; "
+        "  ld.const.u64 p, [addr]; "
+        "  createpolicy.fractional.L2::evict_last.b64 pol, 1.0; "
+        "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%2], 8192; "
+        "  cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%1], [p], 4096, [%2], pol; "
+        "  add.u64 p, p, 65536; "
+        "  add.u32 d1, %1, 4096; "
+        "  cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [d1], [p], 4096, [%2], pol; }"
+        :: "r"(col), "r"(dst5), "r"(hbar) : "memory");
+}
+#else
+__device__ __forceinline__ void issue_w5_ua_tma(unsigned, unsigned, unsigned) {}
+#endif
 __device__ __forceinline__ unsigned head_ring_blk_byte(unsigned blk) {
     const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
     const unsigned par = (unsigned(__popc(off & 0x0aa000u)) ^ c_head_ring_par) & 1u;
@@ -925,8 +1029,9 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #endif
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
-// Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 2
+// Send one more strip to the large groups, as in LotorSec PR 1951.
+// Use the L3 producer assignment of PR 1964.
+#define TPOW_PIPE_MOVED_ADD 3
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -1066,6 +1171,12 @@ struct PipeCtx {
     uint32_t* y3_sup_cons;   // [kPipeY3SupWords]
     const uint32_t* b5;
     uint32_t* head8;         // [kBatchUnits][128] requantised head rows, digest word order
+#if TPOW_COOP_L0_ACTIVE
+    const int8_t* w0;
+    const uint32_t* b0;
+    const tpow_embed_v4::EmbedInput* emb_in[2];
+    const CUtensorMap* coop_tmaps; // [0]=w0, [1]=front_both, [2]=y1r[0], [3]=y1r[1]
+#endif
 };
 __constant__ PipeCtx c_pipe;
 
@@ -1081,7 +1192,7 @@ constexpr size_t kHomePage = size_t(2) << 20;
 // the same pattern are put side by side in sixes. The six 4 KiB blocks of a panel lie kHomeStride apart, one per handle, so
 // kHomeRun strip pairs share six handles.
 #ifndef TPOW_HOME_RUN
-#define TPOW_HOME_RUN 64u
+#define TPOW_HOME_RUN 16u
 #endif
 constexpr unsigned kHomeRun = TPOW_HOME_RUN, kHomeRunLog = __builtin_ctz(TPOW_HOME_RUN);
 static_assert((kHomeRun & (kHomeRun - 1u)) == 0u);
@@ -1108,8 +1219,9 @@ static_assert(0 <= TPOW_ONE_SLAB && TPOW_ONE_SLAB <= 1);
 constexpr size_t kSlabStore = size_t(32) * kHomePage, kSlabRing = size_t(88) * kHomePage;
 #if TPOW_FRONT_HOME
 // The closing half uses the ordinary supplemental ring after all the
-// input readers have retired. Align eight 2 MiB X1 pages after Y1.
-constexpr unsigned kX1Pages = 8u;
+// input readers have retired. Pack sixteen X1 pairs in each of four pages;
+// TPOW_COOP_L0_ACTIVE uses two 4-page banks (8 pages virtual, 6.0 MiB touched uGPU_A L2).
+constexpr unsigned kX1Pages = TPOW_COOP_L0_ACTIVE ? 8u : 4u;
 constexpr size_t kX1Prefix = kPipeRingMainBytes;
 #if TPOW_Y1_HOME
 constexpr unsigned kY1Pages = TPOW_Y1_ROW ? 5u : 11u;
@@ -1121,13 +1233,22 @@ constexpr unsigned kHeadRingPages = TPOW_UA_HEAD_RING ? 1u : 0u;
 constexpr size_t kRingBytes = kX1Prefix + (kX1Pages + kY1Pages + kHeadRingPages + 1u) * kHomePage;
 static_assert(kHomePage == (2u << 20) && kFrontSweeps == 4 && kFrontChunks == 8);
 static_assert(kRingBytes >= kPipeRingMainBytes + kPipeRingSupBytes);
+// Use the two Y1 descriptors to read the input. One issuer delivers
+// sectors 0, 4, 16, 20. The other delivers a pair at the tail base.
 constexpr unsigned x1_start(unsigned j, unsigned near_a) {
-    const unsigned origin = (j >> 3u) * 512u + (j & 7u) * 32u + 4u;
-    return origin + (((near_a ^ j ^ (j >> 2u)) & 1u) << 3u);
+    constexpr unsigned q[16] = {0, 3, 9, 10, 33, 34, 40, 43, 129, 130, 136, 139, 160, 163, 169, 170};
+    return (j >> 4u) * 512u + (q[j & 15u] ^ (near_a & 1u));
 }
+static_assert(TPOW_Y1_ROW && TPOW_Y1_HOME == 1);
 #else
 constexpr size_t kRingBytes = kPipeRingMainBytes + kPipeRingSupBytes;
 #endif
+constexpr bool kCoopL0 = (TPOW_COOP_L0_ACTIVE != 0);
+static_assert(!kCoopL0 || (1024u + 4u * TPOW_COOP_SUP_PKTS <= kFrontWords));
+__host__ __device__ constexpr unsigned front_side_packets(unsigned visits) {
+    if constexpr (kCoopL0) return (visits * TPOW_COOP_SUP_PKTS) / kPipeMaxSteps;
+    return 0u;
+}
 constexpr size_t kPipeSyncWords =
     size_t(kPipeRowStride) * 4ull * 2ull + size_t(kFrontWords) * 2ull;
 constexpr unsigned kPipeMovedL34 =
@@ -1472,7 +1593,7 @@ template<bool Pinned> __device__ __forceinline__ uint32_t pack_top_p(uint32_t a,
     return z;
 }
 
-template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, int BiasPairs = 4, bool YPolEN = false, int EpiRefill4 = 0, bool LateThread = false, bool Homed = false, bool PreDst = false, int LoadMask = 1, int Early = 0, int Pause = 0>
+template<bool Preload = false, bool WideAct = false, bool UseGprKoff = false, int BiasPairs = 4, bool YPolEN = false, int EpiRefill4 = 0, bool LateThread = false, bool Homed = false, bool PreDst = false, int LoadMask = 1, int Early = 0, int Pause = 0, bool YRow = false>
 __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                                          const uint32_t* bias, int8_t* y, const uint2* prefetched = nullptr, uint32_t* next = nullptr,
                                          uint64_t y_pol_in = 0ull, uint32_t rkoff = 0u, uint32_t koff_smem = 0u) {
@@ -1528,7 +1649,8 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
 #if TPOW_SASS_DIET
             int8_t* dst = Preload
                 ? (Homed ? dst0 + (((g & 1) ? int(kHomeStride / 2u) : -int(kHomeStride / 2u)) + (g >= 2 ? 0x4000 : 0) + i * 512)
-                         : dst0 + (g >= 2 ? kActStride : 0u) + ((g & 1) ? 4096u : 0u) + unsigned(i) * 512u)
+                         : (YRow ? (dst0 + (g >= 2 ? 0x40000u : 0u) + ((g & 1) ? 16384u : 0u) + unsigned(i) * 512u)
+                                 : (dst0 + (g >= 2 ? kActStride : 0u) + ((g & 1) ? 4096u : 0u) + unsigned(i) * 512u)))
                 : (y + act_offset((col + g * 64) / 128, r & ~63) + wire::xvec<64>(r & 63, (g % 2) * 4 + lane) + i * 512);
 #else
             int channel = col + g * 64;
@@ -1595,9 +1717,19 @@ __device__ __forceinline__ void turn_reset16(uint32_t* const (&r)[16], uint32_t 
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset));
 }
+template<bool EvictFirst = false>
 __device__ __forceinline__ void turn_stores2_reset32(uint32_t* const (&r)[32], uint32_t v, uint3 any, uint32_t zero, unsigned on, int8_t* d0, const uint4& z0, int8_t* d1, const uint4& z1, uint64_t pol) {
     #pragma unroll
     for (int i = 0; i < 32; ++i) asm("" : "=r"(*r[i]));      // the old contents end here
+    if constexpr (EvictFirst) {
+        if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "st.global.cs.v4.u32 [%39], {%40,%41,%42,%43}; " "st.global.cs.v4.u32 [%44], {%45,%46,%47,%48}; " "mov.b32 %0, %32; " "lop3.b32 %1, %34, %37, %38, 0x26; " "mov.b32 %2, %32; " "lop3.b32 %3, %34, %37, %38, 0x2a; " "mov.b32 %4, %32; " "lop3.b32 %5, %34, %37, %38, 0x2e; " "mov.b32 %6, %32; " "lop3.b32 %7, %34, %37, %38, 0x62; " "mov.b32 %8, %32; " "lop3.b32 %9, %34, %37, %38, 0x6a; " "mov.b32 %10, %32; " "lop3.b32 %11, %34, %37, %38, 0x6e; " "mov.b32 %12, %32; " "lop3.b32 %13, %34, %37, %38, 0xa2; " "mov.b32 %14, %32; " "lop3.b32 %15, %34, %37, %38, 0xa6; " "mov.b32 %16, %32; " "lop3.b32 %17, %34, %37, %38, 0xae; " "mov.b32 %18, %32; " "lop3.b32 %19, %34, %37, %38, 0xe2; " "mov.b32 %20, %32; " "lop3.b32 %21, %34, %37, %38, 0xe6; " "mov.b32 %22, %32; " "lop3.b32 %23, %34, %37, %38, 0xea; " "mov.b32 %24, %32; " "lop3.b32 %25, %35, %37, %38, 0x26; " "mov.b32 %26, %32; " "lop3.b32 %27, %35, %37, %38, 0x2a; " "mov.b32 %28, %32; " "lop3.b32 %29, %35, %37, %38, 0x2e; " "mov.b32 %30, %32; " "lop3.b32 %31, %35, %37, %38, 0x62; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
+        else asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "st.global.cs.v4.u32 [%39], {%40,%41,%42,%43}; " "st.global.cs.v4.u32 [%44], {%45,%46,%47,%48}; " "mov.b32 %0, %32; " "mov.b32 %1, %32; " "mov.b32 %2, %32; " "mov.b32 %3, %32; " "mov.b32 %4, %32; " "mov.b32 %5, %32; " "mov.b32 %6, %32; " "mov.b32 %7, %32; " "mov.b32 %8, %32; " "mov.b32 %9, %32; " "mov.b32 %10, %32; " "mov.b32 %11, %32; " "mov.b32 %12, %32; " "mov.b32 %13, %32; " "mov.b32 %14, %32; " "mov.b32 %15, %32; " "mov.b32 %16, %32; " "mov.b32 %17, %32; " "mov.b32 %18, %32; " "mov.b32 %19, %32; " "mov.b32 %20, %32; " "mov.b32 %21, %32; " "mov.b32 %22, %32; " "mov.b32 %23, %32; " "mov.b32 %24, %32; " "mov.b32 %25, %32; " "mov.b32 %26, %32; " "mov.b32 %27, %32; " "mov.b32 %28, %32; " "mov.b32 %29, %32; " "mov.b32 %30, %32; " "mov.b32 %31, %32; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
+        return;
+    }
     if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%39], {%40,%41,%42,%43}, %49; " "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%44], {%45,%46,%47,%48}, %49; " "mov.b32 %0, %32; " "lop3.b32 %1, %34, %37, %38, 0x26; " "mov.b32 %2, %32; " "lop3.b32 %3, %34, %37, %38, 0x2a; " "mov.b32 %4, %32; " "lop3.b32 %5, %34, %37, %38, 0x2e; " "mov.b32 %6, %32; " "lop3.b32 %7, %34, %37, %38, 0x62; " "mov.b32 %8, %32; " "lop3.b32 %9, %34, %37, %38, 0x6a; " "mov.b32 %10, %32; " "lop3.b32 %11, %34, %37, %38, 0x6e; " "mov.b32 %12, %32; " "lop3.b32 %13, %34, %37, %38, 0xa2; " "mov.b32 %14, %32; " "lop3.b32 %15, %34, %37, %38, 0xa6; " "mov.b32 %16, %32; " "lop3.b32 %17, %34, %37, %38, 0xae; " "mov.b32 %18, %32; " "lop3.b32 %19, %34, %37, %38, 0xe2; " "mov.b32 %20, %32; " "lop3.b32 %21, %34, %37, %38, 0xe6; " "mov.b32 %22, %32; " "lop3.b32 %23, %34, %37, %38, 0xea; " "mov.b32 %24, %32; " "lop3.b32 %25, %35, %37, %38, 0x26; " "mov.b32 %26, %32; " "lop3.b32 %27, %35, %37, %38, 0x2a; " "mov.b32 %28, %32; " "lop3.b32 %29, %35, %37, %38, 0x2e; " "mov.b32 %30, %32; " "lop3.b32 %31, %35, %37, %38, 0x62; " "skip: }"
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
@@ -1605,9 +1737,19 @@ __device__ __forceinline__ void turn_stores2_reset32(uint32_t* const (&r)[32], u
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
 }
+template<bool EvictFirst = false>
 __device__ __forceinline__ void turn_reset32_stores2(uint32_t* const (&r)[32], uint32_t v, uint3 any, uint32_t zero, unsigned on, int8_t* d0, const uint4& z0, int8_t* d1, const uint4& z1, uint64_t pol) {
     #pragma unroll
     for (int i = 0; i < 32; ++i) asm("" : "=r"(*r[i]));      // the old contents end here
+    if constexpr (EvictFirst) {
+        if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "mov.b32 %0, %32; " "lop3.b32 %1, %34, %37, %38, 0x26; " "mov.b32 %2, %32; " "lop3.b32 %3, %34, %37, %38, 0x2a; " "mov.b32 %4, %32; " "lop3.b32 %5, %34, %37, %38, 0x2e; " "mov.b32 %6, %32; " "lop3.b32 %7, %34, %37, %38, 0x62; " "mov.b32 %8, %32; " "lop3.b32 %9, %34, %37, %38, 0x6a; " "mov.b32 %10, %32; " "lop3.b32 %11, %34, %37, %38, 0x6e; " "mov.b32 %12, %32; " "lop3.b32 %13, %34, %37, %38, 0xa2; " "mov.b32 %14, %32; " "lop3.b32 %15, %34, %37, %38, 0xa6; " "mov.b32 %16, %32; " "lop3.b32 %17, %34, %37, %38, 0xae; " "mov.b32 %18, %32; " "lop3.b32 %19, %34, %37, %38, 0xe2; " "mov.b32 %20, %32; " "lop3.b32 %21, %34, %37, %38, 0xe6; " "mov.b32 %22, %32; " "lop3.b32 %23, %34, %37, %38, 0xea; " "mov.b32 %24, %32; " "lop3.b32 %25, %35, %37, %38, 0x26; " "mov.b32 %26, %32; " "lop3.b32 %27, %35, %37, %38, 0x2a; " "mov.b32 %28, %32; " "lop3.b32 %29, %35, %37, %38, 0x2e; " "mov.b32 %30, %32; " "lop3.b32 %31, %35, %37, %38, 0x62; " "st.global.cs.v4.u32 [%39], {%40,%41,%42,%43}; " "st.global.cs.v4.u32 [%44], {%45,%46,%47,%48}; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
+        else asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "mov.b32 %0, %32; " "mov.b32 %1, %32; " "mov.b32 %2, %32; " "mov.b32 %3, %32; " "mov.b32 %4, %32; " "mov.b32 %5, %32; " "mov.b32 %6, %32; " "mov.b32 %7, %32; " "mov.b32 %8, %32; " "mov.b32 %9, %32; " "mov.b32 %10, %32; " "mov.b32 %11, %32; " "mov.b32 %12, %32; " "mov.b32 %13, %32; " "mov.b32 %14, %32; " "mov.b32 %15, %32; " "mov.b32 %16, %32; " "mov.b32 %17, %32; " "mov.b32 %18, %32; " "mov.b32 %19, %32; " "mov.b32 %20, %32; " "mov.b32 %21, %32; " "mov.b32 %22, %32; " "mov.b32 %23, %32; " "mov.b32 %24, %32; " "mov.b32 %25, %32; " "mov.b32 %26, %32; " "mov.b32 %27, %32; " "mov.b32 %28, %32; " "mov.b32 %29, %32; " "mov.b32 %30, %32; " "mov.b32 %31, %32; " "st.global.cs.v4.u32 [%39], {%40,%41,%42,%43}; " "st.global.cs.v4.u32 [%44], {%45,%46,%47,%48}; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
+        return;
+    }
     if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "mov.b32 %0, %32; " "lop3.b32 %1, %34, %37, %38, 0x26; " "mov.b32 %2, %32; " "lop3.b32 %3, %34, %37, %38, 0x2a; " "mov.b32 %4, %32; " "lop3.b32 %5, %34, %37, %38, 0x2e; " "mov.b32 %6, %32; " "lop3.b32 %7, %34, %37, %38, 0x62; " "mov.b32 %8, %32; " "lop3.b32 %9, %34, %37, %38, 0x6a; " "mov.b32 %10, %32; " "lop3.b32 %11, %34, %37, %38, 0x6e; " "mov.b32 %12, %32; " "lop3.b32 %13, %34, %37, %38, 0xa2; " "mov.b32 %14, %32; " "lop3.b32 %15, %34, %37, %38, 0xa6; " "mov.b32 %16, %32; " "lop3.b32 %17, %34, %37, %38, 0xae; " "mov.b32 %18, %32; " "lop3.b32 %19, %34, %37, %38, 0xe2; " "mov.b32 %20, %32; " "lop3.b32 %21, %34, %37, %38, 0xe6; " "mov.b32 %22, %32; " "lop3.b32 %23, %34, %37, %38, 0xea; " "mov.b32 %24, %32; " "lop3.b32 %25, %35, %37, %38, 0x26; " "mov.b32 %26, %32; " "lop3.b32 %27, %35, %37, %38, 0x2a; " "mov.b32 %28, %32; " "lop3.b32 %29, %35, %37, %38, 0x2e; " "mov.b32 %30, %32; " "lop3.b32 %31, %35, %37, %38, 0x62; " "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%39], {%40,%41,%42,%43}, %49; " "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%44], {%45,%46,%47,%48}, %49; " "skip: }"
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
@@ -1615,9 +1757,19 @@ __device__ __forceinline__ void turn_reset32_stores2(uint32_t* const (&r)[32], u
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
 }
+template<bool EvictFirst = false>
 __device__ __forceinline__ void turn_store_reset32(uint32_t* const (&r)[32], uint32_t v, uint3 any, uint32_t zero, unsigned on, int8_t* d0, const uint4& z0, uint64_t pol) {
     #pragma unroll
     for (int i = 0; i < 32; ++i) asm("" : "=r"(*r[i]));      // the old contents end here
+    if constexpr (EvictFirst) {
+        if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "st.global.cs.v4.u32 [%39], {%40,%41,%42,%43}; " "mov.b32 %0, %32; " "lop3.b32 %1, %34, %37, %38, 0x26; " "mov.b32 %2, %32; " "lop3.b32 %3, %34, %37, %38, 0x2a; " "mov.b32 %4, %32; " "lop3.b32 %5, %34, %37, %38, 0x2e; " "mov.b32 %6, %32; " "lop3.b32 %7, %34, %37, %38, 0x62; " "mov.b32 %8, %32; " "lop3.b32 %9, %34, %37, %38, 0x6a; " "mov.b32 %10, %32; " "lop3.b32 %11, %34, %37, %38, 0x6e; " "mov.b32 %12, %32; " "lop3.b32 %13, %34, %37, %38, 0xa2; " "mov.b32 %14, %32; " "lop3.b32 %15, %34, %37, %38, 0xa6; " "mov.b32 %16, %32; " "lop3.b32 %17, %34, %37, %38, 0xae; " "mov.b32 %18, %32; " "lop3.b32 %19, %34, %37, %38, 0xe2; " "mov.b32 %20, %32; " "lop3.b32 %21, %34, %37, %38, 0xe6; " "mov.b32 %22, %32; " "lop3.b32 %23, %34, %37, %38, 0xea; " "mov.b32 %24, %32; " "lop3.b32 %25, %35, %37, %38, 0x26; " "mov.b32 %26, %32; " "lop3.b32 %27, %35, %37, %38, 0x2a; " "mov.b32 %28, %32; " "lop3.b32 %29, %35, %37, %38, 0x2e; " "mov.b32 %30, %32; " "lop3.b32 %31, %35, %37, %38, 0x62; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(pol) : "memory");
+        else asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "st.global.cs.v4.u32 [%39], {%40,%41,%42,%43}; " "mov.b32 %0, %32; " "mov.b32 %1, %32; " "mov.b32 %2, %32; " "mov.b32 %3, %32; " "mov.b32 %4, %32; " "mov.b32 %5, %32; " "mov.b32 %6, %32; " "mov.b32 %7, %32; " "mov.b32 %8, %32; " "mov.b32 %9, %32; " "mov.b32 %10, %32; " "mov.b32 %11, %32; " "mov.b32 %12, %32; " "mov.b32 %13, %32; " "mov.b32 %14, %32; " "mov.b32 %15, %32; " "mov.b32 %16, %32; " "mov.b32 %17, %32; " "mov.b32 %18, %32; " "mov.b32 %19, %32; " "mov.b32 %20, %32; " "mov.b32 %21, %32; " "mov.b32 %22, %32; " "mov.b32 %23, %32; " "mov.b32 %24, %32; " "mov.b32 %25, %32; " "mov.b32 %26, %32; " "mov.b32 %27, %32; " "mov.b32 %28, %32; " "mov.b32 %29, %32; " "mov.b32 %30, %32; " "mov.b32 %31, %32; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(pol) : "memory");
+        return;
+    }
     if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%39], {%40,%41,%42,%43}, %44; " "mov.b32 %0, %32; " "lop3.b32 %1, %34, %37, %38, 0x26; " "mov.b32 %2, %32; " "lop3.b32 %3, %34, %37, %38, 0x2a; " "mov.b32 %4, %32; " "lop3.b32 %5, %34, %37, %38, 0x2e; " "mov.b32 %6, %32; " "lop3.b32 %7, %34, %37, %38, 0x62; " "mov.b32 %8, %32; " "lop3.b32 %9, %34, %37, %38, 0x6a; " "mov.b32 %10, %32; " "lop3.b32 %11, %34, %37, %38, 0x6e; " "mov.b32 %12, %32; " "lop3.b32 %13, %34, %37, %38, 0xa2; " "mov.b32 %14, %32; " "lop3.b32 %15, %34, %37, %38, 0xa6; " "mov.b32 %16, %32; " "lop3.b32 %17, %34, %37, %38, 0xae; " "mov.b32 %18, %32; " "lop3.b32 %19, %34, %37, %38, 0xe2; " "mov.b32 %20, %32; " "lop3.b32 %21, %34, %37, %38, 0xe6; " "mov.b32 %22, %32; " "lop3.b32 %23, %34, %37, %38, 0xea; " "mov.b32 %24, %32; " "lop3.b32 %25, %35, %37, %38, 0x26; " "mov.b32 %26, %32; " "lop3.b32 %27, %35, %37, %38, 0x2a; " "mov.b32 %28, %32; " "lop3.b32 %29, %35, %37, %38, 0x2e; " "mov.b32 %30, %32; " "lop3.b32 %31, %35, %37, %38, 0x62; " "skip: }"
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(pol) : "memory");
@@ -1625,9 +1777,19 @@ __device__ __forceinline__ void turn_store_reset32(uint32_t* const (&r)[32], uin
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(pol) : "memory");
 }
+template<bool EvictFirst = false>
 __device__ __forceinline__ void turn_reset32_store(uint32_t* const (&r)[32], uint32_t v, uint3 any, uint32_t zero, unsigned on, int8_t* d0, const uint4& z0, uint64_t pol) {
     #pragma unroll
     for (int i = 0; i < 32; ++i) asm("" : "=r"(*r[i]));      // the old contents end here
+    if constexpr (EvictFirst) {
+        if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "mov.b32 %0, %32; " "lop3.b32 %1, %34, %37, %38, 0x26; " "mov.b32 %2, %32; " "lop3.b32 %3, %34, %37, %38, 0x2a; " "mov.b32 %4, %32; " "lop3.b32 %5, %34, %37, %38, 0x2e; " "mov.b32 %6, %32; " "lop3.b32 %7, %34, %37, %38, 0x62; " "mov.b32 %8, %32; " "lop3.b32 %9, %34, %37, %38, 0x6a; " "mov.b32 %10, %32; " "lop3.b32 %11, %34, %37, %38, 0x6e; " "mov.b32 %12, %32; " "lop3.b32 %13, %34, %37, %38, 0xa2; " "mov.b32 %14, %32; " "lop3.b32 %15, %34, %37, %38, 0xa6; " "mov.b32 %16, %32; " "lop3.b32 %17, %34, %37, %38, 0xae; " "mov.b32 %18, %32; " "lop3.b32 %19, %34, %37, %38, 0xe2; " "mov.b32 %20, %32; " "lop3.b32 %21, %34, %37, %38, 0xe6; " "mov.b32 %22, %32; " "lop3.b32 %23, %34, %37, %38, 0xea; " "mov.b32 %24, %32; " "lop3.b32 %25, %35, %37, %38, 0x26; " "mov.b32 %26, %32; " "lop3.b32 %27, %35, %37, %38, 0x2a; " "mov.b32 %28, %32; " "lop3.b32 %29, %35, %37, %38, 0x2e; " "mov.b32 %30, %32; " "lop3.b32 %31, %35, %37, %38, 0x62; " "st.global.cs.v4.u32 [%39], {%40,%41,%42,%43}; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(pol) : "memory");
+        else asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "mov.b32 %0, %32; " "mov.b32 %1, %32; " "mov.b32 %2, %32; " "mov.b32 %3, %32; " "mov.b32 %4, %32; " "mov.b32 %5, %32; " "mov.b32 %6, %32; " "mov.b32 %7, %32; " "mov.b32 %8, %32; " "mov.b32 %9, %32; " "mov.b32 %10, %32; " "mov.b32 %11, %32; " "mov.b32 %12, %32; " "mov.b32 %13, %32; " "mov.b32 %14, %32; " "mov.b32 %15, %32; " "mov.b32 %16, %32; " "mov.b32 %17, %32; " "mov.b32 %18, %32; " "mov.b32 %19, %32; " "mov.b32 %20, %32; " "mov.b32 %21, %32; " "mov.b32 %22, %32; " "mov.b32 %23, %32; " "mov.b32 %24, %32; " "mov.b32 %25, %32; " "mov.b32 %26, %32; " "mov.b32 %27, %32; " "mov.b32 %28, %32; " "mov.b32 %29, %32; " "mov.b32 %30, %32; " "mov.b32 %31, %32; " "st.global.cs.v4.u32 [%39], {%40,%41,%42,%43}; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(pol) : "memory");
+        return;
+    }
     if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %33, 0; @off bra.uni skip; " "mov.b32 %0, %32; " "lop3.b32 %1, %34, %37, %38, 0x26; " "mov.b32 %2, %32; " "lop3.b32 %3, %34, %37, %38, 0x2a; " "mov.b32 %4, %32; " "lop3.b32 %5, %34, %37, %38, 0x2e; " "mov.b32 %6, %32; " "lop3.b32 %7, %34, %37, %38, 0x62; " "mov.b32 %8, %32; " "lop3.b32 %9, %34, %37, %38, 0x6a; " "mov.b32 %10, %32; " "lop3.b32 %11, %34, %37, %38, 0x6e; " "mov.b32 %12, %32; " "lop3.b32 %13, %34, %37, %38, 0xa2; " "mov.b32 %14, %32; " "lop3.b32 %15, %34, %37, %38, 0xa6; " "mov.b32 %16, %32; " "lop3.b32 %17, %34, %37, %38, 0xae; " "mov.b32 %18, %32; " "lop3.b32 %19, %34, %37, %38, 0xe2; " "mov.b32 %20, %32; " "lop3.b32 %21, %34, %37, %38, 0xe6; " "mov.b32 %22, %32; " "lop3.b32 %23, %34, %37, %38, 0xea; " "mov.b32 %24, %32; " "lop3.b32 %25, %35, %37, %38, 0x26; " "mov.b32 %26, %32; " "lop3.b32 %27, %35, %37, %38, 0x2a; " "mov.b32 %28, %32; " "lop3.b32 %29, %35, %37, %38, 0x2e; " "mov.b32 %30, %32; " "lop3.b32 %31, %35, %37, %38, 0x62; " "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%39], {%40,%41,%42,%43}, %44; " "skip: }"
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(pol) : "memory");
@@ -1635,9 +1797,19 @@ __device__ __forceinline__ void turn_reset32_store(uint32_t* const (&r)[32], uin
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(pol) : "memory");
 }
+template<bool EvictFirst = false>
 __device__ __forceinline__ void turn_reset64_stores2(uint32_t* const (&r)[64], uint32_t v, uint3 any, uint32_t zero, unsigned on, int8_t* d0, const uint4& z0, int8_t* d1, const uint4& z1, uint64_t pol) {
     #pragma unroll
     for (int i = 0; i < 64; ++i) asm("" : "=r"(*r[i]));      // the old contents end here
+    if constexpr (EvictFirst) {
+        if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %65, 0; @off bra.uni skip; " "mov.b32 %0, %64; " "lop3.b32 %1, %66, %69, %70, 0x26; " "mov.b32 %2, %64; " "lop3.b32 %3, %66, %69, %70, 0x2a; " "mov.b32 %4, %64; " "lop3.b32 %5, %66, %69, %70, 0x2e; " "mov.b32 %6, %64; " "lop3.b32 %7, %66, %69, %70, 0x62; " "mov.b32 %8, %64; " "lop3.b32 %9, %66, %69, %70, 0x6a; " "mov.b32 %10, %64; " "lop3.b32 %11, %66, %69, %70, 0x6e; " "mov.b32 %12, %64; " "lop3.b32 %13, %66, %69, %70, 0xa2; " "mov.b32 %14, %64; " "lop3.b32 %15, %66, %69, %70, 0xa6; " "mov.b32 %16, %64; " "lop3.b32 %17, %66, %69, %70, 0xae; " "mov.b32 %18, %64; " "lop3.b32 %19, %66, %69, %70, 0xe2; " "mov.b32 %20, %64; " "lop3.b32 %21, %66, %69, %70, 0xe6; " "mov.b32 %22, %64; " "lop3.b32 %23, %66, %69, %70, 0xea; " "mov.b32 %24, %64; " "lop3.b32 %25, %67, %69, %70, 0x26; " "mov.b32 %26, %64; " "lop3.b32 %27, %67, %69, %70, 0x2a; " "mov.b32 %28, %64; " "lop3.b32 %29, %67, %69, %70, 0x2e; " "mov.b32 %30, %64; " "lop3.b32 %31, %67, %69, %70, 0x62; " "mov.b32 %32, %64; " "lop3.b32 %33, %67, %69, %70, 0x6a; " "mov.b32 %34, %64; " "lop3.b32 %35, %67, %69, %70, 0x6e; " "mov.b32 %36, %64; " "lop3.b32 %37, %67, %69, %70, 0xa2; " "mov.b32 %38, %64; " "lop3.b32 %39, %67, %69, %70, 0xa6; " "mov.b32 %40, %64; " "lop3.b32 %41, %67, %69, %70, 0xae; " "mov.b32 %42, %64; " "lop3.b32 %43, %67, %69, %70, 0xe2; " "mov.b32 %44, %64; " "lop3.b32 %45, %67, %69, %70, 0xe6; " "mov.b32 %46, %64; " "lop3.b32 %47, %67, %69, %70, 0xea; " "mov.b32 %48, %64; " "lop3.b32 %49, %68, %69, %70, 0x26; " "mov.b32 %50, %64; " "lop3.b32 %51, %68, %69, %70, 0x2a; " "mov.b32 %52, %64; " "lop3.b32 %53, %68, %69, %70, 0x2e; " "mov.b32 %54, %64; " "lop3.b32 %55, %68, %69, %70, 0x62; " "mov.b32 %56, %64; " "lop3.b32 %57, %68, %69, %70, 0x6a; " "mov.b32 %58, %64; " "lop3.b32 %59, %68, %69, %70, 0x6e; " "mov.b32 %60, %64; " "lop3.b32 %61, %68, %69, %70, 0xa2; " "mov.b32 %62, %64; " "lop3.b32 %63, %68, %69, %70, 0xa6; " "st.global.cs.v4.u32 [%71], {%72,%73,%74,%75}; " "st.global.cs.v4.u32 [%76], {%77,%78,%79,%80}; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31]), "+r"(*r[32]), "+r"(*r[33]), "+r"(*r[34]), "+r"(*r[35]), "+r"(*r[36]), "+r"(*r[37]), "+r"(*r[38]), "+r"(*r[39]), "+r"(*r[40]), "+r"(*r[41]), "+r"(*r[42]), "+r"(*r[43]), "+r"(*r[44]), "+r"(*r[45]), "+r"(*r[46]), "+r"(*r[47]), "+r"(*r[48]), "+r"(*r[49]), "+r"(*r[50]), "+r"(*r[51]), "+r"(*r[52]), "+r"(*r[53]), "+r"(*r[54]), "+r"(*r[55]), "+r"(*r[56]), "+r"(*r[57]), "+r"(*r[58]), "+r"(*r[59]), "+r"(*r[60]), "+r"(*r[61]), "+r"(*r[62]), "+r"(*r[63])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
+        else asm volatile("{ .reg .pred off; setp.eq.u32 off, %65, 0; @off bra.uni skip; " "mov.b32 %0, %64; " "mov.b32 %1, %64; " "mov.b32 %2, %64; " "mov.b32 %3, %64; " "mov.b32 %4, %64; " "mov.b32 %5, %64; " "mov.b32 %6, %64; " "mov.b32 %7, %64; " "mov.b32 %8, %64; " "mov.b32 %9, %64; " "mov.b32 %10, %64; " "mov.b32 %11, %64; " "mov.b32 %12, %64; " "mov.b32 %13, %64; " "mov.b32 %14, %64; " "mov.b32 %15, %64; " "mov.b32 %16, %64; " "mov.b32 %17, %64; " "mov.b32 %18, %64; " "mov.b32 %19, %64; " "mov.b32 %20, %64; " "mov.b32 %21, %64; " "mov.b32 %22, %64; " "mov.b32 %23, %64; " "mov.b32 %24, %64; " "mov.b32 %25, %64; " "mov.b32 %26, %64; " "mov.b32 %27, %64; " "mov.b32 %28, %64; " "mov.b32 %29, %64; " "mov.b32 %30, %64; " "mov.b32 %31, %64; " "mov.b32 %32, %64; " "mov.b32 %33, %64; " "mov.b32 %34, %64; " "mov.b32 %35, %64; " "mov.b32 %36, %64; " "mov.b32 %37, %64; " "mov.b32 %38, %64; " "mov.b32 %39, %64; " "mov.b32 %40, %64; " "mov.b32 %41, %64; " "mov.b32 %42, %64; " "mov.b32 %43, %64; " "mov.b32 %44, %64; " "mov.b32 %45, %64; " "mov.b32 %46, %64; " "mov.b32 %47, %64; " "mov.b32 %48, %64; " "mov.b32 %49, %64; " "mov.b32 %50, %64; " "mov.b32 %51, %64; " "mov.b32 %52, %64; " "mov.b32 %53, %64; " "mov.b32 %54, %64; " "mov.b32 %55, %64; " "mov.b32 %56, %64; " "mov.b32 %57, %64; " "mov.b32 %58, %64; " "mov.b32 %59, %64; " "mov.b32 %60, %64; " "mov.b32 %61, %64; " "mov.b32 %62, %64; " "mov.b32 %63, %64; " "st.global.cs.v4.u32 [%71], {%72,%73,%74,%75}; " "st.global.cs.v4.u32 [%76], {%77,%78,%79,%80}; " "skip: }"
+                     : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31]), "+r"(*r[32]), "+r"(*r[33]), "+r"(*r[34]), "+r"(*r[35]), "+r"(*r[36]), "+r"(*r[37]), "+r"(*r[38]), "+r"(*r[39]), "+r"(*r[40]), "+r"(*r[41]), "+r"(*r[42]), "+r"(*r[43]), "+r"(*r[44]), "+r"(*r[45]), "+r"(*r[46]), "+r"(*r[47]), "+r"(*r[48]), "+r"(*r[49]), "+r"(*r[50]), "+r"(*r[51]), "+r"(*r[52]), "+r"(*r[53]), "+r"(*r[54]), "+r"(*r[55]), "+r"(*r[56]), "+r"(*r[57]), "+r"(*r[58]), "+r"(*r[59]), "+r"(*r[60]), "+r"(*r[61]), "+r"(*r[62]), "+r"(*r[63])
+                     : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
+        return;
+    }
     if constexpr (TPOW_TURN_LOGIC == 1) asm volatile("{ .reg .pred off; setp.eq.u32 off, %65, 0; @off bra.uni skip; " "mov.b32 %0, %64; " "lop3.b32 %1, %66, %69, %70, 0x26; " "mov.b32 %2, %64; " "lop3.b32 %3, %66, %69, %70, 0x2a; " "mov.b32 %4, %64; " "lop3.b32 %5, %66, %69, %70, 0x2e; " "mov.b32 %6, %64; " "lop3.b32 %7, %66, %69, %70, 0x62; " "mov.b32 %8, %64; " "lop3.b32 %9, %66, %69, %70, 0x6a; " "mov.b32 %10, %64; " "lop3.b32 %11, %66, %69, %70, 0x6e; " "mov.b32 %12, %64; " "lop3.b32 %13, %66, %69, %70, 0xa2; " "mov.b32 %14, %64; " "lop3.b32 %15, %66, %69, %70, 0xa6; " "mov.b32 %16, %64; " "lop3.b32 %17, %66, %69, %70, 0xae; " "mov.b32 %18, %64; " "lop3.b32 %19, %66, %69, %70, 0xe2; " "mov.b32 %20, %64; " "lop3.b32 %21, %66, %69, %70, 0xe6; " "mov.b32 %22, %64; " "lop3.b32 %23, %66, %69, %70, 0xea; " "mov.b32 %24, %64; " "lop3.b32 %25, %67, %69, %70, 0x26; " "mov.b32 %26, %64; " "lop3.b32 %27, %67, %69, %70, 0x2a; " "mov.b32 %28, %64; " "lop3.b32 %29, %67, %69, %70, 0x2e; " "mov.b32 %30, %64; " "lop3.b32 %31, %67, %69, %70, 0x62; " "mov.b32 %32, %64; " "lop3.b32 %33, %67, %69, %70, 0x6a; " "mov.b32 %34, %64; " "lop3.b32 %35, %67, %69, %70, 0x6e; " "mov.b32 %36, %64; " "lop3.b32 %37, %67, %69, %70, 0xa2; " "mov.b32 %38, %64; " "lop3.b32 %39, %67, %69, %70, 0xa6; " "mov.b32 %40, %64; " "lop3.b32 %41, %67, %69, %70, 0xae; " "mov.b32 %42, %64; " "lop3.b32 %43, %67, %69, %70, 0xe2; " "mov.b32 %44, %64; " "lop3.b32 %45, %67, %69, %70, 0xe6; " "mov.b32 %46, %64; " "lop3.b32 %47, %67, %69, %70, 0xea; " "mov.b32 %48, %64; " "lop3.b32 %49, %68, %69, %70, 0x26; " "mov.b32 %50, %64; " "lop3.b32 %51, %68, %69, %70, 0x2a; " "mov.b32 %52, %64; " "lop3.b32 %53, %68, %69, %70, 0x2e; " "mov.b32 %54, %64; " "lop3.b32 %55, %68, %69, %70, 0x62; " "mov.b32 %56, %64; " "lop3.b32 %57, %68, %69, %70, 0x6a; " "mov.b32 %58, %64; " "lop3.b32 %59, %68, %69, %70, 0x6e; " "mov.b32 %60, %64; " "lop3.b32 %61, %68, %69, %70, 0xa2; " "mov.b32 %62, %64; " "lop3.b32 %63, %68, %69, %70, 0xa6; " "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%71], {%72,%73,%74,%75}, %81; " "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%76], {%77,%78,%79,%80}, %81; " "skip: }"
                  : "+r"(*r[0]), "+r"(*r[1]), "+r"(*r[2]), "+r"(*r[3]), "+r"(*r[4]), "+r"(*r[5]), "+r"(*r[6]), "+r"(*r[7]), "+r"(*r[8]), "+r"(*r[9]), "+r"(*r[10]), "+r"(*r[11]), "+r"(*r[12]), "+r"(*r[13]), "+r"(*r[14]), "+r"(*r[15]), "+r"(*r[16]), "+r"(*r[17]), "+r"(*r[18]), "+r"(*r[19]), "+r"(*r[20]), "+r"(*r[21]), "+r"(*r[22]), "+r"(*r[23]), "+r"(*r[24]), "+r"(*r[25]), "+r"(*r[26]), "+r"(*r[27]), "+r"(*r[28]), "+r"(*r[29]), "+r"(*r[30]), "+r"(*r[31]), "+r"(*r[32]), "+r"(*r[33]), "+r"(*r[34]), "+r"(*r[35]), "+r"(*r[36]), "+r"(*r[37]), "+r"(*r[38]), "+r"(*r[39]), "+r"(*r[40]), "+r"(*r[41]), "+r"(*r[42]), "+r"(*r[43]), "+r"(*r[44]), "+r"(*r[45]), "+r"(*r[46]), "+r"(*r[47]), "+r"(*r[48]), "+r"(*r[49]), "+r"(*r[50]), "+r"(*r[51]), "+r"(*r[52]), "+r"(*r[53]), "+r"(*r[54]), "+r"(*r[55]), "+r"(*r[56]), "+r"(*r[57]), "+r"(*r[58]), "+r"(*r[59]), "+r"(*r[60]), "+r"(*r[61]), "+r"(*r[62]), "+r"(*r[63])
                  : "r"(v), "r"(on), "r"(any.x), "r"(any.y), "r"(any.z), "r"(zero), "n"(kOffset), "l"(d0), "r"(z0.x), "r"(z0.y), "r"(z0.z), "r"(z0.w), "l"(d1), "r"(z1.x), "r"(z1.y), "r"(z1.z), "r"(z1.w), "l"(pol) : "memory");
@@ -1710,6 +1882,7 @@ __device__ __forceinline__ void turn_parts(TurnState& t, uint32_t* c, uint32_t* 
         constexpr int x = turn_char<Role4>(K + 1) - '0';
         static_assert(x >= 0 && x < 8);
         const uint3 any = make_uint3(t.b[0].x, t.b[0].y, t.b[1].x);
+        constexpr bool kCsEf = (TPOW_Y2_CS_EF != 0) && Homed;
         if constexpr (op == 'B') {
             asm volatile("pmevent 0;" ::: "memory");
         } else if constexpr (op == 'W') {
@@ -1746,8 +1919,13 @@ __device__ __forceinline__ void turn_parts(TurnState& t, uint32_t* c, uint32_t* 
             t.z[x] = make_uint4(pack_top(p[0], p[1], p[2], p[3]), pack_top(p[4], p[5], p[6], p[7]), pack_top(p[8], p[9], p[10], p[11]), pack_top(p[12], p[13], p[14], p[15]));
             }
         } else if constexpr (op == 'S') {
-            asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                         :: "l"(turn_dst<Homed>(dst0, x)), "r"(t.z[x].x), "r"(t.z[x].y), "r"(t.z[x].z), "r"(t.z[x].w), "l"(pol) : "memory");
+            if constexpr (kCsEf) {
+                asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                             :: "l"(turn_dst<Homed>(dst0, x)), "r"(t.z[x].x), "r"(t.z[x].y), "r"(t.z[x].z), "r"(t.z[x].w) : "memory");
+            } else {
+                asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                             :: "l"(turn_dst<Homed>(dst0, x)), "r"(t.z[x].x), "r"(t.z[x].y), "r"(t.z[x].z), "r"(t.z[x].w), "l"(pol) : "memory");
+            }
         } else if constexpr (op == 'D') {
             static_assert(x < 4);
             uint32_t* r[32];
@@ -1764,15 +1942,15 @@ __device__ __forceinline__ void turn_parts(TurnState& t, uint32_t* c, uint32_t* 
             uint32_t* r[32];
             #pragma unroll
             for (int k = 0; k < 32; ++k) { r[0 + k] = next + 32 * (x - 1) + k; }
-            if constexpr (op == 'F') turn_stores2_reset32(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, 2 * x), t.z[2 * x], turn_dst<Homed>(dst0, 2 * x + 1), t.z[2 * x + 1], pol);
-            else turn_reset32_stores2(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, 2 * x), t.z[2 * x], turn_dst<Homed>(dst0, 2 * x + 1), t.z[2 * x + 1], pol);
+            if constexpr (op == 'F') turn_stores2_reset32<kCsEf>(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, 2 * x), t.z[2 * x], turn_dst<Homed>(dst0, 2 * x + 1), t.z[2 * x + 1], pol);
+            else turn_reset32_stores2<kCsEf>(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, 2 * x), t.z[2 * x], turn_dst<Homed>(dst0, 2 * x + 1), t.z[2 * x + 1], pol);
         } else if constexpr (op == 'H') {
             static_assert(x < 4);
             uint32_t* r[32];
             #pragma unroll
             for (int k = 0; k < 32; ++k) { r[0 + k] = next + 32 * (x) + k; }
             uint64_t hp = pol;
-            if constexpr (Role4 < 4 && ((TPOW_TURN_EF >> (Role4 == 0 ? 0 : 1)) & 1) != 0)
+            if constexpr (!kCsEf && Role4 < 4 && ((TPOW_TURN_EF >> (Role4 == 0 ? 0 : 1)) & 1) != 0)
                 asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(hp));
 #if TPOW_IPC_FRONT_REFILL
             if constexpr (Role4 >= 0 && Role4 < 4) {
@@ -1796,15 +1974,15 @@ __device__ __forceinline__ void turn_parts(TurnState& t, uint32_t* c, uint32_t* 
                 }
             } else
 #endif
-            turn_reset32_stores2(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, 2 * x), t.z[2 * x], turn_dst<Homed>(dst0, 2 * x + 1), t.z[2 * x + 1], hp);
+            turn_reset32_stores2<kCsEf>(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, 2 * x), t.z[2 * x], turn_dst<Homed>(dst0, 2 * x + 1), t.z[2 * x + 1], hp);
         } else if constexpr (op == 'R' || op == 'P') {
             constexpr int y = turn_char<Role4>(K + 2) - '0';
             static_assert(x < 4 && y >= 0 && y < 8);
             uint32_t* r[32];
             #pragma unroll
             for (int k = 0; k < 32; ++k) { r[0 + k] = next + 32 * (x) + k; }
-            if constexpr (op == 'P') turn_store_reset32(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, y), t.z[y], pol);
-            else turn_reset32_store(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, y), t.z[y], pol);
+            if constexpr (op == 'P') turn_store_reset32<kCsEf>(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, y), t.z[y], pol);
+            else turn_reset32_store<kCsEf>(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, y), t.z[y], pol);
         } else {
             static_assert(op == 'M');
             constexpr int x2 = turn_char<Role4>(K + 2) - '0', y = turn_char<Role4>(K + 3) - '0', y2 = turn_char<Role4>(K + 4) - '0';
@@ -1812,7 +1990,7 @@ __device__ __forceinline__ void turn_parts(TurnState& t, uint32_t* c, uint32_t* 
             uint32_t* r[64];
             #pragma unroll
             for (int k = 0; k < 32; ++k) { r[0 + k] = next + 32 * (x) + k; r[32 + k] = next + 32 * (x2) + k; }
-            turn_reset64_stores2(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, y), t.z[y], turn_dst<Homed>(dst0, y2), t.z[y2], pol);
+            turn_reset64_stores2<kCsEf>(r, v, any, zero, unsigned(zero == 0u), turn_dst<Homed>(dst0, y), t.z[y], turn_dst<Homed>(dst0, y2), t.z[y2], pol);
         }
         turn_parts<Role4, Homed, BiasPairs, Early, K + turn_size(op)>(t, c, next, bias, dst0, pol, v, zero, hook);
     }
@@ -1821,7 +1999,7 @@ struct TurnCheck { bool l[8], c[8], s[8], r[8], ok; int w[4]; };
 constexpr void turn_stored(TurnCheck& k, int x) { if (x < 0 || x > 7 || k.s[x] || !k.c[x]) k.ok = false; else k.s[x] = true; }
 constexpr void turn_started(TurnCheck& k, int x) { if (x < 0 || x > 7 || k.r[x] || !k.c[x]) k.ok = false; else k.r[x] = true; }
 // Every part exactly once, loads before their sums, sums before their store and before their registers get start values.
-template<int Role4, int BiasPairs, int Early, int Join> constexpr bool turn_complete() {
+template<int Role4, int BiasPairs, int Early, int Join, bool SkipReset = false> constexpr bool turn_complete() {
     TurnCheck k = {}; k.ok = true;
     int i = 0;
     for (; i + 1 < turn_len<Role4>(); i += turn_size(turn_char<Role4>(i))) {
@@ -1842,13 +2020,13 @@ template<int Role4, int BiasPairs, int Early, int Join> constexpr bool turn_comp
         else return false;
         if (!k.ok) return false;
     }
-    for (int x = 0; x < 8; ++x) if (!k.c[x] || !k.s[x] || !k.r[x]) return false;
+    for (int x = 0; x < 8; ++x) if (!k.c[x] || !k.s[x] || (!SkipReset && !k.r[x])) return false;
     if (k.w[0] + k.w[3] != (Join & 1) || k.w[2] != k.w[3] || k.w[1] != (Join >> 1)) return false;
     return i == turn_len<Role4>();
 }
-template<int Role4, bool Homed, int BiasPairs, int Early, int Join, class Hook>
+template<int Role4, bool Homed, int BiasPairs, int Early, int Join, bool SkipReset = false, class Hook>
 __device__ __forceinline__ void turn_epilogue(uint32_t* c, const uint32_t* bias, int8_t* dst0, const uint2* prefetched, uint32_t* next, uint64_t pol, uint32_t v, const Hook& hook) {
-    static_assert(turn_complete<Role4, BiasPairs, Early, Join>());
+    static_assert(turn_complete<Role4, BiasPairs, Early, Join, SkipReset>());
     TurnState t;
     #pragma unroll
     for (int j = 0; j < BiasPairs; ++j) t.b[j] = prefetched[j];
@@ -2280,7 +2458,7 @@ struct FrontWeightMaps {
 #if TPOW_Y1_ROW
     CUtensorMap y1r[2];
 #endif
-#if TPOW_W4WAY & 1
+#if (TPOW_W4WAY & 1) || (TPOW_W_SPLIT_FRONT && !TPOW_LINEAR_FRONT_W)
     CUtensorMap half;
 #endif
 };
@@ -2327,6 +2505,109 @@ struct BackWeightMaps {
     CUtensorMap half;
 };
 __device__ __constant__ unsigned kBackWeightPhase;
+#elif TPOW_BACK_4D_ACTIVE
+// Zero-table 4D B=4, P=16, d=3, e=1 closing weight homing (32 x 2 MiB pages = 64 MiB).
+// Each 128 KiB column region holds two complementary 8-sector walks under 0x0ab000:
+//   Row A (c2=2): {2,5,8,11, 18,21,24,27} (sector parity 1)
+//   Row B (c2=4): {4,7,10,13, 20,23,26,29} (sector parity 0)
+struct Back4DMaps {
+    CUtensorMap full;
+    CUtensorMap half;
+};
+__device__ __forceinline__ const CUtensorMap* back4d_full_ptr(const Back4DMaps* m) { return &m->full; }
+__device__ __forceinline__ const CUtensorMap* back4d_full_ptr(const CUtensorMap* m) { return m; }
+
+__device__ __forceinline__ unsigned back4d_c2(unsigned panel, unsigned col, unsigned want_uA) {
+    const unsigned bit = (((tpow_back4d_near_a >> panel) ^ col ^ (col >> 2u) ^ want_uA) & 1u);
+    return 2u + (bit << 1u);
+}
+
+bool encode_back4d(CUtensorMap* out, int8_t* src, unsigned halves) {
+    void* fn = nullptr;
+    cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
+    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000,
+                                         cudaEnableDefault, &status) != cudaSuccess ||
+        !fn || status != cudaDriverEntryPointSuccess) return false;
+    const cuuint64_t size[] = {256u, 2u, 16u, 1024u}, stride[] = {2048u, 4096u, 65536u};
+    const cuuint32_t tile[] = {256u, 2u, 12u, halves}, step[] = {1u, 1u, 3u, 1u};
+    const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
+    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT64, 4, src, size, stride, tile, step,
+                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+template<unsigned WantUA>
+__device__ __forceinline__ void load_back4d_mcast(const CUtensorMap* map, unsigned panel, unsigned col,
+                                                  unsigned dst, unsigned bar, uint16_t mask, uint64_t policy) {
+    asm volatile(
+        "{ .reg .u32 m, b, c2, c3; "
+        "  ld.const.u32 m, [tpow_back4d_near_a]; "
+        "  shr.u32 b, %3, 2; "
+        "  xor.b32 b, b, %3; "
+        "  xor.b32 b, b, %7; "
+        "  shr.u32 c2, m, %2; "
+        "  xor.b32 c2, c2, b; "
+        "  and.b32 c2, c2, 1; "
+        "  shl.b32 c2, c2, 1; "
+        "  add.u32 c2, c2, 2; "
+        "  shl.b32 c3, %2, 5; "
+        "  shl.b32 m, %3, 1; "
+        "  or.b32 c3, c3, m; "
+        "  cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+        "    [%0], [%1, {0, 0, c2, c3}], [%4], %5, %6; }"
+        :: "r"(dst), "l"(map), "r"(panel), "r"(col), "r"(bar), "h"(mask), "l"(policy), "n"(WantUA) : "memory");
+}
+
+template<unsigned WantUA>
+__device__ __forceinline__ void load_back4d_half(const CUtensorMap* map, unsigned panel, unsigned col,
+                                                 unsigned half_bit, unsigned dst,
+                                                 unsigned bar, uint16_t mask, uint64_t policy) {
+    asm volatile(
+        "{ .reg .u32 m, b, c2, c3; "
+        "  ld.const.u32 m, [tpow_back4d_near_a]; "
+        "  shr.u32 b, %3, 2; "
+        "  xor.b32 b, b, %3; "
+        "  xor.b32 b, b, %8; "
+        "  shr.u32 c2, m, %2; "
+        "  xor.b32 c2, c2, b; "
+        "  and.b32 c2, c2, 1; "
+        "  shl.b32 c2, c2, 1; "
+        "  add.u32 c2, c2, 2; "
+        "  shl.b32 c3, %2, 5; "
+        "  shl.b32 m, %3, 1; "
+        "  or.b32 c3, c3, m; "
+        "  or.b32 c3, c3, %4; "
+        "  cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+        "    [%0], [%1, {0, 0, c2, c3}], [%5], %6, %7; }"
+        :: "r"(dst), "l"(map), "r"(panel), "r"(col), "r"(half_bit), "r"(bar), "h"(mask), "l"(policy), "n"(WantUA) : "memory");
+}
+
+template<unsigned WantUA>
+__device__ __forceinline__ void load_back4d_cta(const CUtensorMap* map, unsigned panel, unsigned col,
+                                                unsigned dst, unsigned bar, uint64_t policy) {
+    const unsigned c2 = back4d_c2(panel, col, WantUA);
+    const unsigned c3 = (panel << 5u) | (col << 1u);
+    asm volatile("cp.async.bulk.tensor.4d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                 "[%0], [%1, {0, 0, %2, %3}], [%4], %5;"
+                 :: "r"(dst), "l"(map), "r"(c2), "r"(c3), "r"(bar), "l"(policy) : "memory");
+}
+
+template<bool SwapAB>
+__global__ void __launch_bounds__(256)
+pack_back4d_weights(const uint4* __restrict__ w3, const uint4* __restrict__ w4, uint4* __restrict__ dst) {
+    const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+    const unsigned is_w4 = i >> 20u;
+    const unsigned idx = i & 0xfffffu;
+    const unsigned panel = idx >> 15u;
+    const unsigned col = (idx >> 11u) & 15u;
+    const unsigned sec_in_tile = (idx >> 8u) & 7u;
+    const unsigned half_bit = sec_in_tile >> 2u;
+    const unsigned j_in_half = sec_in_tile & 3u;
+    const unsigned want_uA = SwapAB ? is_w4 : (is_w4 ^ 1u);
+    const unsigned c2 = back4d_c2(panel, col, want_uA);
+    const unsigned dst_sec = (panel << 9u) | (col << 5u) | (half_bit << 4u) | (c2 + 3u * j_in_half);
+    dst[(dst_sec << 8u) | (idx & 255u)] = (is_w4 ? w4 : w3)[idx];
+}
 #endif
 __device__ __constant__ unsigned kFrontWeightPhase;
 
@@ -2386,6 +2667,38 @@ __device__ __forceinline__ unsigned home_line_at(unsigned cta, unsigned strip) {
     return (cta + ((strip & 1u) << 13)) ^ (((c_home_bits[strip >> 6] >> ((strip >> 1) & 31u)) & 1u) << 5);
 }
 struct XHomeMaps { alignas(128) CUtensorMap m[2]; };
+#if TPOW_Y3_HOME_ACTIVE
+struct Y3HomeMaps { alignas(128) CUtensorMap m[2]; };
+static_assert(sizeof(CUtensorMap) == 128u);
+__device__ __forceinline__ void load_y3_tma(const CUtensorMap* maps, unsigned slot,
+                                            unsigned rq, unsigned visit, unsigned pair,
+                                            unsigned stage, unsigned bar, uint16_t mask) {
+    static_assert(kPanelBytes == 57344u);
+    asm volatile(
+        "{ .reg .u32 t, h, idx, q, dst; .reg .u64 addr, mptr, pol; "
+        "  and.b32 t, %1, 1; "
+        "  shr.u32 h, %1, 1; "
+        "  mul.lo.u32 idx, t, 80; "
+        "  mad.lo.u32 idx, %2, 20, idx; "
+        "  and.b32 q, %3, 1; "
+        "  shl.b32 q, q, 2; "
+        "  add.u32 idx, idx, q; "
+        "  add.u32 idx, idx, %4; "
+        "  mov.u64 addr, tpow_y3_sec; "
+        "  mad.wide.u32 addr, idx, 4, addr; "
+        "  ld.const.u32 q, [addr]; "
+        "  shl.b32 idx, h, 6; "
+        "  add.u32 q, q, idx; "
+        "  mad.lo.u32 dst, h, 57344, %5; "
+        "  shl.b32 idx, t, 14; "
+        "  add.u32 dst, dst, idx; "
+        "  mad.wide.u32 mptr, t, 128, %0; "
+        "  createpolicy.fractional.L2::" TPOW_EVICT(TPOW_HX4) ".b64 pol, 1.0; "
+        "  cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+        "    [dst], [mptr, {0, 0, q, 0}], [%6], %7, pol; }"
+        :: "l"(maps), "r"(slot), "r"(rq), "r"(visit), "r"(pair), "r"(stage), "r"(bar), "h"(mask) : "memory");
+}
+#endif
 bool encode_x_home(CUtensorMap* out, int8_t* src, size_t bytes, unsigned blocks) {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
@@ -2404,10 +2717,11 @@ bool encode_x1(CUtensorMap* out, int8_t* src, unsigned depth = 9u) {
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
     if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status) != cudaSuccess ||
         !fn || status != cudaDriverEntryPointSuccess) return false;
-    const cuuint64_t size[] = {128u, 32u, (kX1Pages + kY1Pages) * 512u}, stride[] = {128u, 4096u};
-    const cuuint32_t tile[] = {128u, 32u, depth}, step[] = {1u, 1u, 3u};
+    // Each 4 KiB sector has two contiguous 2048-byte rows. Keep the sector selection.
+    const cuuint64_t size[] = {256u, 2u, (kX1Pages + kY1Pages) * 512u}, stride[] = {2048u, 4096u};
+    const cuuint32_t tile[] = {256u, 2u, depth}, step[] = {1u, 1u, 3u};
     const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
-    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, src, size, stride, tile, step,
+    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT64, 3, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
                   CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
@@ -2419,10 +2733,11 @@ bool encode_y1_row(CUtensorMap* out, int8_t* src, unsigned groups) {
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
     if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status) != cudaSuccess ||
         !fn || status != cudaDriverEntryPointSuccess) return false;
-    const cuuint64_t size[] = {128u, 32u, (kX1Pages + kY1Pages) * 512u, 2u}, stride[] = {128u, 4096u, 65536u};
-    const cuuint32_t tile[] = {128u, 32u, 5u, groups}, step[] = {1u, 1u, 4u, 1u};
+    // Each 4 KiB sector has two contiguous 2048-byte rows. Keep the sector selection.
+    const cuuint64_t size[] = {256u, 2u, (kX1Pages + kY1Pages) * 512u, 2u}, stride[] = {2048u, 4096u, 65536u};
+    const cuuint32_t tile[] = {256u, 2u, 5u, groups}, step[] = {1u, 1u, 4u, 1u};
     const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
-    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 4, src, size, stride, tile, step,
+    return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT64, 4, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
                   CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
@@ -2463,7 +2778,7 @@ __device__ __forceinline__ void load_x_half_tma(const CUtensorMap* map, unsigned
 template<bool Early, bool SwapAB = true, class BackMapsT = FrontWeightMaps>
 __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigned it,
                                            uint16_t xmask, uint16_t wmask
-#if TPOW_BACK_NVL5D
+#if TPOW_BACK_NVL5D || TPOW_BACK_4D_ACTIVE
                                            , const BackMapsT* bweights
 #endif
 #if TPOW_X_TMA128
@@ -2483,7 +2798,9 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
     const unsigned empty = ready + 8u * kStages;
     const unsigned fast = base + kHeadBarOffset + 8u;
     const unsigned rest = ready + 8u;
+#if !TPOW_Y3_HOME_ACTIVE || !(__CUDACC_VER_MAJOR__ >= 13 && !TPOW_BACK_NVL5D)
     constexpr unsigned slice = kXBytes / 2u;
+#endif
 #if __CUDACC_VER_MAJOR__ >= 13 && !TPOW_BACK_NVL5D
     // At the first t13 retirement the whole upper K128 panel is free.
     constexpr unsigned fast_bytes = kWBytes + kXBytes;
@@ -2520,15 +2837,21 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
     if (Early ? d == 2u : col < 3u) {
         const unsigned slot = Early ? 3u : col;
 #endif
-        const unsigned delta = (slot & 1u) * slice;
-        const unsigned dst = stage + (slot >> 1u) * kPanelBytes + delta;
+#if TPOW_Y3_HOME_ACTIVE
+        load_y3_tma(x_ring, slot, row, it, panel >> 1u, stage, bar, xmask);
+#elif TPOW_X_TMA128
         uint64_t pol;
         asm(TPOW_POLICY(TPOW_HX4) : "=l"(pol));
-#if TPOW_X_TMA128
+        const unsigned delta = (slot & 1u) * slice;
+        const unsigned dst = stage + (slot >> 1u) * kPanelBytes + delta;
         const unsigned byte_off = y3_regular_base(row, it) + act_offset_tile(panel, row & 1u)
                                 + (slot >> 1u) * kActStride + delta;
         load_x_half_tma(x_ring, byte_off / kXLine, dst, bar, xmask, pol);
 #else
+        uint64_t pol;
+        asm(TPOW_POLICY(TPOW_HX4) : "=l"(pol));
+        const unsigned delta = (slot & 1u) * slice;
+        const unsigned dst = stage + (slot >> 1u) * kPanelBytes + delta;
         const int8_t* src = c_pipe.ring_main + y3_regular_base(row, it)
                           + act_offset_tile(panel, row & 1u) + (slot >> 1u) * kActStride + delta;
         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
@@ -2557,6 +2880,8 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
                      "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8, %9;"
                      :: "r"(dst), "l"(&bweights->half), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v),
                         "r"(bar), "h"(wmask), "l"(pol) : "memory");
+#elif TPOW_BACK_4D_ACTIVE
+        load_back4d_half<unsigned(SwapAB)>(&bweights->half, panel + unsigned(Early), fc, half_bit, dst, bar, wmask, pol);
 #else
         const auto src = c_pipe.w4 + ((panel + unsigned(Early)) * 4096u + fc * 256u) * 128u + half_bit * span;
         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
@@ -2678,8 +3003,16 @@ __device__ __forceinline__ void post_x1_early(unsigned base, unsigned meta, unsi
 ) {
     static_assert(TPOW_KREUSE && !TPOW_Y3_EN_PURE && kStages == 2);
     constexpr Tile fixed = {0, 0, 0u, 0u, false, true, false, true};
-    constexpr unsigned slice = kXBytes / 2u;
     const unsigned fast = base + kHeadBarOffset + 16u;
+#if TPOW_Y3_HOME_ACTIVE
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fast), "n"(8192u) : "memory");
+    if (PipeRoute44::col(blockIdx.x) != 1u) return;
+    wait_empty(base + kStages * kStageBytes + 8u * kStages + 40u, it & 1u);
+    const unsigned row = (meta >> 2u) & 3u;
+    const unsigned panel = transfer<true>(fixed, it + 1u, 1u).panel ^ 30u;
+    load_y3_tma(x_ring, 1u, row, it + 1u, panel >> 1u, base + kStageBytes, fast, xmask);
+#else
+    constexpr unsigned slice = kXBytes / 2u;
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fast), "r"(slice) : "memory");
     if (PipeRoute44::col(blockIdx.x) != 1u) return;
     wait_empty(base + kStages * kStageBytes + 8u * kStages + 40u, it & 1u);
@@ -2697,11 +3030,12 @@ __device__ __forceinline__ void post_x1_early(unsigned base, unsigned meta, unsi
                  "[%0], [%1], %5, [%2], %3, %4;"
                  :: "r"(dst), "l"(src), "r"(fast), "h"(xmask), "l"(pol), "n"(slice) : "memory");
 #endif
+#endif
 }
 // Lane of the first warp whose peer is column one of the same row, four bits per rank (routed_return_rank).
 constexpr uint64_t kX1Lane = 0x3322004444552233ull;
 __device__ __forceinline__ void vote_x1_early(unsigned release, unsigned wg) {
-    static_assert(kDenseReturn && TPOW_HOIST_MAPA);
+    static_assert(!TPOW_L4_TURN || (kDenseReturn && TPOW_HOIST_MAPA));
     if ((threadIdx.x & 127u) >= 32u) return;
     if (wg == 2u) asm volatile("barrier.arrive 13, 64;" ::: "memory");
     else if (wg == 1u) {
@@ -2717,7 +3051,7 @@ __device__ __forceinline__ void vote_x1_early(unsigned release, unsigned wg) {
 //   +8:  slices 0 & 2 (rows 0..95 of both panels, disjoint from W5 at +16384..24575) landed
 //   +16: local WG0 release_stage(1) done on col == 3 (closes row in {0,1} self-return gap on empty+24u).
 __device__ __forceinline__ void vote_x1_rows(unsigned release) {
-    static_assert(kDenseReturn && TPOW_HOIST_MAPA);
+    static_assert(!TPOW_L4_TURN || (kDenseReturn && TPOW_HOIST_MAPA));
     constexpr unsigned kX1RowBarRel = kHeadBiasOffset - (kStages * kStageBytes + 8u * kStages);
     static_assert(kX1RowBarRel == 1072u);
     const unsigned l = threadIdx.x & 127u;
@@ -2735,9 +3069,24 @@ __device__ __forceinline__ void post_x1_part(unsigned base, unsigned meta, unsig
     static_assert(TPOW_KREUSE && !TPOW_Y3_EN_PURE && kStages == 2);
     static_assert(kXBytes == 24576u && kPanelBytes == 57344u);
     constexpr Tile fixed = {0, 0, 0u, 0u, false, true, false, true};
-    constexpr unsigned slice = kXBytes / 2u;
     const unsigned col = PipeRoute44::col(blockIdx.x);
     const unsigned bar = Lo ? (base + kHeadBiasOffset + 8u) : (base + kStages * kStageBytes + 8u);
+#if TPOW_Y3_HOME_ACTIVE
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(bar), "n"(Lo ? 32768u : 8192u) : "memory");
+    if (Lo ? ((col & 1u) != 0u) : (col != 3u)) return;
+    if constexpr (Lo) {
+        wait_empty(base + kHeadBiasOffset, int((it - 1u) & 1u));
+    } else {
+        wait_empty(base + kStages * kStageBytes + 8u * kStages + 24u, 1);
+        wait_empty(base + kHeadBiasOffset + 16u, int((it - 1u) & 1u));
+    }
+    asm volatile("fence.proxy.async.global;" ::: "memory");
+    const unsigned row = (meta >> 2u) & 3u;
+    const unsigned panel = transfer<true>(fixed, it, 1u).panel ^ 30u;
+    load_y3_tma(x_ring, Lo ? col : 3u, row, it, panel >> 1u, base + kStageBytes, bar, xmask);
+#else
+    constexpr unsigned slice = kXBytes / 2u;
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                  :: "r"(bar), "r"(Lo ? 2u * slice : slice) : "memory");
     if (Lo ? ((col & 1u) != 0u) : (col != 3u)) return;
@@ -2765,6 +3114,7 @@ __device__ __forceinline__ void post_x1_part(unsigned base, unsigned meta, unsig
     asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
                  "[%0], [%1], %5, [%2], %3, %4;"
                  :: "r"(dst), "l"(src), "r"(bar), "h"(xmask), "l"(pol), "n"(slice) : "memory");
+#endif
 #endif
 }
 
@@ -3894,7 +4244,7 @@ static_assert(TPOW_POLL_L1 == 4 && kFrontChunks == 8u &&
     } \
 } while (0)
 #else
-#define IPC_FEED4()                         static_assert(chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4)); \
+#define IPC_FEED4()                         static_assert((__CUDACC_VER_MAJOR__ < 13 && TPOW_POLL_L1 == 0) || (chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4))); \
                         constexpr unsigned ahead = TPOW_POLL_L1 == 2 ? 1u : 3u; \
                         if ((q & ahead) == ahead && q+1u < my_steps*chunks && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(q + ahead), pair); \
                         if (iter == 0u && t == 0u && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(ahead - 1u), pair)
@@ -3913,6 +4263,208 @@ __device__ __forceinline__ void feed_wait(const uint32_t* sweep, unsigned pair) 
     } while ((pair ? (b & d) : (a & c)) == 0u);
     asm volatile("fence.proxy.async.global;" ::: "memory");
 }
+
+#if TPOW_COOP_L0_ACTIVE
+#if TPOW_COOP_L0_INLINE
+#define TPOW_COOP_ATTR __device__ __forceinline__
+#else
+#define TPOW_COOP_ATTR __device__ __noinline__
+#endif
+constexpr unsigned kL0EmptyRel = unsigned(kHeadBarOffset + 8) - unsigned(kStages * kStageBytes + 8 * kStages);
+
+__device__ __forceinline__ void coop_wait_ge(const uint32_t* ptr, unsigned goal, bool fence_async = false) {
+    unsigned v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    while (v < goal) {
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    }
+    if (fence_async) asm volatile("fence.proxy.async.global;" ::: "memory");
+}
+
+__device__ __forceinline__ int8_t* coop_x0_tile_ptr(unsigned v, unsigned rq) {
+    return c_pipe.ring_main + 4718592u + (((v & 3u) << 2u) | rq) * 12288u;
+}
+
+TPOW_COOP_ATTR void coop_gen_x0(unsigned buf_idx, unsigned v_gen, unsigned rq) {
+    const unsigned tid = threadIdx.x;
+    if (tid < 96u) {
+        const unsigned c_c = PipeRoute44::col(blockIdx.x);
+        const unsigned slot = v_gen & 3u;
+        const unsigned idx = ((slot << 2u) | rq) * 32u;
+        const unsigned epoch = v_gen >> 2u;
+        if (epoch > 0u) {
+            if (tid == 0u) coop_wait_ge(c_pipe.sup_cons_done + idx, 16u * epoch, false);
+            asm volatile("barrier.sync 13, 96;" ::: "memory");
+        }
+        const tpow_embed_v4::detail::FastPrgRegs fpr = tpow_embed_v4::detail::make_fast_prg(*c_pipe.emb_in[buf_idx]);
+        const unsigned q = c_c * 96u + tid;
+        const unsigned local = (v_gen * 4u + rq) * 384u + q;
+        uint32_t w[8]{};
+        if (local < fpr.blocks) tpow_embed_v4::detail::fast_prg_block(fpr, fpr.first + local, w);
+#if TPOW_EMB_U8S8
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] ^= 0x80808080u;
+#endif
+        const unsigned off = q * 32u;
+        const unsigned sw_off = off ^ ((off >> 3u) & 48u);
+        int8_t* const dst = coop_x0_tile_ptr(v_gen, rq);
+        uint64_t pol_en;
+        asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol_en));
+        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                     :: "l"(dst + sw_off), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]), "l"(pol_en) : "memory");
+        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                     :: "l"(dst + (sw_off ^ 16u)), "r"(w[4]), "r"(w[5]), "r"(w[6]), "r"(w[7]), "l"(pol_en) : "memory");
+        asm volatile("barrier.sync 13, 96;" ::: "memory");
+        if (tid == 0u) {
+            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                         :: "l"(c_pipe.sup_prod_done + idx) : "memory");
+        }
+    }
+}
+
+__device__ __forceinline__ void coop_issue_l0_tma(
+    unsigned base, unsigned v_l0, unsigned rq,
+    unsigned r_c, unsigned c_c, unsigned fc, uint16_t x_mask, uint16_t w_mask, bool wait_e2) {
+    const unsigned empty = base + kStages * kStageBytes + 8u * kStages;
+    if (wait_e2) wait_empty(empty + 16u, 1);
+    const unsigned slot = v_l0 & 3u;
+    const unsigned idx = ((slot << 2u) | rq) * 32u;
+    coop_wait_ge(c_pipe.sup_prod_done + idx, 4u * ((v_l0 >> 2u) + 1u), true);
+    const unsigned l0_bar = base + kHeadBarOffset;
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(l0_bar), "n"(28672u) : "memory");
+    uint64_t pol_ef, pol_el;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
+    const int8_t* x0_src = coop_x0_tile_ptr(v_l0, rq) + c_c * 3072u;
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                 "[%0], [%1], 3072, [%2], %3, %4;"
+                 :: "r"(base + c_c * 3072u), "l"(x0_src), "r"(l0_bar),
+                    "h"(x_mask), "l"(pol_ef) : "memory");
+    if (r_c == 0u) {
+        asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                     "[%0], [%1, {%2, %3}], [%4], %5, %6;"
+                     :: "r"(base + kPanelBytes), "l"(c_pipe.coop_tmaps), "r"(0u), "r"(fc * 256u),
+                        "r"(l0_bar), "h"(w_mask), "l"(pol_el) : "memory");
+    }
+}
+
+template<unsigned Mode>
+TPOW_COOP_ATTR void coop_run_l0_tile(
+    unsigned v_l0, unsigned rq, unsigned fc, unsigned release, unsigned elected, unsigned wg,
+    uint32_t (&c0)[128]) {
+    extern __shared__ __align__(1024) unsigned char storage[];
+    const unsigned base = __cvta_generic_to_shared(storage);
+    const unsigned tid = threadIdx.x;
+    const unsigned l0_bar = base + kHeadBarOffset;
+    const unsigned l0_parity = v_l0 & 1u;
+    wait_stage(l0_bar, l0_parity);
+    if (tid < 32u && elected) {
+        const unsigned idx = (((v_l0 & 3u) << 2u) | rq) * 32u;
+        asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                     :: "l"(c_pipe.sup_cons_done + idx) : "memory");
+    }
+    constexpr uint64_t kDescHi = (2ull << 62) | (32ull << 32);
+    const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + wg * 4096u) >> 4u) | (1u << 16u), 0);
+    const uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + kPanelBytes) >> 4u) | (1u << 16u), 0);
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) asm volatile("" : "=r"(c0[i]));
+    cute::warpgroup_arrive();
+    tpow_embed_v4::detail::mma_64x256x32(kDescHi | da_lo, kDescHi | db_lo, c0, false, std::make_index_sequence<128>{});
+    tpow_embed_v4::detail::mma_64x256x32(kDescHi | (da_lo + 2u), kDescHi | (db_lo + 2u), c0, true,  std::make_index_sequence<128>{});
+    cute::warpgroup_commit_batch();
+    cute::warpgroup_wait<0>();
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) cute::warpgroup_fence_operand(c0[i]);
+
+    asm volatile("{ .reg .pred p, q, m; "
+                 "setp.ge.u32 q, %1, 32; @q bra.uni l0_rel_done; "
+                 "setp.lt.u32 p, %0, 32; @p bra.uni l0_rel_first; "
+                 "barrier.arrive 12, 96; bra.uni l0_rel_done; "
+                 "l0_rel_first: setp.lt.u32 m, %0, 7; "
+                 "barrier.sync 12, 96; "
+                 "@m mbarrier.arrive.shared::cluster.b64 _, [%2]; "
+                 "l0_rel_done: }"
+                 :: "r"(tid), "r"(tid & 127u), "r"(release + kL0EmptyRel) : "memory");
+
+    const unsigned bank = v_l0 & 1u;
+    if constexpr (Mode == 2u) {
+        const unsigned epoch = v_l0 >> 1u;
+        if (tid == 0u) coop_wait_ge(c_pipe.sup_cons_done + 512u + ((bank << 2u) | rq) * 32u, 16u * epoch, false);
+        asm volatile("barrier.sync 14, 384;" ::: "memory");
+    }
+
+    const auto* cached_b0 = reinterpret_cast<const uint32_t*>(storage + kHeadBiasOffset);
+    const unsigned r_in_wg = ((tid & 127u) >> 5u) * 16u + ((tid & 31u) >> 2u);
+    const unsigned t_lane = tid & 3u;
+    const unsigned q_sec = x1_base(rq, fc, bank);
+    int8_t* const dst0 = c_x1_origin + size_t(q_sec + (wg == 2u ? 256u : 16u * wg)) * 4096u
+                       + wire::xvec<64>(r_in_wg, t_lane);
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        int8_t* const base_r0 = dst0 + ((g >> 1) * 64u + (g & 1) * 4u) * 4096u;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint4 z = reinterpret_cast<const uint4*>(cached_b0 + g * 64)[j * 4 + t_lane];
+            const int a = g * 32 + j * 8;
+            c0[a + 0] = pack_top(c0[a + 0] * tpow::Q_MUL + z.y, c0[a + 1] * tpow::Q_MUL + z.x,
+                                 c0[a + 4] * tpow::Q_MUL + z.w, c0[a + 5] * tpow::Q_MUL + z.z);
+            c0[a + 2] = pack_top(c0[a + 2] * tpow::Q_MUL + z.y, c0[a + 3] * tpow::Q_MUL + z.x,
+                                 c0[a + 6] * tpow::Q_MUL + z.w, c0[a + 7] * tpow::Q_MUL + z.z);
+        }
+        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                     :: "l"(base_r0), "r"(c0[g * 32 + 0]), "r"(c0[g * 32 + 8]), "r"(c0[g * 32 + 16]), "r"(c0[g * 32 + 24]), "l"(pol) : "memory");
+        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                     :: "l"(base_r0 + 512), "r"(c0[g * 32 + 2]), "r"(c0[g * 32 + 10]), "r"(c0[g * 32 + 18]), "r"(c0[g * 32 + 26]), "l"(pol) : "memory");
+        if (g < 3) phase_fence();
+    }
+    asm volatile("barrier.sync 15, 384;" ::: "memory");
+    if (tid == 0u) {
+        asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                     :: "l"(c_pipe.sup_prod_done + 512u + ((bank << 2u) | rq) * 32u) : "memory");
+    }
+    phase_fence();
+    if (tid < 32u && elected) {
+        wait_empty(base + kHeadBarOffset + 8u, int(l0_parity));
+        const unsigned c_c = PipeRoute44::col(blockIdx.x);
+        const uint16_t x_mask = PipeRoute44::x_mask(blockIdx.x);
+        if constexpr (Mode == 2u) {
+            const unsigned nv = v_l0 - 1u;
+            coop_wait_ge(c_pipe.sup_prod_done + 512u + (((nv & 1u) << 2u) | rq) * 32u,
+                         16u * ((nv >> 1u) + 1u), true);
+            const unsigned bar = base + kStages * kStageBytes;
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                         :: "r"(bar), "n"(2u * kXBytes) : "memory");
+            uint64_t pol_ef;
+            asm(TPOW_POLICY(TPOW_HX1) : "=l"(pol_ef));
+            const unsigned q = x1_base(rq, (nv & 1u) ? 14u : 0u, nv & 1u) + (c_c >> 1u) * 64u + (c_c & 1u) * 256u;
+            load_y1_tiles(c_pipe.coop_tmaps + 2u + (c_c & 1u), q, base + (c_c >> 1u) * kPanelBytes + (c_c & 1u) * 16384u, bar, x_mask, pol_ef);
+        } else if constexpr (Mode == 0u) {
+            coop_issue_l0_tma(base, 1u, rq, PipeRoute44::row(blockIdx.x), c_c, fc, x_mask, PipeRoute44::w_mask(blockIdx.x), false);
+        } else {
+            coop_wait_ge(c_pipe.sup_prod_done + 512u + rq * 32u, 16u, true);
+        }
+    }
+}
+
+// One-time pre-loop L0 priming (v=0,1 into 2-bank X1). __forceinline__ keeps CALL=0 (no ABI stack frame in l12<4,4>).
+__device__ __forceinline__ void coop_l0_prime(
+    unsigned base, unsigned buf_idx, unsigned rq0, unsigned fc0,
+    unsigned release, unsigned elected, unsigned wg0, uint16_t x_mask, uint16_t w_mask) {
+    const unsigned lcid0 = fc0 >> 2u;
+    if (lcid0 < 3u) coop_gen_x0(buf_idx, lcid0, rq0);
+    if (threadIdx.x < 32u && elected) {
+        coop_issue_l0_tma(base, 0u, rq0, PipeRoute44::row(blockIdx.x), PipeRoute44::col(blockIdx.x),
+                          fc0, x_mask, w_mask, false);
+    }
+    uint32_t c0[128];
+    coop_run_l0_tile<0u>(0u, rq0, fc0, release, elected, wg0, c0);
+    coop_run_l0_tile<1u>(1u, rq0, fc0, release, elected, wg0, c0);
+}
+#undef TPOW_COOP_ATTR
+#endif
 
 template<int M, int N, bool Front = false, int Role = -1>
 __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsigned n_grids_ring,
@@ -3964,8 +4516,23 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         }
         *reinterpret_cast<uint4*>(storage + kHeadBarOffset + 16) =
             make_uint4(kOffset, kOffset, kOffset, kOffset);
+#if TPOW_COOP_L0_ACTIVE
+        if constexpr (kRouted && Role == 1) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 7;" :: "r"(base + kHeadBarOffset + 8u));
+        }
+#endif
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
+#if TPOW_COOP_L0_ACTIVE
+    if constexpr (kRouted && Role == 1) {
+        if (tid < 256u) {
+            const unsigned fc0 = (cta_meta >> 4u) & 15u;
+            const uint32_t bv = c_pipe.b0[fc0 * 256u + ((tid & 240u) | ((tid & 12u) >> 1u) | ((tid & 2u) << 2u) | (tid & 1u))];
+            reinterpret_cast<uint32_t*>(storage + kHeadBiasOffset)[tid ^ 1u] = bv;
+        }
+    }
+#endif
 #if TPOW_Y1_SLM
     if constexpr (Front && M == 4 && N == 4) {
         // The words lie behind the last "empty" barrier of this kernel and in front of the bias tables.
@@ -4075,7 +4642,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         if (it != 0 || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
 
         // Acquire the first published strip before issuing its first TMA.
-        if constexpr (Front) {
+        if constexpr (Front && !kCoopL0) {
             if (is_L1 && it == 0u && t == 0u)
                 pipe_wait_ge<kFrontWriters, 0u, true>(c_pipe.sup_prod_done + (rq >> 1));
         }
@@ -4107,15 +4674,19 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             else if constexpr (Front && M != 1)  asm(TPOW_POLICY(TPOW_HX2M) : "=l"(pol_ef));
             else if constexpr (Front)            asm(TPOW_POLICY(TPOW_HX2S) : "=l"(pol_ef));
             else                                 asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_ef));
-            // The producer reverses the order of the channel groups on odd turns.
+            // The producer reverses the order of the channel groups on odd turns (not in kCoopL0).
             constexpr unsigned turn_mask = 32u - 32u / kFrontSweeps;
-            const unsigned xp = tx.panel ^ (Front && is_L1 && (it & 1u) ? turn_mask : 0u);
+            const unsigned xp = tx.panel ^ (Front && is_L1 && !kCoopL0 && (it & 1u) ? turn_mask : 0u);
 #if TPOW_X_TMA128
             if constexpr (kRouted) {
 #if TPOW_FRONT_HOME
                 if constexpr (Front && Role == 1) {
-                    const unsigned q = x1_base(rq, xp >> 1u) + (c_c >> 1u)*256u + (c_c & 1u)*9u;
-                    load_x1_tiles(&weights->x1, q, dst + x_dst_off_c, bar, x_mcast_c, pol_ef);
+#if TPOW_COOP_L0_ACTIVE
+                    const unsigned q = x1_base(rq, xp >> 1u, it & 1u) + (c_c >> 1u)*64u + (c_c & 1u)*256u;
+#else
+                    const unsigned q = x1_base(rq, xp >> 1u) + (c_c >> 1u)*64u + (c_c & 1u)*256u;
+#endif
+                    load_y1_tiles(&weights->y1r[c_c & 1u], q, dst + (c_c >> 1u) * kPanelBytes + (c_c & 1u) * 16384u, bar, x_mcast_c, pol_ef);
                 } else
 #endif
 #if TPOW_Y1_HOME
@@ -4177,6 +4748,23 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                     const unsigned z = (col_t & 2u);
                     const unsigned w = (col_t & 4u) >> 1u;
                     const unsigned v = (panel << 2u) | ((col_t & 8u) >> 2u);
+#if TPOW_W_SPLIT_FRONT
+                    const CUtensorMap* wm_half = &weights->half;
+                    #pragma unroll
+                    for (unsigned hh = 0u; hh < 2u; ++hh) {
+                        if constexpr (M == 1) {
+                            asm volatile("cp.async.bulk.tensor.5d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                                         "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8;"
+                                         :: "r"(target + hh * 16384u), "l"(wm_half), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v + hh),
+                                            "r"(bar), "l"(pol_el) : "memory");
+                        } else {
+                            asm volatile("cp.async.bulk.tensor.5d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                                         "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8, %9;"
+                                         :: "r"(target + hh * 16384u), "l"(wm_half), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v + hh),
+                                            "r"(bar), "h"(w_mcast_c), "l"(pol_el) : "memory");
+                        }
+                    }
+#else
                     if constexpr (M == 1) {
                         asm volatile("cp.async.bulk.tensor.5d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
                                      "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8;"
@@ -4189,8 +4777,34 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                                         "r"(bar), "h"(w_mcast_c), "l"(pol_el) : "memory");
                     }
 #endif
+#endif
                 };
-#if __CUDACC_VER_MAJOR__ >= 13
+#if __CUDACC_VER_MAJOR__ >= 13 && TPOW_SIDE_W2_5D && !TPOW_LINEAR_FRONT_W
+                if constexpr (M == 1) {
+                    // Front Side L2 (col_t in {14, 15}): self-contained PTX keeps pbit/y/v/wphase in uniform regs (0 spill).
+                    static_assert(kPanelBytes == 57344u);
+                    asm volatile(
+                        "{ .reg .u32 m, p, y, v, d1; "
+                        "  ld.const.u32 m, [tpow_front_wphase]; "
+                        "  shr.u32 p, %2, 1; "
+                        "  shr.u32 m, m, p; "
+                        "  and.b32 p, %3, 1; "
+                        "  xor.b32 m, m, p; "
+                        "  and.b32 m, m, 1; "
+                        "  shl.b32 y, p, 6; "
+                        "  shl.b32 m, m, 5; "
+                        "  or.b32 y, y, m; "
+                        "  shl.b32 v, %2, 2; "
+                        "  or.b32 v, v, 2; "
+                        "  cp.async.bulk.tensor.5d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                        "    [%0], [%1, {0, y, 2, 2, v}], [%4], %5; "
+                        "  add.u32 v, v, 4; "
+                        "  add.u32 d1, %0, 57344; "
+                        "  cp.async.bulk.tensor.5d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                        "    [d1], [%1, {0, y, 2, 2, v}], [%4], %5; }"
+                        :: "r"(dst + kXBytes), "l"(wm), "r"(tx.panel), "r"(col_t), "r"(bar), "l"(pol_el) : "memory");
+                } else
+#elif __CUDACC_VER_MAJOR__ >= 13
                 if constexpr (M == 1) {
                     read_side_pair<112u>(c_pipe.w2 + (size_t(tx.panel) * 4096u + col) * 128u, dst + kXBytes, bar, pol_el);
 #if TPOW_W2_REFRESH & 4
@@ -4261,14 +4875,30 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             }
         }
     };
-    if (tid < 32 && elected && my_steps > 0u) issue_step(0u, 0u);
+    constexpr bool kCoopNoNext = kCoopL0 && kRouted && Role == 1;
+#if TPOW_COOP_L0_ACTIVE
+    if constexpr (kCoopNoNext) {
+        if (my_steps > 0u) {
+            const unsigned rq0 = (cta_meta >> 2u) & 3u, fc0 = (cta_meta >> 4u) & 15u;
+            const unsigned wg0 = unsigned(__shfl_sync(0xffffffff, tid / 128, 0));
+            coop_l0_prime(base, n_grids_ring >> 31u, rq0, fc0, release, elected, wg0, x_mask_route, w_mask_route);
+            phase_fence();
+            if (tid < 32u && elected) issue_step(0u, 0u);
+        }
+    } else
+#endif
+    {
+        if (tid < 32 && elected && my_steps > 0u) issue_step(0u, 0u);
+    }
 
-    constexpr bool kUseGprKoff = (TPOW_GPR_KOFF == 1 || TPOW_GPR_KOFF == 2);
+    constexpr bool kUseGprKoff = (TPOW_GPR_KOFF == 1 || TPOW_GPR_KOFF == 2) && !kCoopNoNext;
     uint32_t rkoff = kOffset;
     if constexpr (kUseGprKoff) asm("" : "+r"(rkoff));
-    uint32_t next[128];
-    #pragma unroll
-    for (auto& v : next) v = kOffset;
+    uint32_t next[kCoopNoNext ? 1 : 128];
+    if constexpr (!kCoopNoNext) {
+        #pragma unroll
+        for (auto& v : next) v = kOffset;
+    }
     const int wg = __shfl_sync(0xffffffff, tid / 128, 0);
     const uint32_t low = (base >> 4) + (1u << 16);
     const uint32_t ax = low + wg * (64 * 8);
@@ -4291,6 +4921,11 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     constexpr int kAdd14 = kEarlyBias & 255, kAdd13 = kEarlyBias >> 8;
     static_assert((kAdd14 & kAdd13) == 0 && kAdd13 < 256);
     uint2 first_bias[kFirstBiasPairs];
+#else
+    // CUDA 12 uses the original conversion inside the loop.
+    constexpr int kRole4 = -1;
+    constexpr unsigned kBorrow = 0u;
+    constexpr int kEarlyBias = 0, kAdd14 = 0, kAdd13 = 0;
 #endif
 
     constexpr int kJoin = kRole4 < 0 || turn_len<kRole4 < 0 ? 0 : kRole4>() < 2 ? 0 : kRole4 == 0 ? TPOW_JOIN_L1 : kRole4 == 1 ? TPOW_JOIN_L2 : kRole4 == 2 ? TPOW_JOIN_MID : TPOW_JOIN_SIDE;
@@ -4298,7 +4933,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     if constexpr ((kJoin & 1) != 0) { if (my_steps > 0u) wait_stage(ready, 0u); }
     constexpr int kGate = kRole4 == 0 ? TPOW_GATE_L1 : kRole4 == 1 ? TPOW_GATE_L2 : kRole4 == 2 ? TPOW_GATE_MID : kRole4 == 3 ? TPOW_GATE_SIDE : 0;
     unsigned home_fix = 0u;
-    if constexpr (Front) {
+    if constexpr (Front && Role != 1) {
         home_fix = home_cta(((cta_meta >> 4) & 15u) * 2u, (cta_meta >> 2) & 3u);
 #if __CUDACC_VER_MAJOR__ >= 13
         asm volatile("" : "+r"(home_fix));
@@ -4307,8 +4942,13 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     #pragma unroll 1
     for (unsigned iter = 0; iter < my_steps; ++iter) {
         uint32_t c[128];
-        #pragma unroll
-        for (int i = 0; i < 128; ++i) c[i] = next[i];
+        if constexpr (kCoopNoNext) {
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) c[i] = kOffset;
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) c[i] = next[i];
+        }
         const unsigned bank_cur = (M == 1 && ((cta_meta & 2u) != 0u)) ? (iter & 1u) : 0u;
         const auto* tile_bias = cached + bank_cur * 256;
         // A live Main CTA uses a fixed bias panel throughout all visits.
@@ -4374,6 +5014,26 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             }
 #endif
         };
+#if TPOW_COOP_L0_ACTIVE
+#define TPOW_L1_T15_ISSUE() \
+    if constexpr (kCoopL0 && kRouted && Role == 1) { \
+        if (iter + 2u < my_steps) { \
+            coop_issue_l0_tma(base, iter + 2u, (cta_meta >> 2u) & 3u, \
+                              PipeRoute44::row(blockIdx.x), PipeRoute44::col(blockIdx.x), \
+                              (cta_meta >> 4u) & 15u, x_mask_route, w_mask_route, true); \
+        } else if (iter + 1u < my_steps) { \
+            const unsigned nv = iter + 1u; \
+            coop_wait_ge(c_pipe.sup_prod_done + 512u + (((nv & 1u) << 2u) | ((cta_meta >> 2u) & 3u)) * 32u, \
+                         16u * ((nv >> 1u) + 1u), true); \
+            issue_step(nv, 0u); \
+        } \
+    } else { \
+        if (iter + 1u < my_steps) issue_step(iter + 1u, 0u); \
+    }
+#else
+#define TPOW_L1_T15_ISSUE() \
+    if (iter + 1u < my_steps) issue_step(iter + 1u, 0u);
+#endif
 #define TPOW_L12_STAGE_INLINE(t_) do { \
             const unsigned t = (t_); \
             int s = t % kStages; \
@@ -4383,7 +5043,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             } else { \
                 if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1); \
                 if (tid < 32 && elected) { \
-                    if (iter + 1u < my_steps) issue_step(iter + 1u, 0u); \
+                    TPOW_L1_T15_ISSUE() \
                     /* Warp one returns input. The issuer must still acquire stage 15 itself. */ \
                     if constexpr (Front) wait_stage(ready + 8 * s, (t / kStages) & 1); \
                 } \
@@ -4462,6 +5122,10 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             } \
             if (t == 14u && (Front ? (Role == 1 && tid - 32u < 32u) : tid < 32u) && elected) { \
                 wait_stage(ready + 8u, 1u); \
+                if constexpr (kCoopL0 && kRouted && Role == 1) { \
+                    asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
+                                 :: "l"(c_pipe.sup_cons_done + 512u + (((iter & 1u) << 2u) | ((cta_meta >> 2u) & 3u)) * 32u) : "memory"); \
+                } \
                 const bool is_L1_r = (M == 4 && N == 2) ? false : ((Role >= 0 ? Role != 0 : (cta_meta & 1u) != 0u)); \
                 if (!Front && !is_L1_r) { \
                     const bool is_sup_r = (M == 1) ? ((cta_meta & 2u) != 0u) : false; \
@@ -4474,7 +5138,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                     } \
                 } \
             } \
-            if constexpr (Front && M==4 && N==4) { \
+            if constexpr (Front && M==4 && N==4 && !kCoopL0) { \
                 if ((Role >= 0 ? Role != 0 : (cta_meta & 1u) != 0u) && tid < (Front ? 64u : 32u) && elected) { \
                     constexpr unsigned chunks=kFrontChunks, per=16u/chunks; \
                     const unsigned q=iter*chunks + t/per, pair=(cta_meta>>3)&1u; \
@@ -4638,11 +5302,24 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                     asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], 0; selp.b32 %0, 1, 0, p; }" : "=r"(seen) : "r"(ready) : "memory");
                 } else wait_stage_if(ready, 0u, unsigned(have_next && seen == 0u));
             };
-            turn_epilogue<kRole4, (Front && Role != 1), kFirstBiasPairs, (kAdd14 | kAdd13), kJoin>(c, tile_bias, y_pre, first_bias, next, epi_pol, rkoff, hook);
+            turn_epilogue<kRole4, (Front && Role != 1), kFirstBiasPairs, (kAdd14 | kAdd13), kJoin, (kCoopL0 && kRole4 == 0)>(c, tile_bias, y_pre, first_bias, next, epi_pol, rkoff, hook);
         } else
         epilogue<true, false, kUseGprKoff, kFirstBiasPairs, false, 2, false, (Front && Role != 1), kEarlyDst,
                  (kRouted && Role == 0 && __CUDACC_VER_MAJOR__ >= 13) ? 7 : 1>(c, int(y_row_e), int(col_e) * 256, tile_bias, kEarlyDst ? y_pre : y_base_e,
                                            first_bias, next, epi_pol, rkoff, base + kHeadBarOffset + 16);
+#if TPOW_COOP_L0_ACTIVE
+        if constexpr (kRouted && Role == 1) {
+            if (iter + 2u < my_steps) {
+                phase_fence();
+                const unsigned rq_l0 = (cta_meta >> 2u) & 3u, fc_l0 = (cta_meta >> 4u) & 15u;
+                if (iter + 3u < my_steps && (fc_l0 >> 2u) == ((iter + 3u) & 3u)) {
+                    coop_gen_x0(n_grids_ring >> 31u, iter + 3u, rq_l0);
+                    phase_fence();
+                }
+                coop_run_l0_tile<2u>(iter + 2u, rq_l0, fc_l0, release, elected, unsigned(wg), c);
+            }
+        }
+#endif
     }
 
     if constexpr (!(M == 4 && N == 2)) {
@@ -4698,6 +5375,520 @@ hidden_pipe_l12(unsigned total_steps, unsigned n_grids_ring,
     }
 }
 
+#if TPOW_COOP_L0_ACTIVE
+// Parallel 3-WG DeferredDigest across all 4 Sup SMs (12 WGs total -> 1,287 runs/WG, ~2.6 Mcyc hidden inside Sup slack).
+__device__ __noinline__ void coop_run_deferred_digest(
+    const tpow_embed_v4::DigestInput* d_in, uint32_t* partials, const uint32_t* bias,
+    uint8_t* result, const uint32_t* packed, uint32_t packed_units, unsigned sm_slot4) {
+    extern __shared__ __align__(1024) unsigned char storage[];
+    constexpr unsigned kTotalRuns = kBatchUnits / tpow_embed_v4::kRunUnits;
+    const unsigned tid = threadIdx.x;
+    const unsigned wg = tid >> 7u, lane = tid & 127u;
+    const unsigned wg_id = sm_slot4 * 3u + wg;
+    auto* sy = reinterpret_cast<uint32_t (*)[132]>(storage + wg * (32u * 132u * 4u));
+    const unsigned f = (lane & 7u) | ((lane & 24u) << 2u) | ((lane & 96u) >> 2u);
+    const unsigned c = tpow_schedule::head_pair_col(f);
+    const unsigned word = tpow_schedule::head_pair_word(f);
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    const uint32_t b0 = bias[c], b1 = bias[c + 1], b2 = bias[c + 2], b3 = bias[c + 3];
+    for (unsigned run = wg_id; run < kTotalRuns; run += 12u) {
+        const unsigned begin = run * 32u;
+        #pragma unroll 1
+        for (unsigned phase = 0u; phase < 8u; ++phase) {
+            const unsigned start = 4u * phase;
+            uint4 values[4];
+            #pragma unroll
+            for (unsigned j = 0u; j < 4u; ++j) {
+                uint4& v = values[j];
+                if constexpr (TPOW_JIT_ZERO != 0) {
+                    if (begin + start + j < packed_units) {
+                        v.y = v.z = v.w = 0u;
+                        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                                     : "=r"(v.x) : "l"(packed + (begin + start + j) * 128u + f), "l"(policy) : "memory");
+                    } else {
+                        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+#if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
+                                     : "l"(::head_raw_vec_ptr(partials, begin + start + j, packed_units, f)), "l"(policy) : "memory");
+#else
+                                     : "l"(reinterpret_cast<uint4*>(partials) + size_t(::raw_head_unit(begin + start + j, packed_units)) * 128u + f), "l"(policy) : "memory");
+#endif
+                    }
+                } else {
+                    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                 : "l"(reinterpret_cast<uint4*>(partials) + size_t(begin + start + j) * 128u + f), "l"(policy) : "memory");
+                }
+            }
+            #pragma unroll
+            for (unsigned j = 0u; j < 4u; ++j) {
+                const uint4 v = values[j];
+                if constexpr (!TPOW_JIT_ZERO && !TPOW_L3_ZERO_PART) {
+                    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%1,%1,%1}, %2;"
+                                 :: "l"(reinterpret_cast<uint4*>(partials) + (begin + start + j) * 128u + f), "r"(0u), "l"(policy) : "memory");
+                }
+                if constexpr (TPOW_JIT_ZERO != 0) {
+                    if (begin + start + j < packed_units) sy[start + j][word] = v.x;
+                    else sy[start + j][word] = tpow_embed_v4::detail::pack_top(
+                        v.x * tpow::Q_MUL + b0, v.y * tpow::Q_MUL + b1,
+                        v.z * tpow::Q_MUL + b2, v.w * tpow::Q_MUL + b3);
+                } else {
+                    sy[start + j][word] = tpow_embed_v4::detail::pack_top(
+                        v.x * tpow::Q_MUL + b0, v.y * tpow::Q_MUL + b1,
+                        v.z * tpow::Q_MUL + b2, v.w * tpow::Q_MUL + b3);
+                }
+            }
+        }
+        asm volatile("barrier.sync %0, 128;" :: "r"(8u + wg) : "memory");
+        if (lane < 32u) tpow_embed_v4::single_digest(d_in, begin + lane, sy[lane], result);
+        asm volatile("barrier.sync %0, 128;" :: "r"(8u + wg) : "memory");
+    }
+    asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+}
+
+// Sup L0 strip (0 live-range overlap with Sup L1's next[128]/c[128]; __forceinline__ avoids C7510).
+__device__ __forceinline__ void coop_sup_l0_strip(
+    unsigned s_idx, unsigned reg_steps, unsigned c_c, uint32_t rem_base,
+    const tpow_embed_v4::EmbedInput* input) {
+    extern __shared__ __align__(1024) unsigned char storage[];
+    const unsigned base = __cvta_generic_to_shared(storage);
+    const unsigned l0_bar = base + kHeadBarOffset;
+    const unsigned tid = threadIdx.x;
+    const unsigned wg = unsigned(__shfl_sync(0xffffffff, int(tid >> 7u), 0));
+    const unsigned r_in_wg = ((tid & 127u) >> 5u) * 16u + ((tid & 31u) >> 2u);
+    const unsigned t_lane = tid & 3u;
+    if (tid == 0u) {
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                     :: "r"(l0_bar), "n"(8u * 16384u) : "memory");
+        #pragma unroll
+        for (unsigned p = 0u; p < 8u; ++p) {
+            tpow_embed_v4::detail::tma_load_cta(
+                base + 16384u + p * 16384u, c_pipe.coop_tmaps, 0, int32_t((2u * p + c_c) * 256u),
+                l0_bar, 0x14F0000000000000ULL);
+        }
+    }
+    auto* b0_smem = reinterpret_cast<uint32_t*>(storage + 147456u);
+    for (unsigned j = tid; j < 2048u; j += 384u) {
+        const unsigned p = j >> 8u, jj = j & 255u;
+        const unsigned fc = 2u * p + c_c;
+        const uint32_t bv = c_pipe.b0[fc * 256u + ((jj & 240u) | ((jj & 12u) >> 1u) | ((jj & 2u) << 2u) | (jj & 1u))];
+        b0_smem[j ^ 1u] = bv;
+    }
+    if (tid < 192u) {
+        const tpow_embed_v4::detail::FastPrgRegs fpr = tpow_embed_v4::detail::make_fast_prg(*input);
+        const unsigned q = c_c * 192u + tid;
+        const unsigned local = (reg_steps * 4u + s_idx) * 384u + q;
+        uint32_t w[8]{};
+        if (local < fpr.blocks) tpow_embed_v4::detail::fast_prg_block(fpr, fpr.first + local, w);
+#if TPOW_EMB_U8S8
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] ^= 0x80808080u;
+#endif
+        const unsigned off = q * 32u;
+        const unsigned sw_off = off ^ ((off >> 3u) & 48u);
+        *reinterpret_cast<uint4*>(storage + sw_off) = make_uint4(w[0], w[1], w[2], w[3]);
+        *reinterpret_cast<uint4*>(storage + (sw_off ^ 16u)) = make_uint4(w[4], w[5], w[6], w[7]);
+        const uint32_t rem = rem_base + sw_off;
+        asm volatile("st.shared::cluster.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "r"(rem), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]) : "memory");
+        asm volatile("st.shared::cluster.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "r"(rem ^ 16u), "r"(w[4]), "r"(w[5]), "r"(w[6]), "r"(w[7]) : "memory");
+    }
+    wait_stage(l0_bar, s_idx & 1u);
+    asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+
+    constexpr uint64_t kDescHi = (2ull << 62) | (32ull << 32);
+    const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + wg * 4096u) >> 4u) | (1u << 16u), 0);
+    uint64_t pol_en;
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol_en));
+    #pragma unroll 1
+    for (unsigned p = 0u; p < 8u; ++p) {
+        const uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + 16384u + p * 16384u) >> 4u) | (1u << 16u), 0);
+        uint32_t c0[128];
+        #pragma unroll
+        for (int i = 0; i < 128; ++i) asm volatile("" : "=r"(c0[i]));
+        cute::warpgroup_arrive();
+        tpow_embed_v4::detail::mma_64x256x32(kDescHi | da_lo, kDescHi | db_lo, c0, false, std::make_index_sequence<128>{});
+        tpow_embed_v4::detail::mma_64x256x32(kDescHi | (da_lo + 2u), kDescHi | (db_lo + 2u), c0, true, std::make_index_sequence<128>{});
+        cute::warpgroup_commit_batch();
+        cute::warpgroup_wait<0>();
+        #pragma unroll
+        for (int i = 0; i < 128; ++i) cute::warpgroup_fence_operand(c0[i]);
+
+        const unsigned fc = 2u * p + c_c;
+        const uint32_t* const b_tile = b0_smem + p * 256u;
+        int8_t* const dst0 = c_pipe.ring_main + act_offset_tile(2u * fc, 0u) + wg * 8192u + wire::xvec<64>(r_in_wg, t_lane);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int8_t* const base_r0 = dst0 + (g >= 2 ? kActStride : 0u) + ((g & 1) ? 4096u : 0u);
+            uint32_t o0[4], o1[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 z = reinterpret_cast<const uint4*>(b_tile + g * 64)[j * 4 + t_lane];
+                const uint32_t b0 = z.y, b1 = z.x, b2 = z.w, b3 = z.z;
+                const int a = g * 32 + j * 8;
+                o0[j] = pack_top(c0[a + 0] * tpow::Q_MUL + b0, c0[a + 1] * tpow::Q_MUL + b1,
+                                 c0[a + 4] * tpow::Q_MUL + b2, c0[a + 5] * tpow::Q_MUL + b3);
+                o1[j] = pack_top(c0[a + 2] * tpow::Q_MUL + b0, c0[a + 3] * tpow::Q_MUL + b1,
+                                 c0[a + 6] * tpow::Q_MUL + b2, c0[a + 7] * tpow::Q_MUL + b3);
+            }
+            asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                         :: "l"(base_r0), "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]), "l"(pol_en) : "memory");
+            asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                         :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]), "l"(pol_en) : "memory");
+        }
+    }
+}
+
+// Dedicated uGPU_A supplemental 1x2 pair (role == 5): Sup L0 (local W0 -> X1_sup) + Sup L1 (local W1 -> Y1_sup[2]).
+__device__ __noinline__ void hidden_pipe_coop_sup_l1(
+    unsigned total_steps, const tpow_embed_v4::EmbedInput* input) {
+    const unsigned sup_pkts = front_side_packets(total_steps);
+    const unsigned reg_steps = total_steps - sup_pkts;
+    const unsigned n_strips = 4u * sup_pkts;
+    const unsigned c_c = blockIdx.x & 1u;
+    const unsigned tid = threadIdx.x;
+    extern __shared__ __align__(1024) unsigned char storage[];
+    const unsigned base = __cvta_generic_to_shared(storage);
+    const unsigned ready = base + kStages * kStageBytes, empty = ready + 8u * kStages;
+    const unsigned l0_bar = base + kHeadBarOffset;
+    auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
+    if (tid == 0u) {
+        #pragma unroll
+        for (int s = 0; s < kStages; ++s) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(ready + s * 8u));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(empty + s * 8u));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(empty + 16u + s * 8u));
+        }
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(l0_bar));
+        *reinterpret_cast<uint4*>(storage + kHeadBarOffset + 16u) =
+            make_uint4(kOffset, kOffset, kOffset, kOffset);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+
+    if (n_strips == 0u) return;
+
+    unsigned elected;
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
+    const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, c_c ^ 1u) : empty;
+    uint32_t rem_base;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_base) : "r"(base), "r"(c_c ^ 1u));
+
+    auto issue_sup_l1 = [&](unsigned g_it, unsigned t) {
+        const unsigned cp = g_it & 7u;
+        const unsigned col_t = supplemental_col(g_it, c_c);
+        const unsigned bank_t = g_it & 1u;
+        const Tile tile = { 0u, col_t, 0u, bank_t, true, false, cp != 0u, true };
+        const auto tx = transfer<false>(tile, g_it, t);
+        const unsigned s = t % kStages, dst = base + s * kStageBytes, bar = ready + 8u * s;
+        if (g_it != 0u || t >= kStages) wait_empty(empty + 8u * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(bar), "r"(tx.bytes) : "memory");
+        if (tx.bias) {
+            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %3, [%2];"
+                         :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
+                            "l"(c_pipe.b1 + col_t * 256u), "r"(bar), "n"(kBiasBytes) : "memory");
+        }
+        if (tx.x) {
+            uint64_t pol_x;
+            if (cp < 7u) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol_x));
+            else         asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_x));
+            const int8_t* x_in = c_pipe.ring_main + act_offset_tile(tx.panel, 0u);
+            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                         "[%0], [%1], %5, [%2], %3, %4;"
+                         :: "r"(dst + c_c * kPanelBytes), "l"(x_in + c_c * kActStride), "r"(bar),
+                            "h"(uint16_t(3u)), "l"(pol_x), "n"(kXBytes) : "memory");
+        }
+        if (tx.w) {
+            uint64_t pol_el;
+            asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
+            #pragma unroll
+            for (unsigned p = 0u; p < 2u; ++p) {
+                const unsigned panel = tx.panel + p;
+                const unsigned target = dst + p * kPanelBytes + kXBytes;
+#if TPOW_LINEAR_FRONT_W
+                asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], 32768, [%2], %3;"
+                             :: "r"(target), "l"(c_pipe.w1 + (size_t(panel) * 4096u + col_t * 256u) * 128u), "r"(bar), "l"(pol_el) : "memory");
+#else
+                const unsigned pbit = ((kFrontWeightPhase >> (panel >> 1u)) ^ (0x6996u >> col_t)) & 1u;
+                const unsigned y = ((col_t & 1u) << 6u) | (pbit << 5u);
+                const unsigned z = (col_t & 2u);
+                const unsigned w = (col_t & 4u) >> 1u;
+                const unsigned v = (panel << 2u) | ((col_t & 8u) >> 2u);
+                asm volatile("cp.async.bulk.tensor.5d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                             "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8;"
+                             :: "r"(target), "l"(c_pipe.coop_tmaps + 1u), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v),
+                                "r"(bar), "l"(pol_el) : "memory");
+#endif
+            }
+        }
+    };
+
+    constexpr bool kUseGprKoff = (TPOW_GPR_KOFF == 1 || TPOW_GPR_KOFF == 2);
+    uint32_t rkoff = kOffset;
+    if constexpr (kUseGprKoff) asm("" : "+r"(rkoff));
+    const unsigned wg = unsigned(__shfl_sync(0xffffffff, int(tid >> 7u), 0));
+    const uint32_t low = (base >> 4) + (1u << 16);
+    const uint32_t ax = low + wg * (64u * 8u);
+    const uint32_t bw = low + 192u * 8u;
+    constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
+
+    #pragma unroll 1
+    for (unsigned s_idx = 0u; s_idx < n_strips; ++s_idx) {
+        if (s_idx > 0u) asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+        coop_sup_l0_strip(s_idx, reg_steps, c_c, rem_base, input);
+        if (s_idx >= 2u && tid == 0u && c_c == 0u) {
+            pipe_wait_ge<2u, 256u>(c_pipe.sup_cons_done + 1024u + (s_idx - 2u));
+        }
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+        if (tid < 32u && elected) asm volatile("fence.proxy.async.global;" ::: "memory");
+
+        uint32_t next[128];
+        #pragma unroll
+        for (int i = 0; i < 128; ++i) next[i] = rkoff;
+        int8_t* const y1_dst = c_pipe.ring_main + 1572864u + size_t(s_idx & 1u) * 1572864u;
+        #pragma unroll 1
+        for (unsigned cp = 0u; cp < 8u; ++cp) {
+            const unsigned g_it = s_idx * 8u + cp;
+            if (cp == 0u && tid < 32u && elected) issue_sup_l1(g_it, 0u);
+            uint32_t c[128];
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) c[i] = next[i];
+            #pragma unroll 2
+            for (unsigned t = 0u; t < 16u; ++t) {
+                const int s = t % kStages;
+                if (tid < 32u && elected) {
+                    if (t < 15u) issue_sup_l1(g_it, t + 1u);
+                    else if (cp < 7u) issue_sup_l1(g_it + 1u, 0u);
+                }
+                wait_stage(ready + 8u * s, (t / kStages) & 1u);
+                if (t == TPOW_STAGGER_T && wg == 1u) asm volatile("barrier.sync 4, 256;" ::: "memory");
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                cute::warpgroup_arrive();
+                const unsigned start_slab = (s * kStageBytes) / 16u;
+                uint64_t da = (2ull << 62 | 32ull << 32) | ax;
+                uint64_t db = high | bw;
+                if constexpr (TPOW_W_SWIZZLE == 32) advance_ss(da, db, start_slab, start_slab);
+                for (int i = 0; i < 2; ++i) {
+                    const unsigned slab = (s * kStageBytes + i * kPanelBytes) / 16u;
+                    if constexpr (TPOW_W_SWIZZLE == 32) {
+                        for (int j = 0; j < 4; ++j) {
+                            if (j == 0 && i == 1) advance_ss(da, db, 3326, 2048);
+                            else if (j == 2) advance_ss(da, db, 254, 512);
+                            else if (j != 0) advance_ss(da, db, 2, 512);
+                            mma(da, db, c, true, std::make_index_sequence<128>{});
+                        }
+                    } else {
+                        for (int j = 0; j < 4; ++j) {
+                            mma((2ull << 62 | 32ull << 32) | (ax + slab + (j / 2) * 256u + (j % 2) * 2u),
+                                high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                                std::make_index_sequence<128>{});
+                        }
+                    }
+                    if (i == 1) cute::warpgroup_commit_batch();
+                }
+                if (t == TPOW_STAGGER_T && wg == 2u) asm volatile("barrier.arrive 4, 256;" ::: "memory");
+                if (wg == 2u) {
+                    if (!(t & 1u)) continue;
+                    cute::warpgroup_wait<1>();
+                    release_stage<1, 2, false, true>(release + 8u * (t & 2u), 0);
+                }
+                cute::warpgroup_wait<0>();
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                release_stage<1, 2, false, true>(release + 8u * (t & 2u), s);
+            }
+            const auto* tile_bias = cached + (g_it & 1u) * 256u;
+            const unsigned col_e = supplemental_col(g_it, c_c);
+            uint64_t epi_pol = 0ull;
+            if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol));
+            epilogue<true, false, kUseGprKoff, 0, true, 0, false, false, false, 1>(
+                c, 0, int(col_e) * 256, tile_bias, y1_dst, nullptr, next, epi_pol, rkoff, 0u);
+        }
+        cute::warpgroup_wait<0>();
+        asm volatile("barrier.sync 11, 384;" ::: "memory");
+        if (tid == 0u) {
+            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                         :: "l"(c_pipe.sup_prod_done + 1024u + s_idx) : "memory");
+        }
+    }
+    asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+}
+
+// Dedicated uGPU_B supplemental 1x2 pair (role == 4): Sup L2 (local W2 -> homed Y2 in act0).
+__device__ __noinline__ void hidden_pipe_coop_sup_l2(unsigned total_steps) {
+    const unsigned sup_pkts = front_side_packets(total_steps);
+    const unsigned reg_steps = total_steps - sup_pkts;
+    const unsigned n_strips = 4u * sup_pkts;
+    const unsigned c_c = blockIdx.x & 1u;
+    const unsigned tid = threadIdx.x;
+    extern __shared__ __align__(1024) unsigned char storage[];
+    const unsigned base = __cvta_generic_to_shared(storage);
+    const unsigned ready = base + kStages * kStageBytes, empty = ready + 8u * kStages;
+    auto* cached = reinterpret_cast<uint32_t*>(storage + kBiasOffset);
+    if (tid == 0u) {
+        #pragma unroll
+        for (int s = 0; s < kStages; ++s) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(ready + s * 8u));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(empty + s * 8u));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(empty + 16u + s * 8u));
+        }
+        *reinterpret_cast<uint4*>(storage + kHeadBarOffset + 16u) =
+            make_uint4(kOffset, kOffset, kOffset, kOffset);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+
+    if (n_strips == 0u) return;
+
+    unsigned elected;
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.b32 %0, 1, 0, p; }" : "=r"(elected));
+    const unsigned release = TPOW_HOIST_MAPA ? map_peer(empty, c_c ^ 1u) : empty;
+
+    auto issue_sup_l2 = [&](unsigned g_it, unsigned t) {
+        const unsigned s_idx = g_it >> 3u;
+        const unsigned cp = g_it & 7u;
+        const unsigned col_t = supplemental_col(g_it, c_c);
+        const unsigned bank_t = g_it & 1u;
+        const Tile tile = { 0u, col_t, 0u, bank_t, true, (g_it != 0u && cp == 0u), cp != 0u, true };
+        const auto tx = transfer<false>(tile, g_it, t);
+        const unsigned s = t % kStages, dst = base + s * kStageBytes, bar = ready + 8u * s;
+        if (g_it != 0u || t >= kStages) wait_empty(empty + 8u * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(bar), "r"(tx.bytes) : "memory");
+        if (tx.bias) {
+            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %3, [%2];"
+                         :: "r"(base + kBiasOffset + bank_t * kBiasBytes),
+                            "l"(c_pipe.b2 + col_t * 256u), "r"(bar), "n"(kBiasBytes) : "memory");
+        }
+        if (tx.x) {
+            uint64_t pol_x;
+            if (cp < 7u) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol_x));
+            else         asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_x));
+            const int8_t* x_base = c_pipe.ring_main + 1572864u + size_t(s_idx & 1u) * 1572864u;
+            const int8_t* x_in = x_base + act_offset_tile(tx.panel, 0u);
+            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
+                         "[%0], [%1], %5, [%2], %3, %4;"
+                         :: "r"(dst + c_c * kPanelBytes), "l"(x_in + c_c * kActStride), "r"(bar),
+                            "h"(uint16_t(3u)), "l"(pol_x), "n"(kXBytes) : "memory");
+        }
+        if (tx.w) {
+            uint64_t pol_el;
+            asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
+            #pragma unroll
+            for (unsigned p = 0u; p < 2u; ++p) {
+                const unsigned panel = tx.panel + p;
+                const unsigned target = dst + p * kPanelBytes + kXBytes;
+#if TPOW_LINEAR_FRONT_W
+                asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], 32768, [%2], %3;"
+                             :: "r"(target), "l"(c_pipe.w2 + (size_t(panel) * 4096u + col_t * 256u) * 128u), "r"(bar), "l"(pol_el) : "memory");
+#else
+                const unsigned pbit = ((kFrontWeightPhase >> (panel >> 1u)) ^ (0x6996u >> col_t) ^ 1u) & 1u;
+                const unsigned y = ((col_t & 1u) << 6u) | (pbit << 5u);
+                const unsigned z = (col_t & 2u);
+                const unsigned w = (col_t & 4u) >> 1u;
+                const unsigned v = (panel << 2u) | ((col_t & 8u) >> 2u);
+                asm volatile("cp.async.bulk.tensor.5d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                             "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8;"
+                             :: "r"(target), "l"(c_pipe.coop_tmaps + 1u), "r"(0u), "r"(y), "r"(z), "r"(w), "r"(v),
+                                "r"(bar), "l"(pol_el) : "memory");
+#endif
+            }
+        }
+    };
+
+    constexpr bool kUseGprKoff = (TPOW_GPR_KOFF == 1 || TPOW_GPR_KOFF == 2);
+    uint32_t rkoff = kOffset;
+    if constexpr (kUseGprKoff) asm("" : "+r"(rkoff));
+    uint32_t next[128];
+    #pragma unroll
+    for (auto& v : next) v = kOffset;
+    const unsigned wg = unsigned(__shfl_sync(0xffffffff, int(tid >> 7u), 0));
+    const uint32_t low = (base >> 4) + (1u << 16);
+    const uint32_t ax = low + wg * (64u * 8u);
+    const uint32_t bw = low + 192u * 8u;
+    constexpr uint64_t high = wire::descriptor_high<TPOW_W_SWIZZLE>();
+
+    #pragma unroll 1
+    for (unsigned s_idx = 0u; s_idx < n_strips; ++s_idx) {
+        if (tid == 0u) pipe_wait_ge<2u, 128u, true>(c_pipe.sup_prod_done + 1024u + s_idx);
+        asm volatile("barrier.sync 10, 384;" ::: "memory");
+        const unsigned visit = reg_steps + (s_idx >> 2u);
+        const unsigned rq_e = s_idx & 3u;
+        #pragma unroll 1
+        for (unsigned cp = 0u; cp < 8u; ++cp) {
+            const unsigned g_it = s_idx * 8u + cp;
+            if (cp == 0u && tid < 32u && elected) issue_sup_l2(g_it, 0u);
+            uint32_t c[128];
+            #pragma unroll
+            for (int i = 0; i < 128; ++i) c[i] = next[i];
+            #pragma unroll 2
+            for (unsigned t = 0u; t < 16u; ++t) {
+                const int s = t % kStages;
+                if (tid < 32u && elected) {
+                    if (t < 15u) issue_sup_l2(g_it, t + 1u);
+                    else if (cp < 7u) issue_sup_l2(g_it + 1u, 0u);
+                }
+                wait_stage(ready + 8u * s, (t / kStages) & 1u);
+                if (t == TPOW_STAGGER_T && wg == 1u) asm volatile("barrier.sync 4, 256;" ::: "memory");
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                cute::warpgroup_arrive();
+                const unsigned start_slab = (s * kStageBytes) / 16u;
+                uint64_t da = (2ull << 62 | 32ull << 32) | ax;
+                uint64_t db = high | bw;
+                if constexpr (TPOW_W_SWIZZLE == 32) advance_ss(da, db, start_slab, start_slab);
+                for (int i = 0; i < 2; ++i) {
+                    const unsigned slab = (s * kStageBytes + i * kPanelBytes) / 16u;
+                    if constexpr (TPOW_W_SWIZZLE == 32) {
+                        for (int j = 0; j < 4; ++j) {
+                            if (j == 0 && i == 1) advance_ss(da, db, 3326, 2048);
+                            else if (j == 2) advance_ss(da, db, 254, 512);
+                            else if (j != 0) advance_ss(da, db, 2, 512);
+                            mma(da, db, c, true, std::make_index_sequence<128>{});
+                        }
+                    } else {
+                        for (int j = 0; j < 4; ++j) {
+                            mma((2ull << 62 | 32ull << 32) | (ax + slab + (j / 2) * 256u + (j % 2) * 2u),
+                                high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true,
+                                std::make_index_sequence<128>{});
+                        }
+                    }
+                    if (i == 1) cute::warpgroup_commit_batch();
+                }
+                if (t == TPOW_STAGGER_T && wg == 2u) asm volatile("barrier.arrive 4, 256;" ::: "memory");
+                if (wg == 2u) {
+                    if (!(t & 1u)) continue;
+                    cute::warpgroup_wait<1>();
+                    release_stage<1, 2, false, true>(release + 8u * (t & 2u), 0);
+                }
+                cute::warpgroup_wait<0>();
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+                release_stage<1, 2, false, true>(release + 8u * (t & 2u), s);
+            }
+            const auto* tile_bias = cached + (g_it & 1u) * 256u;
+            const unsigned col_e = supplemental_col(g_it, c_c);
+            uint64_t epi_pol = 0ull;
+            if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol));
+            const unsigned hf = home_cta(col_e * 2u, rq_e);
+            int8_t* y_pre = c_pipe.act0 + (size_t(home_group(visit)) + home_line_at(hf, visit)) * 128u
+                          + (tid >> 7u) * unsigned(2u * kHomeStride) + kHomeStride / 2u
+                          + wire::xvec<64>(((tid & 127u) >> 5u) * 16u + ((tid & 31u) >> 2u), tid & 3u);
+            epilogue<true, false, kUseGprKoff, 0, false, 0, false, true, true, 1>(
+                c, 0, int(col_e) * 256, tile_bias, y_pre, nullptr, next, epi_pol, rkoff, 0u);
+        }
+        asm volatile("barrier.sync 11, 384;" ::: "memory");
+        if (tid == 0u) {
+            asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                         :: "l"(c_pipe.sup_cons_done + 1024u + s_idx) : "memory");
+        }
+    }
+    asm volatile("barrier.cluster.arrive; barrier.cluster.wait;" ::: "memory");
+}
+#endif
+
 // The two original supplemental pairs now supply L0, so L2 can keep the
 // four regular pairs observed by the same 112+8+12 topology probe.
 __global__ void __launch_bounds__(384) __cluster_dims__(2, 1, 1)
@@ -4709,7 +5900,7 @@ hidden_pipe_front_side(unsigned steps, unsigned grids,
     if (!start_pair<false>()) return;
     const unsigned role = (TPOW_SM_ROLE & 2) ? role_by_sm<kSideBlocks / 2u, 2u>() : unsigned(c_ugpu_side_role[blockIdx.x >> 1]);
     if (role < 4u) {
-        hidden_pipe_l12_body<1, 2, true>(steps, grids, &maps
+        hidden_pipe_l12_body<1, 2, true>(steps - front_side_packets(steps), grids, &maps
 #if TPOW_X_TMA128
                                          , nullptr
 #endif
@@ -4718,13 +5909,23 @@ hidden_pipe_front_side(unsigned steps, unsigned grids,
         static_assert(kSmem >= tpow_embed_v4::embed_panel_v4_smem_bytes<2>() + (8 - TPOW_EMB_RING) * 8192 +
                                   tpow_embed_v4::kRunUnits * 132 * 4);
         static_assert(kBatchUnits == kLayerK * kGridUnits && (kGridUnits % tpow_embed_v4::kRunUnits) == 0u && kBuffers == 2 && TPOW_DIG_IN_GRAPH && TPOW_HEAD_REDG);
-#if TPOW_FRONT_HOME
+#if TPOW_COOP_L0_ACTIVE
+        if (role == 5u) {
+            hidden_pipe_coop_sup_l1(steps, input);
+            if (prev.input) coop_run_deferred_digest(prev.input, prev.partials, prev.bias, prev.result, prev.packed, prev.packed_units, 2u + (blockIdx.x & 1u));
+        } else {
+            hidden_pipe_coop_sup_l2(steps);
+            if (prev.input) coop_run_deferred_digest(prev.input, prev.partials, prev.bias, prev.result, prev.packed, prev.packed_units, blockIdx.x & 1u);
+        }
+#elif TPOW_FRONT_HOME
         tpow_embed_v4::embed_panel_v4_body<2, 0u, kFrontSweeps, true>(input, &tmap, b0, c_x1_origin,
-#else
-        tpow_embed_v4::embed_panel_v4_body<2, 0u, kFrontSweeps>(input, &tmap, b0, c_pipe.ring_sup,
-#endif
             int(grids * kRows), int(steps * 6u), 0, c_pipe.sup_prod_done, c_pipe.sup_cons_done,
             int(role - 4u), prev);
+#else
+        tpow_embed_v4::embed_panel_v4_body<2, 0u, kFrontSweeps>(input, &tmap, b0, c_pipe.ring_sup,
+            int(grids * kRows), int(steps * 6u), 0, c_pipe.sup_prod_done, c_pipe.sup_cons_done,
+            int(role - 4u), prev);
+#endif
     }
 }
 #undef IPC_FEED4
@@ -4827,7 +6028,7 @@ __device__ __forceinline__ void zero_part_line(uint32_t* part, unsigned part_row
 template<int M, int N, bool SwapAB, int Regular = -1, class BackMapsT = FrontWeightMaps>
 __device__ __forceinline__ void hidden_pipe_l34_body(
         uint32_t* __restrict__ part, unsigned total_steps, unsigned side_steps
-#if TPOW_BACK_NVL5D
+#if TPOW_BACK_NVL5D || TPOW_BACK_4D_ACTIVE
         , const BackMapsT* bweights
 #elif TPOW_LINEAR_BACK_MAP
         , const CUtensorMap* back_map
@@ -4919,7 +6120,21 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
         }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
-#if TPOW_Y3_SLM
+#if TPOW_Y3_HOME_ACTIVE
+    if constexpr (M == 4 || Regular == 1) {
+        // L3 never uses empty+32 / empty+40 (storage + 2*kStageBytes + 48..63); store 2 parity uGPU_A Y3 base/tail offsets there.
+        static_assert(kStages == 2 && kBiasOffset >= 2 * kStageBytes + 64 && (kStageBytes & 7) == 0);
+        if (tid == 0 && is_L3) {
+            const unsigned rq_s = (cta_meta >> 2) & 3u, fc_s = (cta_meta >> 4) & 15u;
+            #pragma unroll
+            for (unsigned odd = 0u; odd < 2u; ++odd) {
+                volatile uint32_t* const place = reinterpret_cast<volatile uint32_t*>(storage + 2 * kStageBytes + 48 + 8u * odd);
+                place[0] = y3_base(rq_s, odd, fc_s) * 4096u;
+                place[1] = y3_tail(rq_s, odd, fc_s) * 4096u;
+            }
+        }
+    }
+#elif TPOW_Y3_SLM
     if constexpr (M == 4 || Regular == 1) {
         // L3 never uses empty+32 / empty+40 (storage + 2*kStageBytes + 48..63); keep its 2 parity Y3 base pointers there.
         static_assert(kStages == 2 && kBiasOffset >= 2 * kStageBytes + 64 && (kStageBytes & 7) == 0);
@@ -5097,6 +6312,29 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                     dst + (r_c & 1u) * kPanelBytes + kXBytes, mask);
                         }
                     }
+#elif TPOW_BACK_4D_ACTIVE
+                    if constexpr (M == 1 && ((TPOW_BACK_4D_SIDE >= 2) || (TPOW_BACK_4D_SIDE == 1 && Regular != 1))) {
+                        #pragma unroll
+                        for (unsigned p = 0u; p < 2u; ++p)
+                            load_back4d_cta<unsigned(!SwapAB)>(back4d_full_ptr(bweights), tx.panel + p, col_t,
+                                    dst + p * kPanelBytes + kXBytes, bar, pol_el);
+                    } else if constexpr (M == 1 && Regular == 1) {
+                        read_side_pair<112u>(c_pipe.w3 + (size_t(tx.panel) * 4096u + col) * 128u, dst + kXBytes, bar, pol_el);
+                    } else if constexpr (M == 1) {
+                        #pragma unroll
+                        for (unsigned p = 0; p < 2; ++p)
+                            load_linear_back<false, true>(back4d_full_ptr(bweights), tx.panel + p, col_t,
+                                    dst + p * kPanelBytes + kXBytes, bar, 0u, pol_el);
+                    } else {
+                        const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
+                               c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
+                        if ((kAlternateWeight && kRouted) || kAltMid ? (((r_c ^ (2u * s)) & 2u) == 0u) : r_c < 2u) {
+                            const uint16_t mask = kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u));
+                            load_back4d_mcast<unsigned(!SwapAB)>(back4d_full_ptr(bweights),
+                                    tx.panel + ((kAlternateWeight && kRouted) || kAltMid ? (r_c & 1u) : r_c),
+                                    col_t, dst + (r_c & 1u) * kPanelBytes + kXBytes, bar, mask, pol_el);
+                        }
+                    }
 #elif TPOW_LINEAR_BACK_MAP
                     if constexpr (M == 1 && Regular == 1) {
                         read_side_pair<112u>(c_pipe.w3 + (size_t(tx.panel) * 4096u + col) * 128u, dst + kXBytes, bar, pol_el);
@@ -5165,7 +6403,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
             uint2 first_bias[kFirstBiasPairsL3];
 #endif
 
-            constexpr bool kY3Slm = (TPOW_Y3_SLM != 0) && (M == 4 || Regular == 1);
+            constexpr bool kY3HomeL3 = (TPOW_Y3_HOME_ACTIVE != 0) && (M == 4 || Regular == 1);
+            constexpr bool kY3Slm = !kY3HomeL3 && (TPOW_Y3_SLM != 0) && (M == 4 || Regular == 1);
             uint4 hv;
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
             uint32_t l3_head_off = 0u;
@@ -5193,6 +6432,12 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 uint2 first_bias[kFirstBiasPairsL3];
 #endif
 
+#if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
+#define TPOW_PACK_IN_RING() pack_head_line_ua(iter - kHeadLag, cta_meta, tid, base, l3_head_off, l3_head8_off)
+#else
+// The full-size head storage goes through the original pack path.
+#define TPOW_PACK_IN_RING() static_assert(!TPOW_UA_HEAD_RING)
+#endif
 #define TPOW_L3_STAGE_INLINE(t_) do { \
                     const unsigned t = (t_); \
                     int s = t % kStages; \
@@ -5261,7 +6506,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     if constexpr (TPOW_JIT_ZERO && kRouted) { \
                         if constexpr (TPOW_FRONT_HOME && TPOW_UA_HEAD_RING) { \
                             if (t == 3u && wg == 1 && iter >= kHeadLag) \
-                                pack_head_line_ua(iter - kHeadLag, cta_meta, tid, base, l3_head_off, l3_head8_off); \
+                                TPOW_PACK_IN_RING(); \
                         } else { \
                             if (t == 3u && wg == 1 && iter >= kHeadLag) finish_head_line(hv, iter - kHeadLag, cta_meta, tid, base); \
                             if (t == 1u && wg == 1 && iter >= kHeadLag) load_head_line(part, hv, iter - kHeadLag, cta_meta, tid); \
@@ -5331,23 +6576,33 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     for (unsigned tt = 0u; tt < 16u; ++tt) TPOW_L3_STAGE_INLINE(tt);
                 }
 #undef TPOW_L3_STAGE_INLINE
+#undef TPOW_PACK_IN_RING
 
                 const bool is_sup_e = (Regular >= 0) ? (Regular == 0) : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false);
                 const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
                 const unsigned col_e = is_sup_e ? supplemental_col(iter, fc_e) : fc_e;
-                int8_t* y_base_e = kY3Slm ? y_pre : (c_pipe.ring_main + (is_sup_e ? kPipeRingMainBytes : y3_regular_base(rq_e, iter)));
+                if constexpr (kY3HomeL3) {
+                    unsigned dist = 0u;
+                    uint64_t orig = 0ull;
+                    asm volatile("ld.shared.u32 %0, [%2]; ld.const.u64 %1, [tpow_x1_origin];"
+                                 : "=r"(dist), "=l"(orig)
+                                 : "r"(ready + 48u + (iter & 1u) * 8u + (tid >> 8) * 4u));
+                    y_pre = reinterpret_cast<int8_t*>(orig) + (size_t(dist) + ((tid & 128u) << 9))
+                          + wire::xvec<64>(((tid & 127u) >> 5) * 16u + ((tid & 31u) >> 2), tid & 3u);
+                }
+                int8_t* y_base_e = (kY3HomeL3 || kY3Slm) ? y_pre : (c_pipe.ring_main + (is_sup_e ? kPipeRingMainBytes : y3_regular_base(rq_e, iter)));
                 const unsigned y_row_e = is_sup_e ? ((iter >> 3) & 1u) : (rq_e & 1u);
                 uint64_t epi_pol3 = 0ull;
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
-                    static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+                    static_assert(M < 0 || TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
                 } else {
-                    epilogue<true, false, kUseGprKoffH0, kFirstBiasPairsL3, (TPOW_Y3_EN_PURE != 0), 2, kAltMid || (TPOW_JIT_ZERO && kRouted && !TPOW_UA_HEAD_RING), false, kY3Slm,
-                             (kRouted && __CUDACC_VER_MAJOR__ >= 13) ? 3 : 1, kPeelL3 ? TPOW_EARLY_L3 : 0, kPeelL3 ? TPOW_PAUSE_L3 : 0>(
+                    epilogue<true, false, kUseGprKoffH0, kFirstBiasPairsL3, (TPOW_Y3_EN_PURE != 0), 2, kAltMid || (TPOW_JIT_ZERO && kRouted && !TPOW_UA_HEAD_RING), false, (kY3HomeL3 || kY3Slm),
+                             (kRouted && __CUDACC_VER_MAJOR__ >= 13) ? 3 : 1, kPeelL3 ? TPOW_EARLY_L3 : 0, kPeelL3 ? TPOW_PAUSE_L3 : 0, kY3HomeL3>(
                         c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
                         first_bias, next, epi_pol3, rkoff, base + kHeadBarOffset + 16);
                 }
@@ -5470,7 +6725,11 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         } else {
                             uint64_t pol_ef;
                             asm(TPOW_POLICY(TPOW_HX4) : "=l"(pol_ef));
-#if TPOW_X_TMA128
+#if TPOW_Y3_HOME_ACTIVE
+                            if constexpr (kRouted) {
+                                load_y3_tma(x_ring, c_c, rq, it, tx.panel >> 1u, dst, bar, x_mask_route);
+                            } else
+#elif TPOW_X_TMA128
                             if constexpr (kRouted) {
                                 const unsigned byte_off = y3_regular_base(rq, it) + act_offset_tile(tx.panel, x_row_t) + x_src_off_c;
                                 load_x_half_tma(x_ring, byte_off / kXLine, dst + x_dst_off_c, bar, x_mask_route, pol_ef);
@@ -5520,6 +6779,27 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             const uint16_t mask = kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u));
                             load_w4(tx.panel + (kAlternateWeight && kRouted ? (r_c & 1u) : r_c),
                                     dst + (r_c & 1u) * kPanelBytes + kXBytes, mask);
+                        }
+                    }
+#elif TPOW_BACK_4D_ACTIVE
+                    if constexpr (M == 1 && (TPOW_BACK_4D_SIDE >= 1)) {
+                        #pragma unroll
+                        for (unsigned p = 0u; p < 2u; ++p)
+                            load_back4d_cta<unsigned(SwapAB)>(back4d_full_ptr(bweights), tx.panel + p, col_t,
+                                    dst + p * kPanelBytes + kXBytes, bar, pol_el);
+                    } else if constexpr (M == 1) {
+                        #pragma unroll
+                        for (unsigned p = 0; p < 2; ++p)
+                            load_linear_back<true, true>(back4d_full_ptr(bweights), tx.panel + p, col_t,
+                                    dst + p * kPanelBytes + kXBytes, bar, 0u, pol_el);
+                    } else {
+                        const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
+                               c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
+                        if (kAlternateWeight && kRouted ? (((r_c ^ (2u * s)) & 2u) == 0u) : r_c < 2u) {
+                            const uint16_t mask = kRouted ? w_mask_route : uint16_t(((1u << M) - 1u) << ((unsigned(M) * c_c) & 15u));
+                            load_back4d_mcast<unsigned(SwapAB)>(back4d_full_ptr(bweights),
+                                    tx.panel + (kAlternateWeight && kRouted ? (r_c & 1u) : r_c),
+                                    col_t, dst + (r_c & 1u) * kPanelBytes + kXBytes, bar, mask, pol_el);
                         }
                     }
 #elif TPOW_LINEAR_BACK_MAP
@@ -5614,9 +6894,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 uint2 first_bias[kFirstBiasPairsL4];
 #endif
 
-#if TPOW_BACK_NVL5D && TPOW_X_TMA128
+#if (TPOW_BACK_NVL5D || TPOW_BACK_4D_ACTIVE) && TPOW_X_TMA128
 #define TPOW_L4_H4HI_EXTRA_ARGS , bweights, x_ring
-#elif TPOW_BACK_NVL5D
+#elif TPOW_BACK_NVL5D || TPOW_BACK_4D_ACTIVE
 #define TPOW_L4_H4HI_EXTRA_ARGS , bweights
 #elif TPOW_X_TMA128
 #define TPOW_L4_H4HI_EXTRA_ARGS , x_ring
@@ -5654,9 +6934,14 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         } \
                         if constexpr (kFlip && (TPOW_L4_X1_SPLIT & 2) != 0) { \
                             if (iter != 0u) { \
-                                if (wg != 0) wait_stage(base + kHeadBarOffset + 16u, (iter - 1u) & 1u); \
-                                if (wg != 2) wait_stage(base + kHeadBiasOffset + 8u, (iter - 1u) & 1u); \
-                                if (wg == 1) wait_stage(ready + 8u, 0u); \
+                                if constexpr (TPOW_Y3_HOME_ACTIVE) { \
+                                    if (wg == 2) wait_stage(base + kHeadBarOffset + 16u, (iter - 1u) & 1u); \
+                                    else         wait_stage(base + kHeadBiasOffset + 8u, (iter - 1u) & 1u); \
+                                } else { \
+                                    if (wg != 0) wait_stage(base + kHeadBarOffset + 16u, (iter - 1u) & 1u); \
+                                    if (wg != 2) wait_stage(base + kHeadBiasOffset + 8u, (iter - 1u) & 1u); \
+                                    if (wg == 1) wait_stage(ready + 8u, 0u); \
+                                } \
                             } else { \
                                 wait_stage(ready + 8u, 0u); \
                             } \
@@ -5828,16 +7113,14 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                 asm volatile("barrier.arrive 10, 256;" ::: "memory"); \
                             const unsigned fc_w5 = (cta_meta >> 4) & 15u; \
                             const unsigned col_w5 = is_sup_c ? supplemental_col(iter, fc_w5) : fc_w5; \
-                            const char* src5; \
+                            unsigned col_w5_eff = col_w5; \
                             if constexpr (W16_REMAP_W5) { \
                                 unsigned rank; \
                                 asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(rank)); \
                                 const unsigned lcid = unsigned(c_ugpu_main_lcid[rank >> 4]); \
-                                const unsigned fc = 4u * (lcid & 3u) + PipeRoute44::col(rank); \
-                                src5 = reinterpret_cast<const char*>(c_pipe.w5p) + size_t(fc) * 8192u; \
-                            } else { \
-                                src5 = reinterpret_cast<const char*>(c_pipe.w5p) + size_t(col_w5) * 8192u; \
+                                col_w5_eff = 4u * (lcid & 3u) + PipeRoute44::col(rank); \
                             } \
+                            const char* src5 = reinterpret_cast<const char*>(c_pipe.w5p) + size_t(col_w5_eff) * 8192u; \
                             const unsigned dst5 = base + kStageBytes + kPanelBytes + 2 * 8192; \
                             if constexpr (kRouted && kW5Mcast) { \
                                 const unsigned hbar = base + kHeadBarOffset, row5 = (cta_meta >> 2) & 3u; \
@@ -5859,13 +7142,17 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             } else if constexpr (TPOW_PIPE_W5_TMA != 0) { \
                                 if (tid == 256) { \
                                     const unsigned hbar = base + kHeadBarOffset; \
-                                    uint64_t w5_pol; \
-                                    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(w5_pol)); \
-                                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;" \
-                                                 :: "r"(hbar) : "memory"); \
-                                    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint " \
-                                                 "[%0], [%1], 8192, [%2], %3;" \
-                                                 :: "r"(dst5), "l"(src5), "r"(hbar), "l"(w5_pol) : "memory"); \
+                                    if constexpr (TPOW_W5_UA_HOME_ACTIVE) { \
+                                        issue_w5_ua_tma(col_w5_eff, dst5, hbar); \
+                                    } else { \
+                                        uint64_t w5_pol; \
+                                        asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(w5_pol)); \
+                                        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;" \
+                                                     :: "r"(hbar) : "memory"); \
+                                        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint " \
+                                                     "[%0], [%1], 8192, [%2], %3;" \
+                                                     :: "r"(dst5), "l"(src5), "r"(hbar), "l"(w5_pol) : "memory"); \
+                                    } \
                                 } \
                             } else { \
                                 for (int n = 0; n < 4; ++n) { \
@@ -5904,6 +7191,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             if (iter + 1u < my_steps_l4) vote_x1_early(release, 1u); \
                         } \
                         cute::warpgroup_wait<0>(); \
+                        if constexpr (kFlip && TPOW_Y3_HOME_ACTIVE && (TPOW_L4_X1_SPLIT & 2) != 0) { \
+                            if (wg == 1 && iter != 0u) wait_stage(ready + 8u, 0u); \
+                        } \
                         if constexpr (kLow1) { \
                             if (wg != 1 && iter + 1u < my_steps_l4) vote_x1_early(release, unsigned(wg)); \
                             if constexpr ((TPOW_L4_X1_SPLIT & 2) != 0) { \
@@ -6006,46 +7296,58 @@ __global__ void __launch_bounds__(384) __cluster_dims__(M * N, 1, 1)
 hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned side_steps
 #if TPOW_BACK_NVL5D
                 , const __grid_constant__ std::conditional_t<(M == 4 && N == 4), BackWeightMaps, FrontWeightMaps> bweights
+#elif TPOW_BACK_4D_ACTIVE
+                , const __grid_constant__ std::conditional_t<(M == 4 && N == 4), Back4DMaps, CUtensorMap> bweights
 #elif TPOW_LINEAR_BACK_MAP
                 , const __grid_constant__ CUtensorMap back_map
 #endif
-#if TPOW_X_TMA128
+#if TPOW_Y3_HOME_ACTIVE
+                , const __grid_constant__ std::conditional_t<(M == 4 && N == 4), Y3HomeMaps, CUtensorMap> x_ring, const __grid_constant__ XHomeMaps x_pages
+#elif TPOW_X_TMA128
                 , const __grid_constant__ CUtensorMap x_ring, const __grid_constant__ XHomeMaps x_pages
 #endif
 ) {
     if (!start_pair<true>()) return;
+#if TPOW_Y3_HOME_ACTIVE
+    const CUtensorMap* const x_ring_ptr = [&]() -> const CUtensorMap* {
+        if constexpr (M == 4 && N == 4) return x_ring.m;
+        else return &x_ring;
+    }();
+#elif TPOW_X_TMA128
+    const CUtensorMap* const x_ring_ptr = &x_ring;
+#endif
     if constexpr (M == 1 && SwapAB && __CUDACC_VER_MAJOR__ >= 13) {
         if (c_ugpu_side_role[blockIdx.x >> 1] < 4u)
             hidden_pipe_l34_body<M, N, SwapAB, 1>(part, total_steps, side_steps
-#if TPOW_BACK_NVL5D
+#if TPOW_BACK_NVL5D || TPOW_BACK_4D_ACTIVE
                                                   , &bweights
 #elif TPOW_LINEAR_BACK_MAP
                                                   , &back_map
 #endif
 #if TPOW_X_TMA128
-                                                  , &x_ring, x_pages.m
+                                                  , x_ring_ptr, x_pages.m
 #endif
             );
         else
             hidden_pipe_l34_body<M, N, SwapAB, 0>(part, total_steps, side_steps
-#if TPOW_BACK_NVL5D
+#if TPOW_BACK_NVL5D || TPOW_BACK_4D_ACTIVE
                                                   , &bweights
 #elif TPOW_LINEAR_BACK_MAP
                                                   , &back_map
 #endif
 #if TPOW_X_TMA128
-                                                  , &x_ring, x_pages.m
+                                                  , x_ring_ptr, x_pages.m
 #endif
             );
     } else {
         hidden_pipe_l34_body<M, N, SwapAB>(part, total_steps, side_steps
-#if TPOW_BACK_NVL5D
+#if TPOW_BACK_NVL5D || TPOW_BACK_4D_ACTIVE
                                            , &bweights
 #elif TPOW_LINEAR_BACK_MAP
                                            , &back_map
 #endif
 #if TPOW_X_TMA128
-                                           , &x_ring, x_pages.m
+                                           , x_ring_ptr, x_pages.m
 #endif
         );
     }
@@ -7629,7 +8931,12 @@ pack_w5s_perm_kernel(const int8_t* __restrict__ w5, const uint16_t* __restrict__
     int kc = 4 * q + (o >> 5), vk = o & 31, m = vk & 15, b = m & 3;
     int lc = (vk & 16) + 8 * (b >> 1) + 2 * (m >> 2) + (b & 1);
     int k_phys = tile * 256 + kc * 32 + lc;
-    w5s[idx] = reinterpret_cast<const uint8_t*>(w5)[size_t(n) * 4096u + P4[k_phys]];
+    const uint8_t val = reinterpret_cast<const uint8_t*>(w5)[size_t(n) * 4096u + P4[k_phys]];
+    w5s[idx] = val;
+#if TPOW_W5_UA_HOME_ACTIVE
+    const uint64_t dst_ua = tpow_w5_ua_ptr[tile];
+    if (dst_ua) reinterpret_cast<uint8_t*>(dst_ua)[q * 65536 + phys] = val;
+#endif
 }
 
 // Head requant (bias5 * Q_MUL pre-folded) + SHA-256 digest over the reduced L5 partials.
@@ -8096,9 +9403,18 @@ struct State {
     int8_t* weight_store = nullptr;  // Contiguous 64 MiB backing layers[1..4].w (16 MiB W1 disjoint from 48 MiB W2..W4)
 #if TPOW_UGPU_PIPE_ACTIVE
     alignas(128) FrontWeightMaps front_weights{};
+#if TPOW_COOP_L0_ACTIVE
+    CUtensorMap* coop_tmaps = nullptr; // [4]: w0, front_both, y1r[0], y1r[1]
+#endif
 #if TPOW_BACK_NVL5D
     alignas(128) BackWeightMaps back_weights{};
-#elif TPOW_LINEAR_BACK_MAP
+#endif
+#if TPOW_BACK_4D_ACTIVE
+    alignas(128) Back4DMaps back4d{};
+    int8_t* back_w4d_raw = nullptr;
+    int8_t* back_w4d = nullptr;
+#endif
+#if TPOW_LINEAR_BACK_MAP
     alignas(128) CUtensorMap back_map{};
 #endif
 #if TPOW_X_TMA128
@@ -8216,6 +9532,147 @@ cudaError_t act_map(const uint8_t* order) {
             for (size_t h = 0; h < kActOwn; ++h)
                 if (kind[h] == k) { six[m++] = h; if (m == 6u) { put(six); m = 0; } }
         m = 0;
+#if TPOW_HOME_OPT
+        if constexpr (kHomeRun <= 64u) {
+            static uint64_t hmask[kActOwn];
+            for (size_t h = 0; h < kActOwn; ++h) {
+                uint64_t bm = 0ull;
+                for (size_t q = 0; q < kHomeRun; ++q)
+                    if (order[h * kHomeRun + q]) bm |= (1ull << q);
+                hmask[h] = bm;
+            }
+            auto min6 = [&](uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) -> unsigned {
+                const uint64_t s0 = a ^ b ^ c, c0 = (a & b) | (c & (a ^ b));
+                const uint64_t s1 = d ^ e ^ f, c1 = (d & e) | (f & (d ^ e));
+                const uint64_t b0 = s0 ^ s1, k0 = s0 & s1;
+                const uint64_t b1 = c0 ^ c1 ^ k0;
+                const uint64_t b2 = (c0 & c1) | (k0 & (c0 ^ c1));
+                const uint64_t w2 = (b1 & ~b2) | (b2 & ~b1 & ~b0);
+                return unsigned(__builtin_popcountll(b0)) + 2u * unsigned(__builtin_popcountll(w2));
+            };
+            auto group_cost = [&](const uint32_t* g) -> unsigned {
+                return min6(hmask[g[0]], hmask[g[1]], hmask[g[2]], hmask[g[3]], hmask[g[4]], hmask[g[5]]);
+            };
+            // Greedy min-Hamming leftover packing instead of arbitrary index order.
+            static uint32_t rem[kActOwn];
+            size_t nrem = 0;
+            for (size_t h = 0; h < kActOwn; ++h) if (!used[h]) rem[nrem++] = uint32_t(h);
+            for (size_t pos = 0; pos + 6u <= nrem; pos += 6u) {
+                const uint64_t seed = hmask[rem[pos]];
+                for (size_t k = 1u; k < 6u; ++k) {
+                    size_t best_j = pos + k;
+                    unsigned best_d = 999u;
+                    for (size_t j = pos + k; j < nrem; ++j) {
+                        const unsigned d = unsigned(__builtin_popcountll(seed ^ hmask[rem[j]]));
+                        if (d < best_d) { best_d = d; best_j = j; if (d == 0u) break; }
+                    }
+                    std::swap(rem[pos + k], rem[best_j]);
+                }
+                for (unsigned x = 0; x < 6u; ++x) { used[rem[pos + x]] = true; place[n++] = rem[pos + x]; }
+            }
+            const size_t ng = n / 6u;
+            static unsigned gcost[kOwnGroups];
+            for (size_t g = 0; g < ng; ++g) gcost[g] = group_cost(place + g * 6u);
+            // Pass A: convergent 1-handle swaps across all imperfect group pairs.
+            for (int pass = 0; pass < 8 && !act_late(); ++pass) {
+                bool improved = false;
+                for (size_t g1 = 0; g1 < ng; ++g1) {
+                    uint32_t* p1 = place + g1 * 6u;
+                    for (size_t g2 = g1 + 1u; g2 < ng; ++g2) {
+                        const unsigned cur = gcost[g1] + gcost[g2];
+                        if (cur == 0u) continue;
+                        uint32_t* p2 = place + g2 * 6u;
+                        unsigned best = cur;
+                        unsigned bi = 0, bj = 0;
+                        for (unsigned i = 0; i < 6u; ++i) {
+                            for (unsigned j = 0; j < 6u; ++j) {
+                                std::swap(p1[i], p2[j]);
+                                const unsigned c_new = group_cost(p1) + group_cost(p2);
+                                std::swap(p1[i], p2[j]);
+                                if (c_new < best) { best = c_new; bi = i; bj = j; }
+                            }
+                        }
+                        if (best < cur) {
+                            std::swap(p1[bi], p2[bj]);
+                            gcost[g1] = group_cost(p1);
+                            gcost[g2] = group_cost(p2);
+                            improved = true;
+                        }
+                    }
+                }
+                if (!improved) break;
+            }
+            // Pass B: convergent 2-handle and 3-handle subset exchanges (4fbfbbfe-style, bit-parallel SWAR).
+            static constexpr uint8_t kPair2[15][2] = {
+                {0,1},{0,2},{0,3},{0,4},{0,5},{1,2},{1,3},{1,4},{1,5},{2,3},{2,4},{2,5},{3,4},{3,5},{4,5}
+            };
+            static constexpr uint8_t kTrip3[10][3] = {
+                {0,1,2},{0,1,3},{0,1,4},{0,1,5},{0,2,3},{0,2,4},{0,2,5},{0,3,4},{0,3,5},{0,4,5}
+            };
+            static constexpr uint8_t kTrip3All[20][3] = {
+                {0,1,2},{0,1,3},{0,1,4},{0,1,5},{0,2,3},{0,2,4},{0,2,5},{0,3,4},{0,3,5},{0,4,5},
+                {1,2,3},{1,2,4},{1,2,5},{1,3,4},{1,3,5},{1,4,5},{2,3,4},{2,3,5},{2,4,5},{3,4,5}
+            };
+            for (int pass = 0; pass < 4 && !act_late(); ++pass) {
+                bool improved = false;
+                for (size_t g1 = 0; g1 < ng; ++g1) {
+                    if (act_late()) break;
+                    uint32_t* p1 = place + g1 * 6u;
+                    for (size_t g2 = g1 + 1u; g2 < ng; ++g2) {
+                        const unsigned cur = gcost[g1] + gcost[g2];
+                        if (cur <= 1u) continue;
+                        uint32_t* p2 = place + g2 * 6u;
+                        unsigned best = cur;
+                        int bmode = 0, ba = 0, bb = 0;
+                        // 2-handle exchanges
+                        for (int a = 0; a < 15; ++a) {
+                            const int a0 = kPair2[a][0], a1 = kPair2[a][1];
+                            for (int b = 0; b < 15; ++b) {
+                                const int b0 = kPair2[b][0], b1 = kPair2[b][1];
+                                std::swap(p1[a0], p2[b0]); std::swap(p1[a1], p2[b1]);
+                                const unsigned c_new = group_cost(p1) + group_cost(p2);
+                                std::swap(p1[a0], p2[b0]); std::swap(p1[a1], p2[b1]);
+                                if (c_new < best) { best = c_new; bmode = 2; ba = a; bb = b; }
+                            }
+                        }
+                        // 3-handle exchanges (half of g1 triples to avoid symmetric group swap)
+                        for (int a = 0; a < 10; ++a) {
+                            const int a0 = kTrip3[a][0], a1 = kTrip3[a][1], a2 = kTrip3[a][2];
+                            for (int b = 0; b < 20; ++b) {
+                                const int b0 = kTrip3All[b][0], b1 = kTrip3All[b][1], b2 = kTrip3All[b][2];
+                                std::swap(p1[a0], p2[b0]); std::swap(p1[a1], p2[b1]); std::swap(p1[a2], p2[b2]);
+                                const unsigned c_new = group_cost(p1) + group_cost(p2);
+                                std::swap(p1[a0], p2[b0]); std::swap(p1[a1], p2[b1]); std::swap(p1[a2], p2[b2]);
+                                if (c_new < best) { best = c_new; bmode = 3; ba = a; bb = b; }
+                            }
+                        }
+                        if (bmode == 2) {
+                            std::swap(p1[kPair2[ba][0]], p2[kPair2[bb][0]]);
+                            std::swap(p1[kPair2[ba][1]], p2[kPair2[bb][1]]);
+                            gcost[g1] = group_cost(p1); gcost[g2] = group_cost(p2);
+                            improved = true;
+                        } else if (bmode == 3) {
+                            std::swap(p1[kTrip3[ba][0]], p2[kTrip3All[bb][0]]);
+                            std::swap(p1[kTrip3[ba][1]], p2[kTrip3All[bb][1]]);
+                            std::swap(p1[kTrip3[ba][2]], p2[kTrip3All[bb][2]]);
+                            gcost[g1] = group_cost(p1); gcost[g2] = group_cost(p2);
+                            improved = true;
+                        }
+                    }
+                }
+                if (!improved) break;
+            }
+            // Recompute exact majority polarity bits[] from optimized place[].
+            std::fill(std::begin(bits), std::end(bits), 0u);
+            for (size_t g = 0; g < ng; ++g) {
+                for (size_t q = 0; q < kHomeRun; ++q) {
+                    unsigned ones = 0;
+                    for (unsigned x = 0; x < 6u; ++x) ones += order[place[g * 6u + x] * kHomeRun + q];
+                    if (ones < 3u) { const size_t pair = g * kHomeRun + q; bits[pair >> 5] |= 1u << (pair & 31u); }
+                }
+            }
+        } else
+#endif
         for (size_t h = 0; h < kActOwn; ++h)  // under six of a kind: any order is correct
             if (!used[h]) { six[m++] = h; if (m == 6u) { put(six); m = 0; } }
 #ifdef TPOW_HOME_DEBUG
@@ -8574,6 +10031,16 @@ int make_model_back_perm_direct(cudaStream_t st) {
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
         S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
     CK(cudaGetLastError());
+#if TPOW_BACK_4D_ACTIVE && TPOW_UGPU_PIPE_ACTIVE
+    if (S.use_ugpu_pipe && S.back_w4d) {
+        constexpr bool kSwap = (TPOW_PIPE_L34_SWAP != 0);
+        pack_back4d_weights<kSwap><<<8192, 256, 0, st>>>(
+            reinterpret_cast<const uint4*>(S.layers[3].w),
+            reinterpret_cast<const uint4*>(S.layers[4].w),
+            reinterpret_cast<uint4*>(S.back_w4d));
+        CK(cudaGetLastError());
+    }
+#endif
 #if !TPOW_W0_PERM_ACTIVE && TPOW_UGPU_PIPE_ACTIVE
     if (S.use_ugpu_pipe) {
 #if !TPOW_LINEAR_FRONT_W
@@ -8734,6 +10201,15 @@ int make_model_back_perm(cudaStream_t st, bool cluster2) {
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 3 : 4].w),
             reinterpret_cast<uint4*>(S.raw_w + (32ull << 20)));
         CK(cudaGetLastError());
+#elif TPOW_BACK_4D_ACTIVE
+        if (S.back_w4d) {
+            constexpr bool kSwap = (TPOW_PIPE_L34_SWAP != 0);
+            pack_back4d_weights<kSwap><<<8192, 256, 0, st>>>(
+                reinterpret_cast<const uint4*>(S.layers[3].w),
+                reinterpret_cast<const uint4*>(S.layers[4].w),
+                reinterpret_cast<uint4*>(S.back_w4d));
+            CK(cudaGetLastError());
+        }
 #endif
     }
 #endif
@@ -8869,7 +10345,9 @@ int launch_pipe_l12(unsigned steps, unsigned n_grids_ring, int buf, bool consume
     cfg.stream = S.stream;
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
-    CK(cudaLaunchKernelEx(&cfg, hidden_pipe_l12<kMainM, kMainN, Front>, steps + (!Front && TPOW_PIPE_SUP_STEAL ? 1u : 0u), n_grids_ring, S.front_weights
+    const unsigned reg_steps = Front ? (steps - front_side_packets(steps)) : (steps + (TPOW_PIPE_SUP_STEAL ? 1u : 0u));
+    const unsigned ring_arg = (Front && kCoopL0) ? (n_grids_ring | (unsigned(buf) << 31u)) : n_grids_ring;
+    CK(cudaLaunchKernelEx(&cfg, hidden_pipe_l12<kMainM, kMainN, Front>, reg_steps, ring_arg, S.front_weights
 #if TPOW_X_TMA128
                           , S.x_ring
 #endif
@@ -8885,7 +10363,7 @@ int launch_pipe_l12(unsigned steps, unsigned n_grids_ring, int buf, bool consume
     mcfg.stream = S.side_mid;
     mcfg.attrs = &mattr;
     mcfg.numAttrs = 1;
-    CK(cudaLaunchKernelEx(&mcfg, hidden_pipe_l12<kMidM, kMidN, Front>, steps + (!Front && TPOW_PIPE_SUP_STEAL ? 1u : 0u), n_grids_ring, S.front_weights
+    CK(cudaLaunchKernelEx(&mcfg, hidden_pipe_l12<kMidM, kMidN, Front>, reg_steps, n_grids_ring, S.front_weights
 #if TPOW_X_TMA128
                           , S.x_ring
 #endif
@@ -8987,10 +10465,14 @@ int launch_pipe_l34(unsigned visits, uint32_t* part) {
     CK(cudaLaunchKernelEx(&cfg, hidden_pipe_l34<kMainM, kMainN, kSwap>, part, steps, side_steps
 #if TPOW_BACK_NVL5D
                           , S.back_weights
+#elif TPOW_BACK_4D_ACTIVE
+                          , S.back4d
 #elif TPOW_LINEAR_BACK_MAP
                           , S.back_map
 #endif
-#if TPOW_X_TMA128
+#if TPOW_Y3_HOME_ACTIVE
+                          , Y3HomeMaps{{S.front_weights.y1r[0], S.front_weights.y1r[1]}}, S.x_pages
+#elif TPOW_X_TMA128
                           , S.x_ring, S.x_pages
 #endif
     ));
@@ -9008,6 +10490,8 @@ int launch_pipe_l34(unsigned visits, uint32_t* part) {
     CK(cudaLaunchKernelEx(&mcfg, hidden_pipe_l34<kMidM, kMidN, kSwap>, part, steps, side_steps
 #if TPOW_BACK_NVL5D
                           , FrontWeightMaps{S.back_weights.both}
+#elif TPOW_BACK_4D_ACTIVE
+                          , S.back4d.full
 #elif TPOW_LINEAR_BACK_MAP
                           , S.back_map
 #endif
@@ -9020,6 +10504,8 @@ int launch_pipe_l34(unsigned visits, uint32_t* part) {
     hidden_pipe_l34<kSideM, kSideN, kSwap><<<kSideBlocks, 384, kSmem, S.side>>>(part, steps, side_steps
 #if TPOW_BACK_NVL5D
                                                                                 , FrontWeightMaps{S.back_weights.both}
+#elif TPOW_BACK_4D_ACTIVE
+                                                                                , (TPOW_BACK_4D_SIDE ? S.back4d.full : S.back_map)
 #elif TPOW_LINEAR_BACK_MAP
                                                                                 , S.back_map
 #endif
@@ -10009,7 +11495,8 @@ void discover_ugpu_cluster_map() {
                     return;
                 }
                 const unsigned front_order = weight_order_nvl(samples, n_probe_sms, h_smids, h_map) & 65535u;
-                if (cudaMemcpyToSymbol(kFrontWeightPhase, &front_order, sizeof(front_order)) != cudaSuccess) {
+                if (cudaMemcpyToSymbol(kFrontWeightPhase, &front_order, sizeof(front_order)) != cudaSuccess ||
+                    cudaMemcpyToSymbol(tpow_front_wphase, &front_order, sizeof(front_order)) != cudaSuccess) {
                     (void)cudaGetLastError();
                     return;
                 }
@@ -10109,22 +11596,46 @@ void discover_ugpu_cluster_map() {
                         cudaMemcpyToSymbol(c_head_warp_off, h_warp_off, sizeof(h_warp_off)) != cudaSuccess) {
                         (void)cudaGetLastError(); return;
                     }
+#if TPOW_W5_UA_HOME_ACTIVE
+                    uint64_t h_w5_ua[16];
+                    for (unsigned col = 0u; col < 16u; ++col) {
+                        const unsigned blk = 24u + (col >> 2u);
+                        const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
+                        const unsigned par = (unsigned(__builtin_popcount(off & 0x0aa000u)) ^ head_ring_par) & 1u;
+                        const unsigned slot0 = (col & 3u) << 1u;
+                        h_w5_ua[col] = uint64_t(uintptr_t(head_ring_ptr)
+                                     + head_ring_slot_byte(slot0) + (off | (par << 12)));
+                    }
+                    if (cudaMemcpyToSymbol(tpow_w5_ua_ptr, h_w5_ua, sizeof(h_w5_ua)) != cudaSuccess) {
+                        (void)cudaGetLastError(); return;
+                    }
 #endif
+#endif
+#if TPOW_COOP_L0_ACTIVE
+                    unsigned first[128];
+                    for (unsigned b = 0; b < 2u; ++b) {
+                        for (unsigned i = 0; i < 64u; ++i) {
+                            const unsigned j = b * 64u + (i % 16u) * 4u + (i / 16u);
+                            first[b * 64u + i] = x1_start(j, near_a[j >> 4u]);
+                        }
+                    }
+#else
                     unsigned first[64];
                     for (unsigned i = 0; i < 64u; ++i) {
-                        // One 2 MiB page per pair of steps. A page contains all
-                        // four 192-row groups, in the order (step bit, row).
+                        // Four steps fit in each page in the same order of
+                        // four 192-row groups per step.
                         const unsigned j = (i % 16u) * 4u + (i / 16u);
-                        first[i] = x1_start(j, near_a[j >> 3u]);
+                        first[i] = x1_start(j, near_a[j >> 4u]);
                     }
+#endif
 #if TPOW_Y1_HOME
                     // The ring between layers 1 and 2 behind it, eight groups of rows and columns per page.
                     unsigned ring_y1[88];
 #if TPOW_Y1_ROW
-                    // All blocks at home in A, one after the other: 32 groups {0, 4, 16, 20} (+64 for the second panel) per page.
+                    // 32 groups {0, 4, 16, 20} (+64 for the second panel) per page; TPOW_Y1_UGPU_B=1 homes Y1 on 5x reader uGPU_B.
                     auto four = [&](unsigned k) {
                         const unsigned page = kX1Pages + (k >> 5u), window = (k >> 3u) & 3u;
-                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page]) & 1u;
+                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page] ^ unsigned(TPOW_Y1_UGPU_B)) & 1u;
                         return page * 512u + window * 128u + (k & 3u) + ((k & 4u) << 1u) + (even << 5u);
                     };
                     unsigned tail_y1[88];
@@ -10135,6 +11646,24 @@ void discover_ugpu_cluster_map() {
                         tail_y1[i] = four((n >> 1u) * 3u + 2u) + (n & 1u) * 16u;
                     }
                     if (cudaMemcpyToSymbol(c_y1_tail, tail_y1, sizeof(tail_y1)) != cudaSuccess) { (void)cudaGetLastError(); return; }
+#if TPOW_Y3_HOME_ACTIVE
+                    // Regular Y3 ring (80 entries, 3.75 MiB) homed 100% on reader uGPU_A in Pages kX1Pages..kX1Pages+3.
+                    static_assert(kX1Pages >= 2u && kY1Pages >= 4u && kY3Overlap == 12u);
+                    auto four_y3 = [&](unsigned k) {
+                        const unsigned page = kX1Pages + (k >> 5u), window = (k >> 3u) & 3u;
+                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page]) & 1u;
+                        return page * 512u + window * 128u + (k & 3u) + ((k & 4u) << 1u) + (even << 5u);
+                    };
+                    uint32_t y3_sec[160];
+                    for (unsigned i = 0u; i < 80u; ++i) {
+                        const unsigned n = (i % 20u) * 4u + i / 20u;
+                        y3_sec[i]       = four_y3((n >> 1u) * 3u + (n & 1u));
+                        y3_sec[80u + i] = four_y3((n >> 1u) * 3u + 2u) + (n & 1u) * 16u;
+                    }
+                    if (cudaMemcpyToSymbol(tpow_y3_sec, y3_sec, sizeof(y3_sec)) != cudaSuccess) {
+                        (void)cudaGetLastError(); return;
+                    }
+#endif
 #else
                     for (unsigned i = 0; i < 88u; ++i) {
                         const unsigned j = kX1Pages * 8u + (i % 22u) * 4u + i / 22u;
@@ -10143,6 +11672,7 @@ void discover_ugpu_cluster_map() {
 #endif
                     if (cudaMemcpyToSymbol(c_y1_sector, ring_y1, sizeof(ring_y1)) != cudaSuccess) { (void)cudaGetLastError(); return; }
 #endif
+                    const uint64_t origin_u64 = uint64_t(uintptr_t(origin));
                     if (!encode_x1(&S.front_weights.x1, origin) ||
 #if TPOW_Y1_ROW
                         !encode_y1_row(&S.front_weights.y1r[0], origin, 2u) || !encode_y1_row(&S.front_weights.y1r[1], origin, 1u) ||
@@ -10151,9 +11681,49 @@ void discover_ugpu_cluster_map() {
                         !encode_x1(&S.front_weights.y1w, origin, 18u) ||
 #endif
                         cudaMemcpyToSymbol(c_x1_origin, &origin, sizeof(origin)) != cudaSuccess ||
+                        cudaMemcpyToSymbol(tpow_x1_origin, &origin_u64, sizeof(origin_u64)) != cudaSuccess ||
                         cudaMemcpyToSymbol(c_x1_sector, first, sizeof(first)) != cudaSuccess) {
                         (void)cudaGetLastError(); return;
                     }
+#if TPOW_COOP_L0_ACTIVE
+                    {
+                        CUtensorMap h_tmaps[4]{};
+                        if (tpow_embed_v4::detail::make_tmap_sw64(&h_tmaps[0], S.layers[0].w, 64, 4096, 64, 256) != 0) {
+                            (void)cudaGetLastError(); return;
+                        }
+                        h_tmaps[1] = S.front_weights.both;
+                        h_tmaps[2] = S.front_weights.y1r[0];
+                        h_tmaps[3] = S.front_weights.y1r[1];
+                        if (!S.coop_tmaps || cudaMemcpy(S.coop_tmaps, h_tmaps, sizeof(h_tmaps), cudaMemcpyHostToDevice) != cudaSuccess) {
+                            (void)cudaGetLastError(); return;
+                        }
+                    }
+#endif
+#if TPOW_BACK_4D_ACTIVE
+                    if (!S.back_w4d_raw) {
+                        if (cudaMalloc(&S.back_w4d_raw, (64ull << 20) + kHomePage) != cudaSuccess) {
+                            (void)cudaGetLastError(); return;
+                        }
+                        const uintptr_t b_aligned = (uintptr_t(S.back_w4d_raw) + kHomePage - 1u) & ~(kHomePage - 1u);
+                        S.back_w4d = reinterpret_cast<int8_t*>(b_aligned);
+                    }
+                    uint8_t back_near_a[32]{};
+                    if (cudaMemsetAsync(d_tab + 512, 0, 32u, S.stream) != cudaSuccess) { (void)cudaGetLastError(); return; }
+                    sample_act_pages<<<n_probe_sms, 32, 131072, S.stream>>>(
+                        S.back_w4d, 32u, d_tab, d_tab + 256, kMainBlocks, d_tab + 512);
+                    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(S.stream) != cudaSuccess ||
+                        cudaMemcpy(back_near_a, d_tab + 512, 32u, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        (void)cudaGetLastError(); return;
+                    }
+                    uint32_t back4d_mask = 0u;
+                    for (unsigned p = 0u; p < 32u; ++p)
+                        back4d_mask |= (uint32_t(back_near_a[p] & 1u) << p);
+                    if (cudaMemcpyToSymbol(tpow_back4d_near_a, &back4d_mask, sizeof(back4d_mask)) != cudaSuccess ||
+                        !encode_back4d(&S.back4d.full, S.back_w4d, 2u) ||
+                        !encode_back4d(&S.back4d.half, S.back_w4d, 1u)) {
+                        (void)cudaGetLastError(); return;
+                    }
+#endif
 #endif
                 }
                 S.use_ugpu_pipe = true;
@@ -10373,7 +11943,11 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         if (cudaMalloc(&S.pipe_ring, kRingBytes) == cudaSuccess &&
 #endif
             cudaMalloc(&S.pipe_sync, (kPipeSyncWords + kPipeStartWords + kPipeRoleWords) * sizeof(uint32_t)) == cudaSuccess &&
-            cudaMalloc(&S.pipe_y3_sync, kPipeY3SyncWords * sizeof(uint32_t)) == cudaSuccess) {
+            cudaMalloc(&S.pipe_y3_sync, kPipeY3SyncWords * sizeof(uint32_t)) == cudaSuccess
+#if TPOW_COOP_L0_ACTIVE
+            && cudaMalloc(&S.coop_tmaps, 4u * sizeof(CUtensorMap)) == cudaSuccess
+#endif
+        ) {
 #if TPOW_LAP_ACTIVE && !TPOW_LAP_C64_ZVRAM
             CK(cudaMalloc(&S.lap.cost, tpow_parc4::kLapCostBytes));
             CK(cudaMalloc(&S.lap.rot, tpow_parc4::kLapRotBytes));
@@ -10381,6 +11955,13 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
             PipeCtx h_pipe{};
             h_pipe.act0          = S.act[0];
+#if TPOW_COOP_L0_ACTIVE
+            h_pipe.w0            = S.layers[0].w;
+            h_pipe.b0            = S.layers[0].b;
+            h_pipe.emb_in[0]     = reinterpret_cast<const tpow_embed_v4::EmbedInput*>(S.x0[0]);
+            h_pipe.emb_in[1]     = reinterpret_cast<const tpow_embed_v4::EmbedInput*>(S.x0[kBuffers > 1 ? 1 : 0]);
+            h_pipe.coop_tmaps    = S.coop_tmaps;
+#endif
             h_pipe.w1            = S.layers[1].w;
             h_pipe.b1            = S.layers[1].b;
             h_pipe.w2            = S.layers[2].w;
@@ -10409,7 +11990,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
 #else
                 encode_nvl_weights_5d(&S.front_weights.both, S.raw_w, 2u) &&
-#if TPOW_W4WAY & 1
+#if (TPOW_W4WAY & 1) || TPOW_W_SPLIT_FRONT
                 encode_nvl_weights_5d(&S.front_weights.half, S.raw_w, 1u) &&
 #endif
 #endif
