@@ -3740,11 +3740,21 @@ constexpr unsigned kLapRot = 11u, kLapId = 3u, kLapKw = TPOW_LAP_KW;
 constexpr unsigned kLapCand = 32u;       // candidates per slot: the cheapest source of each of 32 buckets
 #if TPOW_LAP_C64_ZVRAM
 constexpr unsigned kLapQuadCand = 64u;   // 64 quarter-warp bucket minima per slot (2x candidate density, 12.5% of 512)
-constexpr unsigned kLapLevels = 5u;      // epsilon 256, 64, 16, 4, 1 (exact convergence)
-#else
-constexpr unsigned kLapLevels = 4u;      // epsilon 256, 64, 16, 4
+#ifndef TPOW_LAP_LEVELS
+#define TPOW_LAP_LEVELS 5
 #endif
-constexpr unsigned kLapIterations = 40u; // cap per level
+#else
+#ifndef TPOW_LAP_LEVELS
+#define TPOW_LAP_LEVELS 4
+#endif
+#endif
+#ifndef TPOW_LAP_ITERS
+#define TPOW_LAP_ITERS 40
+#endif
+constexpr unsigned kLapLevels = unsigned(TPOW_LAP_LEVELS);     // epsilon 256, 64, 16, 4[, 1]
+constexpr unsigned kLapIterations = unsigned(TPOW_LAP_ITERS);  // cap per level
+static_assert(1u <= kLapLevels && kLapLevels <= 5u);
+static_assert(1u <= kLapIterations && kLapIterations <= 64u);
 
 // Slot number a of a color, and back to a physical position.
 __host__ __device__ constexpr unsigned lap_quad_slot(unsigned a, unsigned color) { return 2u * a + ((a ^ color) & 1u); }
