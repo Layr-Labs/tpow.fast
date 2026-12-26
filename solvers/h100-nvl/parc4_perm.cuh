@@ -24,8 +24,7 @@ static_assert(0 <= TPOW_DIAG_P0 && TPOW_DIAG_P0 <= 2);
 static_assert(TPOW_DIAG_VERTEX == 0 || TPOW_DIAG_VERTEX == 1);
 static_assert(!TPOW_DIAG_PROPOSE || (TPOW_D4_K_WEIGHT > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE),
               "K16 proposals require precomputed W2..W4 columns in mode 3");
-static_assert(!TPOW_DIAG_VERTEX || (TPOW_WIRE4_K8 == 0 && TPOW_WIRE4_K4 == 0),
-              "This vertex objective excludes K8 and K4");
+// Note: TPOW_WIRE4_K8/K4 are used solely by 100% conflict-free refine_wire_4color_kernel (not V-LAP).
 
 #ifndef TPOW_PERM_OVERLAP
 #define TPOW_PERM_OVERLAP 0
@@ -59,6 +58,11 @@ struct alignas(128) Workspace {
     // Dedicated 128B-aligned cross-CTA layer barrier slots (0 aliasing with topk/comp_nb)
     alignas(128) uint32_t bar_sync[4 * 64];
 };
+
+#ifndef TPOW_BOOTH_MSB
+#define TPOW_BOOTH_MSB 0
+#endif
+static_assert(TPOW_BOOTH_MSB == 0 || TPOW_BOOTH_MSB == 1);
 
 // High-arithmetic-intensity 128x128 2-stage cp.async.cg native BMMA.168256.AND.POPC distance matrix
 // for GSIZE=4096 (halves global raw_w reads vs 64x64: ~0.61 ms vs ~0.90 ms across all 4 layers).
@@ -169,6 +173,22 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
                     (void)d; (void)a0; (void)a1; (void)a2; (void)a3;
 #endif
                 }
+#if TPOW_BOOTH_MSB
+                a0 &= 0x80808080u; a1 &= 0x80808080u;
+                a2 &= 0x80808080u; a3 &= 0x80808080u;
+                #pragma unroll
+                for (int nj = 0; nj < 8; ++nj) {
+                    int* d = acc[mi][nj];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                    asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[nj]), "r"(b1[nj]));
+#else
+                    (void)d; (void)a0; (void)a1; (void)a2; (void)a3;
+#endif
+                }
+#endif
             }
         }
         if (p + 1 < 32) {
@@ -186,7 +206,11 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
     __syncthreads();
 
     auto q8 = [](int v) -> uint8_t {
+#if TPOW_BOOTH_MSB
+        int q = (v - 17792) >> 2;
+#else
         int q = (v - 15744) >> 2;
+#endif
         return uint8_t(q < 0 ? 0 : (q > 255 ? 255 : q));
     };
     // The barrier following the population loads retires all stage
@@ -3039,6 +3063,9 @@ column_rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst, uint16_t* 
             const unsigned x  = __byte_perm(ab, cd, 0x5410u);
             out[size_t(col + unsigned(j)) * 1024u + (base >> 2) + lane] = x;
             sum[j] += __popc(x);
+#if TPOW_BOOTH_MSB
+            sum[j] += __popc(x & 0x80808080u);
+#endif
         }
     }
     #pragma unroll
@@ -3079,10 +3106,170 @@ p0_rungs_direct_kernel(const uint16_t* __restrict__ paths, uint16_t* __restrict_
 #endif
 #endif
 
+#ifndef TPOW_P0_HYPERCUBE_KPATH
+#define TPOW_P0_HYPERCUBE_KPATH 0
+#endif
+
 __global__ void __launch_bounds__(256)
 kpath_w1_chain_scatter_kernel(const uint8_t* __restrict__ dgrp,
                               const uint16_t* __restrict__ q_in,
                               uint16_t* __restrict__ perm_w0) {
+#if TPOW_P0_HYPERCUBE_KPATH == 2 && TPOW_DIAG_P0 == 0
+    // Global 512-Ladder Pairing + Global 512-Ladder Chaining (in-place in <<<1, 256>>> on S.side):
+    // Phase 1: Pair all 1,024 open 4-paths into 512 tight 2x4 K16-ladders (minimizing 4xK16, fwd/rev).
+    // Phase 2: Chain all 512 ladders across 32 panels x 16 lanes (minimizing 2xK32 across all 4
+    //          orientations: {a,b} fwd/rev and {b,a} fwd/rev), scattering into w1_kstep_base(p, l)+{0,4,64,68}.
+    __shared__ uint16_t q_all[1024][4];   // 8,192 B
+    __shared__ uint16_t lad[512][8];      // 8,192 B: [0..3]=a[0..3], [4..7]=b[0..3]
+    __shared__ uint32_t used_q[32];       //   128 B: 1024-bit used mask for quads
+    __shared__ uint32_t used_l[16];       //    64 B:  512-bit used mask for ladders
+    __shared__ uint16_t prev_end[32];     //    64 B
+    __shared__ uint32_t warp_best[8];     //    32 B
+    __shared__ uint32_t s_seed;           //     4 B
+
+    const unsigned tid  = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+
+    #pragma unroll 4
+    for (unsigned i = tid; i < 4096u; i += 256u) {
+        q_all[i >> 2][i & 3u] = q_in[i];
+    }
+    if (tid < 32u) used_q[tid] = 0u;
+    if (tid < 16u) used_l[tid] = 0u;
+    __syncthreads();
+
+    auto block_min = [&](uint32_t v) __attribute__((always_inline)) {
+        v = __reduce_min_sync(0xffffffffu, v);
+        if (lane == 0u) warp_best[warp] = v;
+        __syncthreads();
+        if (warp == 0u) {
+            uint32_t w = (lane < 8u) ? warp_best[lane] : 0xffffffffu;
+            w = __reduce_min_sync(0xffffffffu, w);
+            if (lane == 0u) warp_best[0] = w;
+        }
+        __syncthreads();
+        return warp_best[0];
+    };
+
+    // Phase 1: Global 1,024-quad -> 512 tight 2x4 K16-ladders.
+    #pragma unroll 1
+    for (unsigned step = 0u; step < 512u; ++step) {
+        if (warp == 0u) {
+            const uint32_t free_bits = ~used_q[lane];
+            const uint32_t cand_i = free_bits ? ((lane << 5) | uint32_t(__ffs(free_bits) - 1)) : 0xffffffffu;
+            const uint32_t first_i = __reduce_min_sync(0xffffffffu, cand_i);
+            if (lane == 0u) {
+                s_seed = first_i;
+                used_q[first_i >> 5] |= (1u << (first_i & 31u));
+            }
+        }
+        __syncthreads();
+        const unsigned qi = s_seed;
+        const size_t ro0 = size_t(q_all[qi][0]) * 4096u;
+        const size_t ro1 = size_t(q_all[qi][1]) * 4096u;
+        const size_t ro2 = size_t(q_all[qi][2]) * 4096u;
+        const size_t ro3 = size_t(q_all[qi][3]) * 4096u;
+
+        uint32_t best = 0xffffffffu;
+        #pragma unroll
+        for (unsigned k = 0u; k < 4u; ++k) {
+            const unsigned j = tid + k * 256u;
+            if (((used_q[j >> 5] >> (j & 31u)) & 1u) == 0u) {
+                const uint16_t b0 = q_all[j][0], b1 = q_all[j][1];
+                const uint16_t b2 = q_all[j][2], b3 = q_all[j][3];
+                const unsigned cf = unsigned(__ldg(dgrp + ro0 + b0)) + unsigned(__ldg(dgrp + ro1 + b1))
+                                  + unsigned(__ldg(dgrp + ro2 + b2)) + unsigned(__ldg(dgrp + ro3 + b3));
+                const unsigned cr = unsigned(__ldg(dgrp + ro0 + b3)) + unsigned(__ldg(dgrp + ro1 + b2))
+                                  + unsigned(__ldg(dgrp + ro2 + b1)) + unsigned(__ldg(dgrp + ro3 + b0));
+                const unsigned rev = (cr < cf) ? 1u : 0u;
+                const unsigned c   = rev ? cr : cf;
+                const uint32_t key = (c << 11) | (rev << 10) | j;
+                if (key < best) best = key;
+            }
+        }
+        const uint32_t win = block_min(best);
+        if (tid == 0u) {
+            const unsigned qj  = win & 1023u;
+            const unsigned rev = (win >> 10) & 1u;
+            used_q[qj >> 5] |= (1u << (qj & 31u));
+            lad[step][0] = q_all[qi][0]; lad[step][1] = q_all[qi][1];
+            lad[step][2] = q_all[qi][2]; lad[step][3] = q_all[qi][3];
+            lad[step][4] = q_all[qj][rev ? 3 : 0]; lad[step][5] = q_all[qj][rev ? 2 : 1];
+            lad[step][6] = q_all[qj][rev ? 1 : 2]; lad[step][7] = q_all[qj][rev ? 0 : 3];
+        }
+        __syncthreads();
+    }
+
+    // Phase 2: Global 512-ladder chaining across p=0..31, l=0..15.
+    if (tid < 16u) {
+        const unsigned l = tid;
+        const unsigned ba = w1_kstep_base(0u, l);
+        const unsigned bb = w1_kstep_base(0u, 16u + l);
+        perm_w0[ba +  0u] = lad[l][0]; perm_w0[ba +  4u] = lad[l][1];
+        perm_w0[ba + 64u] = lad[l][2]; perm_w0[ba + 68u] = lad[l][3];
+        perm_w0[bb +  0u] = lad[l][4]; perm_w0[bb +  4u] = lad[l][5];
+        perm_w0[bb + 64u] = lad[l][6]; perm_w0[bb + 68u] = lad[l][7];
+        prev_end[l]       = lad[l][3];
+        prev_end[16u + l] = lad[l][7];
+        if (l == 0u) used_l[0] = 0x0000ffffu;
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (unsigned p = 1u; p < 32u; ++p) {
+        #pragma unroll 1
+        for (unsigned l = 0u; l < 16u; ++l) {
+            const size_t ro_a = size_t(prev_end[l]) * 4096u;
+            const size_t ro_b = size_t(prev_end[16u + l]) * 4096u;
+            uint32_t best = 0xffffffffu;
+            #pragma unroll
+            for (unsigned k = 0u; k < 2u; ++k) {
+                const unsigned u = tid + k * 256u;
+                if (((used_l[u >> 5] >> (u & 31u)) & 1u) == 0u) {
+                    const uint16_t a0 = lad[u][0], a3 = lad[u][3];
+                    const uint16_t b0 = lad[u][4], b3 = lad[u][7];
+                    const unsigned c0 = unsigned(__ldg(dgrp + ro_a + a0)) + unsigned(__ldg(dgrp + ro_b + b0));
+                    const unsigned c1 = unsigned(__ldg(dgrp + ro_a + a3)) + unsigned(__ldg(dgrp + ro_b + b3));
+                    const unsigned c2 = unsigned(__ldg(dgrp + ro_a + b0)) + unsigned(__ldg(dgrp + ro_b + a0));
+                    const unsigned c3 = unsigned(__ldg(dgrp + ro_a + b3)) + unsigned(__ldg(dgrp + ro_b + a3));
+                    unsigned bc = c0, bo = 0u;
+                    if (c1 < bc) { bc = c1; bo = 1u; }
+                    if (c2 < bc) { bc = c2; bo = 2u; }
+                    if (c3 < bc) { bc = c3; bo = 3u; }
+                    const uint32_t key = (bc << 11) | (bo << 9) | u;
+                    if (key < best) best = key;
+                }
+            }
+            const uint32_t win = block_min(best);
+            if (tid == 0u) {
+                const unsigned u = win & 511u;
+                const unsigned o = (win >> 9) & 3u;
+                used_l[u >> 5] |= (1u << (u & 31u));
+                const unsigned ba = w1_kstep_base(p, l);
+                const unsigned bb = w1_kstep_base(p, 16u + l);
+                const unsigned sa = (o & 2u) ? 4u : 0u;
+                const unsigned sb = (o & 2u) ? 0u : 4u;
+                const bool rev = (o & 1u) != 0u;
+                const uint16_t va0 = lad[u][sa + (rev ? 3u : 0u)];
+                const uint16_t va1 = lad[u][sa + (rev ? 2u : 1u)];
+                const uint16_t va2 = lad[u][sa + (rev ? 1u : 2u)];
+                const uint16_t va3 = lad[u][sa + (rev ? 0u : 3u)];
+                const uint16_t vb0 = lad[u][sb + (rev ? 3u : 0u)];
+                const uint16_t vb1 = lad[u][sb + (rev ? 2u : 1u)];
+                const uint16_t vb2 = lad[u][sb + (rev ? 1u : 2u)];
+                const uint16_t vb3 = lad[u][sb + (rev ? 0u : 3u)];
+                perm_w0[ba +  0u] = va0; perm_w0[ba +  4u] = va1;
+                perm_w0[ba + 64u] = va2; perm_w0[ba + 68u] = va3;
+                perm_w0[bb +  0u] = vb0; perm_w0[bb +  4u] = vb1;
+                perm_w0[bb + 64u] = vb2; perm_w0[bb + 68u] = vb3;
+                prev_end[l]       = va3;
+                prev_end[16u + l] = vb3;
+            }
+            __syncthreads();
+        }
+    }
+#else
     __shared__ uint16_t qv[32][4];
     __shared__ uint16_t prev_end[32];
     __shared__ uint8_t  cost[32][33];
@@ -3196,6 +3383,7 @@ kpath_w1_chain_scatter_kernel(const uint8_t* __restrict__ dgrp,
         }
         __syncthreads();
     }
+#endif
 }
 
 // Astra Wave #5 Breakthrough #2B: P0 32x32 whole-path l <-> l^16 K16 diagonal matching.
