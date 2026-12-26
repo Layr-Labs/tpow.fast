@@ -3459,6 +3459,188 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     }
 }
 
+// Zero-critical-path P0 (W1 input-column) exact S_4 wire refinement on S.side.
+// Runs in 8 KiB SMEM on 1 CTA (zero extra VRAM, hidden in S.side slack behind 4x BMMA + Par32 + LAP + Wire4).
+// Alternating strictly-monotone 8-color 2x2 (K+32 x K+16) Plaquette S_4 and 4-color 4-lane (K+16 x K+8) Quartet S_4
+// over the exact W1 physical K-step wire objective: 16*K32 + 16*K16 + 4*K8 + 2*K4.
+template<int kPasses>
+__global__ void __launch_bounds__(256)
+p0_wire4_plaquette_s4_kernel(const uint8_t* __restrict__ dgrp,
+                             uint16_t* __restrict__ perm_w0) {
+    static constexpr uint8_t kS4[24][4] = {
+        {0,1,2,3},{0,1,3,2},{0,2,1,3},{0,2,3,1},{0,3,1,2},{0,3,2,1},
+        {1,0,2,3},{1,0,3,2},{1,2,0,3},{1,2,3,0},{1,3,0,2},{1,3,2,0},
+        {2,0,1,3},{2,0,3,1},{2,1,0,3},{2,1,3,0},{2,3,0,1},{2,3,1,0},
+        {3,0,1,2},{3,0,2,1},{3,1,0,2},{3,1,2,0},{3,2,0,1},{3,2,1,0},
+    };
+    __shared__ uint16_t path[32][128];  // 8,192 B: path[l][t], exact bijection with perm_w0[0..4095]
+    const unsigned tid = threadIdx.x;
+
+    // 1. Gather all 4,096 W1 column assignments into path[l][t].
+    #pragma unroll
+    for (unsigned k = 0u; k < 16u; ++k) {
+        const unsigned idx = tid + k * 256u;
+        const unsigned l   = idx >> 7;
+        const unsigned t   = idx & 127u;
+        const unsigned p   = t >> 2;
+        const unsigned ds  = t & 3u;
+        const unsigned d   = ((ds & 2u) << 5) | ((ds & 1u) << 2);
+        path[l][t] = perm_w0[w1_kstep_base(p, l) + d];
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int pass = 0; pass < kPasses; ++pass) {
+        // Phase A: 8-color independent 2x2 (K+32 x K+16) Plaquette exact S_4.
+        // Active cells: {(t, l0), (t+1, l0), (t, l0^16), (t+1, l0^16)} with t = 4*r + ct,
+        // l0 in [0..15] satisfying (((l0>>3) ^ (l0>>2)) & 1) == cl. Zero cross-plaquette edges.
+        #pragma unroll 1
+        for (unsigned ct = 0u; ct < 4u; ++ct) {
+            #pragma unroll 1
+            for (unsigned cl = 0u; cl < 2u; ++cl) {
+                const unsigned r  = tid >> 3;
+                const unsigned li = tid & 7u;
+                const unsigned t  = 4u * r + ct;
+                if (t < 127u) {
+                    const unsigned b2 = (li >> 2) & 1u;
+                    const unsigned l0 = ((b2 ^ cl) << 3) | (b2 << 2) | (li & 3u);
+                    const unsigned l1 = l0 ^ 16u;
+                    const uint16_t v[4] = {
+                        path[l0][t], path[l0][t + 1u],
+                        path[l1][t], path[l1][t + 1u]
+                    };
+                    const bool has_k32[4] = { t > 0u, (t + 2u) < 128u, t > 0u, (t + 2u) < 128u };
+                    const uint16_t k32_n[4] = {
+                        t > 0u ? path[l0][t - 1u] : uint16_t(0),
+                        (t + 2u) < 128u ? path[l0][t + 2u] : uint16_t(0),
+                        t > 0u ? path[l1][t - 1u] : uint16_t(0),
+                        (t + 2u) < 128u ? path[l1][t + 2u] : uint16_t(0)
+                    };
+                    const uint16_t k8_n[4] = {
+                        path[l0 ^ 8u][t], path[l0 ^ 8u][t + 1u],
+                        path[l1 ^ 8u][t], path[l1 ^ 8u][t + 1u]
+                    };
+                    const uint16_t k4_n[4] = {
+                        path[l0 ^ 4u][t], path[l0 ^ 4u][t + 1u],
+                        path[l1 ^ 4u][t], path[l1 ^ 4u][t + 1u]
+                    };
+                    uint32_t ext[4][4];
+                    uint32_t inn[4][4];
+                    #pragma unroll
+                    for (unsigned i = 0u; i < 4u; ++i) {
+                        const uint8_t* row = dgrp + size_t(v[i]) * 4096u;
+                        #pragma unroll
+                        for (unsigned j = 0u; j < 4u; ++j) {
+                            uint32_t c = 4u * uint32_t(__ldg(row + k8_n[j]))
+                                       + 2u * uint32_t(__ldg(row + k4_n[j]));
+                            if (has_k32[j]) c += 16u * uint32_t(__ldg(row + k32_n[j]));
+                            ext[i][j] = c;
+                        }
+                        inn[i][i] = 0u;
+                        #pragma unroll
+                        for (unsigned j = i + 1u; j < 4u; ++j) {
+                            const uint32_t dij = uint32_t(__ldg(row + v[j]));
+                            inn[i][j] = dij;
+                            inn[j][i] = dij;
+                        }
+                    }
+                    uint32_t best_c = ext[0][0] + ext[1][1] + ext[2][2] + ext[3][3]
+                                    + 16u * (inn[0][1] + inn[2][3] + inn[0][2] + inn[1][3]);
+                    unsigned best_m = 0u;
+                    #pragma unroll
+                    for (unsigned m = 1u; m < 24u; ++m) {
+                        const unsigned p0 = kS4[m][0], p1 = kS4[m][1], p2 = kS4[m][2], p3 = kS4[m][3];
+                        const uint32_t c = ext[p0][0] + ext[p1][1] + ext[p2][2] + ext[p3][3]
+                                         + 16u * (inn[p0][p1] + inn[p2][p3] + inn[p0][p2] + inn[p1][p3]);
+                        if (c < best_c) { best_c = c; best_m = m; }
+                    }
+                    if (best_m != 0u) {
+                        path[l0][t]      = v[kS4[best_m][0]];
+                        path[l0][t + 1u] = v[kS4[best_m][1]];
+                        path[l1][t]      = v[kS4[best_m][2]];
+                        path[l1][t + 1u] = v[kS4[best_m][3]];
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        // Phase B: 4-color independent 4-lane (K+16 x K+8) Quartet exact S_4.
+        // Active cells: {(t, lb), (t, lb^16), (t, lb^8), (t, lb^24)} with t = 2*r + ct,
+        // lb = (ck4 << 2) | (tid & 3). Zero cross-quartet edges.
+        #pragma unroll 1
+        for (unsigned ct = 0u; ct < 2u; ++ct) {
+            #pragma unroll 1
+            for (unsigned ck4 = 0u; ck4 < 2u; ++ck4) {
+                const unsigned t  = 2u * (tid >> 2) + ct;
+                const unsigned lb = (ck4 << 2) | (tid & 3u);
+                const unsigned ls[4] = { lb, lb ^ 16u, lb ^ 8u, lb ^ 24u };
+                const uint16_t v[4] = {
+                    path[ls[0]][t], path[ls[1]][t], path[ls[2]][t], path[ls[3]][t]
+                };
+                const bool has_up = (t > 0u);
+                const bool has_dn = (t < 127u);
+                uint16_t up_n[4], dn_n[4], k4_n[4];
+                #pragma unroll
+                for (unsigned j = 0u; j < 4u; ++j) {
+                    up_n[j] = has_up ? path[ls[j]][t - 1u] : uint16_t(0);
+                    dn_n[j] = has_dn ? path[ls[j]][t + 1u] : uint16_t(0);
+                    k4_n[j] = path[ls[j] ^ 4u][t];
+                }
+                uint32_t ext[4][4];
+                uint32_t inn[4][4];
+                #pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i) {
+                    const uint8_t* row = dgrp + size_t(v[i]) * 4096u;
+                    #pragma unroll
+                    for (unsigned j = 0u; j < 4u; ++j) {
+                        uint32_t c = 2u * uint32_t(__ldg(row + k4_n[j]));
+                        if (has_up) c += 16u * uint32_t(__ldg(row + up_n[j]));
+                        if (has_dn) c += 16u * uint32_t(__ldg(row + dn_n[j]));
+                        ext[i][j] = c;
+                    }
+                    inn[i][i] = 0u;
+                    #pragma unroll
+                    for (unsigned j = i + 1u; j < 4u; ++j) {
+                        const uint32_t dij = uint32_t(__ldg(row + v[j]));
+                        inn[i][j] = dij;
+                        inn[j][i] = dij;
+                    }
+                }
+                uint32_t best_c = ext[0][0] + ext[1][1] + ext[2][2] + ext[3][3]
+                                + 16u * (inn[0][1] + inn[2][3])
+                                +  4u * (inn[0][2] + inn[1][3]);
+                unsigned best_m = 0u;
+                #pragma unroll
+                for (unsigned m = 1u; m < 24u; ++m) {
+                    const unsigned p0 = kS4[m][0], p1 = kS4[m][1], p2 = kS4[m][2], p3 = kS4[m][3];
+                    const uint32_t c = ext[p0][0] + ext[p1][1] + ext[p2][2] + ext[p3][3]
+                                     + 16u * (inn[p0][p1] + inn[p2][p3])
+                                     +  4u * (inn[p0][p2] + inn[p1][p3]);
+                    if (c < best_c) { best_c = c; best_m = m; }
+                }
+                if (best_m != 0u) {
+                    #pragma unroll
+                    for (unsigned j = 0u; j < 4u; ++j) path[ls[j]][t] = v[kS4[best_m][j]];
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    // 2. Scatter refined P0 bijection back into perm_w0.
+    #pragma unroll
+    for (unsigned k = 0u; k < 16u; ++k) {
+        const unsigned idx = tid + k * 256u;
+        const unsigned l   = idx >> 7;
+        const unsigned t   = idx & 127u;
+        const unsigned p   = t >> 2;
+        const unsigned ds  = t & 3u;
+        const unsigned d   = ((ds & 2u) << 5) | ((ds & 1u) << 2);
+        perm_w0[w1_kstep_base(p, l) + d] = path[l][t];
+    }
+}
+
 // Joint (row W_l + col W_{l+1}) K+32 exchange (adapted from Wave #63 Astra C2):
 // q's color is bit0 XOR bit1. All N-chain neighbors and both K32 neighbors have the other color.
 // Each half pass permutes only its own color in disjoint groups of 16, zero grid-wide barrier.
