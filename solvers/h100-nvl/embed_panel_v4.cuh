@@ -450,11 +450,15 @@ embed_panel_v4_body(
 #if __CUDACC_VER_MAJOR__ < 13
             acquire_output();
 #endif
-            const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
-            const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
-            int8_t* dst0 = y_panel
-                + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
-                + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            int tile_out = 0, r0 = 0;
+            int8_t* dst0 = nullptr;
+            if constexpr (!NearX) {
+                tile_out = OnlineChunks ? 3*first+lane : first+step*stride;
+                r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
+                dst0 = y_panel
+                    + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
+                    + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            }
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
@@ -462,14 +466,6 @@ embed_panel_v4_body(
             asm("" : "+r"(p_lim));
             #pragma unroll 1
             for (int p = 0; p < p_lim; ++p) {
-#if TPOW_FRONT_HOME
-                if constexpr (NearX) {
-                    static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
-                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
-                }
-#endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
                 const uint64_t da2 = kDescHi | uint64_t(da_lo + 2u);
                 const uint64_t db0 = kDescHi | uint64_t(db_lo);
@@ -510,11 +506,34 @@ embed_panel_v4_body(
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
 
+#if TPOW_FRONT_HOME
+                if constexpr (NearX) {
+                    static_assert(OnlineChunks == 4 && adjacent && NC == 8);
+                    unsigned ltid;
+                    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(ltid));
+                    const unsigned band6 = 2u * unsigned(lane) + ((ltid >> 7) & 1u);
+                    const unsigned strip = unsigned(first) * 2u + (band6 >= 3u ? 1u : 0u);
+                    const unsigned band = band6 >= 3u ? (band6 - 3u) : band6;
+                    const unsigned q = x1_base(strip, 4*chunk + 2*col + p);
+                    const unsigned xoff = wire::xvec<64>(((ltid & 127u) >> 5) * 16u + ((ltid & 31u) >> 2), ltid & 3u);
+#if TPOW_X1_3PAGE_EQ
+                    dst0 = y_panel + (size_t(band) << 21) + (size_t(q) << 11) + xoff;
+#else
+                    dst0 = y_panel + (q + (band == 2u ? 256u : 16u * band))*4096u + xoff;
+#endif
+                }
+#endif
                 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+#if TPOW_X1_3PAGE_EQ
+                        base_r0 = dst0 + (size_t(g >> 1) << 14) + (size_t(g & 1) << 20);
+#else
+                        base_r0 = dst0 + ((g>>1)*64u + (g&1)*4u)*4096u;
+#endif
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
