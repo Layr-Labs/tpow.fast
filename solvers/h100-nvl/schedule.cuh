@@ -153,7 +153,11 @@ SCHED_HD constexpr unsigned y3_regular_base(unsigned row, unsigned visit) {
 
 // H2 starts at low K on even visits. Shift those pages forward so
 // adjacent visits share only their first kY1Prefix reads.
-constexpr unsigned kY1Prefix = 10u;
+#ifndef TPOW_Y1_PREFIX
+#define TPOW_Y1_PREFIX 12u
+#endif
+constexpr unsigned kY1Prefix = TPOW_Y1_PREFIX;
+static_assert(kY1Prefix == 10u || kY1Prefix == 12u);
 SCHED_HD constexpr unsigned y1_page(unsigned rq, unsigned visit) {
     static_assert(TPOW_KREUSE && TPOW_BLOCK384 && TPOW_BLOCK_TILES == 2);
     constexpr unsigned delta = 32u - 2u * kY1Prefix;

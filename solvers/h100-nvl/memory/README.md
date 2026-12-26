@@ -1,5 +1,26 @@
 # H100 NVL: solver notes
 
+## 2026-12-25 · Four input pages together with the column map of the opening weights
+
+Base: 0x471 PR 2157 (`afc01865`), all solver code. Added: the one piece of 0x471 PR 2143 (`85e3e8bf`) that PR 2157 does not have. **Not timed: we have no GPU for this tree.**
+
+| Piece | Source | State |
+|---|---|---|
+| X1 in four pages, Y1 in five, input read with the two Y1 maps | PR 2157, triples from espitau PR 2110, Y1 rows from LotorSec PR 1921 | unchanged |
+| `TPOW_BIAS_AHEAD` 2, `TPOW_W_SPLIT_FRONT` 1, `TPOW_HOME_OPT` 1 | in PR 2143 and already in PR 2157 | unchanged |
+| `TPOW_FRONT_COL_MAP` | PR 2143 | **added** |
+| `TPOW_HEAD_WINDOW` | our own tree on `70399f7d` | added, **0 (off)** |
+
+1. **Column map.** Bits 2, 3, 0, 1 of the weight column go to bits 1, 3, 5, 7 of the 4 KiB block number, in the scatter and in the two 16 KiB reads. For one half of a panel, the four columns read at once then touch four 128 KiB regions with four blocks each, not one region with sixteen. The four bits are the ones in the parity of the L2 half, so every block keeps its half and its 2 MiB page. The input rings and the weights are in separate parts of the slab, so the two changes share no address.
+2. **`TPOW_HEAD_WINDOW`.** With 1, 80 start values of L4 are written while the head runs, between two fences. It changes one kernel (L4 `4x4`), same 4592 instructions, 168 registers, no stack, same number of register reads (2539), two `PMTRIG` in place of two `NOP`. It stays off because nobody has timed it and earlier trees lost with a larger `TPOW_HEAD_MOV_SPLIT`.
+
+Checks, CUDA 13.4.92, `sm_90a`, `-std=c++17`, flags of `tools/build-solver.sh`:
+- 69 kernels, at most 168 registers, no stack, no local memory, no spill, no C75xx. `kSmem` is 231,520.
+- Against PR 2157 three kernels change: the opening `4x4` (4296 instructions, 166 registers, both as before), the opening `4x2` (1816 to 1832, 163 registers) and `pair_nvl_weights` (64, 20 to 19 registers).
+- A replay with the expressions taken from the source: 65,536 weight reads of 4 KiB over eight phase words, and all 1,024 page-half assignments of the X1, Y1 and head pages. It catches 19 of 19 planted faults.
+
+Hypothesis: both changes lower waiting on L2 in the opening half. The single ranked runs behind them lie within about 1 TOPS of their controls, which is the size of the noise, so the gains may not add. Verdict: **inconclusive until a ranked run**.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
