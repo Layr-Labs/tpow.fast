@@ -60,6 +60,29 @@ struct alignas(128) Workspace {
     alignas(128) uint32_t bar_sync[4 * 64];
 };
 
+#if __CUDACC_VER_MAJOR__ >= 13
+// PR 2417 gives a change of sign twice the weight in the path search.
+// Only the ordering metric changes. The raw operand bytes are read-only.
+__global__ void __launch_bounds__(256)
+add_sign_population(const int8_t* __restrict__ packed, uint16_t* __restrict__ count) {
+    constexpr unsigned sign_byte = 0x80808080u;
+    const unsigned row = blockIdx.x + blockIdx.y * 4096u;
+    const unsigned tid = threadIdx.x;
+    const uint4 x = reinterpret_cast<const uint4*>(packed)[row * 256u + tid];
+    unsigned v = __popc(x.x & sign_byte) + __popc(x.y & sign_byte)
+               + __popc(x.z & sign_byte) + __popc(x.w & sign_byte);
+    __shared__ unsigned parts[8];
+    const unsigned lane = tid & 31u;
+    v = __reduce_add_sync(0xffffffffu, v);
+    if (!lane) parts[tid >> 5] = v;
+    __syncthreads();
+    if (tid < 32u) {
+        const unsigned total = __reduce_add_sync(0xffffffffu, lane < 8u ? parts[lane] : 0u);
+        if (!lane) count[row] = uint16_t(count[row] + total);
+    }
+}
+#endif
+
 // High-arithmetic-intensity 128x128 2-stage cp.async.cg native BMMA.168256.AND.POPC distance matrix
 // for GSIZE=4096 (halves global raw_w reads vs 64x64: ~0.61 ms vs ~0.90 ms across all 4 layers).
 __global__ void __launch_bounds__(256)
@@ -169,6 +192,17 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
                     (void)d; (void)a0; (void)a1; (void)a2; (void)a3;
 #endif
                 }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && __CUDACC_VER_MAJOR__ >= 13
+                // Second pass over the same fragments as in PR 2417.
+                #pragma unroll
+                for (int nj = 0; nj < 8; ++nj) {
+                    int* d = acc[mi][nj];
+                    asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                                 : "r"(a0 & 0x80808080u), "r"(a1 & 0x80808080u), "r"(a2 & 0x80808080u), "r"(a3 & 0x80808080u), "r"(b0[nj]), "r"(b1[nj]));
+                }
+#endif
             }
         }
         if (p + 1 < 32) {
@@ -186,7 +220,11 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
     __syncthreads();
 
     auto q8 = [](int v) -> uint8_t {
+#if __CUDACC_VER_MAJOR__ >= 13
+        int q = (v - 17792) >> 2;
+#else
         int q = (v - 15744) >> 2;
+#endif
         return uint8_t(q < 0 ? 0 : (q > 255 ? 255 : q));
     };
     // The barrier following the population loads retires all stage
@@ -3039,6 +3077,9 @@ column_rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst, uint16_t* 
             const unsigned x  = __byte_perm(ab, cd, 0x5410u);
             out[size_t(col + unsigned(j)) * 1024u + (base >> 2) + lane] = x;
             sum[j] += __popc(x);
+#if __CUDACC_VER_MAJOR__ >= 13
+            sum[j] += __popc(x & 0x80808080u);
+#endif
         }
     }
     #pragma unroll
