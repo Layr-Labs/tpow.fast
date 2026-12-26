@@ -60,6 +60,11 @@ struct alignas(128) Workspace {
     alignas(128) uint32_t bar_sync[4 * 64];
 };
 
+#ifndef TPOW_BOOTH_MSB
+#define TPOW_BOOTH_MSB 0
+#endif
+static_assert(TPOW_BOOTH_MSB == 0 || TPOW_BOOTH_MSB == 1);
+
 // High-arithmetic-intensity 128x128 2-stage cp.async.cg native BMMA.168256.AND.POPC distance matrix
 // for GSIZE=4096 (halves global raw_w reads vs 64x64: ~0.61 ms vs ~0.90 ms across all 4 layers).
 __global__ void __launch_bounds__(256)
@@ -169,6 +174,22 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
                     (void)d; (void)a0; (void)a1; (void)a2; (void)a3;
 #endif
                 }
+#if TPOW_BOOTH_MSB
+                a0 &= 0x80808080u; a1 &= 0x80808080u;
+                a2 &= 0x80808080u; a3 &= 0x80808080u;
+                #pragma unroll
+                for (int nj = 0; nj < 8; ++nj) {
+                    int* d = acc[mi][nj];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                    asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[nj]), "r"(b1[nj]));
+#else
+                    (void)d; (void)a0; (void)a1; (void)a2; (void)a3;
+#endif
+                }
+#endif
             }
         }
         if (p + 1 < 32) {
@@ -186,7 +207,11 @@ bmma_dist_128x128_and_4096(const int8_t* __restrict__ packed,
     __syncthreads();
 
     auto q8 = [](int v) -> uint8_t {
+#if TPOW_BOOTH_MSB
+        int q = (v - 17792) >> 2;
+#else
         int q = (v - 15744) >> 2;
+#endif
         return uint8_t(q < 0 ? 0 : (q > 255 ? 255 : q));
     };
     // The barrier following the population loads retires all stage
@@ -3039,6 +3064,9 @@ column_rows(const int8_t* __restrict__ src, int8_t* __restrict__ dst, uint16_t* 
             const unsigned x  = __byte_perm(ab, cd, 0x5410u);
             out[size_t(col + unsigned(j)) * 1024u + (base >> 2) + lane] = x;
             sum[j] += __popc(x);
+#if TPOW_BOOTH_MSB
+            sum[j] += __popc(x & 0x80808080u);
+#endif
         }
     }
     #pragma unroll
