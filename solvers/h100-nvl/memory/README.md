@@ -1,5 +1,3390 @@
 # H100 NVL: solver notes
 
+## Separate the two stage lifetimes, 2026-12-26 UTC
+
+[Advance the release of the older slot](releasetail.md).
+I test distinct wait depths for
+two disjoint shared memory uses.
+
+## Keep contiguous matrix batches together, 2026-12-26 UTC
+
+[1311.787 TOPS in PR 2411](trials2258to2411.md#run-98cf6a07).
+All 7182 audits passed. I kept
+the six and five handoff points
+only for the two groups that
+wait at them. The median was
+1311.787 TOPS, 2.888 below PR
+2157. The average over the last
+three trials was 1312.510, 1.743
+below PR 2157.
+
+## Choose a separate order for arriving inputs, 2026-12-26 UTC
+
+[1312.951 TOPS in PR 2407](trials2258to2411.md#run-70c83901).
+All 7182 audits passed. I
+matched independent output
+selectors to a new weight copy
+in the second layer. The median
+was 1312.951 TOPS, 1.724 below
+PR 2157. The average over the
+last three trials was 1313.409,
+0.844 below PR 2157.
+
+## Replace one byte at a time, 2026-12-26 UTC
+
+[1309.928 TOPS in PR 2400](trials2258to2411.md#run-a4c7a6e4).
+All 7182 audits passed. I
+replaced the reduction tree in
+the common output helper with a
+three-instruction chain. The
+median was 1309.928 TOPS, 4.056
+below PR 2156. The average over
+the last three trials was
+1308.564, 5.480 below PR 2156.
+
+## Keep the issuing group outside the new barrier, 2026-12-26 UTC
+
+[1305.456 TOPS in PR 2397](trials2258to2411.md#run-08b6c609).
+All 7182 audits passed. I
+reduced the number of extra
+opening barriers from 45 to 15
+relative to PR 2390, at the cost
+of more direct polls. The median
+was 1305.456 TOPS, 8.744 below
+PR 2390. The average over the
+last three trials was 1305.375,
+8.799 below PR 2390.
+
+## Pass the last input through the final stagger, 2026-12-26 UTC
+
+[1313.060 TOPS in PR 2393](trials2258to2411.md#run-1f87c768).
+All 7182 audits passed. The four
+middle warps avoid a separate
+wait on the last input in each
+routed square of the first three
+layers. The median was 1313.060
+TOPS, 1.345 above PR 2388. The
+average over the last three
+trials was 1313.571, 3.139 above
+PR 2388.
+
+## Relay opening readiness from the second warp, 2026-12-26 UTC
+
+[1314.200 TOPS in PR 2390](trials2258to2411.md#run-30aea355).
+All 7182 audits passed. I
+reduced the opening waits from
+192 to 57 warps per visit with
+45 new group barriers. The
+median was 1314.200 TOPS, 1.114
+above PR 2386. The average over
+the last three trials was
+1314.174, 0.526 above PR 2386.
+
+## Split the retirement counts by closing role, 2026-12-26 UTC
+
+[1311.715 TOPS in PR 2388](trials2258to2411.md#run-3e6e82fe).
+All 7182 audits passed. I kept
+the remote votes and changed the
+initial counts only for the
+third layer on the square. The
+median was 1311.715 TOPS, 2.960
+below PR 2157. The average over
+the last three trials was
+1310.432, 3.821 below PR 2157.
+
+## Remove the local return after the first warp joins both other groups, 2026-12-26 UTC
+
+[1313.086 TOPS in PR 2386](trials2258to2411.md#run-0217c6e0).
+All 7182 audits passed. I kept
+the remote votes unchanged and
+used separate three- and
+six-credit counts on the square.
+The median was 1313.086 TOPS,
+1.589 below PR 2157. The average
+over the last three trials was
+1313.648, 0.605 below PR 2157.
+
+## Give each regular Y3 row a second full buffer, 2026-12-26 UTC
+
+[1301.174 TOPS in PR 2384](trials2258to2411.md#run-871e2cfe).
+All 7182 audits passed. I kept
+the original division of strips
+to test the buffers separately
+from the mixed pair. The median
+was 1301.174 TOPS, 3.887 below
+PR 2374. The average over the
+last three trials was 1300.612,
+3.453 below PR 2374.
+
+## Issue the first three pairs before the last two pieces, 2026-12-26 UTC
+
+[1311.649 TOPS in PR 2382](trials2258to2411.md#run-4b075e0c).
+All 7182 audits passed. I
+checked that the full projection
+body matched the isolated
+version and that the paired sums
+preserved both words. The median
+was 1311.649 TOPS, 3.026 below
+PR 2157. The average over the
+last three trials was 1311.380,
+2.873 below PR 2157.
+
+## Give the first projection product output-only registers, 2026-12-26 UTC
+
+[1309.056 TOPS in PR 2379](trials2258to2411.md#run-79338c14).
+All 7182 audits passed. I
+checked all sixteen offsets
+against the bias correction and
+bounded the low sum across
+sixteen contributions. The
+median was 1309.056 TOPS, 3.586
+below PR 2241. The average over
+the last three trials was
+1307.827, 4.893 below PR 2241.
+
+## Pack seven pages with eight remote tails, 2026-12-26 UTC
+
+[1313.235 TOPS in PR 2377](trials2258to2411.md#run-d5c3be14).
+All 7182 audits passed. I kept
+the same boxes and placed 64 of
+the tails in holes in the input
+pages. The median was 1313.235
+TOPS, 1.980 above PR 2270. The
+average over the last three
+trials was 1313.199, 1.232 above
+PR 2270.
+
+## Refill 128 accumulators from registers, 2026-12-26 UTC
+
+[1305.061 TOPS in PR 2374](trials2258to2411.md#run-91a062ee).
+All 7182 audits passed. I
+verified the shared load was
+gone and 68 of the 69 CUDA 13
+kernels matched PR 2367. The
+median was 1305.061 TOPS, 6.030
+below PR 2355. The average over
+the last three trials was
+1304.065, 7.917 below PR 2355.
+
+## Space result writes by 63 sectors within each group, 2026-12-26 UTC
+
+[1313.541 TOPS in PR 2372](trials2258to2411.md#run-365e8b2e).
+All 7182 audits passed. The main
+changes outside constant
+relocations affected the clear
+and two tail access paths. The
+median was 1313.541 TOPS, 0.239
+above PR 2369. The average over
+the last three trials was
+1313.820, 1.339 above PR 2369.
+
+## Spread the reduction sectors within one page, 2026-12-26 UTC
+
+[1313.302 TOPS in PR 2369](trials2258to2411.md#run-eabdb0df).
+All 7182 audits passed. The
+minimum spacing of eight sectors
+grew to 31 in the address model.
+I also reduced the translation
+per five visits. The median was
+1313.302 TOPS, 1.938 above PR
+2155. The average over the last
+three trials was 1312.481, 2.202
+above PR 2155.
+
+## Stop the paired-strip schedule, 2026-12-26 UTC
+
+[PR 2367 failed the official warmup audit](trials2258to2411.md#run-8bfb543b).
+The H100 NVL returned 37 wrong values in 1026 samples. I held both variants.
+
+## Fit the full closing transfers into 42 MiB, 2026-12-26 UTC
+
+[1304.044 TOPS in PR 2363](trials2258to2411.md#run-f93180d7).
+All 7182 audits passed. All 69
+CUDA 13 bodies matched
+sequential filling of this same
+layout. The coordinates come
+from the host. The median was
+1304.044 TOPS, 0.242 above PR
+2333. The average over the last
+three trials was 1304.035, 0.251
+above PR 2333.
+
+## Overlap projection packing with retained weights, 2026-12-26 UTC
+
+[1308.388 TOPS in PR 2359](trials2258to2411.md#run-eac03943).
+All 7182 audits passed. Compared
+with the separate retained
+version the final wait moved
+three static slots later. The
+median was 1308.388 TOPS, 1.696
+below PR 2330. The average over
+the last three trials was
+1306.850, 1.611 below PR 2330.
+
+## First warmup timed out, 2026-12-26 UTC
+
+[PR 2356 exceeded the warmup limit](trials2258to2411.md#run-9c4689a7).
+I set aside the extra join and its bias layout.
+
+## Place eighty Y3 pairs on seven pages, 2026-12-26 UTC
+
+[1311.091 TOPS in PR 2355](trials2258to2411.md#run-9cecdd3d).
+All 7182 audits passed. I used
+the orientation predicted to
+favor the fourth layer. The
+median was 1311.091 TOPS, 3.584
+below PR 2157. The average over
+the last three trials was
+1311.983, 2.270 below PR 2157.
+
+## Give the compiler 64 early scalar resets, 2026-12-26 UTC
+
+[1310.572 TOPS in PR 2352](trials2258to2411.md#run-2480386f).
+All 7182 audits passed. I also
+checked 48 and 80 requested
+early assignments. The compiler
+kept only 76 before the wait in
+the latter case. The median was
+1310.572 TOPS, 4.103 below PR
+2157. The average over the last
+three trials was 1309.319, 4.934
+below PR 2157.
+
+## Combine both opening weight halves, 2026-12-26 UTC
+
+[1312.473 TOPS in PR 2349](trials2258to2411.md#run-8e3ab0f1).
+All 7182 audits passed. Both
+regular opening kernels use a
+full four-dimensional tensor
+request. The median was 1312.473
+TOPS, 2.202 below PR 2157. The
+average over the last three
+trials was 1312.920, 1.333 below
+PR 2157.
+
+## Release both gates in the middle of the projection, 2026-12-26 UTC
+
+[1308.495 TOPS in PR 2347](trials2258to2411.md#run-9f3f3b62).
+All 7182 audits passed. The
+shorter and longer lead tests
+kept the same matrix order. The
+median was 1308.495 TOPS, 6.180
+below PR 2157. The average over
+the last three trials was
+1308.923, 5.330 below PR 2157.
+
+## Issue the final projection two planes at a time, 2026-12-26 UTC
+
+[1311.415 TOPS in PR 2345](trials2258to2411.md#run-ab9a7fa5).
+All 7182 audits passed. I
+checked all eight input planes
+and the pending registers in the
+native loop. The median was
+1311.415 TOPS, 3.260 below PR
+2157. The average over the last
+three trials was 1310.969, 3.283
+below PR 2157.
+
+## Use 25 opening pairs per page, 2026-12-26 UTC
+
+[1313.800 TOPS in PR 2342](trials2258to2411.md#run-d63a28d3).
+All 7182 audits passed. The
+closing path is the linear one
+from PR 2157. The median was
+1313.800 TOPS, 0.875 below PR
+2157. The average over the last
+three trials was 1314.161, 0.092
+below PR 2157.
+
+## Prepare four-dimensional opening requests on the host, 2026-12-26 UTC
+
+[1311.815 TOPS in PR 2340](trials2258to2411.md#run-41105b4c).
+All 7182 audits passed. I kept
+the physical opening and closing
+images of PR 2157. The median
+was 1311.815 TOPS, 2.860 below
+PR 2157. The average over the
+last three trials was 1309.695,
+4.558 below PR 2157.
+
+## Gather the opening weights with 3D maps, 2026-12-26 UTC
+
+[1313.929 TOPS in PR 2337](trials2258to2411.md#run-29c3c211).
+All 7182 audits passed. I also
+changed the image, the middle
+shape and the scatter. The
+median was 1313.929 TOPS, 0.746
+below PR 2157. The average over
+the last three trials was
+1313.517, 0.735 below PR 2157.
+
+## Place both closing matrices in 44 MiB, 2026-12-26 UTC
+
+[1303.802 TOPS in PR 2333](trials2258to2411.md#run-ddc7c517).
+All 7182 audits passed. I also
+changed packing, constants,
+placement probes and the middle
+shape. The median was 1303.802
+TOPS, 10.873 below PR 2157. The
+average over the last three
+trials was 1303.785, 10.468
+below PR 2157.
+
+## Keep the full projection in group two, 2026-12-26 UTC
+
+[1310.084 TOPS in PR 2330](trials2258to2411.md#run-d3d52d08).
+All 7182 audits passed. The
+experiment also changed the
+number of retained bias pairs
+and the reset broadcast. The
+median was 1310.084 TOPS, 4.591
+below PR 2157. The average over
+the last three trials was
+1308.461, 5.792 below PR 2157.
+
+## Carry the packed projection to the next visit, 2026-12-26 UTC
+
+[1310.092 TOPS in PR 2326](trials2258to2411.md#run-1ddf665d).
+All 7182 audits passed. The
+experiment also changed the
+number of retained bias pairs
+and the reset broadcast. The
+median was 1310.092 TOPS, 4.583
+below PR 2157. The average over
+the last three trials was
+1310.494, 3.759 below PR 2157.
+
+## Use the register assignment at all four layers, 2026-12-26 UTC
+
+[1312.680 TOPS in PR 2320](trials2258to2411.md#run-ab8bba68).
+All 7182 audits passed. The
+independent enumeration checked
+75497472 legal trees. The static
+counts do not measure energy.
+The median was 1312.680 TOPS,
+1.995 below PR 2157. The average
+over the last three trials was
+1313.313, 0.940 below PR 2157.
+
+## Reserve the projection in step fourteen, 2026-12-26 UTC
+
+[1312.585 TOPS in PR 2317](trials2258to2411.md#run-10bc093d).
+All 7182 audits passed. The copy
+is still after retirement and
+the join of group two. The
+median was 1312.585 TOPS, 2.090
+below PR 2157. The average over
+the last three trials was
+1313.144, 1.109 below PR 2157.
+
+## Balance requests on opening pairs, 2026-12-26 UTC
+
+[1308.049 TOPS in PR 2315](trials2258to2411.md#run-7d4a0dce).
+All 7182 audits passed. I used a
+new rank map only for the
+opening squares. The median was
+1308.049 TOPS, 6.626 below PR
+2157. The average over the last
+three trials was 1308.143, 6.110
+below PR 2157.
+
+## Place the projection across two head slots, 2026-12-26 UTC
+
+[1306.936 TOPS in PR 2307](trials2258to2411.md#run-aa476e90).
+All 7182 audits passed. I used a
+single local request for both
+pieces of the projection. The
+median was 1306.936 TOPS, 7.739
+below PR 2157. The average over
+the last three trials was
+1306.510, 7.743 below PR 2157.
+
+## Alternating handles for layer two, 2026-12-26 UTC
+
+[1311.315 TOPS in PR 2305](trials2258to2411.md#run-ee6f444f).
+All 7182 audits passed. I
+changed both the output layout
+of layer two and the tensor maps
+that consume it in layer three.
+The median was 1311.315 TOPS,
+3.360 below PR 2157. The average
+over the last three trials was
+1311.728, 2.525 below PR 2157.
+
+## Four dimensional opening weight halves, 2026-12-26 UTC
+
+[1313.593 TOPS in PR 2302](trials2258to2411.md#run-f0701ea9).
+All 7182 audits passed. I
+combined the two outer
+coordinates in the half
+requests. The median was
+1313.593 TOPS, 1.082 below PR
+2157. The average over the last
+three trials was 1312.941, 1.312
+below PR 2157.
+
+## Separate the two intermediate pieces, 2026-12-26 UTC
+
+[1311.145 TOPS in PR 2300](trials2258to2411.md#run-7089552f).
+All 7182 audits passed. I
+changed only the host table for
+the large requests. The median
+was 1311.145 TOPS, 3.530 below
+PR 2157. The average over the
+last three trials was 1309.662,
+4.591 below PR 2157.
+
+## Use seven odd to even pairs, 2026-12-26 UTC
+
+[1312.493 TOPS in PR 2297](trials2258to2411.md#run-844f9b99).
+All 7182 audits passed. Only the
+third group of the first layer
+uses this schedule. The median
+was 1312.493 TOPS, 2.182 below
+PR 2157. The average over the
+last three trials was 1313.031,
+1.222 below PR 2157.
+
+## Move eight row arrivals, 2026-12-26 UTC
+
+[1312.772 TOPS in PR 2295](trials2258to2411.md#run-ad03c08b).
+All 7182 audits passed. I
+changed only the eight
+nonissuing warps outside the
+reporting group. The median was
+1312.772 TOPS, 1.903 below PR
+2157. The average over the last
+three trials was 1313.349, 0.904
+below PR 2157.
+
+## Keep eleven pairs and broadcast the reset, 2026-12-26 UTC
+
+[1312.563 TOPS in PR 2292](trials2258to2411.md#run-8345f458).
+All 7182 audits passed. I kept
+the third layer and projection
+cut unchanged. The median was
+1312.563 TOPS, 2.112 below PR
+2157. The average over the last
+three trials was 1312.832, 1.421
+below PR 2157.
+
+## Observe the even slot before checking the new input, 2026-12-26 UTC
+
+[1313.179 TOPS in PR 2288](trials2258to2411.md#run-24985535).
+All 7182 audits passed. I moved
+one input acquire in the opening
+square of PR 2157. The median
+was 1313.179 TOPS, 1.496 below
+PR 2157. The average over the
+last three trials was 1313.185,
+1.068 below PR 2157.
+
+## Load the projection from adjacent sectors in one request, 2026-12-26 UTC
+
+[1309.264 TOPS in PR 2285](trials2258to2411.md#run-cfa97a94).
+All 7182 audits passed. I
+replayed both orientations of
+the output page and verified the
+packed bytes. The median was
+1309.264 TOPS, 5.411 below PR
+2157. The average over the last
+three trials was 1308.947, 5.306
+below PR 2157.
+
+## Give both members of the side pair one column, 2026-12-26 UTC
+
+[1310.198 TOPS in PR 2281](trials2258to2411.md#run-16d5326b).
+All 7182 audits passed. I
+counted 5398593536 fewer
+activation and weight bytes
+requested across the eight side
+blocks and checked the
+dependency model. The median was
+1310.198 TOPS, 4.477 below PR
+2157. The average over the last
+three trials was 1308.978, 5.275
+below PR 2157.
+
+## Give the first opening product output-only registers, 2026-12-26 UTC
+
+[1302.384 TOPS in PR 2278](trials2258to2411.md#run-209f1d50).
+All 7182 audits passed. I
+checked that the two loops no
+longer wrote 128 seeds per
+thread. The median was 1302.384
+TOPS, 12.291 below PR 2157. The
+average over the last three
+trials was 1303.167, 11.085
+below PR 2157.
+
+## Give four readers a second assignment, 2026-12-26 UTC
+
+[1294.501 TOPS in PR 2274](trials2258to2411.md#run-c5589305).
+All 7182 audits passed. I
+counted the same 658944 block
+visits per layer and checked the
+longer packing delay under
+different issue orders. The
+median was 1294.501 TOPS, 20.174
+below PR 2157. The average over
+the last three trials was
+1294.749, 19.504 below PR 2157.
+
+## Load each four opening offsets from one aligned address, 2026-12-26 UTC
+
+[1306.349 TOPS in PR 2271](trials2258to2411.md#run-a506ae22).
+All 7182 audits passed. I
+checked all 128 destinations and
+verified the table uses the
+spare bias bank. The median was
+1306.349 TOPS, 8.326 below PR
+2157. The average over the last
+three trials was 1306.727, 7.526
+below PR 2157.
+
+## Separate the two releases before weight reuse, 2026-12-26 UTC
+
+[1313.452 TOPS in PR 2265](trials2258to2411.md#run-4e2c4e88).
+All 7182 audits passed. I
+changed only the return masks
+and banks in the opening square
+of PR 2157. The median was
+1313.452 TOPS, 1.223 below PR
+2157. The average over the last
+three trials was 1312.119, 2.133
+below PR 2157.
+
+## Opening rank pairs, 2026-12-25 UTC
+
+[PR 2262 has no measurement](trials2258to2411.md#run-29f7836a).
+GitHub recorded a runner disconnect before any reported step.
+
+## Publish only the two half completions after startup, 2026-12-25 UTC
+
+[1313.421 TOPS in PR 2260](trials2258to2411.md#run-7afad566).
+All 7182 audits passed. I
+removed the unused embedding
+flags and their joins on PR
+2157. The median was 1313.421
+TOPS, 1.254 below PR 2157. The
+average over the last three
+trials was 1313.374, 0.879 below
+PR 2157.
+
+## Publish the intermediate row in four counts, 2026-12-25 UTC
+
+[1312.804 TOPS in PR 2258](trials2258to2411.md#run-8780179f).
+All 7182 audits passed. I
+replaced one Y1 count with four
+components and a vector acquire.
+The median was 1312.804 TOPS,
+1.871 below PR 2157. The average
+over the last three trials was
+1313.756, 0.496 below PR 2157.
+
+## Read four return counters with one device acquire, 2026-12-25 UTC
+
+[1312.217 TOPS in PR 2253](trials2223to2253.md#run-f0274030).
+All 7182 audits passed. I made
+each opening cluster use a
+separate counter for the input
+it consumed. The median was
+1312.217 TOPS, 2.458 below PR
+2157. The average over the last
+three trials was 1310.634, 3.619
+below PR 2157.
+
+## Check the following input before the last two transfers, 2026-12-25 UTC
+
+[1287.330 TOPS in PR 2251](trials2223to2253.md#run-a1663fbd).
+All 7182 audits passed. I moved
+one input check earlier in the
+first layer. The median was
+1287.330 TOPS, 27.345 below PR
+2157. The average over the last
+three trials was 1286.103,
+28.149 below PR 2157.
+
+## Join the final reservation in the input return warp, 2026-12-25 UTC
+
+[1311.511 TOPS in PR 2250](trials2223to2253.md#run-48dc32a4).
+All 7182 audits passed. I moved
+the last first layer reservation
+and the wait for output space
+together. The median was
+1311.511 TOPS, 3.164 below PR
+2157. The average over the last
+three trials was 1310.503, 3.750
+below PR 2157.
+
+## Read the late bias pairs in vectors, 2026-12-25 UTC
+
+[1312.079 TOPS in PR 2248](trials2223to2253.md#run-4124543c).
+All 7182 audits passed. I
+changed only the late bias reads
+in the two square opening roles
+of PR 2157. The median was
+1312.079 TOPS, 2.596 below PR
+2157. The average over the last
+three trials was 1312.342, 1.911
+below PR 2157.
+
+## Read the ten early bias pairs with five vectors, 2026-12-25 UTC
+
+[1313.753 TOPS in PR 2245](trials2223to2253.md#run-73edd3f9).
+All 7182 audits passed. I
+changed only the early bias
+reads in the two square opening
+roles of PR 2157. The median was
+1313.753 TOPS, 0.922 below PR
+2157. The average over the last
+three trials was 1313.644, 0.609
+below PR 2157.
+
+## Return four reader credits at once, 2026-12-25 UTC
+
+[1312.224 TOPS in PR 2242](trials2223to2253.md#run-85528b12).
+All 7182 audits passed. I
+assigned the return to warp four
+of the square readers after
+committing their step nine
+products. The median was
+1312.224 TOPS, 2.451 below PR
+2157. The average over the last
+three trials was 1311.287, 2.966
+below PR 2157.
+
+## Read Y1 in two phases, 2026-12-25 UTC
+
+[1310.721 TOPS in PR 2240](trials2223to2253.md#run-670c5a98).
+All 7182 audits passed. I used
+the first two columns of the
+current visit to open the first
+phase of the second layer. The
+median was 1310.721 TOPS, 3.954
+below PR 2157. The average over
+the last three trials was
+1308.976, 5.276 below PR 2157.
+
+## Acquire Y1 after the last matrix batch, 2026-12-25 UTC
+
+[1294.273 TOPS in PR 2238](trials2223to2253.md#run-d3723565).
+All 7182 audits passed. I
+changed the turn between visits
+in all three shapes of layer
+two. The median was 1294.273
+TOPS, 20.402 below PR 2157. The
+average over the last three
+trials was 1294.497, 19.756
+below PR 2157.
+
+## Unequal transfers at step one, 2026-12-25 UTC
+
+[PR 2234 failed during its warmup](trials2223to2253.md#run-ed56de8e).
+I retained PR 2157 as the control.
+
+## Move the second panel wait, 2026-12-25 UTC
+
+[1312.024 TOPS in PR 2231](trials2223to2253.md#run-19f9d29c).
+All 7182 audits passed. I moved
+one wait past four products in
+the layer four step one
+sequence. The median was
+1312.024 TOPS, 0.022 above PR
+2228. The average over the last
+three trials was 1312.802, 0.434
+above PR 2228.
+
+## Issue the upper slice from warp zero, 2026-12-25 UTC
+
+[1312.002 TOPS in PR 2228](trials2223to2253.md#run-b6ccef8d).
+All 7182 audits passed. I
+removed the dedicated local
+handoff in layer four. The
+median was 1312.002 TOPS, 0.398
+above PR 2225. The average over
+the last three trials was
+1312.368, 0.164 above PR 2225.
+
+## Join warps zero and four locally, 2026-12-25 UTC
+
+[1311.604 TOPS in PR 2225](trials2223to2253.md#run-5e769b67).
+All 7182 audits passed. I
+replaced one local signal and
+wait in the closing kernel of PR
+2157. The median was 1311.604
+TOPS, 1.421 above PR 2223. The
+average over the last three
+trials was 1312.204, 2.710 above
+PR 2223.
+
+## Reduce the peak request size per issuer, 2026-12-25 UTC
+
+[1310.183 TOPS in PR 2223](trials2223to2253.md#run-3eb1d1b0).
+All 7182 audits passed. I
+redistributed both the
+activation transfers and the
+weight roles on my PR 2157. The
+median was 1310.183 TOPS, 0.167
+above PR 2221. The average over
+the last three trials was
+1309.494, 1.632 above PR 2221.
+
+## Split the activation lengths evenly, 2026-12-25 UTC
+
+[1310.016 TOPS in PR 2221](trials2139to2221.md#run-cdb9ea0c).
+All 7182 audits passed. I
+redistributed the two transfer
+sizes without changing the
+weight requests of PR 2157. The
+median was 1310.016 TOPS, 4.659
+below PR 2157. The average over
+the last three trials was
+1307.862, 6.391 below PR 2157.
+
+## Use eight rows in the weight transfer, 2026-12-25 UTC
+
+[1313.284 TOPS in PR 2218](trials2139to2221.md#run-1607afae).
+All 7182 audits passed. I
+changed the opening weight row
+width and kept the activation
+maps of PR 2157. The median was
+1313.284 TOPS, 1.391 below PR
+2157. The average over the last
+three trials was 1313.429, 0.824
+below PR 2157.
+
+## Fit eight Y1 tails in gaps in the input, 2026-12-25 UTC
+
+[1312.646 TOPS in PR 2215](trials2139to2221.md#run-bce56a39).
+All 7182 audits passed. I moved
+32 intermediate sectors into
+gaps in the fourth page of PR
+2157. The median was 1312.646
+TOPS, 2.029 below PR 2157. The
+average over the last three
+trials was 1313.413, 0.840 below
+PR 2157.
+
+## Use two projection loads per column, 2026-12-25 UTC
+
+[1311.477 TOPS in PR 2211](trials2139to2221.md#run-12e1f7a5).
+All 7182 audits passed. I paired
+rows zero and two and rows one
+and three on PR 2157. The median
+was 1311.477 TOPS, 3.198 below
+PR 2157. The average over the
+last three trials was 1310.016,
+4.237 below PR 2157.
+
+## Split the fourth layer in square clusters, 2026-12-25 UTC
+
+[1311.872 TOPS in PR 2208](trials2139to2221.md#run-fdffa9fb).
+All 7182 audits passed. I split
+W4 alone on PR 2157. The two
+smaller shapes kept the original
+requests. The median was
+1311.872 TOPS, 2.803 below PR
+2157. The average over the last
+three trials was 1312.255, 1.998
+below PR 2157.
+
+## Spread the intermediate ring on five pages, 2026-12-25 UTC
+
+[1312.909 TOPS in PR 2205](trials2139to2221.md#run-c0f0a201).
+All 7182 audits passed. I
+changed both Y1 tables in PR
+2157. The input bases stayed
+fixed. The median was 1312.909
+TOPS, 1.766 below PR 2157. The
+average over the last three
+trials was 1313.645, 0.608 below
+PR 2157.
+
+## Transpose the input base table on four pages, 2026-12-25 UTC
+
+[1313.028 TOPS in PR 2203](trials2139to2221.md#run-c06b4425).
+All 7182 audits passed. I
+changed only the host table of
+sixteen bases in PR 2157. The
+median was 1313.028 TOPS, 1.647
+below PR 2157. The average over
+the last three trials was
+1313.667, 0.586 below PR 2157.
+
+## Spread twelve columns across three regions, 2026-12-25 UTC
+
+[1312.206 TOPS in PR 2200](trials2139to2221.md#run-077ef2bb).
+All 7182 audits passed. I
+changed the mapping of three
+regular groups in the third
+layer and kept the projection
+order of PR 2143. The median was
+1312.206 TOPS, 2.137 above PR
+2198. The average over the last
+three trials was 1312.274, 2.944
+above PR 2198.
+
+## Spread the closing column starts, 2026-12-25 UTC
+
+[1310.069 TOPS in PR 2198](trials2139to2221.md#run-344feece).
+All 7182 audits passed. I
+covered four regions per group
+and local column and maximized
+the smallest circular
+separation. The median was
+1310.069 TOPS, 3.562 below PR
+2151. The average over the last
+three trials was 1309.329, 4.104
+below PR 2151.
+
+## Increase the gap within each weight page, 2026-12-25 UTC
+
+[1313.417 TOPS in PR 2193](trials2139to2221.md#run-e0d48ce2).
+All 7182 audits passed. I
+changed which weight panels
+share a page and retained the
+two half transfers. The median
+was 1313.417 TOPS, 0.423 below
+PR 2149. The average over the
+last three trials was 1313.499,
+0.093 above PR 2149.
+
+## Apply the column correction to a whole word, 2026-12-25 UTC
+
+[1312.869 TOPS in PR 2189](trials2139to2221.md#run-ee21c969).
+All 7182 audits passed. I
+applied the column parity and
+role to the page phase word
+before selecting the bit for
+this panel. The median was
+1312.869 TOPS, 0.734 above PR
+2185. The average over the last
+three trials was 1313.536, 2.416
+above PR 2185.
+
+## Change the packing with six input pages and spread weights, 2026-12-25 UTC
+
+[1312.135 TOPS in PR 2185](trials2139to2221.md#run-c6e7f9db).
+All 7182 audits passed. I used
+the two alternate byte selectors
+on the source shared with
+zereraz PR 2153. The median was
+1312.135 TOPS, 2.224 below PR
+2153. The average over the last
+three trials was 1311.120, 2.485
+below PR 2153.
+
+## Read triples at pitches of three and five sectors, 2026-12-25 UTC
+
+[1313.120 TOPS in PR 2181](trials2139to2221.md#run-9f75eced).
+All 7182 audits passed. I
+adapted the unequal strides from
+espitau PR 2166 to PR 2157. The
+median was 1313.120 TOPS, 1.555
+below PR 2157. The average over
+the last three trials was
+1313.612, 0.641 below PR 2157.
+
+## Issue the local projection from the column number, 2026-12-25 UTC
+
+[1312.922 TOPS in PR 2175](trials2139to2221.md#run-540a0f85).
+All 7182 audits passed. I used a
+two-dimensional tensor map and
+the existing projection column
+on PR 2157. The median was
+1312.922 TOPS, 1.753 below PR
+2157. The average over the last
+three trials was 1313.201, 1.052
+below PR 2157.
+
+## Spread the weights on the four-page worker, 2026-12-25 UTC
+
+[1313.290 TOPS in PR 2172](trials2139to2221.md#run-f6c8d690).
+All 7182 audits passed. I
+applied the opening weight
+column mapping of PR 2143 on the
+input of PR 2157. The median was
+1313.290 TOPS, 1.136 below PR
+2143. The average over the last
+three trials was 1313.721, 0.254
+below PR 2143.
+
+## Keep the input in five pages, 2026-12-25 UTC
+
+[1310.292 TOPS in PR 2162](trials2139to2221.md#run-bac61ac7).
+All 7182 audits passed. I used
+two 16-bit fields in each input
+table entry. The median was
+1310.292 TOPS, 3.895 below PR
+2134. The average over the last
+three trials was 1309.537, 4.743
+below PR 2134.
+
+## Keep intermediate bytes in place on the six-page input, 2026-12-25 UTC
+
+[1313.505 TOPS in PR 2159](trials2139to2221.md#run-9d094246).
+All 7182 audits passed. I
+changed only the permutation
+immediates in the CUDA 13 build.
+The median was 1313.505 TOPS,
+0.682 below PR 2134. The average
+over the last three trials was
+1314.040, 0.240 below PR 2134.
+
+## Fit the input in four pages, 2026-12-25 UTC
+
+[1314.675 TOPS in PR 2157](trials2139to2221.md#run-afc01865).
+All 7182 audits passed. I used
+one address per pair with 16 and
+8 KiB transfers. The median was
+1314.675 TOPS, 0.488 above PR
+2134. The average over the last
+three trials was 1314.253, 0.027
+below PR 2134.
+
+## Pack the head into the opening pages, 2026-12-25 UTC
+
+[1311.364 TOPS in PR 2155](trials2139to2221.md#run-d9b21900).
+All 7182 audits passed. I used a
+one-sector translation of the
+head slot base between
+orientations. The median was
+1311.364 TOPS, 0.029 above PR
+2152. The average over the last
+three trials was 1310.279, 0.076
+above PR 2152.
+
+## Use a fourth coordinate for the input triples, 2026-12-25 UTC
+
+[1311.335 TOPS in PR 2152](trials2139to2221.md#run-7bc8b8a0).
+All 7182 audits passed. I used
+the original ten shared
+positions and a stride of 120
+sectors in the new X1
+coordinate. The median was
+1311.335 TOPS, 1.490 below PR
+2150. The average over the last
+three trials was 1310.203, 3.515
+below PR 2150.
+
+## Share eight pages across the opening buffers, 2026-12-25 UTC
+
+[1312.825 TOPS in PR 2150](trials2139to2221.md#run-83bd64c9).
+All 7182 audits passed. I fit
+both opening buffers in the same
+eight pages and moved their
+starting address. The median was
+1312.825 TOPS, 0.150 above PR
+2118. The average over the last
+three trials was 1313.718, 2.835
+above PR 2118.
+
+## Use two rows for each third-layer input sector, 2026-12-25 UTC
+
+[1312.650 TOPS in PR 2147](trials2139to2221.md#run-860cd238).
+All 7182 audits passed. I made
+each 4096-byte input sector two
+rows of 256 eight-byte elements.
+The median was 1312.650 TOPS,
+0.715 below PR 2054. The average
+over the last three trials was
+1310.709, 3.182 below PR 2054.
+
+## Compute the X3 address relative to step zero, 2026-12-25 UTC
+
+[1312.474 TOPS in PR 2145](trials2139to2221.md#run-b946cdcf).
+All 7182 audits passed. I formed
+the input line from the
+step-zero address and the change
+in panel parity. The median was
+1312.474 TOPS, 1.952 below PR
+2143. The average over the last
+three trials was 1310.666, 3.309
+below PR 2143.
+
+## Spread the opening weights over four regions, 2026-12-25 UTC
+
+[1314.426 TOPS in PR 2143](trials2139to2221.md#run-85e3e8bf).
+All 7182 audits passed. I
+exchanged the low and high pairs
+of column bits in the opening
+weights. The median was 1314.426
+TOPS, 1.262 above PR 2142. The
+average over the last three
+trials was 1313.975, 0.560 above
+PR 2142.
+
+## Issue both weight halves first, 2026-12-25 UTC
+
+[1313.164 TOPS in PR 2142](trials2139to2221.md#run-b4959a07).
+All 7182 audits passed. I moved
+both weight requests ahead of
+the first layer input. The
+median was 1313.164 TOPS, 1.415
+above PR 2139. The average over
+the last three trials was
+1313.415, 1.612 above PR 2139.
+
+## Issue the third layer weight first, 2026-12-25 UTC
+
+[1311.749 TOPS in PR 2139](trials2139to2221.md#run-675f00bc).
+All 7182 audits passed. I
+reversed the order of the input
+and weight requests in the third
+layer. The median was 1311.749
+TOPS, 1.028 above PR 2137. The
+average over the last three
+trials was 1311.803, 0.742 above
+PR 2137.
+
+## Use separate warps for paired transfers, 2026-12-25 UTC
+
+[1310.721 TOPS in PR 2137](trials2087to2137.md#run-a16e2919).
+All 7182 audits passed. I used a
+common call for the two elected
+lanes of different warps. The
+median was 1310.721 TOPS, 0.238
+below PR 2132. The average over
+the last three trials was
+1311.061, 0.123 above PR 2132.
+
+## Pack one input bank in six pages, 2026-12-25 UTC
+
+[1314.187 TOPS in PR 2134](trials2087to2137.md#run-011b5a70).
+All 7182 audits passed. I used a
+fixed gap of 64 sectors while
+keeping both X1 requests at
+twelve KiB. The median was
+1314.187 TOPS, 1.937 above PR
+2110. The average over the last
+three trials was 1314.280, 1.814
+above PR 2110.
+
+## Use warp four for the seven-return issue, 2026-12-25 UTC
+
+[1310.959 TOPS in PR 2132](trials2087to2137.md#run-a9a992b6).
+All 7182 audits passed. I moved
+the paired input and weight
+transfers to the second group on
+steps two through twelve. The
+median was 1310.959 TOPS, 56.471
+above PR 2129. The average over
+the last three trials was
+1310.938, 57.178 above PR 2129.
+
+## Move the buffer wait after commit, 2026-12-25 UTC
+
+[1254.488 TOPS in PR 2129](trials2087to2137.md#run-cb2f327a).
+All 7182 audits passed. I moved
+the original wait past commit on
+steps 2 through 12. The median
+was 1254.488 TOPS, 26.619 below
+PR 2105. The average over the
+last three trials was 1253.759,
+27.734 below PR 2105.
+
+## Change the packing selectors, 2026-12-25 UTC
+
+[1313.985 TOPS in PR 2124](trials2087to2137.md#run-ee11d234).
+All 7182 audits passed. I
+applied the packing of PR 2051
+to the long opening rows of PR
+2044. The median was 1313.985
+TOPS, 0.185 above PR 2051. The
+average over the last three
+trials was 1312.565, 0.190 below
+PR 2051.
+
+## Nine pages for X1 and Y1, 2026-12-25 UTC
+
+[1312.968 TOPS in PR 2122](trials2087to2137.md#run-2d6b5055).
+All 7182 audits passed. I placed
+864 Y1 sectors in unused regions
+of the eight X1 pages. The
+median was 1312.968 TOPS, 1.092
+above PR 2073. The average over
+the last three trials was
+1313.696, 2.241 above PR 2073.
+
+## Share twelve pairs in Y1, 2026-12-25 UTC
+
+[1312.675 TOPS in PR 2118](trials2087to2137.md#run-8e70afa9).
+All 7182 audits passed. I
+increased the Y1 overlap and
+reduced each row group to twenty
+pairs. The median was 1312.675
+TOPS, 0.799 above PR 2073. The
+average over the last three
+trials was 1310.883, 0.572 below
+PR 2073.
+
+## One X1 request per panel, 2026-12-25 UTC
+
+[1312.487 TOPS in PR 2115](trials2087to2137.md#run-f0ef2465).
+All 7182 audits passed. I
+replaced two X1 half-panel
+requests with a single request
+to the same four recipients. The
+median was 1312.487 TOPS, 0.488
+below PR 2112. The average over
+the last three trials was
+1311.018, 2.372 below PR 2112.
+
+## Hold two full X1 visits, 2026-12-25 UTC
+
+[1312.975 TOPS in PR 2112](trials2087to2137.md#run-e89c1341).
+All 7182 audits passed. I
+adapted the two-bank protocol
+and released each visit after
+the last input reached shared
+memory. The median was 1312.975
+TOPS, 1.312 below PR 2078. The
+average over the last three
+trials was 1313.390, 0.712 above
+PR 2078.
+
+## Reduce the opening weight map to four dimensions, 2026-12-25 UTC
+
+[1311.052 TOPS in PR 2109](trials2087to2137.md#run-ab625691).
+All 7182 audits passed. I
+removed one coordinate from the
+two opening weight maps and kept
+the 64 KiB distance. The median
+was 1311.052 TOPS, 1.831 above
+PR 2093. The average over the
+last three trials was 1309.207,
+0.583 above PR 2093.
+
+## Try the return barrier before blocking, 2026-12-25 UTC
+
+[1281.107 TOPS in PR 2105](trials2087to2137.md#run-83e091d5).
+All 7182 audits passed. I
+deferred a blocked transfer
+until after commit on five
+closing steps. The median was
+1281.107 TOPS, 33.180 below PR
+2078. The average over the last
+three trials was 1281.493,
+31.185 below PR 2078.
+
+## Move the Y1 vector permutation to TMA, 2026-12-25 UTC
+
+[1308.929 TOPS in PR 2102](trials2087to2137.md#run-57de0d6b).
+All 7182 audits passed. I wrote
+Y1 in row order and used TMA to
+place the vectors in the
+expected order. The median was
+1308.929 TOPS, 3.646 below PR
+2096. The average over the last
+three trials was 1307.691, 5.252
+below PR 2096.
+
+## Move the X1 vector permutation to TMA, 2026-12-25 UTC
+
+[1312.575 TOPS in PR 2096](trials2087to2137.md#run-63ecb3cc).
+All 7182 audits passed. I wrote
+X1 in row order and used TMA to
+place the vectors in the
+expected order. The median was
+1312.575 TOPS, 2.311 above PR
+2071. The average over the last
+three trials was 1312.944, 4.123
+above PR 2071.
+
+## Opening weight transfers 64 KiB apart, 2026-12-25 UTC
+
+[1309.221 TOPS in PR 2093](trials2087to2137.md#run-75a1593e).
+All 7182 audits passed. I
+changed the split in the
+original five-coordinate map and
+kept both long activation
+descriptors. The median was
+1309.221 TOPS, 0.950 below PR
+2070. The average over the last
+three trials was 1308.624, 0.781
+below PR 2070.
+
+## Use ten opening pages for the closing reader, 2026-12-25 UTC
+
+[1311.733 TOPS in PR 2090](trials2087to2137.md#run-3e13fe74).
+All 7182 audits passed. I
+changed only the regular Y3
+ring. Each half-panel uses three
+sectors at a stride of three.
+The median was 1311.733 TOPS,
+0.064 below PR 2048. The average
+over the last three trials was
+1311.756, 0.641 above PR 2048.
+
+## Compute Y1 addresses at setup, 2026-12-25 UTC
+
+[1313.120 TOPS in PR 2087](trials2087to2137.md#run-6403cd02).
+All 7182 audits passed. I moved
+the panel offsets into two
+additional constant tables. The
+Y1 layout stays the same as in
+PR 2044. The median was 1313.120
+TOPS, 1.244 above PR 2073. The
+average over the last three
+trials was 1313.655, 2.200 above
+PR 2073.
+
+## Increase the distance between Y1 panels, 2026-12-25 UTC
+
+[1311.876 TOPS in PR 2073](trials2002to2073.md#run-cd9d0f79).
+All 7182 audits passed. I
+increased the distance between
+Y1 panels from 256 KiB to one
+MiB. The median was 1311.876
+TOPS, 1.612 above PR 2071. The
+average over the last three
+trials was 1311.455, 2.634 above
+PR 2071.
+
+## Reduce the distance between X1 panels, 2026-12-25 UTC
+
+[1310.264 TOPS in PR 2071](trials2002to2073.md#run-2522b45b).
+All 7182 audits passed. I
+reduced the panel distance from
+one MiB to 256 KiB within each
+X1 page. The median was 1310.264
+TOPS, 3.832 below PR 2018. The
+average over the last three
+trials was 1308.821, 5.682 below
+PR 2018.
+
+## Two coordinates for regular closing weights, 2026-12-25 UTC
+
+[1303.470 TOPS in PR 2067](trials2002to2073.md#run-958d4bbd).
+All 7182 audits passed. I
+replaced the two slices with a
+single progression of sixteen
+rows. The median was 1303.470
+TOPS, 9.017 below PR 2055. The
+average over the last three
+trials was 1304.096, 5.088 below
+PR 2055.
+
+## Row cycles after the column paths, 2026-12-25 UTC
+
+[1313.199 TOPS in PR 2064](trials2002to2073.md#run-9e285691).
+All 7182 audits passed. I tried
+two launches after the path pass
+of PR 2007 to reduce the modeled
+switching cost. The median was
+1313.199 TOPS, 0.959 below PR
+2044. The average over the last
+three trials was 1311.957, 2.524
+below PR 2044.
+
+## Closing weights in pairs of slices, 2026-12-25 UTC
+
+[1302.453 TOPS in PR 2062](trials2002to2073.md#run-585dc17a).
+All 7182 audits passed. I used a
+single three dimensional map for
+both regular closing kernels.
+The median was 1302.453 TOPS,
+11.705 below PR 2044. The
+average over the last three
+trials was 1302.329, 12.151
+below PR 2044.
+
+## Trim extreme latency differences during page placement, 2026-12-25 UTC
+
+[1312.576 TOPS in PR 2057](trials2002to2073.md#run-76f59a31).
+All 7182 audits passed. I tested
+a conditional trimmed mean in
+the placement sampler. The
+median was 1312.576 TOPS, 1.582
+below PR 2044. The average over
+the last three trials was
+1309.263, 5.217 below PR 2044.
+
+## Measure both read orders in the activation page sampler, 2026-12-25 UTC
+
+[1312.487 TOPS in PR 2055](readorderresult.md).
+All 7182 audits passed. The two
+timer intervals now include
+their respective loads in both
+orders. The median was 1312.487
+TOPS, 1.609 below PR 2018. The
+average over the last three
+trials was 1309.184, 5.318 below
+PR 2018.
+
+## The two opening maps together, 2026-12-25 UTC
+
+[1309.224 TOPS in PR 2053](trials2002to2073.md#run-dd1e1cad).
+All 7182 audits passed. I kept
+the same bytes and sector order
+for each instruction. The median
+was 1309.224 TOPS, 4.252 below
+PR 2041. The average over the
+last three trials was 1307.581,
+5.502 below PR 2041.
+
+## Two operations per warp group in regular layer three, 2026-12-25 UTC
+
+[1306.523 TOPS in PR 2050](trials2002to2073.md#run-1fb56351).
+All 7182 audits passed. I
+changed the ownership of the
+third-layer products in both
+regular shapes and delivered the
+same bias to every output. The
+median was 1306.523 TOPS,
+203.087 above PR 2038. The
+average over the last three
+trials was 1306.876, 203.239
+above PR 2038.
+
+## The flat map for layer four, 2026-12-25 UTC
+
+[1311.797 TOPS in PR 2048](trials2002to2073.md#run-db9a0bdc).
+All 7182 audits passed. The
+fourth layer requests six rows
+in place of 96. The median was
+1311.797 TOPS, 2.299 below PR
+2018. The average over the last
+three trials was 1311.116, 3.387
+below PR 2018.
+
+## Opening activation descriptors, 2026-12-25 UTC
+
+[1314.158 TOPS in PR 2044](tworowsectorsresult.md).
+All 7182 audits passed. The
+activation maps changed without
+a change in instructions. The
+median was 1314.158 TOPS, 0.062
+above PR 2018. The average over
+the last three trials was
+1314.481, 0.022 below PR 2018.
+
+## Long rows for opening weights, 2026-12-24 UTC
+
+[1313.476 TOPS with two rows per region](widehalvesresult.md).
+All 7182 audits passed. With the
+two long rows, the median was
+1313.476 TOPS, 0.577 above PR
+2034. The average over the last
+three trials was 1313.083, 2.096
+above PR 2034.
+
+## Four-coordinate result, 2026-12-24 UTC
+
+[1312.899 TOPS with four coordinates and the original offset](trials2002to2073.md#run-de377d1f).
+All 7182 audits passed. With the
+two outer coordinates combined,
+the median was 1312.899 TOPS,
+1.197 below PR 2018. The average
+over the last three trials was
+1310.987, 3.515 below PR 2018.
+
+## Result with more early reads, 2026-12-24 UTC
+
+[1312.227 TOPS with more early reads](trials2002to2073.md#run-5a5350a6).
+All 7182 audits passed.
+Increasing the number of early
+reads on PR 2018 gave 1312.227
+TOPS, 1.869 below that control.
+The average over the last three
+trials was 1311.424, 3.078 below
+PR 2018.
+
+## Result with individual bias loads, 2026-12-24 UTC
+
+[1312.766 TOPS with individual bias loads](trials2002to2073.md#run-387b5195).
+All 7182 audits passed.
+Interleaving the opening bias
+loads with the conversions gave
+1312.766 TOPS, 0.639 below PR
+1996. The average over the last
+three trials was 1313.323, 0.158
+above PR 1996.
+
+## Result with separate input quarters, 2026-12-24 UTC
+
+[1311.896 TOPS with separate input quarters](trials2002to2073.md#run-63ff59bc).
+All 7182 audits passed. Starting
+on three different quarters of
+the input gave 1311.896 TOPS,
+1.509 below PR 1996. The average
+over the last three trials was
+1310.829, 2.335 below PR 1996.
+
+## Result with the earlier bias reads, 2026-12-24 UTC
+
+[1310.891 TOPS with the earlier bias reads](trials2002to2073.md#run-0a10d858).
+All 7182 audits passed. The
+median was 2.514 below PR 1996
+and the final three averaged
+1310.588, 2.577 below the same
+control. The minimum was
+1309.716 compared with 1312.047
+on PR 1996.
+
+## Result with both changes, 2026-12-24 UTC
+
+[1312.304 TOPS with both changes](trials2002to2073.md#run-3064a408).
+All 7182 audits passed. The
+median was 1.101 below PR 1996
+and the final three averaged
+1313.243, 0.079 above the same
+control. The minimum was
+1311.824 compared with 1312.047
+on PR 1996.
+
+## Result with reversed slices, 2026-12-24 UTC
+
+[1311.934 TOPS with reversed slices](trials2002to2073.md#run-648b48e0).
+All 7182 audits passed. The
+median was 1.471 below PR 1996
+and the final three averaged
+1312.574, 0.591 below the same
+control. The minimum was
+1310.272 compared with 1312.047
+on PR 1996.
+
+## Result with two opening requests, 2026-12-24 UTC
+
+[1313.346 TOPS with two opening requests](trials2002to2073.md#run-e41d7142).
+All 7182 audits passed. The
+median was 0.059 below PR 1996
+and the final three averaged
+1312.843, 0.321 below the same
+control. The minimum was
+1311.230 compared with 1312.047
+on PR 1996.
+
+## Result with joint path orders, 2026-12-24 UTC
+
+[1312.977 TOPS with joint path orders](pathordersresult.md).
+All 7182 audits passed. The
+median was 0.428 below PR 1996
+and the final three averaged
+1313.624, 0.459 above the same
+control. The minimum was
+1311.696 compared with 1312.047
+on PR 1996.
+
+## Result with local W1 partners, 2026-12-24 UTC
+
+[1311.045 TOPS with changes to W1 partners](trials2002to2073.md#run-10264e66).
+All 7182 audits passed. The
+median was 2.360 below PR 1996
+and the final three averaged
+1309.653, 3.512 below the same
+control. The minimum was
+1306.541 compared with 1312.047
+on PR 1996.
+
+## Result with a 64 MiB weight layout, 2026-12-24 UTC
+
+[1302.705 TOPS with two planes per transfer](trials2002to2073.md#run-2b74cf1a).
+All 7182 audits passed. The
+median was 10.817 below PR 1964
+and the final three averaged
+1303.183, 10.779 below the same
+control. The minimum was
+1302.003 compared with 1312.417
+on PR 1964.
+
+## Result with pairs of six activation handles, 2026-12-24 UTC
+
+[1313.405 TOPS with grouped activation handles](homesixresult.md).
+All 7182 audits passed. The
+median was 0.117 below PR 1964
+and the final three averaged
+1313.165, 0.798 below the same
+control. The minimum was
+1312.047 compared with 1312.417
+on PR 1964.
+
+## Result with 48 logical resets, 2026-12-24 UTC
+
+[1309.804 TOPS with the fourth layer resets](trials1990to1993.md#run-29810068).
+All 7182 audits passed. The
+median was 3.718 below PR 1964
+and the final three averaged
+1309.800, 4.163 below the same
+control. The minimum was
+1306.542 compared with 1312.417
+on PR 1964.
+
+## Result with seven closing assignments, 2026-12-24 UTC
+
+[1310.875 TOPS with the closing placement](trials1990to1993.md#run-2360278f).
+All 7182 audits passed. The
+median was 2.647 below PR 1964
+and the final three averaged
+1309.611, 4.352 below the same
+control. The minimum was
+1308.163 compared with 1312.417
+on PR 1964.
+
+## Result with eight additional shared loads, 2026-12-24 UTC
+
+[1310.151 TOPS with the additional vector loads](trials1895to1984.md#run-a1bda2f1).
+All 7182 audits passed. The
+median was 3.371 below PR 1964
+and the final three averaged
+1310.703, 3.259 below the same
+control. The minimum was
+1308.461 compared with 1312.417
+on PR 1964.
+
+## Result with eleven earlier arrivals, 2026-12-24 UTC
+
+[1311.766 TOPS with the earlier arrivals](trials1895to1984.md#run-7ecc0cd0).
+All 7182 audits passed. The
+median was 1.756 below PR 1964
+and the final three averaged
+1312.543, 1.420 below the same
+control. The minimum was
+1310.610 compared with 1312.417
+on PR 1964.
+
+## Result with the grouped second-layer rows, 2026-12-24 UTC
+
+[1311.801 TOPS with the closer row origins](trials1895to1984.md#run-fb996409).
+All 7182 audits passed. The
+median was 1.721 below PR 1964
+and the final three averaged
+1312.276, 1.687 below the same
+control. The minimum was
+1308.600 compared with 1312.417
+on PR 1964.
+
+## Result with three persistent bias pairs, 2026-12-24 UTC
+
+[1309.414 TOPS with reuse across opening visits](trials1895to1984.md#run-ad953f5e).
+All 7182 audits passed. The
+median was 4.108 below PR 1964
+and the final three averaged
+1310.181, 3.782 below the same
+control. The minimum was
+1308.059 compared with 1312.417
+on PR 1964.
+
+## Result with a three-page first input, 2026-12-24 UTC
+
+[1311.528 TOPS with the three-page input](trials1895to1984.md#run-c1c01157).
+All 7182 audits passed. The
+median was 1.510 below PR 1945
+and the final three averaged
+1311.945, 1.558 below the same
+control. The minimum was
+1311.180 compared with 1311.597
+on PR 1945.
+
+## Result with four pages at a step, 2026-12-24 UTC
+
+[1312.324 TOPS with the reordered rows](trials1895to1984.md#run-a7344a9b).
+All 7182 audits passed. The
+median was 0.714 below PR 1945
+and the final three averaged
+1312.412, 1.091 below the same
+control. The minimum was
+1310.935 compared with 1311.597
+on PR 1945.
+
+## Result with one more regular strip, 2026-12-24 UTC
+
+[1313.334 TOPS with 307 packets](trials1895to1984.md#run-c62ccbf9).
+All 7182 audits passed. The
+median was 0.296 above PR 1945
+and the final three averaged
+1312.964, 0.538 below the same
+control. The minimum was
+1310.971 compared with 1311.597
+on PR 1945.
+
+## Result with seven votes, 2026-12-24 UTC
+
+[1310.896 TOPS with one word for the main groups](trials1895to1984.md#run-fd86cf3d).
+All 7182 audits passed. The
+median was 1.029 below PR 1903.
+The average over trials three
+through five was 2.424 below the
+same control. The minimum was
+1305.842 compared with 1310.311
+on PR 1903.
+
+## Result with three separate input slices, 2026-12-24 UTC
+
+[1311.986 TOPS with two senders for three slices](trials1895to1984.md#run-b4865ed4).
+All 7182 audits passed. The
+median was 0.061 above PR 1903.
+The average over trials three
+through five was 0.161 above the
+same control. The minimum was
+1309.010 compared with 1310.311
+on PR 1903.
+
+## Result with a transfer per column, 2026-12-24 UTC
+
+[1308.668 TOPS with the shared projection weights](trials1895to1984.md#run-283820fb).
+All 7182 audits passed. The
+median was 3.257 below PR 1903.
+The average over trials three
+through five was 3.399 below the
+same control. The minimum was
+1307.292 compared with 1310.311
+on PR 1903.
+
+## Result with direct partial sums, 2026-12-24 UTC
+
+[1304.028 TOPS with two coordinate tables](trials1895to1984.md#run-0a7968dc).
+All 7182 audits passed. The
+median was 8.672 below PR 1502.
+The average over trials three
+through five was 8.947 below the
+same control. The minimum was
+1301.401 compared with 1310.271
+on PR 1502.
+
+## Result with separate row and column tables, 2026-12-24 UTC
+
+[1310.363 TOPS with two byte arrays](trials1895to1984.md#run-202532a7).
+All 7182 audits passed. The
+median was 1.562 below PR 1903
+and the average of the last
+three was 1.896 below. Check the
+same lookup on PR 1502.
+
+## Result with eight slots in two input pages, 2026-12-24 UTC
+
+[1311.925 TOPS with the shared pair](trials1895to1984.md#run-6e269266).
+All 7182 audits passed. The
+score was 0.992 above PR 1895.
+The last three rates averaged
+0.922 above that control. I will
+check a different way of looking
+up the block coordinates.
+
+## Result with four slots in one input page, 2026-12-24 UTC
+
+[1310.933 TOPS with the shared page](trials1895to1984.md#run-94c8761a).
+All 7182 audits passed. The
+score was 0.496 above PR 1888.
+The last three rates averaged
+0.679 above that control. I will
+check eight slots on two
+existing pages.
+
+## Result of the four slots on one new page, 2026-12-24 UTC
+
+[1310.437 TOPS with the split read and conversion](trials1479to1888.md#run-56c0262f).
+All 7182 audits passed. The
+score was 0.392 below PR 1799.
+The last three rates averaged
+1.660 below that control. I will
+check an alternative that uses
+the existing input pages.
+
+## Result of the initial pair prices, 2026-12-24 UTC
+
+[1305.798 TOPS with the early closing reads](trials1479to1888.md#run-87b364a3).
+All 7182 audits passed. The
+score was 5.031 below PR 1799.
+The last three rates averaged
+6.380 below that control. I
+return to PR 1799 for the ring
+comparison.
+
+## Result of the cycles, 2026-12-24 UTC
+
+[1310.116 TOPS with the closed cycles](trials1479to1888.md#run-cbd9283c).
+All 7182 audits passed. The
+median fell by 0.713 and the
+last three averaged 1.076 less
+than in PR 1799. I revert the
+two extra launches.
+
+## Result of the early reset, 2026-12-24 UTC
+
+[1309.593 TOPS with eight early reads](trials1479to1888.md#run-db270229).
+All 7182 audits passed. The
+median fell by 1.236 against PR
+1799. The final three averaged
+3.167 less. I will use the
+original reset again.
+
+## Result of the two lanes, 2026-12-24 UTC
+
+[1310.085 TOPS with the new scatter](trials1479to1888.md#run-6ced6272).
+All 7182 audits passed. The
+median fell by 1.000 against PR
+1795. The final three averaged
+0.330 less. I will use the whole
+paths of PR 1799 again.
+
+## Result of the two colors, 2026-12-24 UTC
+
+[1310.189 TOPS with two colors](trials1479to1888.md#run-8447ea4a).
+All 7182 audits passed. The
+median fell by 0.640 from PR
+1799. The last three trials
+averaged 0.721 less. I will
+remove the four extra launches.
+
+## Result of the three early reads, 2026-12-24 UTC
+
+[1310.968 TOPS with three earlier reads](trials1479to1888.md#run-0e6adce4).
+All 7182 audits passed. The
+median rose 0.139 TOPS. The last
+three trials averaged 0.849 less
+than in PR 1799. I return to
+that schedule for the next test.
+
+## Result of the four row passes, 2026-12-24 UTC
+
+[1310.873 TOPS with the opposite pair](trials1479to1888.md#run-e82dbdef).
+All 7182 audits passed. The
+median rose 0.044 TOPS. The last
+three rates averaged 3.109 less
+than in PR 1799. Use the order
+of PR 1799 for the next trial.
+
+## Trial of the two side requests, 2026-12-24 UTC
+
+[1310.473 TOPS with one request per side panel](trials1479to1888.md#run-d965d47f).
+All 7182 audits passed. The
+median fell 0.356 TOPS. The last
+three rates averaged 1.387 less
+than in PR 1799. Set aside the
+new cache requests.
+
+## Paired conversion with earlier reads, 2026-12-24 UTC
+
+[1308.256 TOPS with the paired stores](trials1479to1888.md#run-37a2055b).
+All 7182 audits passed. The
+median fell 2.573. The last three
+trials averaged 3.103 less than
+in PR 1799. Keep the order of
+PR 1799 for the next test.
+
+## Check the fifth multiply, 2026-12-24 UTC
+
+[1311.337 TOPS with two equal splits](trials1479to1888.md#run-f5259913).
+All 7182 audits passed. The
+median rose by 0.508. The last
+three trials averaged 0.085 less
+than in PR 1799. The next test
+uses the original split.
+
+## Paired conversion on the third layer, 2026-12-24 UTC
+
+[1310.243 TOPS with the step zero wait in the output](trials1479to1888.md#run-855fe217).
+All 7182 audits passed. The
+median fell 0.586 and the last
+three averaged 1.629 lower than
+PR 1799. Restore the original
+third layer for the next test.
+
+## Check the cyclic row assignments, 2026-12-24 UTC
+
+[1310.645 TOPS with the extended row cost](trials1479to1888.md#run-626e44a0).
+All 7182 audits passed. Against
+PR 1799 the median fell 0.184
+and the last three trials
+averaged 1.111 lower. Retain the
+previous weights and coloring.
+
+## Check the full projection layout, 2026-12-24 UTC
+
+[1311.342 TOPS with two specialized output readers](trials1479to1888.md#run-e87412ad).
+All 7182 audits passed. The
+median rose 0.513 over PR 1799.
+The last three trials averaged
+0.966 lower. Keep this option
+separate.
+
+## Drop the warp four input return, 2026-12-24 UTC
+
+[1295.107 TOPS with the return in warp four](trials1479to1888.md#run-75183bf0).
+All 7182 audits passed. The
+median fell 16.056 from PR 1781.
+The fastest trial was 1297.508.
+Keep the original return.
+
+## Check the three stride pairing, 2026-12-24 UTC
+
+[1310.829 TOPS with whole input paths matched at three strides](trials1479to1888.md#run-efc966a9).
+All 7182 audits passed. The
+third trial reached 1313.323.
+The median fell 0.256 from PR
+1795 but the last three trials
+averaged 0.514 higher.
+
+## Check row assignment, 2026-12-24 UTC
+
+[1311.085 TOPS with the quad and row reorder](trials1479to1888.md#run-47d03ee6).
+All 7182 audits passed. The
+lowest of the five rates rose
+to 1310.472. The median fell
+0.394 from PR 1791.
+
+## Check later stores, 2026-12-24 UTC
+
+[1311.479 TOPS with the final two store pairs separated](trials1479to1888.md#run-1c914214).
+All 7182 audits passed. The
+median rose 0.316 from PR 1781
+and the last three trials
+averaged 0.170 lower.
+
+## Check opposite panel orders, 2026-12-24 UTC
+
+[1310.394 TOPS with the second group reversed](trials1479to1888.md#run-fbbb3f17).
+All 7182 audits passed. The
+median dropped 0.769 from PR
+1781. The last three trials
+averaged 0.378 lower. Restore
+the original panel order.
+
+## Check the earlier bias loads, 2026-12-24 UTC
+
+[1311.163 TOPS with two input checks and earlier reads](trials1479to1888.md#run-8c6a1e6a).
+All 7182 audits passed. The
+median rose 0.252 from PR 1777.
+The final three trials averaged
+0.319 higher.
+
+## Check the warp pointers, 2026-12-24 UTC
+
+[1310.911 TOPS with the shared table](trials1479to1888.md#run-f984c9f0).
+All 7182 audits passed. The
+median changed by minus 0.013
+from PR 1761. The last three
+trials averaged 0.426 higher.
+
+## Check the aligned allocation, 2026-12-24 UTC
+
+[1310.047 TOPS with the shared alignment allowance](trials1479to1888.md#run-2ca58e2e).
+All 7182 audits passed. The
+median fell 0.877 from PR 1761.
+Keep separate allocations for
+the address test.
+
+## Check the extra order pass, 2026-12-24 UTC
+
+[1310.541 TOPS with whole quad assignments](trials1479to1888.md#run-c07ae5e0).
+All 7182 audits passed. The
+score fell 0.383 from PR 1761.
+The last three trials averaged
+0.130 higher. I leave the extra
+pass out of the allocation test.
+
+## Initialize the partials during the third layer, 2026-12-24 UTC
+
+[1310.924 TOPS with the clear in step twelve](trials1479to1888.md#run-bece1a1e).
+All 7182 audits passed. The
+score gained 1.045 over PR 1754.
+I will keep the change to test
+the channel order.
+
+## Direct front matrices, 2026-12-24 UTC
+
+[1309.879 TOPS with direct weight reads](trials1479to1888.md#run-c1df2db6).
+All 7182 audits passed. This was
+0.630 below PR 1718. I will use
+it as the reference for moving
+the output clear.
+
+## Leave the three slices after the reset, 2026-12-24 UTC
+
+[1304.771 TOPS with the earlier requests](trials1479to1888.md#run-cbb42400).
+All 7182 audits passed. The
+fastest trial was below the
+slowest of PR 1718. I dropped
+this change.
+
+## One fixed address per fourth layer block, 2026-12-24 UTC
+
+[1309.825 TOPS with the address in registers](trials1479to1888.md#run-2cd2317a).
+All 7182 audits passed.
+The score was 0.684 lower
+than PR 1718. I dropped
+the address change.
+
+## Reuse the second half through publication, 2026-12-24 UTC
+
+[1277.748 TOPS with the later reuse](trials1479to1888.md#run-3731f719).
+All 7182 audits passed.
+The score fell 32.761 TOPS.
+Keep both independent
+returns on the input.
+
+## Precomputed sectors on the host, 2026-12-24 UTC
+
+[1307.691 TOPS with the host table](trials1479to1888.md#run-42551f14).
+All 7182 audits passed.
+The median fell 2.008 TOPS
+from PR 1727. I dropped
+the new constant table.
+
+## Two requests for the first two steps, 2026-12-24 UTC
+
+[1310.283 TOPS with wider requests](trials1479to1888.md#run-5f6772c7).
+All 7182 audits passed.
+The median rose 0.584
+from PR 1727. The last
+three trials averaged
+0.984 less.
+
+## Shared count on the new mapping, 2026-12-24 UTC
+
+[1309.699 TOPS with the shared count](trials1479to1888.md#run-f175399a).
+All 7182 audits passed.
+The score was 0.805 below
+PR 1711 and 0.810 below
+PR 1718.
+
+## L3 input priority result, 2026-12-24 UTC
+
+[1310.475 TOPS after changing the hint](trials1479to1888.md#run-016233d0).
+All 7182 audits passed.
+The score was 0.029 below
+PR 1711. The last three
+rates averaged 1311.194,
+up 0.521.
+
+## Combined count result, 2026-12-24 UTC
+
+[1310.509 TOPS with the shared counter](trials1479to1888.md#run-e18b959c).
+All 7182 audits passed.
+The minimum of the five
+rates was 1310.290 TOPS.
+The median was 1.058 above
+PR 1698 with a spread of
+0.0558 percent.
+
+## Two sector indices result, 2026-12-24 UTC
+
+[1310.504 TOPS with the packed pair](trials1479to1888.md#run-25add5e6).
+All 7182 audits passed.
+The score was 1.053 above
+PR 1698. The last three
+trials averaged 1310.673.
+
+## Retained write offset result, 2026-12-24 UTC
+
+[1309.467 TOPS with the offset in R5](trials1479to1888.md#run-2e719710).
+All 7182 audits passed. The
+median increased by 0.016
+from PR 1698 while the
+last three trials averaged
+0.141 less.
+
+## Grid row result, 2026-12-24 UTC
+
+[1309.451 TOPS on the other opening with a uniform guard](trials1479to1888.md#run-f389b209).
+All 7182 audits passed. The
+median is 1.142 below the
+mean of thirteen runs of
+the PR 1638 worker.
+
+## Four product lead result, 2026-12-24 UTC
+
+[1306.964 TOPS with the earlier arrival](trials1479to1888.md#run-15b0a322).
+All 7182 audits passed.
+The median is down 4.300
+and the final three average
+is down 3.254 from PR 1666.
+
+## Seventeen pages result, 2026-12-24 UTC
+
+[1309.403 TOPS with X1 and Y1 in the same pages](trials1479to1888.md#run-19ad6138).
+All 7182 audits passed. The
+median is down 1.861 and the
+last three average is down
+0.750 relative to PR 1666.
+
+## Neighboring lanes result, 2026-12-24 UTC
+
+[1309.104 TOPS with two neighboring lanes](trials1479to1888.md#run-c395e3bb).
+All 7182 audits passed. The
+median is down 1.047 versus
+PR 1657. The final three
+average is down 0.697.
+
+## Split first step result, 2026-12-24 UTC
+
+[1308.916 TOPS for a credit after four products](trials1479to1888.md#run-4a40c505).
+The 7182 audits passed. The
+median is down 1.235 and the
+last three average is down
+0.639 relative to PR 1657.
+
+## Row credits result, 2026-12-24 UTC
+
+[1311.264 TOPS with three returns per row](trials1479to1888.md#run-aaef4a85).
+All 7182 audits passed. The
+median gained 1.113 over PR
+1657. The last three gained
+0.213 on average.
+
+## Paired opening waits result, 2026-12-24 UTC
+
+[1310.151 TOPS with one wait per input half](trials1479to1888.md#run-25137578).
+All 7182 audits passed. The
+median rose by 0.173 versus
+PR 1653. The last three
+averaged 1310.166.
+
+## Retained weight result, 2026-12-24 UTC
+
+[1309.978 TOPS with three row peers](trials1479to1888.md#run-00a383a8).
+All audits passed. The median
+fell by 0.447 from PR 1650.
+
+## Projection order result, 2026-12-23 UTC
+
+[1310.425 TOPS with interleaved projections](trials1479to1888.md#run-78917eac).
+The final three averaged
+1310.409. The result is close
+to PR 1510 and its repeat.
+
+## Last column transfer result, 2026-12-23 UTC
+
+[1308.676 TOPS with independent joins](trials1479to1888.md#run-0e4e4442).
+The final three averaged
+1309.567, below both related
+transfer schedules.
+
+## Input probe result, 2026-12-23 UTC
+
+[1310.301 TOPS with an early input probe](trials1479to1888.md#run-0442d84d).
+The median and the last three
+average were both within 0.03
+TOPS of the controls.
+
+## First weight placement result, 2026-12-23 UTC
+
+[1305.281 TOPS with W1 on spare sectors](trials1479to1888.md#run-6c1db16c).
+The compiled square lost 96
+instruction slots. The median
+fell 5.046 TOPS below the mean
+of the identical controls.
+
+## First layer reset sources, 2026-12-23 UTC
+
+[1308.181 TOPS using five groups per eight](trials1479to1888.md#run-6db0c448).
+The final store moved up fifteen
+instruction slots. All five rates
+fell below both control medians.
+
+## Eight-step Y1 return, 2026-12-23 UTC
+
+[1306.676 TOPS with the earlier return](trials1479to1888.md#run-23849ae6).
+The first rate reached 1312.940.
+The last three averaged 1306.158.
+
+## Square bias result, 2026-12-23 UTC
+
+[1308.895 TOPS with staged pairs](trials1479to1888.md#run-152b504a).
+The final three averaged 1309.358.
+
+## Paired input result, 2026-12-23 UTC
+
+[1308.643 TOPS with two waits per tile](trials1479to1888.md#run-80983d4d).
+All five trials fell below both
+control medians.
+
+## Four delayed pairs result, 2026-12-23 UTC
+
+[1305.133 TOPS with four pairs saved per lane](trials1479to1888.md#run-8c3a3643).
+All five trials scored below the
+two reference medians.
+
+## Narrow L2 spacing result, 2026-12-23 UTC
+
+[1309.167 TOPS for the wider spacing](trials1479to1888.md#run-4d5c2fdc).
+The two controls scored higher
+both on the median and on the
+last three trials.
+
+## Closing weight placement result, 2026-12-23 UTC
+
+[1310.405 TOPS with one request per adjacent pair](trials1479to1888.md#run-ffce813b).
+Both the median and the final
+three average were between the
+two controls.
+
+## L2 reset result, 2026-12-23 UTC
+
+[1308.494 TOPS on the single group](trials1479to1888.md#run-17105b00).
+I restored the twelve copies in
+the square opening.
+
+## Shorter Y2 runs, 2026-12-23 UTC
+
+[1309.425 TOPS with runs of 16 pages](trials1479to1888.md#run-360a27e3).
+I kept the 64 page runs.
+
+## L3 input address result, 2026-12-23 UTC
+
+[1309.952 TOPS on the shorter path](trials1479to1888.md#run-9d481ea1).
+Keep the original calculation
+in the two regular kernels.
+
+## Opening weight placement result, 2026-12-23 UTC
+
+[1309.863 TOPS with two weight senders per row](trials1479to1888.md#run-3a65232c).
+I restored the weight placement
+of PR 1510 for the next test.
+
+## Closing reset result, 2026-12-23 UTC
+
+[1305.947 TOPS on the later resets](trials1479to1888.md#run-a9b51691).
+I restored the original order
+and kept the input address
+test separate.
+
+## First layer retry result, 2026-12-23 UTC
+
+[1309.766 TOPS on the Y1 writer interval](trials1479to1888.md#run-9821e727).
+I returned to the original polling
+loop after losses against both
+runs of the control.
+
+## Early input check result, 2026-12-23 UTC
+
+[1305.330 TOPS on the earlier probe](trials1479to1888.md#run-084a03a8).
+I returned to the old check.
+The preceding entry also had a
+lower clock and similar score.
+
+## Refinement result, 2026-12-23 UTC
+
+[1309.520 TOPS after the peer swaps](trials1479to1888.md#run-0a0bb1f2).
+The first two averaged below
+both controls. The final three averaged
+within the control range.
+
+## Input page order result, 2026-12-23 UTC
+
+[1310.435 TOPS on one page per pair](trials1479to1888.md#run-05fee160).
+Both the median and the mean of
+the last three fall between the
+two controls.
+
+## Weight transfer result, 2026-12-23 UTC
+
+[1309.083 TOPS on two transfers](trials1479to1888.md#run-40868640).
+All three later trials missed
+both control medians.
+
+## Writer interval result, 2026-12-23 UTC
+
+[1309.333 TOPS on the later interval](trials1479to1888.md#run-3387c7b6).
+The last three averaged 1310.218,
+below the mean of the controls.
+
+## L2 retention result, 2026-12-23 UTC
+
+[1308.223 TOPS with ten pairs](trials1479to1888.md#run-4ef13ba4).
+I returned to eight pairs on
+both smaller opening groups.
+
+## L3 retention result, 2026-12-23 UTC
+
+[1310.425 TOPS with ten pairs](trials1479to1888.md#run-83fafe63).
+The median was within 0.1 TOPS
+of the mean of the controls.
+
+## Split credit result, 2026-12-23 UTC
+
+[1310.489 TOPS on the split return](trials1479to1888.md#run-57b5e67c).
+The median slightly beat the two
+controls. The last three fell short.
+
+## Successor column result, 2026-12-23 UTC
+
+[1309.584 TOPS with both distances](trials1479to1888.md#run-49fcae3f).
+The two adjacent entries with this
+assignment finished 0.022 TOPS apart.
+
+## L4 activation result, 2026-12-23 UTC
+
+[1301.699 TOPS on the early request](trials1479to1888.md#run-65b80525).
+All five trials fell below the
+slowest trial of the two controls.
+
+## Writer address result, 2026-12-23 UTC
+
+[1309.494 TOPS with the delayed pointer](trials1479to1888.md#run-3a29a975).
+The median fell 0.833 TOPS short
+of the two identical controls.
+
+## Host join result, 2026-12-23 UTC
+
+[1310.461 TOPS with the revised host schedule](eightjoinresult.md).
+The final three averaged 1310.838.
+One trial reached 1315.290.
+
+## Early product result, 2026-12-23 UTC
+
+[1309.768 TOPS with an early first step](trials1479to1888.md#run-41862121).
+The final three averaged 1310.333 TOPS.
+This improved on PR 1507 but fell
+short of PR 1502.
+
+## L4 pair result, 2026-12-23 UTC
+
+[1307.239 TOPS with the first step outside](trials1479to1888.md#run-f69f0803).
+All five trials were below the
+minimum of PR 1502.
+
+## X1 offset result, 2026-12-23 UTC
+
+[1309.053 TOPS with two tables](trials1479to1888.md#run-e882bec2).
+Every trial was below the slowest
+trial of PR 1502. Keep the 64 starts.
+
+## X1 placement result, 2026-12-23 UTC
+
+[1312.700 TOPS on eight pages](frontpagesresult.md).
+The final three averaged 1311.953.
+The median missed by 1.050 ms.
+
+## Wide bias load result, 2026-12-23 UTC
+
+[1306.851 TOPS on the final three groups](trials1479to1888.md#run-927285ac).
+The five rates fell below the median of
+PR 1473. Restore the original layout.
+
+## Seventh persistent pair result, 2026-12-23 UTC
+
+[1308.019 TOPS on L4 retention](trials1479to1888.md#run-8f9ffbe6).
+The first rate exceeded 1315 but the
+spread was over one percent. Keep six.
+
+## Direct sums and the long L3 loop, 2026-12-23 UTC
+
+[1308.183 TOPS with the five-pair loop](trials1479to1888.md#run-218a28e5).
+The minimum, median and final three trial
+mean trail PR 1473. Keep four pairs.
+
+## Paired opening and closing result, 2026-12-23 UTC
+
+[1309.624 TOPS on the combined build](trials1479to1888.md#run-c428877e).
+The final three averaged 1310.247.
+Keep the original closing loop for the ring.
+
+## Event handoff result, 2026-12-23 UTC
+
+[1308.921 TOPS with the early join](trials1479to1888.md#run-50fabc50).
+CPU usage decreased in all seven trials.
+The measured median was below PR 1473.
+
+## Opening bias result, 2026-12-23 UTC
+
+[1309.105 TOPS with eleven pairs](trials1479to1888.md#run-8017e240).
+Keep ten on both opening layers.
+
+## Packing result, 2026-12-23 UTC
+
+[1308.823 TOPS with per-word selectors](trials1479to1888.md#run-20209763).
+The median lost 2.761 against PR 1473.
+
+## Quarter reset with direct sums result, 2026-12-23 UTC
+
+[1308.828 TOPS with the PR 1448 opening](trials1479to1888.md#run-25d44bf1).
+I kept the eighth reset from PR 1473.
+
+## Six L3 pairs result, 2026-12-23 UTC
+
+[1307.901 TOPS with the extended L3 loop](trials1479to1888.md#run-8e70ed3c).
+The final three averaged 1308.083.
+I reverted this change.
+
+## Paired L4 constant result, 2026-12-23 UTC
+
+[1299.842 TOPS with exact zero-product pairs](trials1446to1475.md#run-d30a8e09).
+All audits passed. The shorter native
+sequence lost 10.914 TOPS against PR 1448.
+
+## Direct sums result, 2026-12-23 UTC
+
+[1311.584 TOPS with direct sums and ten pairs](regularsumresult.md).
+The best measured median so far still
+missed promotion by 1.316 TOPS.
+
+## Writer acquire result, 2026-12-23 UTC
+
+[1306.974 TOPS with one final acquire on the writers](trials1446to1475.md#run-440c0c05).
+The final three stayed close together.
+The run fell 3.782 TOPS behind PR 1448.
+
+## Longer L3 square loop result, 2026-12-23 UTC
+
+[1309.907 TOPS after including steps twelve and thirteen](longthirdresult.md).
+The slowest trial reached 1309.342,
+0.115 above the PR 1448 minimum.
+
+## Longer L2 loop result, 2026-12-23 UTC
+
+[1303.692 TOPS after grouping L2 steps two through thirteen](trials1446to1475.md#run-124e5c51).
+The first trial cleared the rate. The
+median and final three fell well short.
+
+## Direct reset result, 2026-12-23 UTC
+
+[1306.479 TOPS with separate shared loads](trials1446to1475.md#run-1bcb48b8).
+All audits passed. The best trial trailed
+the slowest of PR 1448.
+
+## Phase code result, 2026-12-23 UTC
+
+[1308.328 TOPS with the phase lookup](trials1446to1475.md#run-99127a6c).
+The shorter weight calculation missed the
+median of the unmodified opening.
+
+## Opening slot result, 2026-12-23 UTC
+
+[1306.394 TOPS with fewer local arrivals](trials1446to1475.md#run-bde6a270).
+All audits passed. The last three trials
+lost ground against the control.
+
+## Side dispatch result, 2026-12-23 UTC
+
+[1307.720 TOPS after removing the role branch](trials1446to1475.md#run-e007400f).
+All audits passed. The shorter side body
+lost on both the median and final three.
+
+## L2 reset result, 2026-12-23 UTC
+
+[1310.423 TOPS with an eighth only on L2](eighthsecondresult.md).
+All audits passed. The last three averaged
+1310.765. The median remains below PR 1448.
+
+## Bounded CPU pipeline result, 2026-12-23 UTC
+
+[1307.247 TOPS after changing only amx.cpp](trials1446to1475.md#run-603b0f2f).
+All audits passed. Faster initialization
+did not predict a better measured score.
+
+## L2 and L3 reset result, 2026-12-23 UTC
+
+[1308.145 TOPS using an eighth in both layers](trials1446to1475.md#run-902cea4f).
+All audits passed. The two changes together
+lost 2.611 TOPS relative to PR 1448.
+
+## Eight L3 pairs result, 2026-12-23 UTC
+
+[1308.701 TOPS with the smaller activation hint](trials1446to1475.md#run-b2db84ad).
+All audits passed. The two settings together
+did not beat PR 1448.
+
+## Writer poll intervals result, 2026-12-23 UTC
+
+[1308.220 TOPS when pacing the writers](trials1446to1475.md#run-b8de19be).
+All audits passed. The median and final three
+both fell below PR 1448.
+
+## L2 and L3 reset groups result, 2026-12-23 UTC
+
+[1310.756 TOPS with the quarter reset pattern](quarterresetresult.md).
+All audits passed. The best median in the
+first 1384 scored entries fell 2.144 TOPS
+short of promotion.
+
+## One L1 loop result, 2026-12-23 UTC
+
+[1305.577 TOPS with a single middle loop](trials1446to1475.md#run-8da01c85).
+The first trial reached 1313.639. All audits
+passed. The spread reached 0.820 percent.
+
+## Successor columns result, 2026-12-23 UTC
+
+[1303.074 TOPS with the extra column cost](trials1446to1475.md#run-f41fb0b2).
+All audits passed. The clock fell 11.35 MHz
+against PR 1442. The original assignment
+remains the control.
+
+## Twelve early pairs result, 2026-12-23 UTC
+
+[1307.616 TOPS for twelve pairs](trials1420to1444.md#run-38e40cb4).
+All audits passed. The two smaller clusters
+retained more pairs and scored below PR 1442.
+
+## Known L2 readers result, 2026-12-23 UTC
+
+[1309.657 TOPS with direct role decoding](trials1420to1444.md#run-ac1b38c8).
+All audits passed. The two versions were
+within 0.140 TOPS at equal median clocks.
+
+## Bias reuse result, 2026-12-23 UTC
+
+[1309.797 TOPS retaining eight side bias pairs](fixedsidebiasresult.md).
+All audits passed. The minimum of 1308.447
+and final-three mean of 1309.654 were the
+strongest through this run.
+
+## Direct partial sums result, 2026-12-23 UTC
+
+[1308.047 TOPS using direct partial sums](trials1420to1444.md#run-679f2ec3).
+All audits passed. The closing trials were
+close to PR 1410. The median trailed by 2.062.
+
+## Closing work split result, 2026-12-23 UTC
+
+[1308.009 TOPS with an extra regular strip](trials1420to1444.md#run-a05ced20).
+All audits passed. The first measured trial
+cleared the promotion level and the median
+fell short by 4.891 TOPS.
+
+## Two-dimensional opening result, 2026-12-23 UTC
+
+[1304.545 TOPS with sixteen rows per request](trials1420to1444.md#run-f5424351).
+All audits passed. The larger scratch buffer
+and wide row layout lost 5.564 against PR 1410.
+
+## Mapped closing result, 2026-12-23 UTC
+
+[1298.221 TOPS using the same map for the final halves](trials1420to1444.md#run-6ef552e3).
+All audits passed. The dense control was faster
+in every trial.
+
+## Compact opening result, 2026-12-23 UTC
+
+[1308.579 TOPS with a compact four-dimensional box](trials1420to1444.md#run-5442ac51).
+All audits passed. The final three averaged
+1308.501 and the best trial was 1312.707.
+
+## Single page opening result, 2026-12-23 UTC
+
+[1308.478 TOPS with all eight blocks on one page](trials1420to1444.md#run-f5addfa3).
+All audits passed and only the first timed trial
+reached the required rate.
+
+## Wide row result, 2026-12-23 UTC
+
+[1306.455 TOPS with two wide rows per block](trials1420to1444.md#run-bb8fc6b6).
+All audits passed. The first two averaged 1305.932
+and the final three 1307.212.
+
+## Three-dimensional weight result, 2026-12-23 UTC
+
+[1308.449 TOPS with the three-dimensional map](trials1420to1444.md#run-9e45759c).
+All audits passed. The first two averaged 1312.112
+and the final three 1305.528.
+
+## Early arrivals result, 2026-12-23 UTC
+
+[1305.139 TOPS with eleven earlier arrivals](trials1420to1444.md#run-94ca208e).
+All audits passed. The second half of the run
+slowed down and the median fell 3.665 TOPS
+below PR 1427.
+
+## Opening stores result, 2026-12-23 UTC
+
+[1308.020 TOPS with two eviction hints removed](trials1420to1444.md#run-5acd1b5c).
+All audits passed. The combined change lost
+2.089 TOPS against PR 1410.
+
+## Output before the poll result, 2026-12-23 UTC
+
+[1308.804 TOPS with the earlier Y1 publication](trials1420to1444.md#run-51125aed).
+All audits passed. The final three averaged
+1308.437 against 1308.438 on PR 1410.
+
+## Neighboring output planes result, 2026-12-23 UTC
+
+[1308.397 TOPS with one page per handle](trials1420to1444.md#run-cb1f3264).
+All audits passed. The first trial met the target.
+Setup exceeded 6.5 seconds and the median fell
+1.712 TOPS below PR 1410.
+
+## Weight phase code result, 2026-12-23 UTC
+
+[1309.829 TOPS with the original geometry](weightcoderesult.md).
+The final three averaged 1308.784 TOPS. Only
+the first trial cleared the promotion rate.
+
+## Single line coordinate result, 2026-12-23 UTC
+
+[1309.282 TOPS with the line map](trials1420to1444.md#run-da9ab2f2).
+The first trial reached 1315.575 but only one
+trial cleared the threshold. All audits passed.
+
+## Complete groups of pages result, 2026-12-23 UTC
+
+[1305.010 TOPS at 48 grids](trials1420to1444.md#run-2c94480a).
+All audits passed. The larger batch fell behind
+the 39-grid control on both the official median
+and the final three trials.
+
+## Second input bank result, 2026-12-23 UTC
+
+[1307.419 TOPS with two banks](trials1420to1444.md#run-efaf30fc).
+All audits passed. The second bank lost 2.690 TOPS
+against PR 1410. I kept its single bank.
+
+## Four consecutive steps from one producer result, 2026-12-23 UTC
+
+[1307.577 TOPS with four-step groups](trials1393to1419.md#run-b1fa8c4e).
+All audits passed. None of the five runs reached
+the target. I reverted to two steps per writer.
+
+## Bias retention in the middle workers result, 2026-12-23 UTC
+
+[1306.575 TOPS with thirteen and twelve early pairs](trials1393to1419.md#run-3578f041).
+All audits passed. The first run alone cleared
+the target. The median and the last three trials
+both trailed PR 1410.
+
+## Two pages per output handle result, 2026-12-23 UTC
+
+[1309.693 TOPS with two pages per handle](twopagesresult.md).
+All audits passed. The first trial reached 1316.146
+but the last three averaged 1306.254. I kept the
+original placement for the middle workers test.
+
+## Separate returns by position result, 2026-12-23 UTC
+
+[1309.034 TOPS with rotating positions](trials1393to1419.md#run-e5e7421e).
+All audits passed. The first run alone reached
+the promotion threshold. I kept PR 1410 as the
+control for the next placement experiment.
+
+## Input producer progress result, 2026-12-23 UTC
+
+[1306.880 TOPS with four cumulative counts](trials1393to1419.md#run-59ce2bed).
+All audits passed. The measured median and
+last three average both fell below PR 1410.
+
+## Two adjacent sweeps result, 2026-12-23 UTC
+
+[1309.254 TOPS with two shorter producer sweeps](trials1393to1419.md#run-15980075).
+All audits passed. The measured median was
+0.855 TOPS below PR 1410. The lower register
+count could still help with larger changes.
+
+## Strip origin result, 2026-12-23 UTC
+
+[1307.399 TOPS with an expanded origin table](trials1393to1419.md#run-9f6a77b4).
+All audits passed. The first measured trial
+exceeded the promotion rate. The median fell
+2.710 TOPS below PR 1410.
+
+## Four ordinary closing weight sources, 2026-12-23 UTC
+
+[1306.600 TOPS with four 16 KiB sends](trials1393to1419.md#run-25ecc36c).
+All audits passed. The loss of 2.843 TOPS
+against PR 1407 argues for retaining the
+two ordinary weight senders.
+
+## Adjacent input panel result, 2026-12-23 UTC
+
+[1310.109 TOPS with one publisher per pair of steps](adjacentinputsresult.md).
+All audits passed. This is the highest measured
+median in the snapshot through PR 1410. It is
+2.791 TOPS below the promotion requirement.
+
+## Paired embedding sweep result, 2026-12-23 UTC
+
+[1307.880 TOPS with eight sweeps and four publications](trials1393to1419.md#run-ed6c6e5f).
+All audits passed. The late average was lower
+than in both PR 1404 and PR 1405. I dropped
+this arrangement.
+
+## Last packet synchronization result, 2026-12-23 UTC
+
+[1307.373 TOPS with fewer direct waits](trials1393to1419.md#run-649bbf08).
+All audits passed. The median and the final-three
+mean fell against PR 1407. I dropped this change.
+
+## Balanced senders result, 2026-12-23 UTC
+
+[1309.443 TOPS with one request per sender in each phase](pairedsendersresult.md).
+All audits passed. The two runs on equal packets
+differ by only 0.037 TOPS in the median and
+0.008 in their final-three means.
+
+## Equal packet sizes result, 2026-12-23 UTC
+
+[1309.406 TOPS with two 56 KiB packets](evenpanelsresult.md).
+All audits passed. The median improved on PR 1398.
+The last three trials averaged 1308.092 TOPS,
+close to its 1308.145.
+
+## Eight input sweeps result, 2026-12-23 UTC
+
+[1308.439 TOPS with eight publications](trials1393to1419.md#run-c795a479).
+All audits passed. The late mean of 1308.183
+and the median are close to PR 1398. I kept
+that run as the four-sweep reference.
+
+## Four sweeps with a cached first panel at 56 grids result, 2026-12-23 UTC
+
+[1307.170 TOPS with the first line held](trials1393to1419.md#run-7c786d8a).
+The median dropped by 0.893 from PR 1402.
+I kept the direct address calculation.
+
+## Larger batch with four embedding sweeps result, 2026-12-23 UTC
+
+[1308.063 TOPS with 56 grids](trials1393to1419.md#run-d9db827a).
+All audits passed. The larger batch lowered
+the median by 0.734 TOPS from PR 1398, with
+a smaller spread.
+
+## Four opening senders result, 2026-12-23 UTC
+
+[1306.751 TOPS with four 16 KiB weight senders](trials1393to1419.md#run-a26e7ca6).
+All audits passed. The shorter opening body
+lost 0.308 TOPS to PR 1395. I kept its original
+two senders for the next test.
+
+## Embedding quarter reuse result, 2026-12-23 UTC
+
+[1306.921 TOPS with two active quarter slots](trials1393to1419.md#run-b27c052c).
+The first rate exceeded the target. All audits
+passed. I reverted the tighter reuse after a
+drop of 1.876 TOPS from PR 1398.
+
+## Four embedding sweeps result, 2026-12-23 UTC
+
+[1308.797 TOPS with two half returns](trials1393to1419.md#run-5ca45c90).
+All audits passed. The last three rates
+averaged 1308.145. It missed promotion by
+4.103 TOPS.
+
+## Embedding product overlap result, 2026-12-23 UTC
+
+[1308.476 TOPS after the writer gate move](trials1393to1419.md#run-14dd1b34).
+The first rate reached 1315.322 and all audits
+passed. No demonstrated gain over PR 1392.
+
+## Eight-page groups result, 2026-12-23 UTC
+
+[1307.873 TOPS with 16 MiB handles](trials1393to1419.md#run-8078a530).
+All 7182 audits passed. The first rate cleared
+the target. The last three averaged 1307.330.
+
+## Larger batch result, 2026-12-23 UTC
+
+[1307.059 TOPS with 56 grids and 696 handles](trials1393to1419.md#run-149fcc85).
+All audits passed. The spread was 0.2170 percent.
+The final three rates averaged 1307.957 TOPS.
+
+## First layer-three line result, 2026-12-23 UTC
+
+[1307.076 TOPS with one line calculation per visit](trials1393to1419.md#run-f09f0bda).
+The first rate was 1314.842. The five-trial
+median fell 1.809 below PR 1392. All audits passed.
+
+## Six matching activation runs result, 2026-12-23 UTC
+
+[1308.885 TOPS with grouped pages and nine bias pairs](grouprunsresult.md).
+All audits passed. The first trial cleared the
+threshold and the median missed by 4.015 TOPS.
+This set a new personal best.
+
+## Constant projection result, 2026-12-23 UTC
+
+[1298.502 TOPS with two vectors per outer thread](trials1299to1390.md#run-9382f6b4).
+All audits passed. The 7.998 TOPS loss
+against PR 1376 ruled out this change.
+
+## Last full opening result, 2026-12-23 UTC
+
+[1305.448 TOPS with the extra overlap](trials1299to1390.md#run-74263dfa).
+All audits passed. The result gained
+2.900 TOPS on PR 1381. The 65-grid
+control still led it by 1.052.
+
+## Projection box result, 2026-12-23 UTC
+
+[1304.505 TOPS with the extra map](trials1299to1390.md#run-4bea144c).
+All audits passed. The shorter
+compiled sequence lost 1.995
+TOPS against PR 1376. Keep
+the original projection load.
+
+## Full batch join result, 2026-12-23 UTC
+
+[1302.548 TOPS at 66 grids](trials1299to1390.md#run-5a93eb03).
+All audits passed. CPU use reached
+1.98310 cores but the median lost
+3.952 TOPS against PR 1376.
+I kept the 65-grid baseline.
+
+## Thirteen pairs result, 2026-12-23 UTC
+
+[1306.177 TOPS on the opening test](trials1299to1390.md#run-acf5446e).
+All audits passed. The two opening
+layers gave up 0.323 against PR 1376
+in this run. Keep ten pairs for now.
+
+## Late lane result, 2026-12-23 UTC
+
+[1306.500 TOPS with ten early pairs](trials1299to1390.md#run-68bd6d2a).
+All audits passed. The result
+exceeded PR 1177 by 0.132, short
+of the required improvement.
+It was 0.359 below PR 1365.
+
+## Joined gate result, 2026-12-23 UTC
+
+[1300.143 TOPS with the shared join](trials1299to1390.md#run-2b34ca7b).
+All audits passed. The fastest trial
+trailed the slowest of PR 1365, so
+I retained the one-way arrival.
+
+## Packet planes result, 2026-12-23 UTC
+
+[1304.731 TOPS with plane indices](trials1299to1390.md#run-fea75732).
+All audits passed. The median fell
+1.627 from PR 1348. I reverted
+the changed maps.
+
+## Bias retention result, 2026-12-23 UTC
+
+[1306.859 TOPS with seven early pairs](trials1299to1390.md#run-895c6bf0).
+All audits passed. The median rose
+0.501 relative to PR 1348 while the
+last three rates averaged 0.207 less.
+I kept it as the ring control.
+
+## Closing weight layout result, 2026-12-23 UTC
+
+[1302.500 TOPS with the phase on V](trials1299to1390.md#run-21b5570c).
+The median trailed PR 1348 by 3.858.
+All audits passed. I restored the
+two-dimensional closing map.
+
+## Opening weight layout result, 2026-12-23 UTC
+
+[1303.786 TOPS with the phase on V](trials1299to1390.md#run-d7cba9d0).
+The median trailed PR 1348 by 2.572.
+All audits passed. I restored the
+old W1 and W2 placement.
+
+## Late multicast result, 2026-12-23 UTC
+
+[1306.155 TOPS with the 19 KiB cap](trials1299to1390.md#run-20b96d5f).
+All audits passed. The median was
+0.099 below PR 1350. I restored
+the earlier requests and returns.
+
+## Projection issue result, 2026-12-23 UTC
+
+[1306.254 TOPS with the elected W5 request](trials1299to1390.md#run-defb9f75).
+All audits passed. The shorter
+instruction sequence was within
+0.104 TOPS of PR 1348 and
+missed promotion.
+
+## Contiguous closing result, 2026-12-23 UTC
+
+[1306.358 TOPS with the 32 MiB map](trials1299to1390.md#run-1958a044).
+All audits passed. The last three
+averaged 1307.511. The median
+missed promotion. I kept this
+as a control for the W5 issuer.
+
+## Two-dimensional closing result, 2026-12-23 UTC
+
+[1302.715 TOPS with sparse W3 and W4](trials1299to1390.md#run-e94f16c4).
+All audits passed. The result
+missed promotion. I reverted
+the extended span, page sampling
+and extra packing.
+
+## Read credit result, 2026-12-23 UTC
+
+[1304.841 TOPS with warp nine](trials1299to1390.md#run-46734db1).
+All audits passed. The median
+was 2.562 below PR 1198 and missed
+promotion. I restored the earlier
+credit schedule.
+
+## Input publication result, 2026-12-23 UTC
+
+[1304.358 TOPS with separate writers](trials1299to1390.md#run-d6169671).
+All audits passed. The median
+was 3.045 below PR 1198 and missed
+promotion. I restored the earlier
+publication and acquisition code.
+
+## Projection multicast result, 2026-12-23 UTC
+
+[1305.325 TOPS with four-reader W5](trials1299to1390.md#run-8cf713d2).
+All audits passed. The median was
+2.262 below PR 1209 and missed
+promotion. I restored individual
+projection requests.
+
+## Y1 placement result, 2026-12-23 UTC
+
+[1303.767 TOPS with Y1 near its writer](trials1299to1390.md#run-2ff84c87).
+All audits passed. The median
+lost 3.636 TOPS against PR 1198
+and missed promotion. I restored
+the original Y1 layout.
+
+## Y3 placement result, 2026-12-23 UTC
+
+[1304.355 TOPS with regular Y3 near its producer](trials1299to1390.md#run-46c2e300).
+All audits passed. The median fell
+3.048 below PR 1198. The observed
+clock dip makes attribution harder.
+I restored the dense layout.
+
+## Projection exchange result, 2026-12-23 UTC
+
+[1306.482 TOPS with an exchange](trials1299to1390.md#run-a4c7aa61).
+The median was 0.152 below
+PR 1326. All audits passed
+and the score missed promotion.
+I restored the projection path
+of PR 1198.
+
+## Side read result, 2026-12-23 UTC
+
+[1306.634 TOPS with cyclic copies](trials1299to1390.md#run-637486ea).
+The median was 0.266 above the
+leader and 0.953 below PR 1209.
+It missed the promotion threshold.
+The final three averaged 1306.789.
+
+## Closing weight page result, 2026-12-23 UTC
+
+[1302.822 TOPS with selected pages](trials1299to1390.md#run-5892f6c5).
+All audits passed. The median fell
+4.581 TOPS below PR 1198 and the
+last three trials averaged 1299.596.
+I returned to linear weight loads.
+
+## Sorted activation result, 2026-12-22 UTC
+
+[1304.737 TOPS with sorted pages](trials1299to1390.md#run-eae5564b).
+All audits passed. The five timed
+rates declined in order and the
+last three averaged 1303.340.
+I restored the PR 1198 activation
+buffer.
+
+## Late rank result, 2026-12-22 UTC
+
+[1305.262 TOPS with six pairs](trials1299to1390.md#run-cbbc2fc0).
+All audits passed. The sixth
+pair did not improve timing.
+I restored the PR 1198 closing
+worker.
+
+## Mapped five-pair result, 2026-12-22 UTC
+
+[1306.461 TOPS with the packed coordinates](trials1299to1390.md#run-46ffa219).
+The median cleared the current
+leader by 0.093 TOPS and missed
+promotion. I kept it as the
+control for six pairs.
+
+## Opening panel result, 2026-12-22 UTC
+
+[1304.768 TOPS with two half panels](trials1299to1390.md#run-03d17f05).
+All audits passed. The timing
+did not support transferring
+the older split to PR 1209.
+I restored the full boxes.
+
+## Layer three edge result, 2026-12-22 UTC
+
+[1305.094 TOPS on the two narrow paths](trials1299to1390.md#run-216f226e).
+All audits passed. The median
+of each isolated reordering was
+below PR 1198. I restored the
+earlier order.
+
+## Opening row transfer result, 2026-12-22 UTC
+
+[1305.001 TOPS on the split opening](trials1299to1390.md#run-d84b500c).
+All audits passed. The larger
+opening code failed to improve
+the measured median or the mean
+of the last three trials. I kept
+the original opening from PR 1198.
+
+## Layer four handoff result, 2026-12-22 UTC
+
+[1305.067 TOPS with two early row packets](trials1222to1296.md#run-af9ec309).
+All audits passed. The isolated
+closing schedule did better than
+the four-layer version but fell
+short of PR 1198. I restored the
+old visit order.
+
+## Closing lookahead result, 2026-12-22 UTC
+
+[1304.091 TOPS with two nonzero phase indices](trials1222to1296.md#run-2ed318f7).
+All audits passed. I reverted
+the change and kept the full visit
+index on both sides.
+
+## Opening lookahead result, 2026-12-22 UTC
+
+[1305.797 TOPS from the shorter opening](trials1222to1296.md#run-11c8e021).
+The lower instruction count
+did not help. All audits passed.
+I restored the PR 1198 opening.
+
+## Y1 handoff result, 2026-12-22 UTC
+
+[1300.077 TOPS with the lookahead in warp four](trials1222to1296.md#run-b8363a7d).
+All audits passed. The middle
+group did worse with both jobs.
+I restored the original issuer.
+
+## Opening panel coordinates result, 2026-12-22 UTC
+
+[1303.009 TOPS with one row per panel](trials1222to1296.md#run-07c1a452).
+All audits passed. The shorter
+instruction sequence was slower
+in the ranked test. I restored
+the five-dimensional opening maps.
+
+## Closing panel coordinates result, 2026-12-22 UTC
+
+[1304.337 TOPS with one varying coordinate](trials1222to1296.md#run-49c2bf15).
+All audits passed. The shorter
+address calculation recovered
+3.397 TOPS over PR 1278. I restored
+the faster linear closing layout.
+
+## Closing weight layout result, 2026-12-22 UTC
+
+[1300.940 TOPS with interleaved weight panels](trials1222to1296.md#run-466cee9f).
+All audits passed. The final three
+averaged 1301.533, so I reverted
+the layout.
+
+## Y2 page layout result, 2026-12-22 UTC
+
+[1306.723 TOPS with one ordinary allocation](trials1222to1296.md#run-5f606e18).
+All five trials were within
+1.105 TOPS. I retained the
+faster 65-grid parent.
+
+## Mid-conversion request result, 2026-12-22 UTC
+
+[1299.612 TOPS with the earlier request](trials1222to1296.md#run-446aad48).
+I restored the original L2 timing
+after the last three trials averaged
+1299.191.
+
+## Step six destination result, 2026-12-22 UTC
+
+[1305.346 TOPS with the early address](trials1222to1296.md#run-a09a87ef).
+I restored the original address
+calculation after the final three
+averaged 1305.721.
+
+## Panel coordinate result, 2026-12-22 UTC
+
+[1306.551 TOPS on the three-dimensional map](trials1222to1296.md#run-ec4d2d33).
+The final three averaged 1306.597.
+I retained the original weight path.
+
+## Packed projection result, 2026-12-22 UTC
+
+[1305.654 TOPS with the shared allocation](trials1222to1296.md#run-1de4b2ff).
+Saving 402 MiB did not lift the
+four-strip path above PR 1198.
+I restored the longer buffer.
+
+## Explicit projection handoff result, 2026-12-22 UTC
+
+[1304.708 TOPS for the four-strip handoff](trials1222to1296.md#run-c7264430).
+The final three trials averaged
+1302.651. I kept the original array
+as the control and the handoff for
+the packed storage experiment.
+
+## Independent vector reset result, 2026-12-22 UTC
+
+[1304.193 TOPS with sixteen addresses](trials1222to1296.md#run-d61e7b95).
+Despite reducing the square opening
+body by 96 instructions, this
+finished 3.210 below PR 1198.
+I restored the shared address.
+
+## Opening collector result, 2026-12-22 UTC
+
+[1305.546 TOPS with collection by warpgroup one](trials1222to1296.md#run-66e92b8a).
+At equal median clocks this
+finished 1.857 below PR 1198.
+I restored the original issuer
+and collector.
+
+## Packing by register destination result, 2026-12-22 UTC
+
+[1306.020 TOPS with per-word selectors](trials1222to1296.md#run-6541b72e).
+The median difference of 0.085
+against PR 1239 was small compared
+with the spread. I reverted the
+specialized packing.
+
+## Adjacent projection pages result, 2026-12-22 UTC
+
+[1304.033 TOPS for the adjacent pair of projection pages](trials1222to1296.md#run-9124881e).
+I restored the contiguous array
+without the extra placement copy.
+The final three trials averaged
+1304.673.
+
+## Packing on the three-source closing path result, 2026-12-22 UTC
+
+[1306.105 TOPS for the common byte selector](trials1222to1296.md#run-48b34c03).
+The final three averaged 1306.238.
+I restored the original packer
+for the next comparison.
+
+## Two opening transfer warps result, 2026-12-22 UTC
+
+[1304.886 TOPS for separate weight and activation issuers](trials1222to1296.md#run-03b831dd).
+I restored one issuer after the
+last three trials averaged 1305.156.
+
+## Opening coordinate result, 2026-12-22 UTC
+
+[1305.678 TOPS for the packed opening indices](trials1222to1296.md#run-cd6ac717).
+The final three averaged 1306.167.
+I restored the calculation of the
+indices in the elected lane.
+
+## Early W1 result, 2026-12-22 UTC
+
+[1305.538 TOPS with an early W1 transfer](trials1222to1296.md#run-30f4f1af).
+The final three trials averaged
+1305.867. I restored the original
+opening schedule on both layers.
+
+## Early W2 result, 2026-12-22 UTC
+
+[1305.614 TOPS with the low W2 panel sent first](trials1222to1296.md#run-27b2e3a2).
+All audits passed. The earlier
+copy fell short of PR 1198 by
+1.789 TOPS. I retained the
+regular L2 refill.
+
+## Six strips result, 2026-12-22 UTC
+
+[1305.830 TOPS with six moved strips](trials1222to1296.md#run-7c3f4bd5).
+I restored the PR 1198 allocation.
+The median and the average of
+trials three through five both
+favored the parent.
+
+## Shared projection starts result, 2026-12-22 UTC
+
+[1302.684 TOPS with three vector reads](trials1222to1296.md#run-e33c9a5d).
+The first twelve values were
+correct. I restored scalar
+initialization after the loss
+of 4.719 TOPS against PR 1198.
+
+## Four early multicasts result, 2026-12-22 UTC
+
+[1305.409 TOPS with the four balanced packets](trials1222to1296.md#run-fb31a02f).
+All audits passed. The shorter
+longest copy did not improve
+the measured rate. I retained
+the original PR 1198 sizes.
+
+## Four pairs on L3 result, 2026-12-22 UTC
+
+[1305.086 TOPS with the middle warpgroup queuing four pairs](trials1222to1296.md#run-99b34878).
+All audits passed. The side
+change did not improve the
+median. I restored the wait
+at the end of each step.
+
+## Full-height L3 input result, 2026-12-22 UTC
+
+[1305.618 TOPS with the larger activation box](trials1161to1220.md#run-2a55b437).
+I restored bulk copies for both
+narrow routes after checking the
+five trials and all 511 files.
+
+## Partial input retention result, 2026-12-22 UTC
+
+[1306.103 TOPS with the fractional policy](trials1161to1220.md#run-a40a5759).
+I dropped the policy change. The
+first call reached 1312.906 but
+the last three averaged 1304.680.
+
+## Ten closing bands result, 2026-12-22 UTC
+
+[1305.810 TOPS on the earlier return](trials1161to1220.md#run-7c4905c7).
+The first trial reached 1313.363.
+The last three averaged 1303.738.
+I retained the original return
+for subsequent tests.
+
+## Twelve opening bands result, 2026-12-22 UTC
+
+[1305.977 TOPS at 0.1555 percent spread](trials1161to1220.md#run-cf493ff7).
+I kept the ten band prefix for
+the first exchange. Both the
+median and later mean trailed
+PR 1198.
+
+## Fourteen overlapping bands result, 2026-12-22 UTC
+
+[1294.661 TOPS with the smaller closing ring](trials1161to1220.md#run-e188a0f5).
+The full run lost 12.742 TOPS
+relative to PR 1198. I rejected
+the later closing handoff.
+
+## Mapped release result, 2026-12-22 UTC
+
+[1305.432 TOPS across the official run](trials1161to1220.md#run-b513db2b).
+The earlier WG0 release on the
+mapped closing worker trailed
+both controls. I kept PR 1198.
+
+## Warp shuffle result, 2026-12-22 UTC
+
+[1305.306 TOPS with checked bias routing](trials1161to1220.md#run-30727c02).
+I dropped the warp shuffles.
+The last three trials averaged
+1303.360 despite the higher clock.
+
+## Inner refill result, 2026-12-22 UTC
+
+[1306.004 TOPS on the inner suspension test](trials1161to1220.md#run-71800a97).
+I restored the original polling loop
+after both the median and the later
+trials trailed PR 1198.
+
+## Upper weight distribution result, 2026-12-22 UTC
+
+[1307.587 TOPS with all 7182 audits passing](threeupperresult.md).
+The median improved on PR 1198 by
+0.184 TOPS. The last three trials
+averaged 0.150 lower.
+
+## Early 8 KiB result, 2026-12-22 UTC
+
+[1306.850 TOPS with 0.1082% spread](trials1161to1220.md#run-aa5bf298).
+I kept the 12 KiB activation slices
+of PR 1198 after this run trailed
+by 0.553 TOPS.
+
+## Weight row result, 2026-12-22 UTC
+
+[1305.447 TOPS, all audits passed](trials1161to1220.md#run-d2d9eb6c).
+I restored the original opening map.
+The wider rows trailed PR 1198.
+
+## Wider input map result, 2026-12-22 UTC
+
+[1307.394 TOPS, all audits passed](trials1161to1220.md#run-906b6a2b).
+The first rate exceeded the promotion
+threshold. The median nearly matched
+PR 1198 with a wider spread.
+
+## Projection loads result, 2026-12-22 UTC
+
+[1306.262 TOPS, all audits passed](trials1161to1220.md#run-403a09fa).
+I dropped the vector reset changes.
+Both intervals trailed PR 1198.
+
+## Eight shared resets result, 2026-12-22 UTC
+
+[1306.622 TOPS, all audits passed](trials1161to1220.md#run-9bf79d9e).
+The median took 4.142 ms longer than
+PR 1198. I restored the original
+resets in the first three layers.
+
+## Midpoint copy result, 2026-12-22 UTC
+
+[1306.873 TOPS, all audits passed](trials1161to1220.md#run-06b89e20).
+The first trial reached 1312.269.
+I restored the original order after
+the later mean and median both
+trailed PR 1198.
+
+## Upper commit result, 2026-12-22 UTC
+
+[1307.003 TOPS, all audits passed](trials1161to1220.md#run-2ac2e707).
+I restored barrier nine to follow
+both commits. PR 1198 still leads
+on the median and the later mean
+between these two schedules.
+
+## Gate before W5 result, 2026-12-22 UTC
+
+[1307.403 TOPS, all audits passed](gatebeforeresult.md).
+The final three trials averaged
+1307.442 TOPS. I retained the earlier
+release as the next control.
+
+## Immediate row result, 2026-12-22 UTC
+
+[1290.755 TOPS, all audits passed](trials1161to1220.md#run-01b5e641).
+Direct publication took 87.313 ms
+longer on the median than PR 1185.
+I kept the deferred row protocol.
+
+## Regular wait result, 2026-12-22 UTC
+
+[1297.481 TOPS, all audits passed](trials1161to1220.md#run-f2679cdc).
+The median took 50.928 ms longer
+than PR 1185. I restored the earlier
+return in both readers.
+
+## Warp sharing result, 2026-12-22 UTC
+
+[1301.874 TOPS, all audits passed](trials1161to1220.md#run-5d21aa8f).
+Despite complete removal of late
+loads on the two fixed opening bodies,
+the final three rates averaged
+1299.119 TOPS. I reverted this change.
+
+## Opening prefix result, 2026-12-22 UTC
+
+[1304.644 TOPS with twelve pairs](trials1161to1220.md#run-36daa293).
+All audits passed. The median time
+increased by 15.964 ms versus PR 1181.
+The mean of the final three trials
+also declined. I dropped this prefix.
+
+## Sixteen passes result, 2026-12-22 UTC
+
+[1306.389 TOPS, all audits passed](trials1161to1220.md#run-606ba8d4).
+The median took 3.316 ms longer than
+PR 1185 and fell short of promotion.
+I restored the eight passes.
+
+## Row credit result, 2026-12-22 UTC
+
+[1303.431 TOPS, all audits passed](trials1161to1220.md#run-cf91972f).
+The two reduced sets of arrivals
+worked correctly. The median took
+22.428 ms longer than PR 1181.
+I restored the original returns.
+
+## Three held L4 pairs, 2026-12-22 UTC
+
+[1305.550 TOPS, all audits passed](trials1161to1220.md#run-5de0f3a9).
+I dropped the extra register
+retention. PR 1181 stayed ahead
+by 11.148 ms.
+
+## Sixteen-quad assignment result, 2026-12-22 UTC
+
+[1307.014 TOPS, all audits passed](trials1161to1220.md#run-49a5e251).
+The full local assignment had lower
+median power than PR 1181 and took
+3.377 ms longer by median. I kept
+the original pair rule as the control.
+
+## Ten plus two on the mapped layout, 2026-12-22 UTC
+
+[1306.610 TOPS, all audits passed](trials1161to1220.md#run-446fc10e).
+One trial reached 1313.134 TOPS.
+The median missed promotion by
+33.218 ms. I kept PR 1181 as the
+control for the next test.
+
+## Two warps on the promoted worker, 2026-12-22 UTC
+
+[1305.305 TOPS, all audits passed](trials1161to1220.md#run-1a154a00).
+Splitting the polls gave no measured
+gain on the PR 1177 worker. I dropped
+the split for the next comparison.
+
+## Eight retained pairs result, 2026-12-22 UTC
+
+[1307.651 TOPS, 0.5304% spread](eightkeptresult.md).
+The best measured median so far beat
+the promoted worker by 1.283 TOPS.
+The 50 basis point gate required
+another 5.249 TOPS. I kept this
+as the mapped-weight control.
+
+## Writer retry result, 2026-12-22 UTC
+
+[1303.772 TOPS, all audits passed](trials1161to1220.md#run-7dc416f0).
+Adding a delay after a failed writer
+poll took 8.459 ms longer than PR 1160.
+I dropped the change.
+
+## Paired load result, 2026-12-22 UTC
+
+[1304.803 TOPS, all audits passed](trials1161to1220.md#run-30f0bbef).
+I dropped the single-warp paired load.
+It took 2.968 ms longer than PR 1160
+and 1.971 ms longer than PR 1175.
+
+## Separate barrier result, 2026-12-22 UTC
+
+[1305.174 TOPS, 0.2145% spread](trials1161to1220.md#run-7d11b0e2).
+The two-warp version with a dedicated
+barrier eleven passed all audits and
+finished 0.997 ms behind PR 1160.
+I kept it as the two-warp control.
+
+## Online input placement result, 2026-12-22 UTC
+
+[1304.351 TOPS, 0.2480% spread](trials1161to1220.md#run-a3ae8fe3).
+One trial reached 1306.562 TOPS. The
+median lagged PR 1160 by 5.374 ms,
+but beat PR 1169 by 1.238 TOPS.
+I kept the dense layout for now.
+
+## Two-warp poll failure, 2026-12-22 UTC
+
+[No score on the first warm-up](trials1161to1220.md#run-c2c16011).
+I found a conflict between my new
+barrier six and the existing slot zero
+release. I retired the change and
+restored the synchronization of PR 1160.
+
+## Mapped input and credit result, 2026-12-22 UTC
+
+[1303.113 TOPS, 0.0777% spread](trials1161to1220.md#run-18a8ca08).
+The regular 4D layout with the reader
+changes took 11.974 ms longer than
+PR 1160. I went back to PR 1160 for
+the next timing experiment.
+
+## Issuer wait with mapped activation rings result, 2026-12-22 UTC
+
+[1303.355 TOPS, 0.2465% spread](trials1161to1220.md#run-38f07d2e).
+The two-map layout with the explicit
+wait lagged PR 1156 by 1.156 TOPS at a
+slightly higher clock. I moved on to
+the single-transfer regular panels.
+
+## Row notification result, 2026-12-22 UTC
+
+[1303.652 TOPS, 0.2678% spread](trials1161to1220.md#run-b67f93f2).
+Moving another three notifications
+raised the median time by 9.102 ms.
+I kept the warp assignment of PR 1160
+as the control on dense rings.
+
+## Row pair and issuer wait result, 2026-12-22 UTC
+
+[1304.197 TOPS, 0.2924% spread](trials1161to1220.md#run-e47f4a4c).
+The paired kernel reduced estimated
+payload but lost 6.194 ms by median
+to PR 1160. I kept its original narrow
+routes for the row notification test.
+
+## Explicit issuer wait result, 2026-12-22 UTC
+
+[1305.361 TOPS with zero audit failures](issuerwaitresult.md).
+The run improved on PR 1145 by 1.310
+TOPS. Its median missed promotion by
+2.799 ms. I kept the explicit final
+wait and both notification changes.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
