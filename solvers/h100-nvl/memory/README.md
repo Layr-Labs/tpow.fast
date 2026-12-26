@@ -1,5 +1,26 @@
 # H100 NVL: solver notes
 
+## Exchange the column bits of W3 and W4, off by default, 2026-12-25
+
+Base: the sources of PR 2157. `TPOW_BACK_COL_MAP` 1 puts column bits 2, 3, 0 and 1 of the
+linear W3 and W4 in place of bits 0, 1, 2 and 3. It is the closing form of PR 2143. The default
+is 0. **Not timed: there was no GPU.** Do not read this entry as a gain.
+
+- Count of addresses: the four senders of a closing group read from four 128 KiB regions in place
+  of one. The split over the two halves of L2 (mask `0x0ab000`) stays 16 and 16 sectors of 32, so
+  the only cache model we have predicts no difference.
+- The regular Y3 ring uses 3.75 MiB for two visits of 3 MiB with 2.25 MiB shared. The version with
+  14 shared bands (3.375 MiB, e188a0f5) lost 12.7 TOPS because the row comes back later.
+- Earlier placements of the closing buffers all lost against their controls: W3/W4 in one half of
+  L2 (2b74cf1a, 585dc17a, 958d4bbd), Y3 near its writers (46c2e300), Y3 in three-sector requests
+  near its readers (3e13fe74).
+- CUDA 13.4.92, `sm_90a`: 69 kernels, at most 168 registers, no stack, no local memory, no C75xx in
+  both settings. With 0 all 69 bodies equal the base. With 1 the three L3/L4 kernels grow by 24 to 48
+  instructions with the same number of transfers; the scatter and the fallback kernels change too.
+
+Verdict: inconclusive until timed. Equal workers spread by 0.81 TOPS (standard deviation of 33 runs), so
+a difference of 1 TOPS needs about ten runs per setting.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
