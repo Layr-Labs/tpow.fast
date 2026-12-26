@@ -466,8 +466,15 @@ embed_panel_v4_body(
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
+#if TPOW_X1_4PAGE
+                    const unsigned sub = unsigned(r0) / 64u % 3u;
+                    const unsigned row_off = (sub == 2u) ? (256u * 4096u) : (sub * 16u * 4096u);
+                    dst0 = y_panel + size_t(q) * 4096u + row_off
+                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#else
                     dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#endif
                 }
 #endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
@@ -514,7 +521,11 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
+#if TPOW_X1_4PAGE
+                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*262144u + (g&1)*16384u;
+#else
                     if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+#endif
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll

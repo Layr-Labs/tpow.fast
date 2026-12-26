@@ -1,5 +1,44 @@
 # H100 NVL: solver notes
 
+## 2026-12-25 · Fixed `BAR 7` Overtake in `TPOW_Y3_HOME=1` + 4-Page `X1` (`UINT64 2x2048 B`) + `W_SPLIT_FRONT=1` + `HOME_RUN=16u` / `HOME_OPT=1` + `PIPE_MOVED_ADD=3` + `SURG_L34_MAIN=1` (Arm A, `TPOW_BACK_NVL5D=0`)
+
+Base: promoted frontier `70399f7d-5ecd-4bdb-ab2a-498b88aed04b` (`4a5508a9`, `1,313.038` TOPS).
+
+### Root-Cause Diagnosis of `79d27e4a` Failure (Actions run `51870497666`)
+- `79d27e4a` (`TPOW_Y3_HOME=1`, `TPOW_X1_4PAGE=1`, `UINT64 2x2048 B` `encode_y1_row`, `TPOW_BIAS_AHEAD=2`) passed 512/512 conformance (`all 512 conformance digests match the reference`) and timed out on `trial 0 (warmup)` (`600 s`).
+- A full 16-CTA x 3-WG barrier/mbarrier/SMEM-hazard model checker (`sim_l4_barriers.cpp`, `sim_l4_hazards.cpp`) deterministically reproduced the deadlock on seed 0: removing `WG1`'s `wait_stage(ready + 8u, 0u)` at `t = 1` (`kFlip`) let `WG1` finish `iter` `t = 1` and arrive at `BAR 7` (`release_stage(..., slot=1)`) **before** `WG0` reached `barrier.sync 7, 96` in `iter - 1`'s `head_epilogue`, corrupting `BAR 7`'s generation and stalling `WG0` -> `empty + 24u` -> `post_x1_part<false>` -> `ready + 8u`.
+- **Fix (preserves full `WG1` W5-decoupled `t = 1` MMA start):** Place `if (wg == 1 && iter != 0u) wait_stage(ready + 8u, 0u);` **after** `t = 1`'s `warpgroup_wait<0>()` right before `release_stage(slot=1)`. Since `ready + 8u` (`post_x1_part<false>`) is gated on all 4 row peers exiting `iter - 1`'s `head_epilogue` `BAR 7`, `WG1` can never overtake `WG0` on `BAR 7` while still launching its entire `t = 1` MMA immediately when `post_x1_part<true>` (rows `0..127`) lands.
+- Model checker verified **3,000/3,000 random schedules x 8 iters** + **all 5 adversarial schedules** (`FAST_WG0/1/2`, `SKEW_COL`, `SKEW_ROW`) across `iters in {1, 2, 3, 4, 7, 16}` with **0 deadlocks and 0 RAW/WAR/W5 SMEM hazards**.
+
+### Arm A Configuration (`TPOW_BACK_NVL5D=0` for clean isolation before testing `BACK_NVL5D=1` in Arm B)
+1. **`TPOW_Y3_HOME=1` (Phase B `uGPU_A`-homed 4-page `Y3 -> X4` at `origin[2..6)`):** Eliminates 100% of critical-path `L4` cross-die `X4` reads (`6.0 -> 0.0 MiB/visit`, `-60%` total `Y3->X4` cross-die traffic), decouples `WG1` `t = 1` MMA start from `W5`, drops `WG1` + `barrier.sync 13, 64` from `vote_x1_early` (`BAR: 76 -> 74`), and shrinks `post_x1_early` / `post_x1_part<Hi>` (`12 -> 8 KiB`).
+2. **`TPOW_X1_4PAGE=1` + `UINT64 2x2048 B` `encode_y1_row` + `TPOW_BIAS_AHEAD=2` + `TPOW_W_SPLIT_FRONT=1` (Phase A, adapted from `afc01865`, `8709d82f`, `04832898`).**
+3. **`TPOW_HOME_RUN=16u` + zero-heap `TPOW_HOME_OPT=1` (`-55.0%` cross-half `Y2/X3` minority pages in `tpow_init`) + `TPOW_PIPE_MOVED_ADD=3` + `TPOW_SURG_L34_MAIN=1` (adapted from `612f44ac`, `04832898`).**
+4. Zero-spill `TPOW_BACK_NVL5D` code (`asm volatile("" : "+r"(c5))` + `BackSingleMap`, preserving `TPOW_KEEP_L4=5` and CUDA 13 `fast_bytes` at `REG:168 STACK:0`) stays cleanly gated behind `#define TPOW_BACK_NVL5D 0` for a clean 1-flag Arm B A/B once Arm A is timed on H100 NVL.
+
+Local verification (Linux x86_64, no local GPU; exact CUDA `13.4.92` inside `bwrap+seccomp`):
+- `cuobjdump -res-usage`: ALL kernels `REG <= 168`, `STACK:0`, `LOCAL:0` (`hidden_pipe_l12<4,4,true>` `REG:166`, `hidden_pipe_front_side` `REG:168`, `hidden_pipe_l34<4,4,true>` `REG:168`, `hidden_pipe_l34<4,2,true>` `REG:158`, `hidden_pipe_l34<1,2,true>` `REG:163`, `embed_panel_v4_kernel` `REG:162`).
+- `tools/run-host-test.sh` (`tpow-v1.json`, `tpow-tiny.json`): `HOST TEST OK (8 units)` on both; `tools/check-repo.py`: `REPO CHECK OK`; `solvers/h100-nvl` size `5,951,052 B <= 8 MiB`.
+- Pending ranked H100 NVL timing on Yukon.
+
+## 2026-12-25 · FAILED `79d27e4a` (timeout 600s on trial 0) · Unfixed `Y3_HOME=1` + `X1_4PAGE=1` + `UINT64` + `BIAS_AHEAD=2`
+
+Base: promoted frontier `70399f7d-5ecd-4bdb-ab2a-498b88aed04b` (`4a5508a9`, `1,313.038` TOPS).
+
+1. **`TPOW_Y3_HOME = 1` (Phase B, `L3 || L4+head`):** Moves the regular `Y3 -> X4` intermediate ring from unhomed 6 MiB `ring_main` (`96x128 B` `UINT8` 2D TMA, 50% cross-die) to **4 `uGPU_A`-homed 2 MiB pages (`origin[2..6)`, `3.75 MiB` of `uGPU_A` L2)** reusing the dead Phase-A `X1`/`Y1` pages (disjoint from Phase-B `ring_sup` at `origin[0..2)` and `head_ring` at `origin[9]`).
+   - `kY3Overlap = 12` yields `pitch = 4` pairs -> 4 row-groups x 20 slots = 80 pairs = 40 doublets = 120 `four_y3` 8-sector slots -> fits in 4 pages (`960 / 1024` `uGPU_A` sectors, 0 collisions, 100% `0x0ab000` `uGPU_A` parity).
+   - Eliminates 100% of critical-path `L4` cross-die `X4` reads (`6.0 -> 0.0 MiB/visit`) and cuts total `Y3 -> X4` cross-die traffic by 60% (`7.5 -> 3.0 MiB/visit`, write-only by slack `L3`).
+   - Because `Y3_HOME` splits each panel at row 128 (`16 KiB` rows `0..127` + `8 KiB` rows `128..191`, matching `W5` at `panel 1 + [16384..24576)`), **`WG1` no longer waits on `W5` release (`ready + 8u`) or `post_x1_early` at L4 step 1**, **`vote_x1_early` drops `WG1` and `barrier.sync 13, 64`** (`WG2` votes directly after `t=15`), and `post_x1_early` / `post_x1_part<Hi>` shrink from `12 KiB` to `8 KiB`.
+   - Unified `c_y3_sector[160]` with `asm volatile("" : "+r"(idx))` and compile-time `x_ring + 0` / `x_ring + 1` branch selection keeps `hidden_pipe_l34<4,4,true>` at `REG:168 STACK:0 LOCAL:0` (`STL=0, LDL=0`, `BAR: 76 -> 74`).
+2. **`TPOW_X1_4PAGE = 1` + `UINT64` `2x2048 B` `encode_y1_row` + `TPOW_BIAS_AHEAD = 2` (Phase A, adapted from `afc01865`, `8709d82f`, `04832898`):** Compacts `X1` from 8 pages to 4 `uGPU_A` pages (`25.75 MiB <= 30 MiB` `uGPU_A` L2) sharing the same `y1r[0..1]` 4D `UINT64` `2x2048 B` tensor maps across `X1`, `Y1`, and `Y3`, drops `FrontWeightMaps::x1`, and enables `TPOW_BIAS_AHEAD = 2`.
+
+Local verification (Linux x86_64 host, no local NVIDIA GPU; exact official CUDA `13.4.92` `nvcc`/`ptxas`/`cuobjdump` inside `bwrap+seccomp`):
+- `cuobjdump -res-usage`: ALL kernels `STACK:0 LOCAL:0`, `hidden_pipe_l12<4,4,true>` `REG:166`, `hidden_pipe_l12<4,2,true>` `REG:163`, `hidden_pipe_front_side` `REG:168`, `hidden_pipe_l34<4,4,true>` `REG:168`, `hidden_pipe_l34<4,2,true>` `REG:158`, `hidden_pipe_l34<1,2,true>` `REG:163`.
+- SASS audit: `STL=0, LDL=0` on all pipeline/embed kernels.
+- Exhaustive C++17 ASan+UBSan byte-level round-trip & temporal overlap test: `[PASS]` across all 16 polarity masks x 10 concurrent visits.
+- `tools/run-host-test.sh` (`tpow-v1.json`, `tpow-tiny.json`): `HOST TEST OK (8 units)` on both; `tools/check-repo.py`: `REPO CHECK OK`.
+- Pending ranked H100 NVL timing on Yukon.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
