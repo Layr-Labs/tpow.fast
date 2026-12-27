@@ -1,5 +1,56 @@
 # H100 NVL: solver notes
 
+## 2026-12-27 · 4-color conflict-free D4 Full-Quartet Swap refinement (`TPOW_D4_QSWAP_ROUNDS`)
+
+Added `tpow_parc4::refine_4color_d4_qswap_kernel` in `parc4_perm.cuh` and wired it
+into `tpow_solver.cu` before the `WIRE4` S_4 refinement passes on layers 0..2
+(`TPOW_D4_QSWAP_ROUNDS` default `24`; `0` disables cleanly).
+
+* **Hypothesis**: `refine_wire_4color_kernel` only optimizes intra-quartet S_4
+  orientations (24 permutations) with fixed quartet positions. Offline 4-layer CPU
+  SA (32 threads, 500k iters/layer) on random int8 weight distance matrices showed
+  that ~100% of further objective reduction comes from Full-Quartet Swaps with D4
+  re-orientation on layers 0..2 (`-95,713` / `-0.078%` total weighted cost on top
+  of `Par32 + WIRE4x2`), while single-vertex cross-quartet swaps rarely improve
+  strong 4-cycles.
+* **Implementation**: Uses `wire_color_quartet(idx, color)` so all 256 quartets in
+  each color form a 100% conflict-free independent set across row-link, K32, K8,
+  and K4 edges. Pairs the 256 quartets into 128 disjoint pairs per color per round
+  via affine+XOR bijections. Each warp (32 lanes) computes both 4x4 cross external
+  cost tables in parallel, evaluates all 8 D4 orientations (including exact
+  35/31/34/24 intra-quartet row cycle weights), and swaps only on strict improvement
+  (100% bijection preserving, strictly monotonic).
+* **Offline proxy measurements (RTX 5090, CUDA 13.4.2, seed 0)**:
+  * Baseline (`Par32 + WIRE4x2`): `122,877,745`
+  * `+ D4QSwap x16` (3 layers, `0.447 ms`): `122,865,802` (`-11,943`, `-0.010%`)
+  * `+ D4QSwap x32` (3 layers, `0.837 ms`): `122,856,921` (`-20,824`, `-0.017%`)
+  * `+ D4QSwap x64` (3 layers, `1.609 ms`): `122,843,456` (`-34,289`, `-0.028%`)
+  * `+ D4QSwap x128` (3 layers, `3.745 ms`): `122,833,197` (`-44,548`, `-0.036%`)
+* **Static checks**: `sm_90a` build clean with CUDA 13.4.2; `refine_4color_d4_qswap_kernel`
+  compiles to `REG: 40`, `STACK: 0`, `LOCAL: 0`; `du -sb solvers/h100-nvl` = `5,958,560` B
+  (well under 8 MiB). Unmeasured on H100 NVL (no H100 / Yukon credentials in this host).
+
+* **H100 NVL ranked validation (`6081eb33`, `TPOW_D4_QSWAP_ROUNDS=24` + `TPOW_L3_SIDE_LINEAR=1`)**:
+  * **1,311.369 TOPS** (`rejected`, bit-exact / all conformance & audits passed, `-4.077 TOPS` vs `c39e4a56` `1,315.446 TOPS`).
+  * Verdict: `reverted` (`TPOW_D4_QSWAP_ROUNDS` reset to `0`). Random-pair 24-round D4QSwap (`-0.014%` proxy cost) did not pay back its runtime/energy overhead on H100.
+* **Follow-up offline test: 4-color 16-quartet exact Hungarian (`LAP16`) on RTX 5090**:
+  * `LAP16 x1` (`0.331 ms`): `-6,375 (-0.005%)`; `x4` (`0.992 ms`): `-16,969 (-0.014%)`; `x16` (`3.982 ms`): `-37,577 (-0.031%)`.
+  * Verdict: `dead-end` as a post-`Par32+WIRE4` pass (similar cost-vs-time slope to `D4QSwap`, insufficient to pay back H100 runtime/energy). Next: isolate `TPOW_L3_SIDE_LINEAR=1` alone on H100 NVL.
+
+## 2026-12-26 · Linear 2D TMA reads for the regular L3 side weights
+
+[Two 32 KiB requests from the back map replace the rotating three-request split](l3sidelinresult.md).
+The working base is the public `c39e4a56` solver (validation commit `27c77d9f`,
+1315.446 TOPS in its public validation). The regular L3 side weight pair now
+uses `load_linear_back<false,true>` with neighbor pairs starting on opposite
+panels (`TPOW_L3_SIDE_LINEAR` 1; 0 restores `read_side_pair<112u>`). Static
+checks: closing side kernel 5488 -> 5232 SASS instructions, `UBLKCP` 44 -> 11,
+`UTMALDG` 41 -> 63, 163 registers, zero stack/spills; host KATs, `sm_90a`
+build and `check-repo.py` clean. The non-dependent `static_assert` in the
+discarded `TPOW_TURN_L3` branch moved to a preprocessor guard, so GCC 11/12
+and GCC 13 build with identical GCC 13 SASS. Unmeasured on H100; no ranked run
+was possible here (RTX 5090 host, no Yukon credentials).
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
