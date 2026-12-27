@@ -204,7 +204,7 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #endif
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
 #if TPOW_PRMT_OPT
-    return __byte_perm(__byte_perm(a, b, 0x3270), __byte_perm(c, d, 0x3270), 0x5713);
+    return __byte_perm(__byte_perm(a, b, 0x3710), __byte_perm(c, d, 0x3710), 0x6723);
 #else
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
 #endif
@@ -455,6 +455,16 @@ embed_panel_v4_body(
             int8_t* dst0 = y_panel
                 + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#if TPOW_INPUT_PLANES && __CUDACC_VER_MAJOR__ >= 13
+            if constexpr (NearX) {
+                static_assert(OnlineChunks == 4 && adjacent && NC == 8 && BM == 128 && kX1Twin == 4u);
+                const unsigned u = 2u * unsigned(lane) + unsigned(wg);
+                const unsigned hi = unsigned(u >= 3u);
+                const unsigned q0 = x1_base(2u * unsigned(first) + hi, 4*chunk + 2*col);
+                dst0 = y_panel + (q0 + 512u * (u - 3u * hi)) * 4096u
+                     + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            }
+#endif
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
@@ -462,12 +472,18 @@ embed_panel_v4_body(
             asm("" : "+r"(p_lim));
             #pragma unroll 1
             for (int p = 0; p < p_lim; ++p) {
-#if TPOW_FRONT_HOME
+#if TPOW_FRONT_HOME && !(TPOW_INPUT_PLANES && __CUDACC_VER_MAJOR__ >= 13)
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
+                    const unsigned band = (2u * unsigned(lane) + unsigned(wg)) % 3u;
+#if TPOW_INPUT_PLANES
+                    dst0 = y_panel + (q + 512u * band) * 4096u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#else
+                    dst0 = y_panel + (q + (band == 2u ? 256u : 16u * band))*4096u
+                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+#endif
                 }
 #endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
@@ -514,7 +530,13 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+#if TPOW_INPUT_PLANES
+                        base_r0 = dst0 + ((g >> 1) * kX1Twin + (g & 1) * 256u) * 4096u;
+#else
+                        base_r0 = dst0 + ((g>>1)*64u + (g&1)*4u)*4096u;
+#endif
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -544,6 +566,9 @@ embed_panel_v4_body(
                 }
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
+#if TPOW_INPUT_PLANES && __CUDACC_VER_MAJOR__ >= 13
+                else dst0 += 65536u;
+#endif
             }
             if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
