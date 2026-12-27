@@ -10,6 +10,9 @@
 #include "lap_edges.cuh"
 
 // Wave 14 Astra K16 breakthroughs (default 0 = exact b68_stack parity).
+#ifndef TPOW_K16_CROSS
+#define TPOW_K16_CROSS 4u
+#endif
 #ifndef TPOW_DIAG_PROPOSE
 #define TPOW_DIAG_PROPOSE 0
 #endif
@@ -3446,6 +3449,52 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     }
     __syncthreads();
 
+    // 3b. Exact 2^128 Viterbi DP per matched (l, l^16) pair: strictly preserves 100% of K16
+    //     while finding the global optimum W1 K32 orientation across all 128 steps (zero spills).
+    if (tid < 16u) {
+        const unsigned a = sigma[tid], b = sigma[tid + 16u];
+        uint32_t dp0 = 0u, dp1 = 0u;
+        uint64_t p0_lo = 0ull, p0_hi = 0ull, p1_lo = 0ull, p1_hi = 0ull;
+        uint16_t pa = path[a][0], pb = path[b][0];
+        #pragma unroll 1
+        for (unsigned t = 1u; t < 128u; ++t) {
+            const uint16_t ca = path[a][t], cb = path[b][t];
+            const unsigned w = (((t - 1u) & 15u) == 15u) ? 1u : 2u;
+            const uint32_t c_same = w * (uint32_t(__ldg(dgrp + size_t(pa) * 4096u + ca)) +
+                                         uint32_t(__ldg(dgrp + size_t(pb) * 4096u + cb)));
+            const uint32_t c_swap = w * (uint32_t(__ldg(dgrp + size_t(pa) * 4096u + cb)) +
+                                         uint32_t(__ldg(dgrp + size_t(pb) * 4096u + ca)));
+            const uint32_t n0_0 = dp0 + c_same, n0_1 = dp1 + c_swap;
+            const uint32_t n1_0 = dp0 + c_swap, n1_1 = dp1 + c_same;
+            if (n0_1 < n0_0) {
+                dp0 = n0_1;
+                if (t < 64u) p0_lo |= (1ull << t); else p0_hi |= (1ull << (t - 64u));
+            } else {
+                dp0 = n0_0;
+            }
+            if (n1_1 < n1_0) {
+                dp1 = n1_1;
+                if (t < 64u) p1_lo |= (1ull << t); else p1_hi |= (1ull << (t - 64u));
+            } else {
+                dp1 = n1_0;
+            }
+            pa = ca; pb = cb;
+        }
+        unsigned st = (dp1 < dp0) ? 1u : 0u;
+        #pragma unroll 1
+        for (int t = 127; t >= 0; --t) {
+            if (st) {
+                const uint16_t tmp = path[a][t];
+                path[a][t] = path[b][t];
+                path[b][t] = tmp;
+            }
+            const unsigned u = unsigned(t);
+            st = st ? unsigned(((u < 64u) ? (p1_lo >> u) : (p1_hi >> (u - 64u))) & 1ull)
+                    : unsigned(((u < 64u) ? (p0_lo >> u) : (p0_hi >> (u - 64u))) & 1ull);
+        }
+    }
+    __syncthreads();
+
     // 4. Scatter remapped paths back into perm_w0 so matched pairs sit at (l, l^16).
     #pragma unroll
     for (unsigned k = 0u; k < 16u; ++k) {
@@ -3579,8 +3628,9 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 8u * TPOW_K16_CROSS + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
+    static_assert((W_K32 & 1u) == 0u, "W_K32 must be even for exact two-visit seam averaging");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
     const unsigned lane  = tid & 31u;
@@ -3622,22 +3672,28 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
         if (has_col) {
             const size_t col_off = size_t(vj) * 4096u;
             if constexpr (W_K32 > 0u) {
-                const unsigned same = q ^ 1u;
-                const bool reverse  = (layer == 2u);
-                const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
-                const int delta     = (!internal && reverse) ? -49 : 15;
-                const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
-                const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
-                const uint64_t qv_same  = *reinterpret_cast<const uint64_t*>(p + same * 4u);
-                const uint64_t qv_other = valid ? *reinterpret_cast<const uint64_t*>(p + other * 4u) : 0ull;
-                uint32_t d_k32 = 0u;
+                const bool reverse = (layer == 2u);
+                const LapNear near = lap_near(q, reverse);
+                const uint64_t qv_same = *reinterpret_cast<const uint64_t*>(p + near.same * 4u);
+                uint32_t d_k32_2 = 0u;
                 if (lane < 16u) {
-                    d_k32 = __ldg(cols + col_off + uint16_t(qv_same >> (16u * i)));
-                } else if (valid) {
-                    d_k32 = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
+                    d_k32_2 = 2u * uint32_t(__ldg(cols + col_off + uint16_t(qv_same >> (16u * i))));
+                } else if (near.valid) {
+                    const uint64_t qv_other = *reinterpret_cast<const uint64_t*>(p + near.other * 4u);
+                    d_k32_2 = 2u * uint32_t(__ldg(cols + col_off + uint16_t(qv_other >> (16u * i))));
+                } else {
+                    const uint64_t qv_up = *reinterpret_cast<const uint64_t*>(p + lap_seam(q, reverse, true) * 4u);
+                    const uint64_t qv_dn = *reinterpret_cast<const uint64_t*>(p + lap_seam(q, reverse, false) * 4u);
+                    d_k32_2 = uint32_t(__ldg(cols + col_off + uint16_t(qv_up >> (16u * i))))
+                            + uint32_t(__ldg(cols + col_off + uint16_t(qv_dn >> (16u * i))));
                 }
-                const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
-                my_link += W_K32 * (d_k32 + d_other);
+                const uint32_t d_other_2 = __shfl_xor_sync(0xffffffffu, d_k32_2, 16);
+                my_link += (W_K32 / 2u) * (d_k32_2 + d_other_2);
+                if constexpr (TPOW_K16_CROSS > 0u) {
+                    const unsigned src = ((lane & 15u) ^ 2u) | (((1u ^ q ^ (i >> 1)) & 1u) << 4);
+                    const uint32_t crossed_2 = __shfl_sync(0xffffffffu, d_k32_2, src);
+                    my_link += TPOW_K16_CROSS * crossed_2;
+                }
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
@@ -3720,6 +3776,165 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
             const uint64_t nv3 = (qv_self >> (16u * ((wp >> 6) & 3u))) & 0xffffull;
             *reinterpret_cast<uint64_t*>(p + q * 4u) =
                 nv0 | (nv1 << 16) | (nv2 << 32) | (nv3 << 48);
+        }
+    }
+}
+
+// Exact 256-state joint D_4 x C_32 cycle optimizer across all 16 cycles x 4 layers (zero race, zero spills).
+// Preserves 100% of inter-quartet row links (11*ROT1 + 3*ID) and intra-quartet K16 across all 256 states
+// while evaluating exact row internal arcs + K32 + two-visit lap_seam + directional K16_CROSS + K8 + K4.
+template<bool Odd, unsigned W_K32 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
+__global__ void __launch_bounds__(256)
+phase_d4_kernel(const uint8_t* __restrict__ dist,
+                const uint8_t* __restrict__ column_dist,
+                uint16_t* __restrict__ perm) {
+    static_assert(32ull * 255ull * (124ull + 4ull * (4ull * W_K32 + 4ull * TPOW_K16_CROSS + W_K8 + W_K4)) < (1ull << 24),
+                  "phase_d4_kernel cost<<8 overflow guard");
+    __shared__ uint16_t v[4][32];
+    __shared__ uint32_t s_arc[8];
+    __shared__ uint32_t s_part[8][8][32];
+    __shared__ uint32_t s_best[8];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned cyc = blockIdx.x;
+    const unsigned layer = blockIdx.y;
+    const bool has_col = (layer < 3u) && (column_dist != nullptr);
+    const bool reverse = (layer == 2u);
+
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const uint8_t* cols = has_col ? (column_dist + (size_t(layer) << 24)) : nullptr;
+
+    if (tid < 128u) {
+        const unsigned t = tid & 31u, i = tid >> 5;
+        const unsigned q = cyc * 64u + 2u * t + unsigned(Odd);
+        v[i][t] = p[4u * q + i];
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        const uint16_t v0 = v[0][lane], v1 = v[1][lane], v2 = v[2][lane], v3 = v[3][lane];
+        const uint32_t e0 = __ldg(rows + size_t(v0) * 4096u + v1);
+        const uint32_t e1 = __ldg(rows + size_t(v1) * 4096u + v2);
+        const uint32_t e2 = __ldg(rows + size_t(v2) * 4096u + v3);
+        const uint32_t e3 = __ldg(rows + size_t(v3) * 4096u + v0);
+        const uint32_t ra[8] = {
+            35u * e0 + 31u * e1 + 34u * e2 + 24u * e3,
+            35u * e1 + 31u * e2 + 34u * e3 + 24u * e0,
+            35u * e2 + 31u * e3 + 34u * e0 + 24u * e1,
+            35u * e3 + 31u * e0 + 34u * e1 + 24u * e2,
+            35u * e3 + 31u * e2 + 34u * e1 + 24u * e0,
+            35u * e0 + 31u * e3 + 34u * e2 + 24u * e1,
+            35u * e1 + 31u * e0 + 34u * e3 + 24u * e2,
+            35u * e2 + 31u * e1 + 34u * e0 + 24u * e3
+        };
+        #pragma unroll
+        for (unsigned r = 0u; r < 8u; ++r) {
+            const uint32_t tot = __reduce_add_sync(0xffffffffu, ra[r]);
+            if (lane == 0u) s_arc[r] = tot;
+        }
+    }
+
+    if (has_col) {
+        uint32_t acc[8] = {};
+        #pragma unroll 1
+        for (unsigned k = 0u; k < 4u; ++k) {
+            const unsigned t = warp + k * 8u;
+            const unsigned q = cyc * 64u + 2u * t + unsigned(Odd);
+            const LapNear near = lap_near(q, reverse);
+            const unsigned up = near.valid ? near.other : lap_seam(q, reverse, true);
+            const unsigned dn = near.valid ? near.other : lap_seam(q, reverse, false);
+            const uint64_t qv_same = *reinterpret_cast<const uint64_t*>(p + near.same * 4u);
+            const uint64_t qv_up   = *reinterpret_cast<const uint64_t*>(p + up * 4u);
+            const uint64_t qv_dn   = near.valid ? qv_up : *reinterpret_cast<const uint64_t*>(p + dn * 4u);
+            const uint16_t sv[4] = { uint16_t(qv_same), uint16_t(qv_same >> 16), uint16_t(qv_same >> 32), uint16_t(qv_same >> 48) };
+            const uint16_t uv[4] = { uint16_t(qv_up),   uint16_t(qv_up >> 16),   uint16_t(qv_up >> 32),   uint16_t(qv_up >> 48) };
+            const uint16_t dv[4] = { uint16_t(qv_dn),   uint16_t(qv_dn >> 16),   uint16_t(qv_dn >> 32),   uint16_t(qv_dn >> 48) };
+
+            const unsigned d8_f = (t & 4u) ? 28u : 4u;
+            const unsigned d8_b = (t & 4u) ? 4u : 28u;
+            const unsigned d4_f = (t & 2u) ? 30u : 2u;
+            const unsigned d4_b = (t & 2u) ? 2u : 30u;
+            const unsigned src_k8_f = (lane + d8_f) & 31u;
+            const unsigned src_k8_b = (lane + d8_b) & 31u;
+            const unsigned src_k4_f = (lane + d4_f) & 31u;
+            const unsigned src_k4_b = (lane + d4_b) & 31u;
+
+            uint32_t m_ext[4][4];
+            uint32_t m_k84_f[4], m_k84_b[4];
+            #pragma unroll
+            for (unsigned j = 0u; j < 4u; ++j) {
+                const uint16_t a = v[j][lane];
+                const uint8_t* crow = cols + size_t(a) * 4096u;
+                uint32_t ds[4], doth[4];
+                #pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i) {
+                    ds[i] = __ldg(crow + sv[i]);
+                    doth[i] = near.valid ? (2u * uint32_t(__ldg(crow + uv[i])))
+                                         : (uint32_t(__ldg(crow + uv[i])) + uint32_t(__ldg(crow + dv[i])));
+                }
+                #pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i) {
+                    const unsigned use_oth = (1u ^ q ^ (i >> 1)) & 1u;
+                    const unsigned i2 = i ^ 2u;
+                    const uint32_t cross2 = use_oth ? doth[i2] : (2u * ds[i2]);
+                    m_ext[j][i] = W_K32 * (2u * ds[i] + doth[i]) + (2u * TPOW_K16_CROSS) * cross2;
+                }
+                m_k84_f[j] = W_K8 * uint32_t(__ldg(crow + v[j][src_k8_f]))
+                           + W_K4 * uint32_t(__ldg(crow + v[j][src_k4_f]));
+                m_k84_b[j] = W_K8 * uint32_t(__ldg(crow + v[j][src_k8_b]))
+                           + W_K4 * uint32_t(__ldg(crow + v[j][src_k4_b]));
+            }
+
+            const uint32_t k84_f = m_k84_f[0] + m_k84_f[1] + m_k84_f[2] + m_k84_f[3];
+            const uint32_t k84_b = m_k84_b[0] + m_k84_b[1] + m_k84_b[2] + m_k84_b[3];
+            const unsigned sh_f = (lane + t) & 31u;
+            const unsigned sh_b = (lane + 31u - t) & 31u;
+
+            #pragma unroll
+            for (unsigned r = 0u; r < 4u; ++r) {
+                const uint32_t c = m_ext[r][0] + m_ext[(r + 1u) & 3u][1]
+                                 + m_ext[(r + 2u) & 3u][2] + m_ext[(r + 3u) & 3u][3] + k84_f;
+                acc[r] += __shfl_sync(0xffffffffu, c, sh_f);
+            }
+            #pragma unroll
+            for (unsigned r = 0u; r < 4u; ++r) {
+                const uint32_t c = m_ext[r][0] + m_ext[(r + 3u) & 3u][1]
+                                 + m_ext[(r + 2u) & 3u][2] + m_ext[(r + 1u) & 3u][3] + k84_b;
+                acc[4u + r] += __shfl_sync(0xffffffffu, c, sh_b);
+            }
+        }
+        #pragma unroll
+        for (unsigned r = 0u; r < 8u; ++r) s_part[warp][r][lane] = acc[r];
+    }
+    __syncthreads();
+
+    uint32_t tot = s_arc[warp];
+    if (has_col) {
+        #pragma unroll
+        for (unsigned w = 0u; w < 8u; ++w) tot += s_part[w][warp][lane];
+    } else if (lane != 0u) {
+        tot = 0x00ffffffu;
+    }
+    const uint32_t key = (tot << 8) | (warp << 5) | lane;
+    const uint32_t wmin = __reduce_min_sync(0xffffffffu, key);
+    if (lane == 0u) s_best[warp] = wmin;
+    __syncthreads();
+
+    if (tid < 128u) {
+        uint32_t best = s_best[0];
+        #pragma unroll
+        for (unsigned r = 1u; r < 8u; ++r) best = min(best, s_best[r]);
+        const unsigned win = best & 255u;
+        if (win != 0u) {
+            const unsigned r = win >> 5, s = win & 31u;
+            const unsigned t = tid & 31u, i = tid >> 5;
+            const unsigned q = cyc * 64u + 2u * t + unsigned(Odd);
+            const unsigned src = (s + (r < 4u ? t : (31u - t))) & 31u;
+            const unsigned ji = ((r & 3u) + (r < 4u ? i : (4u - i))) & 3u;
+            p[4u * q + i] = v[ji][src];
         }
     }
 }
