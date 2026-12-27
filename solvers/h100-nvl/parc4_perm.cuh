@@ -4559,4 +4559,75 @@ inline void launch_lap_vcycle(const uint8_t* dist, const uint8_t* column_dist, c
 #endif
 #endif
 
+#if __CUDACC_VER_MAJOR__ >= 13 && TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+// The dihedral search and two boundary directions are inspired by
+// akki-rock05 PR 2656. Reflect the four lanes when reversing a cycle.
+// This keeps the directed neighbor link (t,i) -> (t+1,i+1) intact.
+// A warp owns its whole orbit. No other warp writes the other parity.
+__global__ void __launch_bounds__(32)
+paired_cycle_order(const uint8_t* rows, const uint8_t* cols, uint16_t* perm, unsigned odd) {
+    __shared__ unsigned cycle[32][4];
+    const unsigned slot = threadIdx.x;
+    const unsigned root = blockIdx.x * 64u + odd;
+    const bool reverse = blockIdx.y == 2u;
+    perm += 4096u * blockIdx.y;
+    rows += size_t(blockIdx.y) << 24u;
+    cols += size_t(blockIdx.y) << 24u;
+    #pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+        cycle[slot][i] = perm[4u * (root + 2u * slot) + i];
+    __syncwarp();
+
+    constexpr unsigned forms = 4u;
+    static_assert(32u * (8u + 4u * (32u + 4u + 4u + 2u)) * 255u < (1u << 25u));
+    unsigned best = 0xffffffffu;
+    #pragma unroll 1
+    for (unsigned kind = 0; kind < forms; ++kind) {
+        const unsigned mirror = (kind & 1u) ? 31u : 0u;
+        const unsigned relabel = ((kind & 1u) ? 3u : 0u) ^ (kind & 2u);
+        unsigned score = 0u;
+        #pragma unroll 1
+        for (unsigned t = 0; t < 32u; ++t) {
+            const unsigned q = root + 2u * t;
+            const unsigned src = ((t ^ mirror) + slot) & 31u;
+            const LapNear adj = lap_near(q, reverse);
+            // After dropping constant terms, the weights 35,31,34,24
+            // leave just 1 and 7 on the first two edges of the quartet.
+            const uint8_t* row = rows + size_t(cycle[src][1u ^ relabel]) * 4096u;
+            score += row[cycle[src][relabel]] + 7u * row[cycle[src][2u ^ relabel]];
+            #pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) {
+                const unsigned k = i ^ relabel;
+                const uint8_t* d = cols + size_t(cycle[src][k]) * 4096u;
+                const bool incoming = (i >> 1u) != odd;
+                score += 16u * d[perm[4u * adj.same + i]];
+                if (incoming) score += 4u * d[perm[4u * adj.same + (i ^ 2u)]];
+                if (adj.valid) {
+                    score += 16u * d[perm[4u * adj.other + i]];
+                    if (!incoming) score += 4u * d[perm[4u * adj.other + (i ^ 2u)]];
+                } else {
+                    #pragma unroll
+                    for (unsigned dir = 0; dir < 2u; ++dir) {
+                        const unsigned seam = lap_seam(q, reverse, dir != 0u);
+                        score += 8u * d[perm[4u * seam + i]];
+                        if (!incoming) score += 2u * d[perm[4u * seam + (i ^ 2u)]];
+                    }
+                }
+                if (!(t & 4u)) score += 4u * d[cycle[((t ^ mirror ^ 4u) + slot) & 31u][k]];
+                if (!(t & 2u)) score += 2u * d[cycle[((t ^ mirror ^ 2u) + slot) & 31u][k]];
+            }
+        }
+        const unsigned key = score * 128u + 32u * kind + slot;
+        if (key < best) best = key;
+    }
+    const unsigned pick = __reduce_min_sync(0xffffffffu, best) & 127u;
+    const unsigned mask = (pick & 32u) ? 31u : 0u;
+    const unsigned rot = ((pick & 32u) ? 3u : 0u) ^ ((pick >> 5u) & 2u);
+    const unsigned at = ((slot ^ mask) + pick) & 31u;
+    #pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+        perm[4u * (root + 2u * slot) + i] = uint16_t(cycle[at][i ^ rot]);
+}
+#endif
+
 } // namespace tpow_parc4
