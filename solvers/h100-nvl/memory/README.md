@@ -1,5 +1,116 @@
 # H100 NVL: solver notes
 
+## 2026-12-27 · Whole paired opening panels
+
+[Opening transfer comparison and host check](front_whole.md).
+The full-panel 5D map cut the CUDA 13 main kernel from 4264 to
+4160 slots with no spills. Both host suites passed. Descriptor
+prefetch and shared projection seeds remain separate compiler
+experiments. GPU effect pending an official run.
+
+## 2026-12-27 · Experiment B in the production opening
+
+[Mixed L2 edge implementation and validation](mixed_edge.md).
+[PR 2767](mixed_edge.md#official-result) passed conformance and all audits
+but scored 1154.211 TOPS, down 12.03% from PR 2227. Restored the control.
+Use TPOW_MIXED_EDGE=1 on CUDA 13 for diagnosis. The edge requests
+768 KiB less per steady visit but issues 600 more copies and synchronizes
+the full cluster at every stage. Do not repeat this schedule unchanged.
+
+## 2026-12-27 · Three standalone Hopper diagnostics
+
+All three host checks passed, including Linux address and undefined
+behavior sanitizers. CUDA 12.8 and 13.4 builds linked for sm_90a.
+There are no GPU timings. The ranked defaults are unchanged.
+
+* [Mixed tiles](mixed_trial.md) wrote the same Y2 bytes in the host
+  model and compiled at 166 registers without spills for both paths.
+  Test the transpose on H100 before changing the multicast layout.
+* [Opening helpers](front_trial.md) compiled alone without spills.
+  The combined compiler probe still spilled four bytes per thread.
+  TPOW_FRONT_X0_SLOTS=4 isolates the smaller input buffer in the worker.
+* [Projection](projection_trial.md) passed all 49152 packed comparisons.
+  The four-way reduction still has a predicated GPU memory fence.
+
+## 2026-12-27 · Opening work distribution and mixed tiles
+
+[Design screen and reproducible host checks](front_budget.md).
+Checked two whole-dot schedules for all 10297 front visit counts and
+searched rectangular cluster layouts for the L2 edge. These are host
+models. The next test is a device trace of input publication and
+the four-slot ring before introducing auxiliary work.
+
+## 2026-12-25 · Read the last two W2 columns from the paired allocation
+
+[Side weight gathers and host checks](side_w2.md). Two five-dimensional
+requests replace three linear requests for each fresh side weight pair.
+A simpler embedding row calculation keeps the shared kernel spill-free.
+[PR 2263](side_w2.md#official-result) scored 1314.522 TOPS with zero
+mismatches. The gain over the leader missed the promotion threshold.
+The comparison with our control is inconclusive. Restored the control
+on December 27. Use TPOW_SIDE_W2_PACKED=1 with the CUDA 13 defaults
+to replay this experiment.
+
+## 2026-12-25 · Routed L4 shuffle, first-step split and persistent closing bias
+
+[Combined compiler screening and rationale](closing_combined.md).
+The CUDA 13 trial keeps eleven L4 and thirteen regular side L3 pairs.
+The two changed kernels have no spills on CUDA 13.4.92.
+[PR 2255](closing_combined.md#official-result) scored 1312.498 TOPS
+with zero mismatches. Its 0.431 TOPS lead over PR 2227 was within
+the trial spread. Restored the control. To replay the combined
+experiment on CUDA 13 set TPOW_CLOSING_PACK=1.
+
+## 2026-12-25 · Group X0 returns at the final X1 publication
+
+[PR 2244 results and verification](x1_half_posts.md#official-result).
+1309.607 TOPS, zero mismatches, 2.460 TOPS below the control.
+Restored the previous schedule. TPOW_X1_HALF_POSTS=1 enables the
+experiment. The separate [closing shuffle study](closing_shuffle.md)
+reduced static instruction count in L4 without spills on CUDA 13.4.
+It was not part of this submission and has no hardware timing.
+
+## 2026-12-25 · Paired W3 and W4 with 2048-byte rows
+
+[Research, compiler screen and verification](back_weight_rows.md).
+[PR 2232](back_weight_rows.md#official-result-and-decision) scored
+1309.429 TOPS with all audits passing, 2.638 TOPS below PR 2227.
+Restored the linear default with five L4 pairs. The paired map
+remains available with TPOW_BACK_NVL5D=1 on CUDA 13.
+
+## 2026-12-25 · Four-dimensional weight transfers and eight-page Y2 placement
+
+[Implementation, prior work and local comparisons](front4_home8.md).
+Uses the four-page X1 code from PR 2157. CUDA 13 and 12.8 worker links
+and both host vector suites passed. Synthetic placement improved on
+irregular inputs. [PR 2227 results](front4_home8.md#official-result)
+show 1312.067 TOPS with zero mismatches and no demonstrated gain.
+This trial supersedes the
+previous digest, bias and warp-return experiments in the compiled tree.
+
+## 2026-12-25 · Early buffer returns on warp 4
+
+[PR 2219 results](warp4_return.md#official-result). The combined L2 and L4
+return change scored 1311.590 TOPS with zero audit failures. The six-pair
+control scored 1312.069 TOPS. No demonstrated gain. Restored mask zero
+and retained the switches for isolated tests.
+
+## 2026-12-25 · Thirteen persistent bias pairs in L3 Mid and CUDA 12 build repair
+
+[PR 2212 and PR 2209 results](deferred_group.md). Reverted the default to
+six pairs and kept the CUDA 12 repair. CI passed. Thirteen pairs removed
+seven repeated loads on CUDA 13, but scored 1311.504 TOPS versus 1312.069
+for six. The difference is smaller than either run's spread. No demonstrated
+speedup and no audit failures.
+
+## 2026-12-25 · Deferred reader and bias load experiments
+
+[Check the format once per four units](deferred_group.md). On CUDA
+13.4.92 the packed path went from 68 to 43 instruction slots with no
+spills. The Linux arm64 worker linked and host checks passed. The
+separate bias experiments left the defaults unchanged. H100 correctness
+and performance remain unmeasured.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
