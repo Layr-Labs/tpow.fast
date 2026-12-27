@@ -3573,13 +3573,17 @@ __host__ __device__ constexpr unsigned wire_s4_idx(unsigned ori, unsigned pos) {
     return (0x00B4D8E4u >> ((pt << 3) + (k << 1))) & 3u;
 }
 
+#ifndef TPOW_K16_CROSS
+#define TPOW_K16_CROSS 4u
+#endif
+
 template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
 __global__ void __launch_bounds__(256)
 refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 8u * TPOW_K16_CROSS + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3637,7 +3641,12 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                     d_k32 = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
-                my_link += W_K32 * (d_k32 + d_other);
+                const uint32_t direct = d_k32 + d_other;
+                my_link += W_K32 * direct;
+#if TPOW_K16_CROSS
+                const uint32_t crossed = __shfl_xor_sync(0xffffffffu, direct, 2);
+                my_link += TPOW_K16_CROSS * crossed;
+#endif
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
@@ -3722,6 +3731,201 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                 nv0 | (nv1 << 16) | (nv2 << 32) | (nv3 << 48);
         }
     }
+}
+
+__device__ __forceinline__ unsigned unary34(
+    const uint8_t* dist,
+    const uint8_t* column_dist,
+    uint16_t* perm, unsigned q) {
+    constexpr unsigned W_K32=16;
+    constexpr unsigned W_K16=16;
+    constexpr unsigned W_K8=0;
+    constexpr unsigned W_K4=0;
+    const unsigned lane=threadIdx.x&31u;
+    const unsigned layer=blockIdx.y;
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const bool has_col  = (layer < 3u) && (column_dist != nullptr);
+    const uint8_t* cols = has_col ? (column_dist + (size_t(layer) << 24)) : nullptr;
+    (void)cols;
+
+    const uint64_t qv_self  = *reinterpret_cast<const uint64_t*>(p + q * 4u);
+    const unsigned left     = (q & ~63u) | ((q + 62u) & 63u);
+    const unsigned right    = (q & ~63u) | ((q + 2u) & 63u);
+    const uint64_t qv_left  = *reinterpret_cast<const uint64_t*>(p + left * 4u);
+    const uint64_t qv_right = *reinterpret_cast<const uint64_t*>(p + right * 4u);
+
+    // 1. Parallel 32-lane load of external row neighbor distances:
+    //    lanes 0..15 load (v[j], left[i]), lanes 16..31 load (v[j], right[i]).
+    const unsigned j = (lane >> 2) & 3u;
+    const unsigned i = lane & 3u;
+    const uint16_t vj = uint16_t(qv_self >> (16u * j));
+    const size_t row_off = size_t(vj) * 4096u;
+    const uint16_t nb_r = (lane < 16u)
+        ? uint16_t(qv_left  >> (16u * i))
+        : uint16_t(qv_right >> (16u * i));
+    const uint32_t d_row_nb = __ldg(rows + row_off + nb_r);
+
+    const uint32_t d_l_id  = d_row_nb;
+    const uint32_t d_l_rot = __shfl_sync(0xffffffffu, d_row_nb, (j << 2) | ((i + 3u) & 3u));
+    const uint32_t d_r_id  = __shfl_sync(0xffffffffu, d_row_nb, 16u | (j << 2) | i);
+    const uint32_t d_r_rot = __shfl_sync(0xffffffffu, d_row_nb, 16u | (j << 2) | ((i + 1u) & 3u));
+    uint32_t my_link = 11u * (d_l_rot + d_r_rot) + 3u * (d_l_id + d_r_id);
+
+    // 2. Parallel 32-lane load of complete K32 (all 960/layer), K8 (q^8), and K4 (q^4) column distances.
+    if constexpr (W_K32 > 0u || W_K8 > 0u || W_K4 > 0u) {
+        if (has_col) {
+            const size_t col_off = size_t(vj) * 4096u;
+            if constexpr (W_K32 > 0u) {
+                const unsigned same = q ^ 1u;
+                const bool reverse  = (layer == 2u);
+                const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
+                const int delta     = (!internal && reverse) ? -49 : 15;
+                const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
+                const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
+                const uint64_t qv_other = valid ? *reinterpret_cast<const uint64_t*>(p + other * 4u) : 0ull;
+                uint32_t d_k32 = 0u;
+                if (lane >= 16u && valid) {
+                    d_k32 = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
+                }
+                const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
+                const uint32_t direct = d_k32 + d_other;
+                my_link += W_K32 * direct;
+#if TPOW_K16_CROSS
+                const uint32_t crossed = __shfl_xor_sync(0xffffffffu, direct, 2);
+                my_link += TPOW_K16_CROSS * crossed;
+#endif
+            }
+            if constexpr (W_K8 > 0u || W_K4 > 0u) {
+                uint32_t d_k84 = 0u;
+                if (lane < 16u) {
+                    if constexpr (W_K8 > 0u) {
+                        const uint64_t qv_k8 = *reinterpret_cast<const uint64_t*>(p + (q ^ 8u) * 4u);
+                        d_k84 = W_K8 * __ldg(cols + col_off + uint16_t(qv_k8 >> (16u * i)));
+                    }
+                } else {
+                    if constexpr (W_K4 > 0u) {
+                        const uint64_t qv_k4 = *reinterpret_cast<const uint64_t*>(p + (q ^ 4u) * 4u);
+                        d_k84 = W_K4 * __ldg(cols + col_off + uint16_t(qv_k4 >> (16u * i)));
+                    }
+                }
+                const uint32_t d_partner = __shfl_xor_sync(0xffffffffu, d_k84, 16);
+                my_link += d_k84 + d_partner;
+            }
+        }
+    }
+
+    // 3. Parallel load of the 6 intra-quartet row distances & 6 intra-quartet col (K16) distances.
+    uint32_t raw_int = 0u;
+    if (j < i) {
+        const uint16_t vb = uint16_t(qv_self >> (16u * i));
+        if (lane < 16u) {
+            raw_int = __ldg(rows + row_off + vb);
+        } else {
+            if constexpr (W_K16 > 0u) {
+                if (has_col) raw_int = __ldg(cols + row_off + vb);
+            }
+        }
+    }
+    const unsigned lo_ab = (j < i) ? j : i;
+    const unsigned hi_ab = (j < i) ? i : j;
+    const unsigned pair_idx = (lo_ab << 2) | hi_ab;
+    const uint32_t my_dr = __shfl_sync(0xffffffffu, raw_int, pair_idx);
+    uint32_t my_dc = 0u;
+    if constexpr (W_K16 > 0u) {
+        if (has_col) my_dc = __shfl_sync(0xffffffffu, raw_int, 16u | pair_idx);
+    }
+
+    // 4. Lanes 0..23 evaluate all 24 permutations of S_4; deterministic tie-break keeps ori=0 (identity).
+    const unsigned ori = (lane < 24u) ? lane : 0u;
+    const unsigned p0 = wire_s4_idx(ori, 0u);
+    const unsigned p1 = wire_s4_idx(ori, 1u);
+    const unsigned p2 = wire_s4_idx(ori, 2u);
+    const unsigned p3 = wire_s4_idx(ori, 3u);
+
+    const uint32_t c_link =
+        __shfl_sync(0xffffffffu, my_link, (p0 << 2) | 0u) +
+        __shfl_sync(0xffffffffu, my_link, (p1 << 2) | 1u) +
+        __shfl_sync(0xffffffffu, my_link, (p2 << 2) | 2u) +
+        __shfl_sync(0xffffffffu, my_link, (p3 << 2) | 3u);
+
+    const uint32_t c_row_int =
+        35u * __shfl_sync(0xffffffffu, my_dr, (p0 << 2) | p1) +
+        31u * __shfl_sync(0xffffffffu, my_dr, (p1 << 2) | p2) +
+        34u * __shfl_sync(0xffffffffu, my_dr, (p2 << 2) | p3) +
+        24u * __shfl_sync(0xffffffffu, my_dr, (p3 << 2) | p0);
+
+    uint32_t c_k16 = 0u;
+    if constexpr (W_K16 > 0u) {
+        if (has_col) {
+            c_k16 = W_K16 * (__shfl_sync(0xffffffffu, my_dc, (p0 << 2) | p2) +
+                             __shfl_sync(0xffffffffu, my_dc, (p1 << 2) | p3));
+        }
+    }
+
+    const uint32_t cost = c_link + c_row_int + c_k16;
+    return cost;
+}
+
+__global__ void __launch_bounds__(256)
+kpair34(const uint8_t* dist,
+        const uint8_t* cols,
+        uint16_t* perm, unsigned color) {
+    static_assert(TPOW_K16_CROSS==4 &&
+                  TPOW_WIRE4_K32==16 &&
+                  TPOW_WIRE4_K16==16 &&
+                  TPOW_WIRE4_K8==0 &&
+                  TPOW_WIRE4_K4==0);
+
+    const unsigned lane=threadIdx.x&31u;
+    const unsigned u=blockIdx.x*8u+threadIdx.x/32u;
+
+    const unsigned q=((u>>2)<<5)
+        |((color&2u)<<3)
+        |((u&3u)<<2)
+        |((color&1u)<<1);
+
+    uint16_t* v=perm+4096u*blockIdx.y+4u*q;
+
+    const unsigned ca=unary34(dist,cols,perm,q);
+    const unsigned cb=unary34(dist,cols,perm,q+1);
+
+    // Keep original members live until every candidate has been evaluated.
+    const unsigned id=v[lane&7u];
+
+    unsigned d=0;
+    if (lane<16u) {
+        d=cols[(size_t(blockIdx.y)<<24)
+            +4096u*v[lane>>2]
+            +v[4+(lane&3u)]];
+    }
+
+    const unsigned s=lane<24u ? lane : 0u;
+    unsigned best=~0u;
+
+    #pragma unroll 1
+    for (unsigned r=0; r<24; ++r) {
+        unsigned cost=__shfl_sync(~0u,ca,r)+cb;
+
+        #pragma unroll
+        for (unsigned i=0; i<4; ++i) {
+            const unsigned x=wire_s4_idx(r,i)*4u;
+            cost+=16u*__shfl_sync(~0u,d,x+wire_s4_idx(s,i));
+            cost+=4u*__shfl_sync(~0u,d,x+wire_s4_idx(s,i^2u));
+        }
+
+        const unsigned key=(cost<<10)|(r<<5)|s;
+        best=key<best ? key : best;
+    }
+
+    const unsigned win=__reduce_min_sync(~0u, lane<24u ? best : ~0u);
+    const unsigned o=(win>>((lane&4u) ? 0u : 5u))&31u;
+    const unsigned val=__shfl_sync(~0u,id,(lane&4u)+wire_s4_idx(o,lane&3u));
+
+    __syncwarp();
+
+    if (lane<8u && (win&1023u))
+        v[lane]=uint16_t(val);
 }
 
 #if TPOW_LAP_ACTIVE
