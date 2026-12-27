@@ -1,5 +1,167 @@
 # H100 NVL: solver notes
 
+## 2026-12-27 · Build the routed path with CUDA 12.8
+
+The ordinary CI build for both the promoted source and the first
+split-return revision failed with CUDA 12.8.93 (workflows 52149523588
+and 52156124004). One branch left `kBorrow` undefined. The older
+two-sweep choices also disagreed with the active four-sweep producer.
+Use the same producer and consumer schedule from 12.8 on, guard the
+unused L3 turn assertion by its actual condition and use the versioned
+capture-info API under CUDA 12.
+
+The 13.4 bias register budget caused 32 B stores / 36 B loads of spills
+in the routed L1/L2 kernel on 12.8 and 28 B / 36 B in L3/L4.
+Keeping 8/8/6/3 pairs by layer left 4 B / 4 B in the first pair.
+6/6/7/4 still spilled 16 B in the last pair. Kept 6/6/6/3 on 12.8
+with an extra load of pairs 6 and 7 in both opening epilogues.
+That load compiles away at 11/11/10/5 on 13.4.
+
+For 12.4 through 12.7 select the original 16,384-unit CUTLASS backend
+from commit `7c51907e28b94fe81b879be6cd9dc2b7cd541161`. The fused
+solver depends on newer driver lookup and PTX forms. Even with local
+compatibility shims, the 12.4.131 assembler ran past the five-minute
+build limit. Stopped that approach. The launch backend needs neither
+shim. Versions 12.5 through 12.7 and 12.9 were not tested.
+
+Rebuilt in offline Linux x86-64 containers with g++ 13.3.0, CUTLASS
+3.9.2, `-O3 -std=c++17 -arch=sm_90a`, using the build and eight-unit
+host commands below for both vector files, without nested bubblewrap.
+All three compiler versions (12.4.131, 12.8.93 and 13.4.92) built and
+passed both host suites. On 12.8 the routed kernels used 166 and 168
+registers, with one compiler-inserted warpgroup arrival. Both 12.8 and
+13.4 reported zero stack and local memory for all 79 kernels. The 13.4
+SASS matches the table revision on both Linux arm64 and x86-64 after
+removing the temporary object path.
+
+Additional CPU checks of the old backend covered 789504 bias and
+requantization cases, 48 output ranges and a callback abort, with
+CUDA operations mocked. A flipped sign and an off-by-one length both
+failed. This is build and arithmetic evidence only. No device run,
+driver measurement, telemetry or score. Speed remains inconclusive.
+
+## 2026-12-27 · Precompute regular 4x4 TMA requests
+
+The split-return candidate `3ec099f4-35db-4f6c-b3b6-fd91d5ccdaf5`
+passed preflight in workflow `52156123139`. Setup failed before the
+solver built. No score, device validation or timing for that revision.
+
+This revision keeps those changes. For regular L1/L2, resolve the
+allocation-dependent sector and weight coordinates in init. For
+L3/L4, resolve both visit parities at compile time, leaving the X3
+page and home bit dynamic. Each issuing warp looks up one entry by
+rank, visit parity and step, with a group index for the opening pair.
+Bias, reuse, split transfers and supplemental paths retain their own
+logic. No changes to the integer products, accumulation or output.
+
+Offline Linux arm64, CUDA 13.4.92, CUTLASS 3.9.2, `sm_90a`. Counts below
+are static slots in `cuobjdump --dump-sass` for the routed 4x4 kernels,
+including padding, with both branches present. Same flags as below.
+
+| Layer pair | Revision | Slots | R2UR | LDC + ULDC | IGMMA | TMA |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1/2 | b3cf02b and split returns | 4096 | 58 | 90 | 128 | 36 |
+| 1/2 | tables | 3624 | 24 | 74 | 128 | 36 |
+| 3/4 | b3cf02b | 4680 | 176 | 57 | 152 | 48 |
+| 3/4 | split returns | 4696 | 182 | 56 | 152 | 48 |
+| 3/4 | tables | 4224 | 95 | 94 | 152 | 48 |
+
+* `tools/build-solver.sh` produced 79 kernels with zero stack and local
+  memory. The two above used 167 and 168 registers. The compiled 8192 B
+  closing table and 48 B L4 return table matched host construction byte
+  for byte. The opening table takes 28672 B, filled at runtime. Increased
+  constant loads in L3/L4 could offset reduced address generation.
+* L4 only used 4520 slots. A 4096 B combined closing table used 4304
+  slots and 97 R2UR. Fetching the L4 entry ahead of the slot wait
+  spilled 16 B stores and 20 B loads. Moving X3 ahead used 4280 slots
+  and 127 R2UR. Kept the post-wait form. Packing the opening X sector
+  above its destination saved 56 slots vs the first encoding.
+* On Apple M4, replaying opening entries for all 65536 weight phase
+  masks gave 234881024 matches. Both closing home choices passed
+  across 2635776 rank/visit/step tuples. Five injected faults per
+  table failed. A separate run called the two issue functions with
+  PTX replaced by recorders. All 39536640 modeled requests and
+  destination byte counts matched the original formulas across
+  10296 visit indices. All six injected faults were detected.
+* A logical CPU replay of the closing panels matched 2883584 direct
+  accumulators, 360448 head partial contributions and 44 Rust reference
+  digests. Omitting upper W or failing to restore X after W5 gave
+  0/25 and 19/25 matching digests. This model skips the hardware
+  swizzle and synchronization. The official host test passed eight
+  units for each of `tpow-v1` and `tpow-tiny`. Device performance and
+  correct progress of all warpgroups remain unmeasured.
+
+Less work forming the same addresses might leave more power for the
+tensor cores. Kept for a device test, performance inconclusive.
+Local ranked setup stopped at missing bubblewrap and run at missing
+nvcc on macOS. No device, driver, score or telemetry for these tests.
+Offline build commands ran in a separate network-disabled container.
+
+```sh
+yukon setup --track h100-nvl
+yukon run --track h100-nvl
+tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8
+tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-tiny.json 8
+TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a /test/tables
+cuobjdump --dump-resource-usage /test/tables
+cuobjdump --dump-sass /test/tables
+```
+
+## 2026-12-27 · Split L4 returns, one writer per distance vector
+
+Control `b3cf02b`, submission `d2d86683-797b-40ab-9be2-6d5810438df6`.
+All 477 solver files matched the SHA-256 manifest of ranked workflow
+`52149521444`. Its `./benchmark.sh --track h100-nvl` result on H100 NVL
+94 GB, 400 W, driver 595.112.07 and CUDA 13.4.92 was 1324.032 TOPS
+(79.260% of dense peak, 0.338% spread, median 1421.96 MHz and 362.66 W,
+57 C max, CPU max 1.98491 cores, 512 conformance and 7182 audited units,
+zero failures). The control had a deliberate 26.5 s cooling delay per
+worker. Removed it here. The initial temperature can affect comparisons.
+
+* The split L4 schedule in the 4x4 clusters uses one empty barrier for
+  odd steps 1 through 11. The sends at steps 3 through 13 are fresh
+  multicasts. Every voter must read a transfer by the waiting producer
+  before voting again. Six phases restore the initial parity. Even steps
+  keep the two banks because step 0 can retain W. The two halves of
+  step 13 each have a separate barrier with three peer readers. The
+  producer already retires its own reads. Each warpgroup sends its W5
+  completion directly to column 3, the only sender that overwrites W5.
+  The other columns no longer collect unused step-15 receipts.
+  Related split returns in `fc24517d` and `5524daef` kept two alternating
+  odd banks and combined W5 votes inside each block.
+* A C++ replay over all 16 ranks counted 48 + 48 + 48 notifications
+  for these three handoffs per interior visit, down from 64 + 80 + 84.
+  A host model checked all 10296 visit indices for K coverage. Its
+  separate ordering graph for nine visits was acyclic with 17424 nodes,
+  57384 edges and 23016 checked dependencies. Removing either a required
+  upper-panel return or a W5 return failed the check. This models the
+  changed dependencies only. GPU synccheck is still outstanding.
+* The distance kernel now owns each 256-square by cyclic distance.
+  A host replay of the vector store loop found 81920 repeated 16-byte
+  writes in a control matrix at cluster size 1. The new loop wrote all
+  16777216 bytes once, with zero differences from a symmetric test
+  matrix at cluster sizes 1, 2 and 4. A flipped byte failed the check.
+
+Local checks on Apple M4 with offline Linux arm64 CUDA 13.4.92,
+CUTLASS 3.9.2, no NVIDIA driver or device, no nested bubblewrap.
+No local GPU score, clocks, power, spread or CPU accounting. The
+ranked setup and run require Linux with bubblewrap and an NVIDIA GPU.
+
+```sh
+tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8
+TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a /test/first
+cuobjdump --dump-resource-usage /test/first
+nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo --expt-relaxed-constexpr -I/src/worker -I/src/solvers/h100-nvl -I/cutlass/include -I/cutlass/tools/util/include -Xptxas=-v,-warn-spills -cubin solvers/h100-nvl/tpow_solver.cu -o /test/odd7.cubin
+```
+
+The eight host digests matched, including unit 2^40. A deliberately
+changed expected digest failed. The 79 kernels reported no stack or
+local memory. The main L3/L4 kernel used 168 registers. The initial
+direct votes spilled 8 B each way. Recomputing the head address spilled
+12 B, re-reading the thread index 8 B and rejoining at BAR7 12 B.
+Four persistent bias pairs fit. Kept five by computing row parity
+locally in `post_x1_part`, also spill-free. GPU speed is inconclusive.
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.

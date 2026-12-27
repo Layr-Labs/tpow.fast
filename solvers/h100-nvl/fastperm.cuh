@@ -31,7 +31,7 @@ __device__ __forceinline__ void mb_arrive_remote(uint32_t b, uint32_t cta) {
 // Eleven tiles reach 2,112 rows; the pairs eight blocks of 256 apart need the twelfth, for one J of the two only. Both triangles are written.
 // 184 tiles a matrix: the 920 of W1..W4 and W1 by columns take seven turns of 132 SMs, 960 would take eight.
 // One launch serves W1 by columns (first in the order of the blocks) and W1..W4 by rows: `first` = 0 starts with the columns, 1 with the rows.
-struct DistIn { alignas(64) CUtensorMap map[2]; uint8_t* dist[2]; const uint16_t* pop[2]; };   // [0]: rows, [1]: columns
+struct DistIn { CUtensorMap map[2]; uint8_t* dist[2]; const uint16_t* pop[2]; };   // [0]: rows, [1]: columns
 template<int CL, int NS>
 __global__ void __launch_bounds__(384, 1)
 wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict__ ready, uint32_t goal, int first) {
@@ -123,13 +123,20 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
     }
     __syncthreads();
     uint8_t* out = in.dist[set] + size_t(layer) * 4096u * 4096u;
+    // J owns its own 256-square and the next seven squares around the
+    // ring. J < 8 also owns the opposite square. Only off-diagonal
+    // squares need a transposed store. Both limits are vector aligned.
+    const int offset = 192 * int(blockIdx.x);
+    const int end = (J < 8 ? 9 : 8) * 256;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int e = tid + 384 * i;
         { const int y = e >> 4, x = (e & 15) * 16;
-          *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
+          if (offset + y < end)
+              *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
         { const int y = e / 12, x = (e % 12) * 16;
-          *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
+          if (offset + x >= 256 && offset + x < end)
+              *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
     }
     if constexpr (CL > 1) { asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 #endif
