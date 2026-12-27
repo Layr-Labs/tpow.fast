@@ -31,6 +31,9 @@
 #ifndef TPOW_SURG_L0_L1_PIPE
 #define TPOW_SURG_L0_L1_PIPE 0 // 1: drop dead c[128] zero-init before ScaleOut::Zero WGMMA + strip dead packed_units in reduce_digest + TPOW_POLL_L1=2
 #endif
+#ifndef TPOW_X1_2BANK_1REL
+#define TPOW_X1_2BANK_1REL 0
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -413,17 +416,20 @@ embed_panel_v4_body(
         constexpr uint64_t kDescHi = (2ull << 62) | (32ull << 32);
         constexpr int chunks = OnlineChunks ? OnlineChunks : 1;
         constexpr int rows = OnlineChunks ? 3 : 1;
+        constexpr bool kX1TwoBank = NearX && (OnlineChunks == 4) && (TPOW_X1_2BANK_1REL != 0);
         static_assert(!OnlineChunks || kXSlots >= 3);
         // Fill each group of channels over three tiles. On odd turns
-        // reverse the groups of weights and biases to match the L1 order.
+        // reverse the groups of weights and biases to match the L1 order (not needed with 2-bank full-visit X1).
         // Keep each source until the final sweep.
+#if TPOW_FRONT_HOME && TPOW_X1_3PAGE_EQ
+        const unsigned x1_anchor = NearX ? x1_base(2u * unsigned(first), 2u * unsigned(col)) : 0u;
+#endif
         #pragma unroll 1
         for (int serial=0; serial<n_steps*chunks; ++serial) {
-            const int turn=serial/(rows*chunks), lane=serial%rows;
+            const int seq=serial/rows, lane=serial-rows*seq;
+            const int turn=seq/chunks, chunk=seq-chunks*turn;
             const int step=turn*rows+lane;
-            const int chunk=serial/rows%chunks;
-            const int seq=serial/rows;
-            const int wp=(chunk ^ ((turn&1) ? chunks-1 : 0)) * (NC/chunks);
+            const int wp = (kX1TwoBank ? chunk : (chunk ^ ((turn&1) ? chunks-1 : 0))) * (NC/chunks);
             const unsigned slot = unsigned(step) & unsigned(kXSlots-1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
             if (chunk==0) {
@@ -432,29 +438,49 @@ embed_panel_v4_body(
             }
             auto acquire_output = [&]() {
                 if constexpr (OnlineChunks) {
-                    // Each output region needs 2 rows x 16 reader returns.
-                    if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
-                        if (tid==0) {
-                            const uint32_t* credit=consumed+2*((seq-chunks)/(chunks/2))+first;
-                            unsigned count;
-                            do {
-                                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                                             : "=r"(count) : "l"(credit) : "memory");
-                                if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
-                            } while (count != 32);
+                    if constexpr (kX1TwoBank) {
+                        // Two 3-page X1 banks: wait once per visit (turn >= 2) for all 32 reader returns on bank (turn & 1).
+                        if (turn >= 2 && chunk == 0 && lane == 0) {
+                            if (tid == 0) {
+                                const uint32_t* credit = consumed + 2 * (turn - 2) + first;
+                                unsigned count;
+                                do {
+                                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                                 : "=r"(count) : "l"(credit) : "memory");
+                                    if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                                } while (count != 32);
+                            }
+                            asm volatile("barrier.sync 5, 256;" ::: "memory");
                         }
-                        asm volatile("barrier.sync 5, 256;" ::: "memory");
+                    } else {
+                        // Each output region needs 2 rows x 16 reader returns.
+                        if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
+                            if (tid==0) {
+                                const uint32_t* credit=consumed+2*((seq-chunks)/(chunks/2))+first;
+                                unsigned count;
+                                do {
+                                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                                 : "=r"(count) : "l"(credit) : "memory");
+                                    if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                                } while (count != 32);
+                            }
+                            asm volatile("barrier.sync 5, 256;" ::: "memory");
+                        }
                     }
                 }
             };
 #if __CUDACC_VER_MAJOR__ < 13
             acquire_output();
 #endif
-            const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
-            const int r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
-            int8_t* dst0 = y_panel
-                + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
-                + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            int tile_out = 0, r0 = 0;
+            int8_t* dst0 = nullptr;
+            if constexpr (!NearX) {
+                tile_out = OnlineChunks ? 3*first+lane : first+step*stride;
+                r0 = tile_out * BM + wg * 64 + warp_in_wg * 16 + gid;
+                dst0 = y_panel
+                    + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
+                    + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+            }
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
@@ -462,14 +488,6 @@ embed_panel_v4_body(
             asm("" : "+r"(p_lim));
             #pragma unroll 1
             for (int p = 0; p < p_lim; ++p) {
-#if TPOW_FRONT_HOME
-                if constexpr (NearX) {
-                    static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
-                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
-                }
-#endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
                 const uint64_t da2 = kDescHi | uint64_t(da_lo + 2u);
                 const uint64_t db0 = kDescHi | uint64_t(db_lo);
@@ -510,11 +528,43 @@ embed_panel_v4_body(
                 #pragma unroll
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
 
+#if TPOW_FRONT_HOME
+                if constexpr (NearX) {
+                    static_assert(OnlineChunks == 4 && adjacent && NC == 8);
+                    unsigned ltid;
+                    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(ltid));
+                    const unsigned band6 = 2u * unsigned(lane) + ((ltid >> 7) & 1u);
+                    const unsigned hi = (band6 >= 3u) ? 1u : 0u;
+                    const unsigned band = hi ? (band6 - 3u) : band6;
+#if TPOW_X1_3PAGE_EQ
+                    const unsigned q = x1_anchor ^ (6u * hi) ^ (unsigned(p) << 5u) ^ (unsigned(chunk) << 7u) ^ (unsigned(chunk) & 2u);
+#else
+                    const unsigned strip = unsigned(first) * 2u + hi;
+                    const unsigned q = x1_base(strip, 4*chunk + 2*col + p);
+#endif
+                    const unsigned xoff = wire::xvec<64>(((ltid & 127u) >> 5) * 16u + ((ltid & 31u) >> 2), ltid & 3u);
+#if TPOW_X1_3PAGE_EQ
+                    if constexpr (kX1TwoBank) {
+                        dst0 = y_panel + ((size_t(band) + 3u * unsigned(turn & 1)) << 21) + (size_t(q) << 11) + xoff;
+                    } else {
+                        dst0 = y_panel + (size_t(band) << 21) + (size_t(q) << 11) + xoff;
+                    }
+#else
+                    dst0 = y_panel + (q + (band == 2u ? 256u : 16u * band))*4096u + xoff;
+#endif
+                }
+#endif
                 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+#if TPOW_X1_3PAGE_EQ
+                        base_r0 = dst0 + (size_t(g >> 1) << 14) + (size_t(g & 1) << 20);
+#else
+                        base_r0 = dst0 + ((g>>1)*64u + (g&1)*4u)*4096u;
+#endif
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -545,12 +595,15 @@ embed_panel_v4_body(
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
+            if (kX1TwoBank ? (chunk==chunks-1) : (lane==rows-1 || chunk==chunks-1)) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
                 if (tid==0) {
                     if constexpr (OnlineChunks) {
                         if (lane==rows-1) {
-                            if constexpr (adjacent) {
+                            if constexpr (kX1TwoBank) {
+                                asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                             :: "l"(produced + 4 * turn + 2 * col + first), "r"(1u) : "memory");
+                            } else if constexpr (adjacent) {
                                 // The second column owns the first two steps on odd turns.
                                 const int pub = 2*seq + (col ^ (turn & 1));
                                 asm volatile("st.release.gpu.global.u32 [%0], %1;"

@@ -10,6 +10,9 @@
 #include "lap_edges.cuh"
 
 // Wave 14 Astra K16 breakthroughs (default 0 = exact b68_stack parity).
+#ifndef TPOW_K16_CROSS
+#define TPOW_K16_CROSS 4u   // Directional cross-step K16 wire weight (wc = 2 * TPOW_K16_CROSS = 8) in Par32-D4 + refine_wire_4color (b4970ea9)
+#endif
 #ifndef TPOW_DIAG_PROPOSE
 #define TPOW_DIAG_PROPOSE 0
 #endif
@@ -2585,6 +2588,12 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                     const uint32_t ck = k_tail[ak];
                     even += wk * (ck & 0x00ff00ffu);
                     odd  += wk * ((ck >> 8) & 0x00ff00ffu);
+#if TPOW_K16_CROSS > 0
+                    constexpr unsigned wc = 2u * TPOW_K16_CROSS;
+                    static_assert((4ull * (WR1 + WID + wk) + 2ull * wc) * 255u + 5618u < 65536u);
+                    even += wc * ((ck >> 16) & 255u);
+                    odd  += wc * (ck >> 24);
+#endif
 #if TPOW_FULL_WRAP960
                     if (s >= 28) {
                         const int to = d4_k_wrap_target(c, s, grp);
@@ -3440,9 +3449,30 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     }
     __syncthreads();
 
-    if (tid < 16u) {
-        sigma[tid]       = pair_u[win_warp][tid];
-        sigma[tid + 16u] = pair_v[win_warp][tid];
+    // Exact 2^16 directional orientation of all 16 matched W1 K16 pairs (ASTRA19-C, b4970ea9):
+    // Flips (a, b) -> (b, a) iff cross-step transitions (second[t] -> first[t+1]) are cheaper across 1,920 group-internal edges.
+    #pragma unroll
+    for (unsigned pass = 0u; pass < 2u; ++pass) {
+        const unsigned k = warp + pass * 8u;
+        const unsigned a = pair_u[win_warp][k];
+        const unsigned b = pair_v[win_warp][k];
+        int delta = 0;
+        #pragma unroll
+        for (unsigned r = 0u; r < 4u; ++r) {
+            const unsigned t = lane + r * 32u;
+            if ((t & 15u) != 15u) {
+                const uint16_t a0 = path[a][t], a1 = path[a][t + 1u];
+                const uint16_t b0 = path[b][t], b1 = path[b][t + 1u];
+                delta += int(__ldg(dgrp + size_t(a0) * 4096u + b1))
+                       - int(__ldg(dgrp + size_t(b0) * 4096u + a1));
+            }
+        }
+        const int tot_delta = __reduce_add_sync(0xffffffffu, delta);
+        if (lane == 0u) {
+            const bool flip = (tot_delta < 0);
+            sigma[k]       = uint8_t(flip ? b : a);
+            sigma[k + 16u] = uint8_t(flip ? a : b);
+        }
     }
     __syncthreads();
 
@@ -3573,13 +3603,13 @@ __host__ __device__ constexpr unsigned wire_s4_idx(unsigned ori, unsigned pos) {
     return (0x00B4D8E4u >> ((pt << 3) + (k << 1))) & 3u;
 }
 
-template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
+template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u, unsigned W_CROSS = 2u * TPOW_K16_CROSS>
 __global__ void __launch_bounds__(256)
 refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4 + 4u * W_CROSS) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3638,6 +3668,13 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
                 my_link += W_K32 * (d_k32 + d_other);
+                if constexpr (W_CROSS > 0u) {
+                    // Directional cross-step K16 (ASTRA18-A): q even -> other.{2,3}->q.{0,1}, q.{2,3}->same.{0,1}; q odd -> swapped.
+                    const uint32_t d_same_x2  = __shfl_xor_sync(0xffffffffu, d_k32, 2);
+                    const uint32_t d_other_x2 = __shfl_xor_sync(0xffffffffu, d_same_x2, 16);
+                    const bool cross_is_same  = ((q ^ (i >> 1u)) & 1u) != 0u;
+                    my_link += W_CROSS * (cross_is_same ? d_same_x2 : d_other_x2);
+                }
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
