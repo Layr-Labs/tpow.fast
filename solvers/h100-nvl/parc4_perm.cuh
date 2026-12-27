@@ -3724,6 +3724,170 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
     }
 }
 
+__device__ __forceinline__ int wire_k32_other_quartet(unsigned q, unsigned layer, bool& valid) {
+    const bool reverse  = (layer == 2u);
+    const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
+    const int delta     = (!internal && reverse) ? -49 : 15;
+    const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
+    valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
+    return int(other);
+}
+
+template<unsigned W_K32 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
+__device__ __forceinline__ uint32_t wire_ext_slot_cost(
+    uint16_t v, unsigned q, unsigned s,
+    const uint16_t* __restrict__ p,
+    const uint8_t* __restrict__ rows,
+    const uint8_t* __restrict__ cols,
+    unsigned layer, bool has_col)
+{
+    const size_t vo = size_t(v) * 4096u;
+    const unsigned left  = (q & ~63u) | ((q + 62u) & 63u);
+    const unsigned right = (q & ~63u) | ((q + 2u)  & 63u);
+    const uint16_t* pl = p + left * 4u;
+    const uint16_t* pr = p + right * 4u;
+    uint32_t c = 11u * (__ldg(rows + vo + pl[(s + 3u) & 3u]) + __ldg(rows + vo + pr[(s + 1u) & 3u]))
+               +  3u * (__ldg(rows + vo + pl[s])              + __ldg(rows + vo + pr[s]));
+    if (has_col) {
+        if constexpr (W_K32 > 0u) {
+            c += W_K32 * __ldg(cols + vo + p[(q ^ 1u) * 4u + s]);
+            bool valid = false;
+            const int other = wire_k32_other_quartet(q, layer, valid);
+            if (valid) c += W_K32 * __ldg(cols + vo + p[other * 4u + s]);
+        }
+        if constexpr (W_K8 > 0u) c += W_K8 * __ldg(cols + vo + p[(q ^ 8u) * 4u + s]);
+        if constexpr (W_K4 > 0u) c += W_K4 * __ldg(cols + vo + p[(q ^ 4u) * 4u + s]);
+    }
+    return c;
+}
+
+// 4-color conflict-free Full-Quartet Swap with exact D4 (8-orientation) optimization.
+// Within each color (0..3), the 256 quartets wire_color_quartet(idx, color) form a
+// 100% independent set (no row-link, K32, K8, or K4 edges between any pair).
+// Each warp evaluates 1 independent pair (qA, qB): 32 lanes compute both 4x4 cross
+// external cost tables in parallel, then lanes 0..7 and 16..23 evaluate all 8 D4
+// orientations (including exact intra-quartet row cycle weights 35/31/34/24).
+template<unsigned W_K32 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
+__global__ void __launch_bounds__(256)
+refine_4color_d4_qswap_kernel(const uint8_t* __restrict__ dist,
+                              const uint8_t* __restrict__ column_dist,
+                              uint16_t* __restrict__ perm,
+                              unsigned color,
+                              unsigned xor_mask,
+                              unsigned odd_mul,
+                              unsigned add_off)
+{
+    const unsigned tid     = threadIdx.x;
+    const unsigned warp    = tid >> 5;
+    const unsigned lane    = tid & 31u;
+    const unsigned layer   = blockIdx.y;
+    const unsigned pair_id = blockIdx.x * 8u + warp; // 0..127
+
+    const unsigned hi_bit  = 31u - __clz(xor_mask);
+    const unsigned lo_mask = (1u << hi_bit) - 1u;
+    const unsigned rawA    = ((pair_id & ~lo_mask) << 1) | (pair_id & lo_mask);
+    const unsigned rawB    = rawA ^ xor_mask;
+
+    const unsigned idxA = (rawA * odd_mul + add_off) & 255u;
+    const unsigned idxB = (rawB * odd_mul + add_off) & 255u;
+    const unsigned qA   = wire_color_quartet(idxA, color);
+    const unsigned qB   = wire_color_quartet(idxB, color);
+
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const bool has_col  = (layer < 3u) && (column_dist != nullptr);
+    const uint8_t* cols = has_col ? (column_dist + (size_t(layer) << 24)) : nullptr;
+
+    const uint64_t qvA = *reinterpret_cast<const uint64_t*>(p + qA * 4u);
+    const uint64_t qvB = *reinterpret_cast<const uint64_t*>(p + qB * 4u);
+
+    const unsigned j = (lane >> 2) & 3u;
+    const unsigned s = lane & 3u;
+    const uint16_t vA_j = uint16_t(qvA >> (16u * j));
+    const uint16_t vB_j = uint16_t(qvB >> (16u * j));
+
+    const uint32_t cross_c = (lane < 16u)
+        ? wire_ext_slot_cost<W_K32, W_K8, W_K4>(vB_j, qA, s, p, rows, cols, layer, has_col)
+        : wire_ext_slot_cost<W_K32, W_K8, W_K4>(vA_j, qB, s, p, rows, cols, layer, has_col);
+
+    uint32_t old_ext = 0u;
+    if (lane < 4u) {
+        old_ext = wire_ext_slot_cost<W_K32, W_K8, W_K4>(uint16_t(qvA >> (16u * lane)), qA, lane, p, rows, cols, layer, has_col);
+    } else if (lane >= 16u && lane < 20u) {
+        const unsigned sl = lane - 16u;
+        old_ext = wire_ext_slot_cost<W_K32, W_K8, W_K4>(uint16_t(qvB >> (16u * sl)), qB, sl, p, rows, cols, layer, has_col);
+    }
+
+    uint32_t e_dist = 0u;
+    if (lane < 4u) {
+        const uint16_t u0 = uint16_t(qvA >> (16u * lane));
+        const uint16_t u1 = uint16_t(qvA >> (16u * ((lane + 1u) & 3u)));
+        e_dist = __ldg(rows + size_t(u0) * 4096u + u1);
+    } else if (lane >= 16u && lane < 20u) {
+        const unsigned sl = lane - 16u;
+        const uint16_t v0 = uint16_t(qvB >> (16u * sl));
+        const uint16_t v1 = uint16_t(qvB >> (16u * ((sl + 1u) & 3u)));
+        e_dist = __ldg(rows + size_t(v0) * 4096u + v1);
+    }
+
+    const unsigned ori  = lane & 7u;
+    const unsigned p0   = wire_s4_idx(ori, 0u);
+    const unsigned p1   = wire_s4_idx(ori, 1u);
+    const unsigned p2   = wire_s4_idx(ori, 2u);
+    const unsigned p3   = wire_s4_idx(ori, 3u);
+    const unsigned half = lane & 16u;
+
+    const uint32_t c_ext =
+        __shfl_sync(0xffffffffu, cross_c, half | (p0 << 2) | 0u) +
+        __shfl_sync(0xffffffffu, cross_c, half | (p1 << 2) | 1u) +
+        __shfl_sync(0xffffffffu, cross_c, half | (p2 << 2) | 2u) +
+        __shfl_sync(0xffffffffu, cross_c, half | (p3 << 2) | 3u);
+
+    const unsigned e_half = half ^ 16u;
+    const unsigned e0 = (ori < 4u) ? p0 : p1;
+    const unsigned e1 = (ori < 4u) ? p1 : p2;
+    const unsigned e2 = (ori < 4u) ? p2 : p3;
+    const unsigned e3 = (ori < 4u) ? p3 : p0;
+    const uint32_t c_int =
+        35u * __shfl_sync(0xffffffffu, e_dist, e_half | e0) +
+        31u * __shfl_sync(0xffffffffu, e_dist, e_half | e1) +
+        34u * __shfl_sync(0xffffffffu, e_dist, e_half | e2) +
+        24u * __shfl_sync(0xffffffffu, e_dist, e_half | e3);
+
+    const uint32_t cand_tot = c_ext + c_int;
+    const uint32_t keyA  = (lane < 8u) ? ((cand_tot << 3) | lane) : 0xffffffffu;
+    const uint32_t keyB  = (lane >= 16u && lane < 24u) ? ((cand_tot << 3) | (lane - 16u)) : 0xffffffffu;
+    const uint32_t bestA = __reduce_min_sync(0xffffffffu, keyA);
+    const uint32_t bestB = __reduce_min_sync(0xffffffffu, keyB);
+
+    uint32_t old_sum = 0u;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        old_sum += __shfl_sync(0xffffffffu, old_ext, k) + __shfl_sync(0xffffffffu, old_ext, 16 + k);
+    }
+    const uint32_t old_intA =
+        35u * __shfl_sync(0xffffffffu, e_dist, 0) + 31u * __shfl_sync(0xffffffffu, e_dist, 1) +
+        34u * __shfl_sync(0xffffffffu, e_dist, 2) + 24u * __shfl_sync(0xffffffffu, e_dist, 3);
+    const uint32_t old_intB =
+        35u * __shfl_sync(0xffffffffu, e_dist, 16) + 31u * __shfl_sync(0xffffffffu, e_dist, 17) +
+        34u * __shfl_sync(0xffffffffu, e_dist, 18) + 24u * __shfl_sync(0xffffffffu, e_dist, 19);
+    const uint32_t old_tot = old_sum + old_intA + old_intB;
+
+    const uint32_t new_tot = (bestA >> 3) + (bestB >> 3);
+    if (new_tot < old_tot && lane == 0u) {
+        const unsigned oA = bestA & 7u;
+        const unsigned oB = bestB & 7u;
+        uint64_t outA = 0ull, outB = 0ull;
+        #pragma unroll
+        for (unsigned k = 0u; k < 4u; ++k) {
+            outA |= ((qvB >> (16u * wire_s4_idx(oA, k))) & 0xffffull) << (16u * k);
+            outB |= ((qvA >> (16u * wire_s4_idx(oB, k))) & 0xffffull) << (16u * k);
+        }
+        *reinterpret_cast<uint64_t*>(p + qA * 4u) = outA;
+        *reinterpret_cast<uint64_t*>(p + qB * 4u) = outB;
+    }
+}
+
 #if TPOW_LAP_ACTIVE
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 0
