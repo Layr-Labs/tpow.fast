@@ -2084,10 +2084,10 @@ __constant__ uint8_t c_h4_hi_tmask[16] = {
 #endif
 
 struct PipeRoute44 {
-    __device__ __forceinline__ static unsigned row(unsigned id) {
+    __host__ __device__ static constexpr unsigned row(unsigned id) {
         return (0xe44e4ee4u >> ((id & 15u) * 2u)) & 3u;
     }
-    __device__ __forceinline__ static unsigned col(unsigned id) {
+    __host__ __device__ static constexpr unsigned col(unsigned id) {
         return (0x0f5aa5f0u >> ((id & 15u) * 2u)) & 3u;
     }
     __device__ __forceinline__ static uint16_t x_mask(unsigned id) {
@@ -2106,10 +2106,65 @@ constexpr bool kDenseReturn = kAlternateWeight && TPOW_HOIST_MAPA;
 // Lanes 2, 3 and 4 always send to the other three ranks of
 // the same logical row. The outside pairs cover the two halves
 // of the logical column. Only the active pair sends on each slot.
-__device__ __forceinline__ unsigned routed_return_rank(unsigned rank, unsigned row, unsigned tid) {
+__host__ __device__ constexpr unsigned routed_return_rank(unsigned rank, unsigned row, unsigned tid) {
     const unsigned codes = (row & 2u) ? 0x10ca6feu : 0xfeca610u;
     return (rank & 15u) ^ ((codes >> (4u * (tid & 7u))) & 15u);
 }
+
+// In the split L4 turn, two sets of senders overwrite step 13. At step 15
+// just one sender per row overwrites W5. Give each set its own receipts.
+// The six ordinary odd retirements then use a single mbarrier.
+constexpr bool kCompactL4 = kDenseReturn && !TPOW_BACK_NVL5D && (TPOW_L4_X1_SPLIT & 2)
+                          && TPOW_L4_TURN && TPOW_HEAD_REDG && !(TPOW_W4WAY & 2);
+struct L4Returns {
+    uint8_t high[16]{}, low[16]{}, head[16]{};
+    constexpr L4Returns() {
+        for (unsigned r = 0; r < 16; ++r) {
+            const unsigned row = PipeRoute44::row(r);
+            for (unsigned l = 0; l < 7; ++l) {
+                const unsigned dst = routed_return_rank(r, row, l);
+                const unsigned a = PipeRoute44::row(dst), b = PipeRoute44::col(dst);
+                if (a == row && b == 3u) head[r] = uint8_t(l);
+                // The producer warp retires its own read before issuing.
+                if (dst == r) continue;
+                // post_h4_hi: an upper X sender has row xor col >= 2.
+                // The complementary senders issue upper W instead.
+                const bool hi = ((a ^ b) >= 2u) == (a == row);
+                (hi ? high : low)[r] |= uint8_t(1u << l);
+            }
+        }
+    }
+};
+// Check the readers from each sender's point of view. A changed rank
+// permutation or a duplicate peer must fail at compile time.
+constexpr bool l4_returns_ok() {
+    constexpr L4Returns v{};
+    for (unsigned dst = 0; dst < 16; ++dst) {
+        const unsigned a = PipeRoute44::row(dst), b = PipeRoute44::col(dst);
+        unsigned hi = 0, lo = 0, heads = 0;
+        for (unsigned r = 0; r < 16; ++r) {
+            const unsigned row = PipeRoute44::row(r);
+            const bool same_x = row == a, same_w = PipeRoute44::col(r) == b;
+            unsigned h = 0, l = 0;
+            for (unsigned lane = 0; lane < 7; ++lane) {
+                if (routed_return_rank(r, row, lane) != dst) continue;
+                h += (v.high[r] >> lane) & 1u;
+                l += (v.low[r] >> lane) & 1u;
+            }
+            if (h != unsigned(r != dst && ((a ^ b) >= 2 ? same_x : same_w)) ||
+                l != unsigned(r != dst && ((a ^ b) >= 2 ? same_w : same_x))) return false;
+            const bool vote = routed_return_rank(r, row, v.head[r]) == dst;
+            if (vote != (same_x && b == 3)) return false;
+            hi += h;
+            lo += l;
+            heads += unsigned(vote);
+        }
+        if (hi != 3 || lo != 3 || heads != (b == 3 ? 4u : 0u)) return false;
+    }
+    return true;
+}
+static_assert(!kCompactL4 || l4_returns_ok());
+__device__ __constant__ L4Returns c_l4_returns{};
 
 // One multicast of W5 per column of the routed 4x4. Row zero sends, so it needs one vote of each row that WG2 there has read the input rows W5 overwrites.
 // The votes have a barrier of their own, the last free word behind the bias. The lane whose peer is row zero of the same column is row & 1.
@@ -2699,7 +2754,8 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                      :: "r"(fast), "r"(fast_bytes) : "memory");
     } else {
-        wait_empty(empty + 8u, 1u);
+        if constexpr (kCompactL4) wait_empty(empty + 24u, it & 1u);
+        else wait_empty(empty + 8u, 1u);
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                      :: "r"(rest), "r"(rest_bytes) : "memory");
     }
@@ -2766,7 +2822,7 @@ __device__ __forceinline__ void return_h4_high(unsigned release) {
     const unsigned rank = blockIdx.x & 15u;
     const unsigned lane = threadIdx.x & 31u;
     if constexpr (kDenseReturn) {
-        const unsigned tmask = c_h4_hi_tmask[rank];
+        const unsigned tmask = kCompactL4 ? c_l4_returns.high[rank] : c_h4_hi_tmask[rank];
         asm volatile("barrier.sync 7, 96;" ::: "memory");
         if (lane < 7u && (tmask & (1u << lane)))
             asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
@@ -2788,13 +2844,13 @@ __device__ __forceinline__ void return_h4_low(unsigned release) {
     if constexpr (kDenseReturn) {
 #if __CUDACC_VER_MAJOR__ >= 13 && !TPOW_BACK_NVL5D
         static_assert(!(TPOW_W4WAY & 2));
-        const unsigned mask = c_h4_low_tmask[blockIdx.x & 15u];
+        const unsigned mask = kCompactL4 ? c_l4_returns.low[blockIdx.x & 15u] : c_h4_low_tmask[blockIdx.x & 15u];
         if (threadIdx.x < 7u && (mask & (1u << (threadIdx.x & 31u))))
 #else
         if ((TPOW_W4WAY & 2) ? threadIdx.x < 7u : unsigned(threadIdx.x) - 2u < 5u)
 #endif
             asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
-                         :: "r"(release + 8u) : "memory");
+                         :: "r"(release + (kCompactL4 ? 24u : 8u)) : "memory");
     } else {
         const unsigned rank = blockIdx.x & 15u;
         const unsigned mask = unsigned(PipeRoute44::x_mask(rank)) |
@@ -2907,7 +2963,8 @@ __device__ __forceinline__ void vote_x1_early(unsigned release, unsigned wg) {
 // Bias bank 1 (base + kHeadBiasOffset, unused on routed L4) holds three mbarriers:
 //   +0:  8 same-row WG0+WG1 step-15 retirement votes delivered to col in {0, 2} (0 to col in {1, 3})
 //   +8:  slices 0 & 2 (rows 0..95 of both panels, disjoint from W5 at +16384..24575) landed
-//   +16: local WG0 release_stage(1) done on col == 3 (closes row in {0,1} self-return gap on empty+24u).
+//   +16: column 3 waits for 4 blocks x 3 warpgroups to retire W5. On the
+//        older path this only covers its own WG0, along with empty+24.
 __device__ __forceinline__ void vote_x1_rows(unsigned release) {
     static_assert(kDenseReturn && TPOW_HOIST_MAPA);
     constexpr unsigned kX1RowBarRel = kHeadBiasOffset - (kReadyAt + 8u * kStages);
@@ -2936,11 +2993,15 @@ __device__ __forceinline__ void post_x1_part(unsigned base, unsigned meta, unsig
     if constexpr (Lo) {
         wait_empty(base + kHeadBiasOffset, int((it - 1u) & 1u));
     } else {
-        wait_empty(base + kReadyAt + 8u * kStages + 24u, 1);
+        if constexpr (!kCompactL4) wait_empty(base + kReadyAt + 8u * kStages + 24u, 1);
         wait_empty(base + kHeadBiasOffset + 16u, int((it - 1u) & 1u));
     }
     asm volatile("fence.proxy.async.global;" ::: "memory");
-    const unsigned row = (meta >> 2u) & 3u;
+    // Keep the row calculation local. Hoisting it across the 128 live
+    // accumulators spilled two words per thread with CUDA 13.4.92.
+    unsigned here = meta;
+    if constexpr (kCompactL4) asm volatile("" : "+r"(here));
+    const unsigned row = (here >> 2u) & 3u;
     const unsigned half = Lo ? (col >> 1u) : 1u;
     const unsigned delta = Lo ? 0u : slice;
     const unsigned panel = transfer<true>(fixed, it, 1u).panel ^ 30u;
@@ -3114,12 +3175,19 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     #pragma unroll
     for (auto& x : h) cute::warpgroup_fence_operand(x);
 
-    // Stage 1 (bsm) is completely consumed; release immediately before global REDG.E.ADD!
-    release_stage<M, N, Routed, LivePair, false, (TPOW_W4WAY & 2) != 0>(release + 16u, 1);
-    if constexpr (Routed && TPOW_L4_TURN != 0 && (TPOW_L4_X1_SPLIT & 2) != 0) {
-        static_assert(kHeadBiasOffset + kBiasBytes == kHeadBarOffset);
-        if (tid < 32 && elected && have_next && PipeRoute44::col(blockIdx.x) == 3u)
-            asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(hbar - kBiasBytes + 16u) : "memory");
+    if constexpr (Routed && kCompactL4) {
+        // Only the fourth X slice overlaps W5. Each warpgroup can signal
+        // its own last read directly, without joining the other two at BAR7.
+        constexpr unsigned rel = kHeadBiasOffset + 16u - (kReadyAt + 8u * kStages);
+        if (have_next && (tid & 127u) == c_l4_returns.head[blockIdx.x & 15u])
+            asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(release + rel) : "memory");
+    } else {
+        release_stage<M, N, Routed, LivePair, false, (TPOW_W4WAY & 2) != 0>(release + 16u, 1);
+        if constexpr (Routed && TPOW_L4_TURN != 0 && (TPOW_L4_X1_SPLIT & 2) != 0) {
+            static_assert(kHeadBiasOffset + kBiasBytes == kHeadBarOffset);
+            if (tid < 32 && elected && have_next && PipeRoute44::col(blockIdx.x) == 3u)
+                asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(hbar - kBiasBytes + 16u) : "memory");
+        }
     }
 
     constexpr bool kOneBlock = (Routed && TPOW_L4_TURN != 0) || SupTurn;     // all eight additions in one block that makes its policy itself
@@ -5089,14 +5157,15 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 : (kAltMid ? (int(row_bit >> 1u) == s ? 4 : 1) : consumers);
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(ready + s * 8));
             asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(empty + s * 8), "r"(count));
-            asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(empty + 16 + s * 8), "r"(count));
+            const int second_count = (kRouted && kCompactL4 && !is_L3 && s == 1) ? 3 : count;
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(empty + 16 + s * 8), "r"(second_count));
         }
         if (!is_L3) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset));
             if constexpr (kRouted) {
                 asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBarOffset + 8u));
                 static_assert(kStages == 2 && kBiasOffset >= int(kReadyAt) + 56);
-                asm volatile("mbarrier.init.shared::cta.b64 [%0], 4;" :: "r"(empty + 32u));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(empty + 32u), "n"(kCompactL4 ? 3 : 4));
                 if constexpr (TPOW_L4_TURN != 0) {
                     static_assert(kBiasOffset >= int(kReadyAt) + 64);
                     asm volatile("mbarrier.init.shared::cta.b64 [%0], 4;" :: "r"(empty + 40u));
@@ -5104,7 +5173,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     static_assert(kHeadBiasOffset % 16 == 0 && kHeadBiasOffset + kBiasBytes == kHeadBarOffset);
                     asm volatile("mbarrier.init.shared::cta.b64 [%0], 8;" :: "r"(base + kHeadBiasOffset));
                     asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBiasOffset + 8u));
-                    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kHeadBiasOffset + 16u));
+                    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(base + kHeadBiasOffset + 16u), "n"(kCompactL4 ? 12 : 1));
 #endif
                 }
             }
@@ -5626,7 +5695,16 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 // Reverse both K operands in complete pairs of panels.
                 tx.panel ^= 30u;
                 const unsigned col = col_t * 256u, s = t % kStages, dst = base + kX0At + s * kStageStride, bar = ready + 8 * s;
-                if (it != 0 || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
+                if (it != 0 || t >= kStages) {
+                    // Odd issues 3,5,...,13 send fresh X and W. Every
+                    // returner reads a multicast from the waiting issuer,
+                    // so no next return can pass this wait. Six uses
+                    // restore phase zero. Steps 15 and 1 use separate paths.
+                    if (kRouted && kCompactL4 && s == 1u)
+                        wait_empty(empty + 8u, ((t + 1u) >> 1) & 1u);
+                    else
+                        wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
+                }
 
                 if (it == 0u && t == 0u) {
                     if (is_sup) {
@@ -6126,7 +6204,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             if (wg == 0) return_h4_low(release); \
                             else release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release, 1); \
                         } else { \
-                            if (t != 15) release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release + 8u * (t & 2u), s); \
+                            const unsigned bank = (kRouted && kCompactL4 && s == 1) ? 0u : (t & 2u); \
+                            if (t != 15) release_stage<M, N, kRouted, kLivePairL34, false, (TPOW_W4WAY & 2) != 0>(release + 8u * bank, s); \
                         } \
                         if constexpr (kRouted && (Phase) == 13u && TPOW_EARLY_L4 != 0) { \
                             add_bias<TPOW_EARLY_L4>(c, unsigned(__cvta_generic_to_shared(tile_bias)) + (tid & 3u) * 8u); for (auto& v : c) cute::warpgroup_fence_operand(v); \
@@ -8488,7 +8567,7 @@ CUmemGenericAllocationHandle g_act_pages[kActOwn];
 size_t g_act_n = 0;
 CUdeviceptr g_act_va = 0;
 #ifndef TPOW_HOME_LIMIT_S
-#define TPOW_HOME_LIMIT_S 1.5   // seconds after the sleep of tpow_init; later than this the homed set-up is abandoned, in time for the 30 s init limit
+#define TPOW_HOME_LIMIT_S 1.5   // seconds from entry to tpow_init before falling back to plain placement
 #endif
 constexpr size_t kHomeChunk = kHomeRun < 512u ? 512u / kHomeRun : 1u;  // handles (1 GiB) between two looks at the clock
 size_t g_act_mapped = 0;             // handles 0 .. g_act_mapped-1 are mapped
@@ -11026,15 +11105,7 @@ void discover_ugpu_cluster_map() {
 
 }  // namespace
 
-// tpow_init sleeps 26.5 s before its first CUDA call. During the sleep this process has no CUDA context and the
-// card is idle, so it cools. The set-up that follows usually takes about 0.7 s, so READY should come about 27.2 s
-// after the start, inside the track's 30 s init limit. One constant, the same in every worker: it does not depend
-// on the seed, the units, the trial, the clock, the card or anything read from the machine.
-constexpr int kInitSleepMs = 26500;
-
 extern "C" int tpow_init(const tpow_params_t* params) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(kInitSleepMs));
-    // Taken after the sleep: the homed set-up gives up TPOW_HOME_LIMIT_S after this instant.
     g_init_start = std::chrono::steady_clock::now();
     S.p = *params;
     const tpow_params_t& p = S.p;

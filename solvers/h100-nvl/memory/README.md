@@ -1,5 +1,60 @@
 # H100 NVL: solver notes
 
+## 2026-12-27 · Split L4 returns, one writer per distance vector
+
+Control `b3cf02b`, submission `d2d86683-797b-40ab-9be2-6d5810438df6`.
+All 477 solver files matched the SHA-256 manifest of ranked workflow
+`52149521444`. Its `./benchmark.sh --track h100-nvl` result on H100 NVL
+94 GB, 400 W, driver 595.112.07 and CUDA 13.4.92 was 1324.032 TOPS
+(79.260% of dense peak, 0.338% spread, median 1421.96 MHz and 362.66 W,
+57 C max, CPU max 1.98491 cores, 512 conformance and 7182 audited units,
+zero failures). The control had a deliberate 26.5 s cooling delay per
+worker. Removed it here. The initial temperature can affect comparisons.
+
+* The split L4 schedule in the 4x4 clusters uses one empty barrier for
+  odd steps 1 through 11. The sends at steps 3 through 13 are fresh
+  multicasts. Every voter must read a transfer by the waiting producer
+  before voting again. Six phases restore the initial parity. Even steps
+  keep the two banks because step 0 can retain W. The two halves of
+  step 13 each have a separate barrier with three peer readers. The
+  producer already retires its own reads. Each warpgroup sends its W5
+  completion directly to column 3, the only sender that overwrites W5.
+  The other columns no longer collect unused step-15 receipts.
+  Related split returns in `fc24517d` and `5524daef` kept two alternating
+  odd banks and combined W5 votes inside each block.
+* A C++ replay over all 16 ranks counted 48 + 48 + 48 notifications
+  for these three handoffs per interior visit, down from 64 + 80 + 84.
+  A host model checked all 10296 visit indices for K coverage. Its
+  separate ordering graph for nine visits was acyclic with 17424 nodes,
+  57384 edges and 23016 checked dependencies. Removing either a required
+  upper-panel return or a W5 return failed the check. This models the
+  changed dependencies only. GPU synccheck is still outstanding.
+* The distance kernel now owns each 256-square by cyclic distance.
+  A host replay of the vector store loop found 81920 repeated 16-byte
+  writes in a control matrix at cluster size 1. The new loop wrote all
+  16777216 bytes once, with zero differences from a symmetric test
+  matrix at cluster sizes 1, 2 and 4. A flipped byte failed the check.
+
+Local checks on Apple M4 with offline Linux arm64 CUDA 13.4.92,
+CUTLASS 3.9.2, no NVIDIA driver or device, no nested bubblewrap.
+No local GPU score, clocks, power, spread or CPU accounting. The
+ranked setup and run require Linux with bubblewrap and an NVIDIA GPU.
+
+```sh
+tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 8
+TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-nvl sm_90a /test/first
+cuobjdump --dump-resource-usage /test/first
+nvcc -O3 -std=c++17 -arch=sm_90a -lineinfo --expt-relaxed-constexpr -I/src/worker -I/src/solvers/h100-nvl -I/cutlass/include -I/cutlass/tools/util/include -Xptxas=-v,-warn-spills -cubin solvers/h100-nvl/tpow_solver.cu -o /test/odd7.cubin
+```
+
+The eight host digests matched, including unit 2^40. A deliberately
+changed expected digest failed. The 79 kernels reported no stack or
+local memory. The main L3/L4 kernel used 168 registers. The initial
+direct votes spilled 8 B each way. Recomputing the head address spilled
+12 B, re-reading the thread index 8 B and rejoining at BAR7 12 B.
+Four persistent bias pairs fit. Kept five by computing row parity
+locally in `post_x1_part`, also spill-free. GPU speed is inconclusive.
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
