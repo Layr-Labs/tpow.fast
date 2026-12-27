@@ -4559,4 +4559,161 @@ inline void launch_lap_vcycle(const uint8_t* dist, const uint8_t* column_dist, c
 #endif
 #endif
 
+#if __CUDACC_VER_MAJOR__ >= 13 && TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+// The dihedral search and two boundary directions are inspired by
+// akki-rock05 PR 2656. Reflect the four lanes when reversing a cycle.
+// This preserves the symmetric cost of (t,i) -> (t+1,i+1).
+// One warp prices each input and destination pair. No writes to perm.
+__global__ void __launch_bounds__(32)
+paired_cycle_cost(const uint8_t* rows, const uint8_t* cols, const uint16_t* perm, uint32_t* output, unsigned odd) {
+    __shared__ unsigned cycle[32][4];
+    const unsigned slot = threadIdx.x;
+    const unsigned root = (blockIdx.x & 15u) * 64u + odd;
+    const unsigned source = (blockIdx.x >> 4u) * 64u + odd;
+    const bool reverse = blockIdx.y == 2u;
+    perm += 4096u * blockIdx.y;
+    rows += size_t(blockIdx.y) << 24u;
+    cols += size_t(blockIdx.y) << 24u;
+    #pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+        cycle[slot][i] = perm[4u * (source + 2u * slot) + i];
+    __syncwarp();
+
+    constexpr unsigned forms = 4u;
+    static_assert(32u * (8u + 4u * (32u + 4u + 4u + 2u)) * 255u < (1u << 25u));
+    unsigned best = 0xffffffffu;
+    #pragma unroll 1
+    for (unsigned kind = 0; kind < forms; ++kind) {
+        const unsigned mirror = (kind & 1u) ? 31u : 0u;
+        const unsigned relabel = ((kind & 1u) ? 3u : 0u) ^ (kind & 2u);
+        unsigned score = 0u;
+        #pragma unroll 1
+        for (unsigned t = 0; t < 32u; ++t) {
+            const unsigned q = root + 2u * t;
+            const unsigned src = ((t ^ mirror) + slot) & 31u;
+            const LapNear adj = lap_near(q, reverse);
+            // After dropping constant terms, the weights 35,31,34,24
+            // leave just 1 and 7 on the first two edges of the quartet.
+            const uint8_t* row = rows + size_t(cycle[src][1u ^ relabel]) * 4096u;
+            score += row[cycle[src][relabel]] + 7u * row[cycle[src][2u ^ relabel]];
+            #pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) {
+                const unsigned k = i ^ relabel;
+                const uint8_t* d = cols + size_t(cycle[src][k]) * 4096u;
+                const bool incoming = (i >> 1u) != odd;
+                score += 16u * d[perm[4u * adj.same + i]];
+                if (incoming) score += 4u * d[perm[4u * adj.same + (i ^ 2u)]];
+                if (adj.valid) {
+                    score += 16u * d[perm[4u * adj.other + i]];
+                    if (!incoming) score += 4u * d[perm[4u * adj.other + (i ^ 2u)]];
+                } else {
+                    #pragma unroll
+                    for (unsigned dir = 0; dir < 2u; ++dir) {
+                        const unsigned seam = lap_seam(q, reverse, dir != 0u);
+                        score += 8u * d[perm[4u * seam + i]];
+                        if (!incoming) score += 2u * d[perm[4u * seam + (i ^ 2u)]];
+                    }
+                }
+                if (!(t & 4u)) score += 4u * d[cycle[((t ^ mirror ^ 4u) + slot) & 31u][k]];
+                if (!(t & 2u)) score += 2u * d[cycle[((t ^ mirror ^ 2u) + slot) & 31u][k]];
+            }
+        }
+        const unsigned key = score * 128u + 32u * kind + slot;
+        if (key < best) best = key;
+    }
+    const unsigned pick = __reduce_min_sync(0xffffffffu, best);
+    if (!slot) output[blockIdx.y * 256u + blockIdx.x] = pick;
+}
+
+// A layer has 16 disjoint cycles per parity. Only the opposite parity
+// supplies external links. Terms dropped above depend on the input cycle
+// but not its destination, so every complete assignment omits the same sum.
+// Find a minimum by shortest augmenting paths. Rows and columns run from
+// 1 to 16. Zero is the temporary column for the new row.
+__global__ void __launch_bounds__(512)
+cycle_assignment(const uint32_t* input, uint16_t* perm, unsigned odd) {
+    __shared__ unsigned cycle[16][32][4];
+    __shared__ unsigned price[256];
+    __shared__ unsigned owner[17], prev[17];
+    __shared__ int u[17], v[17], slack[17];
+    const unsigned tid = threadIdx.x;
+    const unsigned dst = tid >> 5u;
+    const unsigned slot = tid & 31u;
+    perm += 4096u * blockIdx.x;
+    if (tid < 256u) price[tid] = input[blockIdx.x * 256u + tid];
+    const unsigned root = dst * 64u + odd;
+    #pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+        cycle[dst][slot][i] = perm[4u * (root + 2u * slot) + i];
+    __syncthreads();
+    if (!tid) {
+        #pragma unroll 1
+        for (unsigned i = 0u; i <= 16u; ++i) {
+            u[i] = v[i] = 0;
+            owner[i] = 0u;
+        }
+        #pragma unroll 1
+        for (unsigned r = 1u; r <= 16u; ++r) {
+            owner[0] = r;
+            #pragma unroll 1
+            for (unsigned j = 1u; j <= 16u; ++j) slack[j] = 1 << 29;
+            unsigned col = 0, used = 0;
+            do {
+                used |= 1u << col;
+                const unsigned row = owner[col];
+                unsigned next = 0;
+                int delta = 1 << 29;
+                #pragma unroll 1
+                for (unsigned j = 1u; j <= 16u; ++j) {
+                    if (used & (1u << j)) continue;
+                    const int cost = int(price[(row-1u)*16u + j-1u] >> 7u);
+                    const int step = cost - u[row] - v[j];
+                    if (step < slack[j]) {
+                        prev[j] = col;
+                        slack[j] = step;
+                    }
+                    if (slack[j] < delta) {
+                        next = j;
+                        delta = slack[j];
+                    }
+                }
+                #pragma unroll 1
+                for (unsigned j = 0u; j <= 16u; ++j) {
+                    if (used & (1u << j)) {
+                        u[owner[j]] += delta;
+                        v[j] -= delta;
+                    } else {
+                        slack[j] -= delta;
+                    }
+                }
+                col = next;
+            } while (owner[col]);
+            do {
+                owner[col] = owner[prev[col]];
+                col = prev[col];
+            } while (col);
+        }
+        unsigned direct = 0u, optimal = 0u;
+        #pragma unroll 1
+        for (unsigned j = 0u; j < 16u; ++j) {
+            direct += price[17u*j] >> 7u;
+            optimal += price[(owner[j+1u]-1u)*16u+j] >> 7u;
+        }
+        if (direct == optimal) {
+            #pragma unroll 1
+            for (unsigned j = 1u; j <= 16u; ++j) owner[j] = j;
+        }
+    }
+    __syncthreads();
+    const unsigned src = owner[dst + 1u] - 1u;
+    const unsigned pick = price[src * 16u + dst] & 127u;
+    const unsigned mask = (pick & 32u) ? 31u : 0u;
+    const unsigned rot = ((pick & 32u) ? 3u : 0u) ^ ((pick >> 5u) & 2u);
+    const unsigned at = ((slot ^ mask) + pick) & 31u;
+    #pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+        perm[4u * (root + 2u * slot) + i] = uint16_t(cycle[src][at][i ^ rot]);
+}
+#endif
+
 } // namespace tpow_parc4
