@@ -9,6 +9,15 @@
 
 #include "lap_edges.cuh"
 
+// The directional history term and reflected lane are adapted from
+// akki-rock05 PR 2641. The input pair orientations are independent.
+#if __CUDACC_VER_MAJOR__ >= 13
+#define TPOW_HISTORY_EDGE 4u
+#else
+#define TPOW_HISTORY_EDGE 0u
+#endif
+
+
 // Wave 14 Astra K16 breakthroughs (default 0 = exact b68_stack parity).
 #ifndef TPOW_DIAG_PROPOSE
 #define TPOW_DIAG_PROPOSE 0
@@ -2585,6 +2594,12 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                     const uint32_t ck = k_tail[ak];
                     even += wk * (ck & 0x00ff00ffu);
                     odd  += wk * ((ck >> 8) & 0x00ff00ffu);
+#if TPOW_HISTORY_EDGE
+                    constexpr unsigned cross_weight = 2u * TPOW_HISTORY_EDGE;
+                    static_assert((4ull * ((WR1 + WID) + wk) + 2ull * cross_weight) * 255u + 5618u < 65536u);
+                    even += cross_weight * ((ck >> 16u) & 255u);
+                    odd  += cross_weight * (ck >> 24u);
+#endif
 #if TPOW_FULL_WRAP960
                     if (s >= 28) {
                         const int to = d4_k_wrap_target(c, s, grp);
@@ -2766,7 +2781,7 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
 
         // Pass 5a: Coalesced uint4 load of pr0..3 into smem.d4.eval.tail
         {
-#if TPOW_D4_K_WEIGHT > 0 && TPOW_FULL_WRAP960
+#if TPOW_D4_K_WEIGHT > 0 && (TPOW_FULL_WRAP960 || TPOW_HISTORY_EDGE)
             const int from31 = d4_k_source(c, 31, grp);
             if (from31 >= 0) {
                 const uint64_t parent = k_history[31 & 3][from31];
@@ -2812,12 +2827,18 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                 const uint32_t o = (pk >> 8) & 0x00ff00ffu;
                 even = WR1 * __byte_perm(pk, 0u, 0x4143u) + WID * e;
                 odd  = WR1 * e + WID * o;
-#if TPOW_D4_K_WEIGHT > 0 && TPOW_FULL_WRAP960
+#if TPOW_D4_K_WEIGHT > 0 && (TPOW_FULL_WRAP960 || TPOW_HISTORY_EDGE)
                 constexpr unsigned wk = TPOW_D4_K_WEIGHT;
                 static_assert(4u * (2u * (WR1 + WID) + wk) * 255u + 5618u < 65536u);
                 const uint32_t ck = k_tail[ak];
                 even += wk * (ck & 0x00ff00ffu);
                 odd  += wk * ((ck >> 8) & 0x00ff00ffu);
+#if TPOW_HISTORY_EDGE
+                constexpr unsigned cross_weight = 2u * TPOW_HISTORY_EDGE;
+                static_assert((4ull * (2ull * (WR1 + WID) + wk) + 2ull * cross_weight) * 255u + 5618u < 65536u);
+                even += cross_weight * ((ck >> 16u) & 255u);
+                odd  += cross_weight * (ck >> 24u);
+#endif
 #endif
             };
             uint32_t e0, e1, e2, e3, o0, o1, o2, o3;
@@ -3446,6 +3467,107 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     }
     __syncthreads();
 
+#if __CUDACC_VER_MAJOR__ >= 13
+    // Keep every unordered K16 pair. Choose its low and high positions
+    // independently in each of 128 K32 groups, scoring both visit orders.
+    constexpr unsigned kSameWire = 2u;
+    static_assert(30u * (2u * kSameWire + 1u) * 255u < 40000u);
+    __shared__ uint32_t ending[16][8][4];
+    __shared__ uint16_t orient[16][8];
+    __shared__ uint16_t between[16][8][2][4];
+    const unsigned pair = tid >> 4u;
+    const unsigned g = (tid >> 1u) & 7u;
+    const unsigned start = tid & 1u;
+    const unsigned a = sigma[pair], b = sigma[pair + 16u];
+    struct Edges { unsigned c00, c01, c10, c11; };
+    auto edge = [&](unsigned t, unsigned next) {
+        const size_t x = size_t(path[a][t]) * 4096u;
+        const size_t y = size_t(path[b][t]) * 4096u;
+        const unsigned u = path[a][next], v = path[b][next];
+        const unsigned aa = __ldg(dgrp + x + u), ab = __ldg(dgrp + x + v);
+        const unsigned ba = __ldg(dgrp + y + u), bb = __ldg(dgrp + y + v);
+        const unsigned keep = kSameWire * (aa + bb);
+        const unsigned flip = kSameWire * (ab + ba);
+        return Edges{keep + ba, flip + bb, flip + aa, keep + ab};
+    };
+
+    // For each pair, group of 16 and initial bit, minimize the 15
+    // interior transitions twice. Carry a 16-bit path below its cost.
+    unsigned costLo = start ? (40000u << 16u) : 0u;
+    unsigned costHi = start ? 1u : (40000u << 16u);
+    #pragma unroll 1
+    for (unsigned j = 1u; j < 16u; ++j) {
+        const unsigned next = 16u * g + j;
+        const Edges e = edge(next - 1u, next);
+        const unsigned u0 = costLo + (e.c00 << 17u), v0 = costHi + (e.c10 << 17u);
+        const unsigned u1 = costLo + (e.c01 << 17u), v1 = costHi + (e.c11 << 17u);
+        costLo = u0 < v0 ? u0 : v0;
+        costHi = (u1 < v1 ? u1 : v1) | (1u << j);
+    }
+    ending[pair][g][2u * start] = costLo;
+    ending[pair][g][2u * start + 1u] = costHi;
+
+    // Forward and reverse transitions between consecutive groups.
+    // The final slot instead holds the two visit boundaries.
+    const unsigned src = g == 7u ? (start ? 0u : 7u) : g + start;
+    const unsigned dst = g == 7u ? src : g + 1u - start;
+    const Edges e = edge(16u * src + 15u, 16u * dst);
+    between[pair][g][start][0] = uint16_t(e.c00);
+    between[pair][g][start][1] = uint16_t(e.c01);
+    between[pair][g][start][2] = uint16_t(e.c10);
+    between[pair][g][start][3] = uint16_t(e.c11);
+    __syncthreads();
+
+    if (tid < 16u) {
+        // Four endpoint states per group. Collect both directions of
+        // each boundary here, so no orientation is counted independently.
+        unsigned costs[4], route[4];
+        #pragma unroll
+        for (unsigned r = 0u; r < 4u; ++r) {
+            costs[r] = (ending[tid][0][r] >> 16u)
+                     + between[tid][7][1][2u * (r & 1u) + (r >> 1u)];
+            route[r] = r;
+        }
+        #pragma unroll 1
+        for (unsigned j = 1u; j < 8u; ++j) {
+            unsigned next_cost[4], next_route[4];
+            #pragma unroll
+            for (unsigned r = 0u; r < 4u; ++r) {
+                unsigned win = 0xffffffffu;
+                #pragma unroll
+                for (unsigned l = 0u; l < 4u; ++l) {
+                    const unsigned f = between[tid][j - 1u][0][2u * (l & 1u) + (r >> 1u)];
+                    const unsigned bwd = between[tid][j - 1u][1][2u * (r & 1u) + (l >> 1u)];
+                    const unsigned score = costs[l] + f + bwd;
+                    const unsigned candidate = (score << 2u) | l;
+                    win = candidate < win ? candidate : win;
+                }
+                next_cost[r] = (win >> 2u) + (ending[tid][j][r] >> 16u);
+                next_route[r] = r << (2u * j);
+                #pragma unroll
+                for (unsigned l = 0u; l < 4u; ++l)
+                    if (l == (win & 3u)) next_route[r] |= route[l];
+            }
+            #pragma unroll
+            for (unsigned r = 0u; r < 4u; ++r) {
+                costs[r] = next_cost[r];
+                route[r] = next_route[r];
+            }
+        }
+        unsigned winner = 0xffffffffu, bits = 0u;
+        #pragma unroll
+        for (unsigned r = 0u; r < 4u; ++r) {
+            const unsigned last = between[tid][7][0][2u * (r & 1u) + (r >> 1u)];
+            const unsigned val = costs[r] + last;
+            if (val < winner) { winner = val; bits = route[r]; }
+        }
+        #pragma unroll
+        for (unsigned j = 0u; j < 8u; ++j)
+            orient[tid][j] = uint16_t(ending[tid][j][(bits >> (2u * j)) & 3u]);
+    }
+    __syncthreads();
+#endif
+
     // 4. Scatter remapped paths back into perm_w0 so matched pairs sit at (l, l^16).
     #pragma unroll
     for (unsigned k = 0u; k < 16u; ++k) {
@@ -3455,7 +3577,12 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
         const unsigned p   = t >> 2;
         const unsigned ds  = t & 3u;
         const unsigned d   = ((ds & 2u) << 5) | ((ds & 1u) << 2);
+#if __CUDACC_VER_MAJOR__ >= 13
+        const unsigned flip = (orient[l & 15u][t >> 4u] >> (t & 15u)) & 1u;
+        perm_w0[w1_kstep_base(p, l) + d] = path[sigma[l ^ (flip << 4u)]][t];
+#else
         perm_w0[w1_kstep_base(p, l) + d] = path[sigma[l]][t];
+#endif
     }
 }
 
@@ -3579,7 +3706,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * TPOW_HISTORY_EDGE + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3638,6 +3765,14 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
                 my_link += W_K32 * (d_k32 + d_other);
+#if TPOW_HISTORY_EDGE
+                // The other end of the edge uses the opposite half
+                // of the K32 group. Both lane ranges get the same cost.
+                const unsigned side = 1u ^ (q & 1u) ^ (i >> 1u);
+                const unsigned from = ((lane & 15u) ^ 2u) + side * 16u;
+                const uint32_t incoming = __shfl_sync(0xffffffffu, d_k32, from);
+                my_link += (2u * TPOW_HISTORY_EDGE) * incoming;
+#endif
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
