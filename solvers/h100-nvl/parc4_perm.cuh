@@ -9,6 +9,10 @@
 
 #include "lap_edges.cuh"
 
+#ifndef TPOW_K16_CROSS
+#define TPOW_K16_CROSS 4u
+#endif
+
 // Wave 14 Astra K16 breakthroughs (default 0 = exact b68_stack parity).
 #ifndef TPOW_DIAG_PROPOSE
 #define TPOW_DIAG_PROPOSE 0
@@ -2585,6 +2589,14 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                     const uint32_t ck = k_tail[ak];
                     even += wk * (ck & 0x00ff00ffu);
                     odd  += wk * ((ck >> 8) & 0x00ff00ffu);
+#if TPOW_K16_CROSS && !TPOW_FULL_WRAP960
+                    // History is the earlier K32. Only slots 0,1 have an
+                    // incoming K16 cross from its slots 2,3. Invalid ck is zero.
+                    constexpr unsigned wc = 2u * TPOW_K16_CROSS;
+                    static_assert((4ull * (WR1 + WID + wk) + 2ull * wc) * 255u + 5618u < 65536u);
+                    even += wc * ((ck >> 16) & 255u);
+                    odd  += wc * (ck >> 24);
+#endif
 #if TPOW_FULL_WRAP960
                     if (s >= 28) {
                         const int to = d4_k_wrap_target(c, s, grp);
@@ -3440,9 +3452,24 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     }
     __syncthreads();
 
-    if (tid < 16u) {
-        sigma[tid]       = pair_u[win_warp][tid];
-        sigma[tid + 16u] = pair_v[win_warp][tid];
+    // At each 512-byte group, compare the 15 internal high-to-low
+    // transitions for the two orientations of the winning W1 pair.
+    #pragma unroll 1
+    for (unsigned pair = warp; pair < 16u; pair += 8u) {
+        const unsigned a = pair_u[win_warp][pair], b = pair_v[win_warp][pair];
+        int delta = 0;
+        #pragma unroll 1
+        for (unsigned t = lane; t < 128u; t += 32u) {
+            if ((t & 15u) != 15u) {
+                delta += int(__ldg(dgrp + size_t(path[b][t]) * 4096u + path[a][t + 1u]))
+                       - int(__ldg(dgrp + size_t(path[a][t]) * 4096u + path[b][t + 1u]));
+            }
+        }
+        const int gain = __reduce_add_sync(0xffffffffu, delta);
+        if (lane == 0u) {
+            sigma[pair]       = gain > 0 ? b : a;
+            sigma[pair + 16u] = gain > 0 ? a : b;
+        }
     }
     __syncthreads();
 
@@ -3579,7 +3606,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 8u * TPOW_K16_CROSS + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3637,7 +3664,13 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                     d_k32 = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
-                my_link += W_K32 * (d_k32 + d_other);
+                const uint32_t direct = d_k32 + d_other;
+                my_link += W_K32 * direct;
+#if TPOW_K16_CROSS
+                const unsigned src = ((lane & 15u) ^ 2u) | (((1u ^ q ^ (i >> 1)) & 1u) << 4);
+                const uint32_t crossed = __shfl_sync(0xffffffffu, d_k32, src);
+                my_link += (2u * TPOW_K16_CROSS) * crossed;
+#endif
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
