@@ -3231,6 +3231,135 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     if (tid < 32u) C[tid][tid] = 0u;
     __syncthreads();
 
+#if __CUDACC_VER_MAJOR__ >= 13
+    // Price all unordered lane pairs. Choose low and high positions
+    // independently in each of 128 K32 groups, scoring both visit orders.
+    constexpr unsigned kSameWire = 2u;
+    static_assert(30u * (2u * kSameWire + 1u) * 255u < 40000u);
+    __shared__ uint32_t ending[16][8][4];
+    __shared__ uint16_t orient[16][8];
+    __shared__ uint16_t between[16][8][2][4];
+    constexpr unsigned kRung = 4u;
+    // In rounds 0..30 path 31 plays the pivot and each of the
+    // other pairs is symmetric about that pivot modulo 31.
+    // In round 31 recover the orientations for the winning matching.
+    auto pairing = [](unsigned round, unsigned slot) {
+        const unsigned a = (round + slot) % 31u;
+        const unsigned b = slot == 0u ? 31u : (round + 31u - slot) % 31u;
+        return a | (b << 5u);
+    };
+    #pragma unroll 1
+    for (unsigned round = 0u; round <= 31u; ++round) {
+    const unsigned pair = tid >> 4u;
+    const unsigned g = (tid >> 1u) & 7u;
+    const unsigned start = tid & 1u;
+    const unsigned pick = pairing(round, pair);
+    const unsigned a = round == 31u ? sigma[pair] : (pick & 31u);
+    const unsigned b = round == 31u ? sigma[pair + 16u] : (pick >> 5u);
+    struct Edges { unsigned c00, c01, c10, c11; };
+    auto edge = [&](unsigned t, unsigned next) {
+        const size_t x = size_t(path[a][t]) * 4096u;
+        const size_t y = size_t(path[b][t]) * 4096u;
+        const unsigned u = path[a][next], v = path[b][next];
+        const unsigned aa = __ldg(dgrp + x + u), ab = __ldg(dgrp + x + v);
+        const unsigned ba = __ldg(dgrp + y + u), bb = __ldg(dgrp + y + v);
+        const unsigned keep = kSameWire * (aa + bb);
+        const unsigned flip = kSameWire * (ab + ba);
+        return Edges{keep + ba, flip + bb, flip + aa, keep + ab};
+    };
+
+    // For each pair, group of 16 and initial bit, minimize the 15
+    // interior transitions twice. Carry a 16-bit path below its cost.
+    unsigned costLo = start ? (40000u << 16u) : 0u;
+    unsigned costHi = start ? 1u : (40000u << 16u);
+    #pragma unroll 1
+    for (unsigned j = 1u; j < 16u; ++j) {
+        const unsigned next = 16u * g + j;
+        const Edges e = edge(next - 1u, next);
+        const unsigned u0 = costLo + (e.c00 << 17u), v0 = costHi + (e.c10 << 17u);
+        const unsigned u1 = costLo + (e.c01 << 17u), v1 = costHi + (e.c11 << 17u);
+        costLo = u0 < v0 ? u0 : v0;
+        costHi = (u1 < v1 ? u1 : v1) | (1u << j);
+    }
+    ending[pair][g][2u * start] = costLo;
+    ending[pair][g][2u * start + 1u] = costHi;
+
+    // Forward and reverse transitions between consecutive groups.
+    // The final slot instead holds the two visit boundaries.
+    const unsigned src = g == 7u ? (start ? 0u : 7u) : g + start;
+    const unsigned dst = g == 7u ? src : g + 1u - start;
+    const Edges e = edge(16u * src + 15u, 16u * dst);
+    between[pair][g][start][0] = uint16_t(e.c00);
+    between[pair][g][start][1] = uint16_t(e.c01);
+    between[pair][g][start][2] = uint16_t(e.c10);
+    between[pair][g][start][3] = uint16_t(e.c11);
+    __syncthreads();
+
+    if (tid < 16u) {
+        // Four endpoint states per group. Collect both directions of
+        // each boundary here, so no orientation is counted independently.
+        unsigned costs[4], route[4];
+        #pragma unroll
+        for (unsigned r = 0u; r < 4u; ++r) {
+            costs[r] = (ending[tid][0][r] >> 16u)
+                     + between[tid][7][1][2u * (r & 1u) + (r >> 1u)];
+            route[r] = r;
+        }
+        #pragma unroll 1
+        for (unsigned j = 1u; j < 8u; ++j) {
+            unsigned next_cost[4], next_route[4];
+            #pragma unroll
+            for (unsigned r = 0u; r < 4u; ++r) {
+                unsigned win = 0xffffffffu;
+                #pragma unroll
+                for (unsigned l = 0u; l < 4u; ++l) {
+                    const unsigned f = between[tid][j - 1u][0][2u * (l & 1u) + (r >> 1u)];
+                    const unsigned bwd = between[tid][j - 1u][1][2u * (r & 1u) + (l >> 1u)];
+                    const unsigned score = costs[l] + f + bwd;
+                    const unsigned candidate = (score << 2u) | l;
+                    win = candidate < win ? candidate : win;
+                }
+                next_cost[r] = (win >> 2u) + (ending[tid][j][r] >> 16u);
+                next_route[r] = r << (2u * j);
+                #pragma unroll
+                for (unsigned l = 0u; l < 4u; ++l)
+                    if (l == (win & 3u)) next_route[r] |= route[l];
+            }
+            #pragma unroll
+            for (unsigned r = 0u; r < 4u; ++r) {
+                costs[r] = next_cost[r];
+                route[r] = next_route[r];
+            }
+        }
+        unsigned winner = 0xffffffffu, bits = 0u;
+        #pragma unroll
+        for (unsigned r = 0u; r < 4u; ++r) {
+            const unsigned last = between[tid][7][0][2u * (r & 1u) + (r >> 1u)];
+            const unsigned val = costs[r] + last;
+            if (val < winner) { winner = val; bits = route[r]; }
+        }
+        if (round == 31u) {
+            #pragma unroll
+            for (unsigned j = 0u; j < 8u; ++j)
+                orient[tid][j] = uint16_t(ending[tid][j][(bits >> (2u * j)) & 3u]);
+        } else {
+            // Recover the low-to-high cost as a separate symmetric term.
+            // Normalize to the original 0..32640 matching interval.
+            const unsigned p = pairing(round, tid);
+            const unsigned lo = p & 31u, hi = p >> 5u;
+            unsigned rung = 0u;
+            #pragma unroll 4
+            for (unsigned t = 0u; t < 128u; ++t)
+                rung += __ldg(dgrp + size_t(path[lo][t]) * 4096u + path[hi][t]);
+            constexpr unsigned norm = 2u * (kRung + 2u * kSameWire + 1u);
+            const unsigned price = (2u * kRung * rung + winner + norm / 2u) / norm;
+            C[lo][hi] = uint16_t(price);
+            C[hi][lo] = uint16_t(price);
+        }
+    }
+    __syncthreads();
+    if (round != 30u) continue;
+#else
     // 2. Compute exact symmetric 32x32 cost matrix C[a][b] across 8 warps (62 pairs/warp).
     unsigned pid = 0u;
     #pragma unroll 1
@@ -3253,6 +3382,8 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
         }
     }
     __syncthreads();
+
+#endif
 
     // 3. 8-warp diverse multi-start MWPM + exact steepest-descent 2-opt & 3-opt.
     //   warp 0: identity (k, k+16)  -> guarantees cost <= initial layout
@@ -3446,6 +3577,10 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     }
     __syncthreads();
 
+#if __CUDACC_VER_MAJOR__ >= 13
+    } // round
+#endif
+
     // 4. Scatter remapped paths back into perm_w0 so matched pairs sit at (l, l^16).
     #pragma unroll
     for (unsigned k = 0u; k < 16u; ++k) {
@@ -3455,7 +3590,12 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
         const unsigned p   = t >> 2;
         const unsigned ds  = t & 3u;
         const unsigned d   = ((ds & 2u) << 5) | ((ds & 1u) << 2);
+#if __CUDACC_VER_MAJOR__ >= 13
+        const unsigned flip = (orient[l & 15u][t >> 4u] >> (t & 15u)) & 1u;
+        perm_w0[w1_kstep_base(p, l) + d] = path[sigma[l ^ (flip << 4u)]][t];
+#else
         perm_w0[w1_kstep_base(p, l) + d] = path[sigma[l]][t];
+#endif
     }
 }
 
