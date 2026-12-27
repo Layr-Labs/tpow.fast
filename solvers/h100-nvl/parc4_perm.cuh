@@ -9,6 +9,10 @@
 
 #include "lap_edges.cuh"
 
+#ifndef TPOW_K16_CROSS
+#define TPOW_K16_CROSS 4u
+#endif
+
 // Wave 14 Astra K16 breakthroughs (default 0 = exact b68_stack parity).
 #ifndef TPOW_DIAG_PROPOSE
 #define TPOW_DIAG_PROPOSE 0
@@ -2585,12 +2589,21 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                     const uint32_t ck = k_tail[ak];
                     even += wk * (ck & 0x00ff00ffu);
                     odd  += wk * ((ck >> 8) & 0x00ff00ffu);
+#if TPOW_K16_CROSS
+                    // History is the earlier K32. Only slots 0,1 have an
+                    // incoming K16 cross from its slots 2,3. Invalid ck is zero.
+                    constexpr unsigned wc = 2u * TPOW_K16_CROSS;
+                    static_assert((4ull * (WR1 + WID + wk) + 2ull * wc) * 255u + 5618u < 65536u);
+                    even += wc * ((ck >> 16) & 255u);
+                    odd  += wc * (ck >> 24);
+#endif
 #if TPOW_FULL_WRAP960
                     if (s >= 28) {
                         const int to = d4_k_wrap_target(c, s, grp);
                         if (to >= 0) {
-                            constexpr unsigned wkw = (wk > 18u) ? 18u : wk;
-                            static_assert(4u * (WR1 + WID + wk + wkw) * 255u + 5618u < 65536u);
+                            constexpr unsigned wkw = (wk > 12u && TPOW_K16_CROSS >= 8u) ? 12u : ((wk > 18u) ? 18u : wk);
+                            static_assert((4ull * (WR1 + WID + wk + wkw)
+                                          + 8ull * TPOW_K16_CROSS) * 255u + 5618u < 65536u);
                             const uint64_t fpar = k_first[s - 28][to];
                             const uint8_t* cols = dgrp + size_t(4) * 4096u * 4096u;
                             const uint32_t w0 = __ldg(cols + size_t(uint16_t(fpar)) * 4096u + ak);
@@ -2599,6 +2612,10 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                             const uint32_t w3 = __ldg(cols + size_t(uint16_t(fpar >> 48)) * 4096u + ak);
                             even += wkw * (w0 | (w2 << 16));
                             odd  += wkw * (w1 | (w3 << 16));
+                            // This candidate is earlier. Charge slots 2,3
+                            // against the later quad's slots 0,1.
+                            even += (2u * TPOW_K16_CROSS * w0) << 16;
+                            odd  += (2u * TPOW_K16_CROSS * w1) << 16;
                         }
                     }
 #endif
@@ -2766,7 +2783,7 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
 
         // Pass 5a: Coalesced uint4 load of pr0..3 into smem.d4.eval.tail
         {
-#if TPOW_D4_K_WEIGHT > 0 && TPOW_FULL_WRAP960
+#if TPOW_D4_K_WEIGHT > 0 && (TPOW_FULL_WRAP960 || TPOW_K16_CROSS)
             const int from31 = d4_k_source(c, 31, grp);
             if (from31 >= 0) {
                 const uint64_t parent = k_history[31 & 3][from31];
@@ -2812,12 +2829,15 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                 const uint32_t o = (pk >> 8) & 0x00ff00ffu;
                 even = WR1 * __byte_perm(pk, 0u, 0x4143u) + WID * e;
                 odd  = WR1 * e + WID * o;
-#if TPOW_D4_K_WEIGHT > 0 && TPOW_FULL_WRAP960
+#if TPOW_D4_K_WEIGHT > 0 && (TPOW_FULL_WRAP960 || TPOW_K16_CROSS)
                 constexpr unsigned wk = TPOW_D4_K_WEIGHT;
-                static_assert(4u * (2u * (WR1 + WID) + wk) * 255u + 5618u < 65536u);
+                constexpr unsigned wc = 2u * TPOW_K16_CROSS;
+                static_assert((4ull * (2u * (WR1 + WID) + wk) + 2ull * wc) * 255u + 5618u < 65536u);
                 const uint32_t ck = k_tail[ak];
                 even += wk * (ck & 0x00ff00ffu);
                 odd  += wk * ((ck >> 8) & 0x00ff00ffu);
+                even += wc * ((ck >> 16) & 255u);
+                odd  += wc * (ck >> 24);
 #endif
             };
             uint32_t e0, e1, e2, e3, o0, o1, o2, o3;
@@ -2892,6 +2912,17 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                 k5 = wk * (d[0][1] + d[1][0] + d[2][3] + d[3][2]);
                 k6 = wk * (d[0][2] + d[1][1] + d[2][0] + d[3][3]);
                 k7 = wk * (d[0][3] + d[1][2] + d[2][1] + d[3][0]);
+                // Unpacked 32-bit costs. Rotation r puts vertex r+2
+                // in slot 2 and r-1 (forward) or r+1 (reflected) in slot 3.
+                constexpr unsigned wc = 2u * TPOW_K16_CROSS;
+                k0 += wc * (d[0][2] + d[1][3]);
+                k1 += wc * (d[0][3] + d[1][0]);
+                k2 += wc * (d[0][0] + d[1][1]);
+                k3 += wc * (d[0][1] + d[1][2]);
+                k4 += wc * (d[0][2] + d[1][1]);
+                k5 += wc * (d[0][3] + d[1][2]);
+                k6 += wc * (d[0][0] + d[1][3]);
+                k7 += wc * (d[0][1] + d[1][0]);
             }
             const uint32_t shift = par32_ld_gpu_u16(pgrp + my_q);
             const uint32_t mv = min(min(min(((c0 + k0) << 3) | 0u, ((c1 + k1) << 3) | 1u), min(((c2 + k2) << 3) | 2u, ((c3 + k3) << 3) | 3u)),
@@ -3199,9 +3230,8 @@ kpath_w1_chain_scatter_kernel(const uint8_t* __restrict__ dgrp,
 }
 
 // Astra Wave #5 Breakthrough #2B: P0 32x32 whole-path l <-> l^16 K16 diagonal matching.
-// Permuting the 32 lanes identically across all 32 panels preserves 100% of W1 K32 path costs
-// (since k_phys(p, l, step) = p*128 + step*32 + l), while pairing matched paths at (l, l^16)
-// minimizes the physical k^16 (logical^2) intra-K32 switching cost across all 2,048 pairs.
+// First match whole paths on the 2,048 intra-K32 pairs. Then choose the
+// orientation separately in each group, preserving all internal K32 links.
 __global__ void __launch_bounds__(256)
 p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
                          uint16_t* __restrict__ perm_w0) {
@@ -3210,7 +3240,7 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     __shared__ uint8_t  pair_u[8][16];  //   128 B
     __shared__ uint8_t  pair_v[8][16];  //   128 B
     __shared__ uint32_t warp_cost[8];   //    32 B
-    __shared__ uint8_t  sigma[32];      //    32 B
+    __shared__ uint8_t  flip_mask[16];  // one bit per group per winning pair
     __shared__ unsigned win_warp;
 
     const unsigned tid  = threadIdx.x;
@@ -3440,9 +3470,55 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     }
     __syncthreads();
 
-    if (tid < 16u) {
-        sigma[tid]       = pair_u[win_warp][tid];
-        sigma[tid + 16u] = pair_v[win_warp][tid];
+    // Hold the winning matching fixed. Each 512-channel group may swap
+    // the two paths, but charge both directions of each changed seam.
+    #pragma unroll 1
+    for (unsigned pair = warp; pair < 16u; pair += 8u) {
+        const unsigned a = pair_u[win_warp][pair], b = pair_v[win_warp][pair];
+        const unsigned g = lane >> 2, state = lane & 3u;
+        auto dist_at = [&](unsigned x, unsigned t, unsigned y, unsigned u) {
+            return unsigned(__ldg(dgrp + size_t(path[x][t]) * 4096u + path[y][u]));
+        };
+        unsigned ab = 0u, ba = 0u;
+        #pragma unroll 1
+        for (unsigned j = state; j < 16u; j += 4u) {
+            const unsigned t = 16u * g + j;
+            if (j < 15u) {
+                ab += dist_at(a, t, b, t + 1u);
+                ba += dist_at(b, t, a, t + 1u);
+            }
+        }
+        #pragma unroll
+        for (unsigned d = 1u; d <= 2u; d *= 2u) {
+            ab += __shfl_xor_sync(0xffffffffu, ab, d);
+            ba += __shfl_xor_sync(0xffffffffu, ba, d);
+        }
+        // One lane per (group, current swap, next swap). Scale K32:cross
+        // as 16:8. Internal crosses occur twice per two visits.
+        const unsigned lo = (state & 1u) ? b : a, hi = a ^ b ^ lo;
+        unsigned term = 2u * ((state & 1u) ? ab : ba);
+        if (g < 7u) {
+            const unsigned nl = (state & 2u) ? b : a, nh = a ^ b ^ nl;
+            const unsigned t = 16u * g;
+            term += 2u * (dist_at(lo, t + 15u, nl, t + 16u) +
+                          dist_at(hi, t + 15u, nh, t + 16u) +
+                          dist_at(nl, t + 31u, lo, t) +
+                          dist_at(nh, t + 31u, hi, t))
+                  + dist_at(hi, t + 15u, nl, t + 16u)
+                  + dist_at(nh, t + 31u, lo, t);
+        }
+        static_assert((2u * 120u + 7u * 10u) * 255u < (1u << 24));
+        unsigned best = 0xffffffffu;
+        #pragma unroll 1
+        for (unsigned m = lane; m < 256u; m += 32u) {
+            unsigned sum = 0u;
+            #pragma unroll
+            for (unsigned h = 0u; h < 8u; ++h)
+                sum += __shfl_sync(0xffffffffu, term, 4u * h + ((m >> h) & 3u));
+            best = min(best, (sum << 8) | m);
+        }
+        const unsigned mask = __reduce_min_sync(0xffffffffu, best) & 255u;
+        if (lane == 0u) flip_mask[pair] = uint8_t(mask);
     }
     __syncthreads();
 
@@ -3455,8 +3531,69 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
         const unsigned p   = t >> 2;
         const unsigned ds  = t & 3u;
         const unsigned d   = ((ds & 2u) << 5) | ((ds & 1u) << 2);
-        perm_w0[w1_kstep_base(p, l) + d] = path[sigma[l]][t];
+        const unsigned pair = l & 15u;
+        const unsigned swap = (flip_mask[pair] >> (t >> 4)) & 1u;
+        const unsigned src = ((l >> 4) ^ swap) ? pair_v[win_warp][pair] : pair_u[win_warp][pair];
+        perm_w0[w1_kstep_base(p, l) + d] = path[src][t];
     }
+}
+
+// Each launch owns even or odd 512-channel groups. Move whole 16-step
+// paths on one half of each group, keeping the opposite half fixed.
+// For the low half reverse time so the same high-to-low cross formula applies.
+__global__ void __launch_bounds__(256)
+p0_group_exchange(const uint8_t* __restrict__ dist, uint16_t* __restrict__ perm,
+                  unsigned parity, unsigned high) {
+    __shared__ unsigned moving[16][17], fixed[16][17], cost[16][17], pick[16];
+    const unsigned tid = threadIdx.x, i = tid >> 4, j = tid & 15u;
+    const unsigned g = 2u * blockIdx.x + parity;
+    auto index = [&](unsigned group, unsigned rail, unsigned step) {
+        const unsigned t = high ? step : 15u - step;
+        return w1_kstep_base(4u * group + (t >> 2), rail)
+             + ((t & 2u) << 5) + ((t & 1u) << 2);
+    };
+    const unsigned m = 16u * high, f = m ^ 16u;
+    moving[i][j] = perm[index(g, m + i, j)];
+    fixed[i][j] = perm[index(g, f + i, j)];
+    __syncthreads();
+    auto d = [&](unsigned a, unsigned b) {
+        return unsigned(__ldg(dist + 4096u * a + b));
+    };
+    // Candidate j in slot i. For two visits use weights 2:2:1 for
+    // K32, K16 and directed cross, in units of eight.
+    static_assert(2 * (16 * 4 + 15 * 2 + 2 * 5) * 255 < (1 << 30));
+    unsigned sum = 0;
+    #pragma unroll 4
+    for (unsigned t = 0; t < 16; ++t) {
+        sum += 4u * d(moving[j][t], fixed[i][t]);
+        if (t != 15u) sum += 2u * d(moving[j][t], fixed[i][t + 1u]);
+    }
+    #pragma unroll
+    for (unsigned side = 0; side < 2; ++side) {
+        const unsigned h = side ? (g == 7u ? g : g + 1u) : (g ? g - 1u : g);
+        // At a turn the direct edge stays inside one moving path.
+        if (h != g) {
+            sum += 2u * d(moving[j][15], perm[index(h, m + i, 0)]);
+            sum += 2u * d(moving[j][0], perm[index(h, m + i, 15)]);
+        }
+        sum += d(moving[j][15], perm[index(h, f + i, 0)]);
+    }
+    cost[i][j] = sum;
+    __syncthreads();
+    if (tid < 16u) {
+        unsigned src = j;
+        int cur = int(cost[j][src]);
+        #pragma unroll 1
+        for (unsigned mask = 1; mask < 16; ++mask) {
+            const unsigned alt = __shfl_xor_sync(0xffffu, src, mask, 16);
+            const int trial = int(cost[j][alt]), gain = cur - trial;
+            const int peer = __shfl_xor_sync(0xffffu, gain, mask, 16);
+            if (gain + peer > 0) { src = alt; cur = trial; }
+        }
+        pick[j] = src;
+    }
+    __syncthreads();
+    perm[index(g, m + i, j)] = uint16_t(moving[pick[i]][j]);
 }
 
 // Joint (row W_l + col W_{l+1}) K+32 exchange (adapted from Wave #63 Astra C2):
@@ -3579,7 +3716,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 8u * TPOW_K16_CROSS + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3637,7 +3774,13 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                     d_k32 = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
-                my_link += W_K32 * (d_k32 + d_other);
+                const uint32_t direct = d_k32 + d_other;
+                my_link += W_K32 * direct;
+#if TPOW_K16_CROSS
+                const unsigned src = ((lane & 15u) ^ 2u) | (((1u ^ q ^ (i >> 1)) & 1u) << 4);
+                const uint32_t crossed = __shfl_sync(0xffffffffu, d_k32, src);
+                my_link += (2u * TPOW_K16_CROSS) * crossed;
+#endif
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
