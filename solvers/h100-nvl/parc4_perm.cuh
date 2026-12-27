@@ -9,6 +9,11 @@
 
 #include "lap_edges.cuh"
 
+#ifndef TPOW_K16_CROSS
+#define TPOW_K16_CROSS 4u
+#endif
+static_assert(TPOW_K16_CROSS <= 8u);
+
 // Wave 14 Astra K16 breakthroughs (default 0 = exact b68_stack parity).
 #ifndef TPOW_DIAG_PROPOSE
 #define TPOW_DIAG_PROPOSE 0
@@ -17,15 +22,13 @@
 #define TPOW_DIAG_P0 0
 #endif
 #ifndef TPOW_DIAG_VERTEX
-#define TPOW_DIAG_VERTEX 0
+#define TPOW_DIAG_VERTEX 1
 #endif
 static_assert(0 <= TPOW_DIAG_PROPOSE && TPOW_DIAG_PROPOSE <= 12);
 static_assert(0 <= TPOW_DIAG_P0 && TPOW_DIAG_P0 <= 2);
 static_assert(TPOW_DIAG_VERTEX == 0 || TPOW_DIAG_VERTEX == 1);
 static_assert(!TPOW_DIAG_PROPOSE || (TPOW_D4_K_WEIGHT > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE),
               "K16 proposals require precomputed W2..W4 columns in mode 3");
-static_assert(!TPOW_DIAG_VERTEX || (TPOW_WIRE4_K8 == 0 && TPOW_WIRE4_K4 == 0),
-              "This vertex objective excludes K8 and K4");
 
 #ifndef TPOW_PERM_OVERLAP
 #define TPOW_PERM_OVERLAP 0
@@ -2573,7 +2576,7 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
 #else
                 // Include the column endpoint on the same D4 lane.
                 constexpr unsigned wk = TPOW_D4_K_WEIGHT;
-                static_assert(4u * (WR1 + WID + wk) * 255u + 5618u < 65536u);
+                static_assert(4u * (WR1 + WID + wk + TPOW_K16_CROSS) * 255u + 5618u < 65536u);
 #endif
                 auto score_pair = [&](uint16_t ak, uint32_t& even, uint32_t& odd) {
                     const uint32_t pk = smem.d4.eval.tail[ak];
@@ -2583,8 +2586,8 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                     odd  = WR1 * e + WID * o;
 #if TPOW_D4_K_WEIGHT > 0
                     const uint32_t ck = k_tail[ak];
-                    even += wk * (ck & 0x00ff00ffu);
-                    odd  += wk * ((ck >> 8) & 0x00ff00ffu);
+                    even += wk * (ck & 0x00ff00ffu) + (2u * TPOW_K16_CROSS) * ((ck >> 16) & 0x000000ffu);
+                    odd  += wk * ((ck >> 8) & 0x00ff00ffu) + (2u * TPOW_K16_CROSS) * (ck >> 24);
 #if TPOW_FULL_WRAP960
                     if (s >= 28) {
                         const int to = d4_k_wrap_target(c, s, grp);
@@ -3446,7 +3449,77 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     }
     __syncthreads();
 
-    // 4. Scatter remapped paths back into perm_w0 so matched pairs sit at (l, l^16).
+    // 3b. Exact 2^128 DP: per matched pair k in 0..15, choose flip[k][g] in {0,1} for each 512-ch group g in 0..7
+    //     minimizing internal directional K16_CROSS (weight 2*TPOW_K16_CROSS) + exact 2-visit group-boundary seams.
+    __shared__ uint8_t grp_flip[16][8];
+    if (tid < 16u) {
+        const unsigned k = tid;
+        const unsigned ua = sigma[k], vb = sigma[k + 16u];
+        auto dist_w1 = [&](uint16_t a, uint16_t b) -> uint32_t {
+            return uint32_t(__ldg(dgrp + size_t(a) * 4096u + b));
+        };
+        uint32_t ic0[8], ic1[8];
+        #pragma unroll 1
+        for (unsigned g = 0u; g < 8u; ++g) {
+            uint32_t c0 = 0u, c1 = 0u;
+            const unsigned base_t = g * 16u;
+            #pragma unroll 1
+            for (unsigned stp = 0u; stp < 15u; ++stp) {
+                const uint16_t u0 = path[ua][base_t + stp],     v0 = path[vb][base_t + stp];
+                const uint16_t u1 = path[ua][base_t + stp + 1], v1 = path[vb][base_t + stp + 1];
+                // flip=0: (u -> v) then (u1 -> v1) => cross v0 -> u1
+                // flip=1: (v -> u) then (v1 -> u1) => cross u0 -> v1
+                c0 += (2u * TPOW_K16_CROSS) * dist_w1(v0, u1);
+                c1 += (2u * TPOW_K16_CROSS) * dist_w1(u0, v1);
+            }
+            // Self-turn boundary at g==0 (down) and g==7 (up): step 15 wraps to own step 0 on 1 of 2 visits
+            if (g == 0u || g == 7u) {
+                const uint16_t u_end = path[ua][base_t + 15u], v_end = path[vb][base_t + 15u];
+                const uint16_t u_beg = path[ua][base_t],       v_beg = path[vb][base_t];
+                c0 += TPOW_K16_CROSS * dist_w1(v_end, u_beg);
+                c1 += TPOW_K16_CROSS * dist_w1(u_end, v_beg);
+            }
+            ic0[g] = c0;
+            ic1[g] = c1;
+        }
+        // Exact 2-state Viterbi DP over g = 0..7
+        uint32_t dp0 = ic0[0], dp1 = ic1[0];
+        uint8_t prev_choice[8][2];
+        prev_choice[0][0] = 0u; prev_choice[0][1] = 0u;
+        #pragma unroll 1
+        for (unsigned g = 1u; g < 8u; ++g) {
+            const uint16_t ua_e = path[ua][(g - 1u) * 16u + 15u], vb_e = path[vb][(g - 1u) * 16u + 15u];
+            const uint16_t ua_b = path[ua][g * 16u],              vb_b = path[vb][g * 16u];
+            const uint16_t ub_e = path[ua][g * 16u + 15u],        va_e = path[vb][g * 16u + 15u];
+            const uint16_t ub_b = path[ua][(g - 1u) * 16u],       va_b = path[vb][(g - 1u) * 16u];
+            // Seam between group g-1 (state f0) and group g (state f1):
+            // forward visit: (g-1) end -> g beg; reverse visit: g end -> (g-1) beg (each 1/2 weight -> K32=8, K16C=TPOW_K16_CROSS)
+            auto seam_cost = [&](unsigned f0, unsigned f1) -> uint32_t {
+                const uint16_t e0u = f0 ? vb_e : ua_e, e0v = f0 ? ua_e : vb_e;
+                const uint16_t b1u = f1 ? vb_b : ua_b, b1v = f1 ? ua_b : vb_b;
+                const uint16_t e1u = f1 ? va_e : ub_e, e1v = f1 ? ub_e : va_e;
+                const uint16_t b0u = f0 ? va_b : ub_b, b0v = f0 ? ub_b : va_b;
+                return 8u * (dist_w1(e0u, b1u) + dist_w1(e0v, b1v) + dist_w1(e1u, b0u) + dist_w1(e1v, b0v))
+                     + TPOW_K16_CROSS * (dist_w1(e0v, b1u) + dist_w1(e1v, b0u));
+            };
+            const uint32_t c00 = dp0 + seam_cost(0u, 0u);
+            const uint32_t c10 = dp1 + seam_cost(1u, 0u);
+            const uint32_t c01 = dp0 + seam_cost(0u, 1u);
+            const uint32_t c11 = dp1 + seam_cost(1u, 1u);
+            prev_choice[g][0] = (c10 < c00) ? 1u : 0u;
+            prev_choice[g][1] = (c11 < c01) ? 1u : 0u;
+            dp0 = (c10 < c00 ? c10 : c00) + ic0[g];
+            dp1 = (c11 < c01 ? c11 : c01) + ic1[g];
+        }
+        unsigned st = (dp1 < dp0) ? 1u : 0u;
+        for (int g = 7; g >= 0; --g) {
+            grp_flip[k][g] = uint8_t(st);
+            st = prev_choice[g][st];
+        }
+    }
+    __syncthreads();
+
+    // 4. Scatter remapped & group-oriented paths back into perm_w0 so matched pairs sit at (l, l^16).
     #pragma unroll
     for (unsigned k = 0u; k < 16u; ++k) {
         const unsigned idx = tid + k * 256u;
@@ -3455,7 +3528,8 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
         const unsigned p   = t >> 2;
         const unsigned ds  = t & 3u;
         const unsigned d   = ((ds & 2u) << 5) | ((ds & 1u) << 2);
-        perm_w0[w1_kstep_base(p, l) + d] = path[sigma[l]][t];
+        const unsigned flp = grp_flip[l & 15u][t >> 4] ? 16u : 0u;
+        perm_w0[w1_kstep_base(p, l) + d] = path[sigma[l ^ flp]][t];
     }
 }
 
@@ -3579,7 +3653,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                           const uint8_t* __restrict__ column_dist,
                           uint16_t* __restrict__ perm,
                           unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 8u * TPOW_K16_CROSS + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
                   "refine_wire_4color_kernel cost<<5 overflow guard");
     const unsigned tid   = threadIdx.x;
     const unsigned warp  = tid >> 5;
@@ -3629,15 +3703,29 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                 const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
                 const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
                 const uint64_t qv_same  = *reinterpret_cast<const uint64_t*>(p + same * 4u);
-                const uint64_t qv_other = valid ? *reinterpret_cast<const uint64_t*>(p + other * 4u) : 0ull;
-                uint32_t d_k32 = 0u;
+                uint32_t my_k_cost = 0u;
+                const bool is_cross_same = (((i >> 1) ^ (q & 1u)) != 0u);
                 if (lane < 16u) {
-                    d_k32 = __ldg(cols + col_off + uint16_t(qv_same >> (16u * i)));
+                    const uint32_t d_s = __ldg(cols + col_off + uint16_t(qv_same >> (16u * i)));
+                    const uint32_t d_sc = __shfl_xor_sync(0xffffffffu, d_s, 2);
+                    my_k_cost = W_K32 * d_s + (is_cross_same ? (2u * TPOW_K16_CROSS) * d_sc : 0u);
                 } else if (valid) {
-                    d_k32 = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
+                    const uint64_t qv_other = *reinterpret_cast<const uint64_t*>(p + other * 4u);
+                    const uint32_t d_o = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
+                    const uint32_t d_oc = __shfl_xor_sync(0xffffffffu, d_o, 2);
+                    my_k_cost = W_K32 * d_o + (!is_cross_same ? (2u * TPOW_K16_CROSS) * d_oc : 0u);
+                } else {
+                    const unsigned sup = lap_seam(q, reverse, true);
+                    const unsigned sdn = lap_seam(q, reverse, false);
+                    const uint64_t qv_up = *reinterpret_cast<const uint64_t*>(p + sup * 4u);
+                    const uint64_t qv_dn = *reinterpret_cast<const uint64_t*>(p + sdn * 4u);
+                    const uint32_t d_sm = __ldg(cols + col_off + uint16_t(qv_up >> (16u * i)))
+                                        + __ldg(cols + col_off + uint16_t(qv_dn >> (16u * i)));
+                    const uint32_t d_smc = __shfl_xor_sync(0xffffffffu, d_sm, 2);
+                    my_k_cost = (W_K32 >> 1) * d_sm + (!is_cross_same ? TPOW_K16_CROSS * d_smc : 0u);
                 }
-                const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
-                my_link += W_K32 * (d_k32 + d_other);
+                const uint32_t partner_k = __shfl_xor_sync(0xffffffffu, my_k_cost, 16);
+                my_link += my_k_cost + partner_k;
             }
             if constexpr (W_K8 > 0u || W_K4 > 0u) {
                 uint32_t d_k84 = 0u;
@@ -3750,12 +3838,48 @@ constexpr unsigned kLapIterations = 40u; // cap per level
 __host__ __device__ constexpr unsigned lap_quad_slot(unsigned a, unsigned color) { return 2u * a + ((a ^ color) & 1u); }
 __host__ __device__ constexpr unsigned lap_row_slot(unsigned a, unsigned color) {
 #if TPOW_DIAG_VERTEX
-    // One lane per quad; adjacent opposite-color quads differ by 2 -> K16 + ROT1 + ID all independent.
-    return 4u * a + ((color + 2u * lap_quad_color(a)) & 3u);
+    // Zero-conflict 4-coloring across N-arcs, ROT1, ID, K16, K32, K16_CROSS, K8, K4, and seams.
+    const unsigned h = (a & 1u) + (a >> 1) + (a >> 2);
+    return 4u * a + ((color - h) & 3u);
 #else
     return 4u * lap_quad_slot(a >> 1, color >> 1) + 2u * (a & 1u) + (color & 1u);
 #endif
 }
+#if TPOW_DIAG_VERTEX
+__host__ __device__ constexpr unsigned lap_row_color_of(unsigned at) {
+    const unsigned q = at >> 2, i = at & 3u;
+    return (i + (q & 1u) + (q >> 1) + (q >> 2)) & 3u;
+}
+constexpr bool lap_row_colors_independent(bool reverse) {
+    for (unsigned q = 0u; q < 1024u; ++q) {
+        const LapNear n = lap_near(q, reverse);
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const unsigned at = 4u * q + i;
+            const unsigned c = lap_row_color_of(at);
+            if (lap_row_slot(q, c) != at) return false;
+            const unsigned after = (i + 1u) & 3u, before = (i + 3u) & 3u;
+            if (lap_row_color_of(4u * q + after) == c || lap_row_color_of(4u * q + before) == c) return false;
+            if (lap_row_color_of(4u * q + (i ^ 2u)) == c) return false;
+            if (lap_row_color_of(4u * n.left + before) == c || lap_row_color_of(4u * n.right + after) == c) return false;
+            if (lap_row_color_of(4u * n.left + i) == c || lap_row_color_of(4u * n.right + i) == c) return false;
+            if (lap_row_color_of(4u * n.same + i) == c) return false;
+            if (lap_row_color_of(4u * (q ^ 8u) + i) == c || lap_row_color_of(4u * (q ^ 4u) + i) == c) return false;
+            const bool is_cs = (((i >> 1) ^ (q & 1u)) != 0u);
+            if (is_cs && lap_row_color_of(4u * n.same + (i ^ 2u)) == c) return false;
+            if (n.valid) {
+                if (lap_row_color_of(4u * n.other + i) == c) return false;
+                if (!is_cs && lap_row_color_of(4u * n.other + (i ^ 2u)) == c) return false;
+            } else {
+                const unsigned sup = lap_seam(q, reverse, true), sdn = lap_seam(q, reverse, false);
+                if (lap_row_color_of(4u * sup + i) == c || lap_row_color_of(4u * sdn + i) == c) return false;
+                if (!is_cs && (lap_row_color_of(4u * sup + (i ^ 2u)) == c || lap_row_color_of(4u * sdn + (i ^ 2u)) == c)) return false;
+            }
+        }
+    }
+    return true;
+}
+static_assert(lap_row_colors_independent(false) && lap_row_colors_independent(true));
+#endif
 constexpr bool lap_colors_independent(bool reverse) {
     for (unsigned q = 0; q < 1024u; ++q) {
         const LapNear n = lap_near(q, reverse);
@@ -3782,7 +3906,8 @@ static_assert(lap_colors_independent(false) && lap_colors_independent(true));
 constexpr unsigned kLapSeam = kLapKw / 2u;
 constexpr unsigned kLapLinkWeight = 2u * kLapRot + 2u * kLapId + 2u * kLapKw;
 constexpr unsigned kLapQuadMax = 255u * (lap_arc(0) + lap_arc(1) + lap_arc(2) + lap_arc(3) + 4u * kLapLinkWeight);
-constexpr unsigned kLapRowMax  = 255u * (lap_arc(0) + lap_arc(1) + kLapLinkWeight + TPOW_DIAG_VERTEX * TPOW_WIRE4_K16);
+constexpr unsigned kLapRowMax  = 255u * (lap_arc(0) + lap_arc(1) + kLapLinkWeight
+    + TPOW_DIAG_VERTEX * (TPOW_WIRE4_K16 + 2u * TPOW_K16_CROSS + TPOW_WIRE4_K8 + TPOW_WIRE4_K4));
 static_assert(lap_arc(0) + lap_arc(1) >= lap_arc(1) + lap_arc(2) && lap_arc(0) + lap_arc(1) >= lap_arc(2) + lap_arc(3) &&
               lap_arc(0) + lap_arc(1) >= lap_arc(3) + lap_arc(0));
 static_assert(255u * kLapLinkWeight <= 65535u && kLapRowMax <= 65535u);
@@ -4106,15 +4231,49 @@ lap_vert_cost_kernel(const uint8_t* __restrict__ dist, const uint8_t* __restrict
         if (layer < 3u) {
 #if TPOW_DIAG_VERTEX
             lap_add(sum, lap_row16(cols, p[at ^ 2u], tid), TPOW_WIRE4_K16);
+            const bool is_cross_same = (((i >> 1) ^ (q & 1u)) != 0u);
+            if constexpr (TPOW_K16_CROSS > 0u) {
+                if (is_cross_same)
+                    lap_add(sum, lap_row16(cols, p[4u * near.same + (i ^ 2u)], tid), 2u * TPOW_K16_CROSS);
+            }
+            if constexpr (TPOW_WIRE4_K8 > 0)
+                lap_add(sum, lap_row16(cols, p[4u * (q ^ 8u) + i], tid), unsigned(TPOW_WIRE4_K8));
+            if constexpr (TPOW_WIRE4_K4 > 0)
+                lap_add(sum, lap_row16(cols, p[4u * (q ^ 4u) + i], tid), unsigned(TPOW_WIRE4_K4));
 #endif
             lap_add(sum, lap_row16(cols, p[4u * near.same + i], tid), kLapKw);
 #if TPOW_K_STEP_ORDER
             const unsigned other = near.valid ? near.other : lap_seam(q, layer == 2u, true);
             lap_add(sum, lap_row16(cols, p[4u * other + i], tid), near.valid ? kLapKw : kLapSeam);
-            if (!near.valid)
-                lap_add(sum, lap_row16(cols, p[4u * lap_seam(q, layer == 2u, false) + i], tid), kLapSeam);
+            if (!near.valid) {
+                const unsigned down = lap_seam(q, layer == 2u, false);
+                lap_add(sum, lap_row16(cols, p[4u * down + i], tid), kLapSeam);
+#if TPOW_DIAG_VERTEX
+                if constexpr (TPOW_K16_CROSS > 0u) {
+                    if (!is_cross_same) {
+                        lap_add(sum, lap_row16(cols, p[4u * other + (i ^ 2u)], tid), TPOW_K16_CROSS);
+                        lap_add(sum, lap_row16(cols, p[4u * down + (i ^ 2u)], tid), TPOW_K16_CROSS);
+                    }
+                }
+#endif
+            } else {
+#if TPOW_DIAG_VERTEX
+                if constexpr (TPOW_K16_CROSS > 0u) {
+                    if (!is_cross_same)
+                        lap_add(sum, lap_row16(cols, p[4u * other + (i ^ 2u)], tid), 2u * TPOW_K16_CROSS);
+                }
+#endif
+            }
 #else
-            if (near.valid) lap_add(sum, lap_row16(cols, p[4u * near.other + i], tid), kLapKw);
+            if (near.valid) {
+                lap_add(sum, lap_row16(cols, p[4u * near.other + i], tid), kLapKw);
+#if TPOW_DIAG_VERTEX
+                if constexpr (TPOW_K16_CROSS > 0u) {
+                    if (!is_cross_same)
+                        lap_add(sum, lap_row16(cols, p[4u * near.other + (i ^ 2u)], tid), 2u * TPOW_K16_CROSS);
+                }
+#endif
+            }
 #endif
         }
         #pragma unroll
@@ -4168,17 +4327,26 @@ lap_row_solve(const RowScratch* __restrict__ in, uint16_t* __restrict__ perm, un
         #pragma unroll 1
         for (unsigned it = 0u; it < kLapIterations; ++it) {
             if (source[tid] < 0) {
+                static_assert(kLapCand == 32u);
                 int first = 0x7fffffff, second = 0x7fffffff;
-                unsigned want = 0u;
+                int f = 0x7fffffff, s = 0x7fffffff;
+                unsigned want = 0u, w = 0u;
                 #pragma unroll
-                for (unsigned k = 0u; k <= kLapCand; ++k) {
-                    const unsigned to = cand[k] & 65535u;
-                    // The present source can also be a bucket minimum. Count it once.
-                    if (k < kLapCand && to == tid) continue;
-                    const int v = int(cand[k] >> 16) + price[to];
-                    second = min(second, max(first, v));
-                    if (v < first) { first = v; want = to; }
+                for (unsigned k = 0u; k < 16u; ++k) {
+                    const unsigned a = cand[k], b = cand[k + 16u];
+                    const unsigned x = a & 65535u, y = b & 65535u;
+                    const int u = (x == tid) ? 0x7fffffff : int(a >> 16) + price[x];
+                    const int v = (y == tid) ? 0x7fffffff : int(b >> 16) + price[y];
+                    second = min(second, max(first, u));
+                    s = min(s, max(f, v));
+                    if (u < first) { first = u; want = x; }
+                    if (v < f) { f = v; w = y; }
                 }
+                second = min(min(second, s), max(first, f));
+                if (f < first) { first = f; want = w; }
+                const int v_stay = int(stay) + price[tid];
+                second = min(second, max(first, v_stay));
+                if (v_stay < first) { first = v_stay; want = tid; }
                 const unsigned raise = min(unsigned(second - first) + unsigned(eps), kRaiseMax);
                 atomicMax(&bid[want], (raise << 10) | tid);
             }
@@ -4236,12 +4404,16 @@ inline void launch_lap_vcycle(const uint8_t* dist, const uint8_t* column_dist, L
                               cudaStream_t st) {
     constexpr unsigned sweeps = TPOW_LAP_QUAD_SWEEPS > TPOW_LAP_VERT_SWEEPS ? TPOW_LAP_QUAD_SWEEPS : TPOW_LAP_VERT_SWEEPS;
 #if TPOW_LAP_VERT_SWEEPS > 0
-    auto* rows = reinterpret_cast<RowScratch*>(reinterpret_cast<uint8_t*>(s) + sizeof(LapScratch));
+    auto* rows = (TPOW_LAP_QUAD_SWEEPS > 0)
+        ? reinterpret_cast<RowScratch*>(reinterpret_cast<uint8_t*>(s) + sizeof(LapScratch))
+        : reinterpret_cast<RowScratch*>(s);
 #endif
     for (unsigned sweep = 0u; sweep < sweeps; ++sweep) {
-        for (unsigned color = 0u; sweep < unsigned(TPOW_LAP_QUAD_SWEEPS) && color < 2u; ++color) {
-            lap_quad_cost_kernel<<<dim3(32, 4), 256, 0, st>>>(dist, column_dist, perm, s, color);
-            lap_auction_solve_kernel<<<dim3(1, 4), 512, 0, st>>>(s, perm, color);
+        if constexpr (TPOW_LAP_QUAD_SWEEPS > 0) {
+            for (unsigned color = 0u; sweep < unsigned(TPOW_LAP_QUAD_SWEEPS) && color < 2u; ++color) {
+                lap_quad_cost_kernel<<<dim3(32, 4), 256, 0, st>>>(dist, column_dist, perm, s, color);
+                lap_auction_solve_kernel<<<dim3(1, 4), 512, 0, st>>>(s, perm, color);
+            }
         }
 #if TPOW_LAP_VERT_SWEEPS > 0
         for (unsigned color = 0u; sweep < unsigned(TPOW_LAP_VERT_SWEEPS) && color < 4u; ++color) {
@@ -4393,15 +4565,49 @@ lap_vert_cost_kernel(const uint8_t* __restrict__ dist, const uint8_t* __restrict
         if (layer < 3u) {
 #if TPOW_DIAG_VERTEX
             lap_add(sum, lap_row16(cols, p[at ^ 2u], tid), TPOW_WIRE4_K16);
+            const bool is_cross_same = (((i >> 1) ^ (q & 1u)) != 0u);
+            if constexpr (TPOW_K16_CROSS > 0u) {
+                if (is_cross_same)
+                    lap_add(sum, lap_row16(cols, p[4u * near.same + (i ^ 2u)], tid), 2u * TPOW_K16_CROSS);
+            }
+            if constexpr (TPOW_WIRE4_K8 > 0)
+                lap_add(sum, lap_row16(cols, p[4u * (q ^ 8u) + i], tid), unsigned(TPOW_WIRE4_K8));
+            if constexpr (TPOW_WIRE4_K4 > 0)
+                lap_add(sum, lap_row16(cols, p[4u * (q ^ 4u) + i], tid), unsigned(TPOW_WIRE4_K4));
 #endif
             lap_add(sum, lap_row16(cols, p[4u * near.same + i], tid), kLapKw);
 #if TPOW_K_STEP_ORDER
             const unsigned other = near.valid ? near.other : lap_seam(q, layer == 2u, true);
             lap_add(sum, lap_row16(cols, p[4u * other + i], tid), near.valid ? kLapKw : kLapSeam);
-            if (!near.valid)
-                lap_add(sum, lap_row16(cols, p[4u * lap_seam(q, layer == 2u, false) + i], tid), kLapSeam);
+            if (!near.valid) {
+                const unsigned down = lap_seam(q, layer == 2u, false);
+                lap_add(sum, lap_row16(cols, p[4u * down + i], tid), kLapSeam);
+#if TPOW_DIAG_VERTEX
+                if constexpr (TPOW_K16_CROSS > 0u) {
+                    if (!is_cross_same) {
+                        lap_add(sum, lap_row16(cols, p[4u * other + (i ^ 2u)], tid), TPOW_K16_CROSS);
+                        lap_add(sum, lap_row16(cols, p[4u * down + (i ^ 2u)], tid), TPOW_K16_CROSS);
+                    }
+                }
+#endif
+            } else {
+#if TPOW_DIAG_VERTEX
+                if constexpr (TPOW_K16_CROSS > 0u) {
+                    if (!is_cross_same)
+                        lap_add(sum, lap_row16(cols, p[4u * other + (i ^ 2u)], tid), 2u * TPOW_K16_CROSS);
+                }
+#endif
+            }
 #else
-            if (near.valid) lap_add(sum, lap_row16(cols, p[4u * near.other + i], tid), kLapKw);
+            if (near.valid) {
+                lap_add(sum, lap_row16(cols, p[4u * near.other + i], tid), kLapKw);
+#if TPOW_DIAG_VERTEX
+                if constexpr (TPOW_K16_CROSS > 0u) {
+                    if (!is_cross_same)
+                        lap_add(sum, lap_row16(cols, p[4u * near.other + (i ^ 2u)], tid), 2u * TPOW_K16_CROSS);
+                }
+#endif
+            }
 #endif
         }
         #pragma unroll
@@ -4465,17 +4671,26 @@ lap_auction_solve_kernel(LapScratch in, uint16_t* __restrict__ perm, unsigned co
         #pragma unroll 1
         for (unsigned it = 0u; it < kLapIterations; ++it) {
             if (source[tid] < 0) {
+                static_assert(kLapCand == 32u);
                 int first = 0x7fffffff, second = 0x7fffffff;
-                unsigned want = 0u;
+                int f = 0x7fffffff, s = 0x7fffffff;
+                unsigned want = 0u, w = 0u;
                 #pragma unroll
-                for (unsigned k = 0u; k <= kLapCand; ++k) {
-                    const unsigned to = cand[k] & 65535u;
-                    // The present source can also be a bucket minimum. Count it once.
-                    if (k < kLapCand && to == tid) continue;
-                    const int v = int(cand[k] >> 16) + price[to];
-                    second = min(second, max(first, v));
-                    if (v < first) { first = v; want = to; }
+                for (unsigned k = 0u; k < 16u; ++k) {
+                    const unsigned a = cand[k], b = cand[k + 16u];
+                    const unsigned x = a & 65535u, y = b & 65535u;
+                    const int u = (x == tid) ? 0x7fffffff : int(a >> 16) + price[x];
+                    const int v = (y == tid) ? 0x7fffffff : int(b >> 16) + price[y];
+                    second = min(second, max(first, u));
+                    s = min(s, max(f, v));
+                    if (u < first) { first = u; want = x; }
+                    if (v < f) { f = v; w = y; }
                 }
+                second = min(min(second, s), max(first, f));
+                if (f < first) { first = f; want = w; }
+                const int v_stay = int(stay) + price[tid];
+                second = min(second, max(first, v_stay));
+                if (v_stay < first) { first = v_stay; want = tid; }
                 const unsigned raise = min(unsigned(second - first) + unsigned(eps), kRaiseMax);
                 atomicMax(&bid[want], (raise << 10) | tid);
             }
@@ -4558,5 +4773,133 @@ inline void launch_lap_vcycle(const uint8_t* dist, const uint8_t* column_dist, c
 }
 #endif
 #endif
+
+
+// Zero-spill row-aware 64-element dihedral D_32 cycle phase alignment for both odd (Parity=1) and even (Parity=0) cycles.
+template<unsigned Parity, unsigned W_K32 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
+__global__ void __launch_bounds__(256, 1)
+phase_cycles_kernel(const uint8_t* __restrict__ dist,
+                    const uint8_t* __restrict__ column_dist,
+                    uint16_t* __restrict__ perm) {
+    static_assert(Parity == 0u || Parity == 1u);
+    __shared__ uint16_t cyc_q[32][4];
+    __shared__ uint16_t same_q[32][4];
+    __shared__ uint16_t nb0_q[32][4];
+    __shared__ uint16_t nb1_q[32][4];
+    __shared__ uint8_t  nb_valid[32];
+    __shared__ uint32_t cand_key[64];
+    __shared__ uint32_t row_delta_flip;
+    __shared__ unsigned win_g;
+
+    const unsigned tid   = threadIdx.x;
+    const unsigned warp  = tid >> 5;
+    const unsigned lane  = tid & 31u;
+    const unsigned blk   = blockIdx.x;
+    const unsigned layer = blockIdx.y;
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const bool has_col  = (layer < 3u) && (column_dist != nullptr);
+    const uint8_t* cols = has_col ? (column_dist + (size_t(layer) << 24)) : nullptr;
+    const bool reverse  = (layer == 2u);
+
+    if (tid < 128u) {
+        const unsigned d = tid >> 2;
+        const unsigned i = tid & 3u;
+        const unsigned qd = blk * 64u + 2u * d + Parity;
+        cyc_q[d][i]  = p[qd * 4u + i];
+        same_q[d][i] = p[(qd ^ 1u) * 4u + i];
+        if (has_col) {
+            const LapNear nr = lap_near(qd, reverse);
+            if (i == 0u) nb_valid[d] = nr.valid ? 1u : 0u;
+            if (nr.valid) {
+                nb0_q[d][i] = p[nr.other * 4u + i];
+                nb1_q[d][i] = 0u;
+            } else {
+                nb0_q[d][i] = p[lap_seam(qd, reverse, true) * 4u + i];
+                nb1_q[d][i] = p[lap_seam(qd, reverse, false) * 4u + i];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        const uint16_t v0 = cyc_q[lane][0], v1 = cyc_q[lane][1];
+        const uint16_t v2 = cyc_q[lane][2], v3 = cyc_q[lane][3];
+        const uint32_t d01 = __ldg(rows + size_t(v0) * 4096u + v1);
+        const uint32_t d23 = __ldg(rows + size_t(v2) * 4096u + v3);
+        const uint32_t tot_flip = __reduce_add_sync(0xffffffffu, 255u + d23 - d01);
+        if (lane == 0u) row_delta_flip = tot_flip;
+    }
+    __syncthreads();
+
+    if (!has_col) {
+        if (row_delta_flip < 32u * 255u && tid < 128u) {
+            const unsigned d = tid >> 2;
+            const unsigned i = tid & 3u;
+            const unsigned qd = blk * 64u + 2u * d + Parity;
+            p[qd * 4u + i] = cyc_q[d ^ 31u][3u - i];
+        }
+        return;
+    }
+
+    #pragma unroll 1
+    for (unsigned g = warp; g < 64u; g += 8u) {
+        const unsigned flip  = (g >> 5) ? 31u : 0u;
+        const unsigned rev_i = (g >> 5) ? 3u  : 0u;
+        const unsigned s     = g & 31u;
+        const unsigned src_t = ((lane - s) & 31u) ^ flip;
+        const unsigned src_8 = (((lane ^ 4u) - s) & 31u) ^ flip;
+        const unsigned src_4 = (((lane ^ 2u) - s) & 31u) ^ flip;
+        const bool vld = (nb_valid[lane] != 0u);
+        uint32_t acc = 0u;
+        #pragma unroll 1
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const uint16_t vi = cyc_q[src_t][i ^ rev_i];
+            const size_t off = size_t(vi) * 4096u;
+            const bool cross_same = (((i >> 1) ^ Parity) != 0u);
+            acc += W_K32 * uint32_t(__ldg(cols + off + same_q[lane][i]));
+            if (cross_same) acc += (2u * TPOW_K16_CROSS) * uint32_t(__ldg(cols + off + same_q[lane][i ^ 2u]));
+            if (vld) {
+                acc += W_K32 * uint32_t(__ldg(cols + off + nb0_q[lane][i]));
+                if (!cross_same) acc += (2u * TPOW_K16_CROSS) * uint32_t(__ldg(cols + off + nb0_q[lane][i ^ 2u]));
+            } else {
+                acc += (W_K32 >> 1) * (uint32_t(__ldg(cols + off + nb0_q[lane][i]))
+                                     + uint32_t(__ldg(cols + off + nb1_q[lane][i])));
+                if (!cross_same) {
+                    acc += TPOW_K16_CROSS * (uint32_t(__ldg(cols + off + nb0_q[lane][i ^ 2u]))
+                                           + uint32_t(__ldg(cols + off + nb1_q[lane][i ^ 2u])));
+                }
+            }
+            if constexpr (W_K8 > 0u) acc += (W_K8 >> 1) * uint32_t(__ldg(cols + off + cyc_q[src_8][i ^ rev_i]));
+            if constexpr (W_K4 > 0u) acc += (W_K4 >> 1) * uint32_t(__ldg(cols + off + cyc_q[src_4][i ^ rev_i]));
+        }
+        uint32_t tot = __reduce_add_sync(0xffffffffu, acc);
+        if (lane == 0u) {
+            tot += (flip ? row_delta_flip : (32u * 255u));
+            cand_key[g] = (tot << 6) | g;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        const uint32_t k0 = cand_key[lane];
+        const uint32_t k1 = cand_key[lane + 32u];
+        const uint32_t best = __reduce_min_sync(0xffffffffu, k0 < k1 ? k0 : k1);
+        if (lane == 0u) win_g = best & 63u;
+    }
+    __syncthreads();
+
+    const unsigned wg = win_g;
+    if (wg != 0u && tid < 128u) {
+        const unsigned d = tid >> 2;
+        const unsigned i = tid & 3u;
+        const unsigned flip  = (wg >> 5) ? 31u : 0u;
+        const unsigned rev_i = (wg >> 5) ? 3u  : 0u;
+        const unsigned s     = wg & 31u;
+        const unsigned src_t = ((d - s) & 31u) ^ flip;
+        const unsigned qd = blk * 64u + 2u * d + Parity;
+        p[qd * 4u + i] = cyc_q[src_t][i ^ rev_i];
+    }
+}
 
 } // namespace tpow_parc4
