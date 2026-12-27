@@ -3458,6 +3458,120 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
         perm_w0[w1_kstep_base(p, l) + d] = path[sigma[l]][t];
     }
 }
+#if __CUDACC_VER_MAJOR__ >= 13
+// Combine the orientation search of PR 2657 with the group ordering
+// idea of akki-rock05 PR 2660. Keep the matched pair at each step.
+// Optimize all orders, both directions in each group and the orientation
+// at each step. A launch owns 16 disjoint pairs, one block per pair.
+__global__ void __launch_bounds__(256)
+order_matched_paths(const uint8_t* dgrp, uint16_t* perm) {
+    constexpr unsigned same = 2u;
+    static_assert(30u * (2u * same + 1u) * 255u < 40000u);
+    static_assert(256u * (2u * same + 1u) * 255u < (1u << 25u));
+    __shared__ unsigned path[2][128];
+    __shared__ unsigned part[64];
+    __shared__ uint16_t link[64][64];
+    __shared__ unsigned dp[128][64];
+    __shared__ unsigned pick[8];
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = blockIdx.x + 16u * (tid >> 7u);
+    const unsigned t = tid & 127u;
+    const unsigned at = w1_kstep_base(t >> 2u, lane) + ((t & 2u) << 5u) + ((t & 1u) << 2u);
+    path[tid >> 7u][t] = perm[at];
+    __syncthreads();
+    auto edge = [&](unsigned a, unsigned b, unsigned first, unsigned second) {
+        const unsigned l = path[first][a], h = path[first ^ 1u][a];
+        const unsigned u = path[second][b], v = path[second ^ 1u][b];
+        return same * (unsigned(dgrp[l * 4096u + u]) + unsigned(dgrp[h * 4096u + v]))
+             + unsigned(dgrp[h * 4096u + u]);
+    };
+    // State bits from high to low: group, reverse, first and last swap.
+    auto start = [](unsigned state) {
+        return 16u * (state >> 3u) + ((state & 4u) ? 15u : 0u);
+    };
+    if (tid < 32u) {
+        const unsigned init = tid & 1u;
+        const unsigned src = start(2u * tid);
+        unsigned lo = init ? (40000u << 16u) : 0u;
+        unsigned hi = init ? 1u : (40000u << 16u);
+        #pragma unroll 1
+        for (unsigned j = 1u; j < 16u; ++j) {
+            const unsigned p = src ^ (j-1u), q = src ^ j;
+            const unsigned a = lo + (edge(p,q,0u,0u) << 17u);
+            const unsigned b = hi + (edge(p,q,1u,0u) << 17u);
+            const unsigned c = lo + (edge(p,q,0u,1u) << 17u);
+            const unsigned d = hi + (edge(p,q,1u,1u) << 17u);
+            lo = a < b ? a : b;
+            hi = (c < d ? c : d) | (1u << j);
+        }
+        part[2u*tid] = lo;
+        part[2u*tid+1u] = hi;
+    }
+    // A neighbor contributes one transition per visit. A diagonal entry
+    // is twice the one transition used to turn around at either end.
+    auto cross = [&](unsigned a, unsigned b) {
+        return edge(start(a) ^ 15u, start(b), a & 1u, (b >> 1u) & 1u);
+    };
+    #pragma unroll 1
+    for (unsigned i = tid; i < 4096u; i += 256u) {
+        const unsigned a = i >> 6u, b = i & 63u;
+        link[a][b] = uint16_t(cross(a,b) + cross(b,a));
+    }
+    __syncthreads();
+    // The endpoint group is implicit. Delete its bit from the subset.
+    auto remove = [](unsigned mask, unsigned bit) {
+        return (mask & (bit-1u)) | ((mask >> 1u) & ~(bit-1u));
+    };
+    const unsigned state = tid & 63u, own = 1u << (state >> 3u);
+    #pragma unroll 1
+    for (unsigned size = 0u; size < 8u; ++size) {
+        #pragma unroll 1
+        for (unsigned m = tid >> 6u; m < 128u; m += 4u) {
+            if (unsigned(__popc(m)) != size) continue;
+            const unsigned mask = (m & (own-1u)) | ((m & ~(own-1u)) << 1u);
+            unsigned best = mask ? 0xffffffffu : (unsigned(link[state][state]) << 5u);
+            #pragma unroll 1
+            for (unsigned left = mask; left; left &= left-1u) {
+                const unsigned bit = left & (0u-left);
+                const unsigned base = unsigned(__ffs(bit)-1) * 8u;
+                const unsigned r = remove(mask,bit);
+                #pragma unroll 1
+                for (unsigned k = 0u; k < 8u; ++k) {
+                    const unsigned from = base + k;
+                    const unsigned cost = (dp[r][from] >> 6u) + link[from][state];
+                    const unsigned key = (cost << 6u) | from;
+                    best = key < best ? key : best;
+                }
+            }
+            dp[m][state] = best + ((part[state] >> 16u) << 6u);
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        unsigned win = 0xffffffffu;
+        #pragma unroll 1
+        for (unsigned j = 0; j < 64u; ++j) {
+            const unsigned cost = (dp[127][j] >> 6u) + (link[j][j] >> 1u);
+            const unsigned key = (cost << 6u) | j;
+            win = key < win ? key : win;
+        }
+        unsigned cur = win & 63u, used = 255u;
+        #pragma unroll 1
+        for (unsigned j = 8u; j; --j) {
+            pick[j-1u] = cur;
+            const unsigned bit = 1u << (cur >> 3u);
+            cur = dp[remove(used,bit)][cur] & 63u;
+            used ^= bit;
+        }
+    }
+    __syncthreads();
+    const unsigned selected = pick[t >> 4u];
+    const unsigned source = start(selected) ^ (t & 15u);
+    const unsigned swap = (part[selected] >> (t & 15u)) & 1u;
+    perm[at] = uint16_t(path[(tid >> 7u) ^ swap][source]);
+}
+#endif
+
 
 // Joint (row W_l + col W_{l+1}) K+32 exchange (adapted from Wave #63 Astra C2):
 // q's color is bit0 XOR bit1. All N-chain neighbors and both K32 neighbors have the other color.
