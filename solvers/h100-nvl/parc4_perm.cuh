@@ -3206,7 +3206,10 @@ __global__ void __launch_bounds__(256)
 p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
                          uint16_t* __restrict__ perm_w0) {
     __shared__ uint16_t path[32][128];  // 8,192 B: path[l][p*4 + ds]
-    __shared__ uint16_t C[32][33];      // 2,112 B: exact symmetric 32x32 whole-path K16 cost
+    __shared__ uint16_t C[32][33];      // symmetric whole-path matching cost
+#if __CUDACC_VER_MAJOR__ >= 13
+    __shared__ uint8_t lead[32][33];    // lane to use first in either orientation
+#endif
     __shared__ uint8_t  pair_u[8][16];  //   128 B
     __shared__ uint8_t  pair_v[8][16];  //   128 B
     __shared__ uint32_t warp_cost[8];   //    32 B
@@ -3238,6 +3241,40 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
         #pragma unroll 1
         for (unsigned b = a + 1u; b < 32u; ++b) {
             if ((pid++ & 7u) == warp) {
+#if __CUDACC_VER_MAJOR__ >= 13
+                // Score both orders before matching. An edge within K32 connects
+                // the low half to the high half. Then the high half can feed
+                // the low half of the next K32. Keep the 32 paths intact.
+                uint32_t intra = 0u, ab = 0u, ba = 0u;
+                #pragma unroll
+                for (unsigned r = 0u; r < 4u; ++r) {
+                    const unsigned t = lane + r * 32u;
+                    const size_t aa = size_t(path[a][t]) * 4096u;
+                    const size_t bb = size_t(path[b][t]) * 4096u;
+                    intra += __ldg(dgrp + aa + path[b][t]);
+                    const bool seam = (t & 15u) == 15u;
+                    const unsigned next = t == 127u ? 112u : t + 1u;
+                    const unsigned other = !seam ? next : (t == 15u ? 0u : t - 31u);
+                    const unsigned x = __ldg(dgrp + bb + path[a][next]);
+                    const unsigned y = __ldg(dgrp + aa + path[b][next]);
+                    ab += x + (seam ? unsigned(__ldg(dgrp + bb + path[a][other])) : x);
+                    ba += y + (seam ? unsigned(__ldg(dgrp + aa + path[b][other])) : y);
+                }
+                intra = __reduce_add_sync(0xffffffffu, intra);
+                ab = __reduce_add_sync(0xffffffffu, ab);
+                ba = __reduce_add_sync(0xffffffffu, ba);
+                if (lane == 0u) {
+                    // Keep the 16-bit edge scale. Even 3 gains fit above the 15 index bits.
+                    constexpr unsigned within = 2u;
+                    constexpr unsigned divisor = 2u * (within + 1u);
+                    static_assert(3u * 128u * 255u < (1u << 17u));
+                    const unsigned raw = 2u * within * intra + (ab < ba ? ab : ba);
+                    const uint16_t score = uint16_t((raw + divisor / 2u) / divisor);
+                    const uint8_t low = uint8_t(ab <= ba ? a : b);
+                    C[a][b] = C[b][a] = score;
+                    lead[a][b] = lead[b][a] = low;
+                }
+#else
                 uint32_t acc = 0u;
                 #pragma unroll
                 for (unsigned r = 0u; r < 4u; ++r) {
@@ -3249,6 +3286,7 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
                     C[a][b] = uint16_t(tot);
                     C[b][a] = uint16_t(tot);
                 }
+#endif
             }
         }
     }
@@ -3441,8 +3479,15 @@ p0_k16_pair_match_kernel(const uint8_t* __restrict__ dgrp,
     __syncthreads();
 
     if (tid < 16u) {
+#if __CUDACC_VER_MAJOR__ >= 13
+        const unsigned a = pair_u[win_warp][tid], b = pair_v[win_warp][tid];
+        const unsigned low = lead[a][b];
+        sigma[tid] = uint8_t(low);
+        sigma[tid + 16u] = uint8_t(low == a ? b : a);
+#else
         sigma[tid]       = pair_u[win_warp][tid];
         sigma[tid + 16u] = pair_v[win_warp][tid];
+#endif
     }
     __syncthreads();
 
