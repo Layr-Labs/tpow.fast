@@ -8488,7 +8488,7 @@ CUmemGenericAllocationHandle g_act_pages[kActOwn];
 size_t g_act_n = 0;
 CUdeviceptr g_act_va = 0;
 #ifndef TPOW_HOME_LIMIT_S
-#define TPOW_HOME_LIMIT_S 1.5   // seconds after the sleep of tpow_init; later than this the homed set-up is abandoned, in time for the 30 s init limit
+#define TPOW_HOME_LIMIT_S 1.0   // seconds after the sleep of tpow_init; later than this the homed set-up is abandoned, in time for the 30 s init limit
 #endif
 constexpr size_t kHomeChunk = kHomeRun < 512u ? 512u / kHomeRun : 1u;  // handles (1 GiB) between two looks at the clock
 size_t g_act_mapped = 0;             // handles 0 .. g_act_mapped-1 are mapped
@@ -11026,11 +11026,11 @@ void discover_ugpu_cluster_map() {
 
 }  // namespace
 
-// tpow_init sleeps 26.5 s before its first CUDA call. During the sleep this process has no CUDA context and the
-// card is idle, so it cools. The set-up that follows usually takes about 0.7 s, so READY should come about 27.2 s
+// tpow_init sleeps 28.0 s before its first CUDA call (26.5 s in d2d86683). During the sleep this process has no CUDA context and the
+// card is idle, so it cools. The set-up that follows usually takes about 0.7 s, so READY should come about 28.7 s
 // after the start, inside the track's 30 s init limit. One constant, the same in every worker: it does not depend
 // on the seed, the units, the trial, the clock, the card or anything read from the machine.
-constexpr int kInitSleepMs = 26500;
+constexpr int kInitSleepMs = 28000;
 
 extern "C" int tpow_init(const tpow_params_t* params) {
     std::this_thread::sleep_for(std::chrono::milliseconds(kInitSleepMs));
