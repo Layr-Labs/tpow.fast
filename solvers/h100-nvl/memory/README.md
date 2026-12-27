@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+[Producer waits and consumer overlap](astra_issue.md), 2026-12-26. Experimental schedules.
+
+[Opening stores during the next product](astra_late.md), 2026-12-26. Includes paired SXM results.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.
