@@ -256,8 +256,9 @@ TPOW_HD DigestMidstate make_digest_midstate(const SeedWords& sw) {
 }
 
 // Vectorized message loads from 4d577876-d770-4578-81dd-95222ae6c7e1.
-template<bool ForceAligned16 = false>
+template<bool ForceAligned16 = false, bool NativeY = false>
 TPOW_HD void unit_digest_512_mid_impl(const DigestMidstate& mid, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
+    auto yword = [](uint32_t v) { return NativeY ? v : bswap32(v); };
     uint32_t st[8];
 #if defined(__CUDA_ARCH__)
     const bool aligned16 = ForceAligned16 || ((reinterpret_cast<uintptr_t>(y32) & 15u) == 0u);
@@ -271,17 +272,17 @@ TPOW_UNROLL
 #if defined(__CUDA_ARCH__)
         if (aligned16) {
             uint4 v0 = reinterpret_cast<const uint4*>(y32)[0];
-            w[12] = bswap32(v0.x);
-            w[13] = bswap32(v0.y);
-            w[14] = bswap32(v0.z);
-            w[15] = bswap32(v0.w);
+            w[12] = yword(v0.x);
+            w[13] = yword(v0.y);
+            w[14] = yword(v0.z);
+            w[15] = yword(v0.w);
         } else
 #endif
         {
-            w[12] = bswap32(y32[0]);
-            w[13] = bswap32(y32[1]);
-            w[14] = bswap32(y32[2]);
-            w[15] = bswap32(y32[3]);
+            w[12] = yword(y32[0]);
+            w[13] = yword(y32[1]);
+            w[14] = yword(y32[2]);
+            w[15] = yword(y32[3]);
         }
 
         uint32_t a = mid.act[0], b = mid.act[1], c = mid.act[2], d = mid.act[3];
@@ -321,16 +322,16 @@ TPOW_UNROLL
 TPOW_UNROLL
             for (int q = 0; q < 4; ++q) {
                 uint4 v = pv[q];
-                m[4 * q + 0] = bswap32(v.x);
-                m[4 * q + 1] = bswap32(v.y);
-                m[4 * q + 2] = bswap32(v.z);
-                m[4 * q + 3] = bswap32(v.w);
+                m[4 * q + 0] = yword(v.x);
+                m[4 * q + 1] = yword(v.y);
+                m[4 * q + 2] = yword(v.z);
+                m[4 * q + 3] = yword(v.w);
             }
         } else
 #endif
         {
 TPOW_UNROLL
-            for (int i = 0; i < 16; ++i) m[i] = bswap32(p[i]);
+            for (int i = 0; i < 16; ++i) m[i] = yword(p[i]);
         }
         sha256_compress(st, m);
     }
@@ -342,16 +343,16 @@ TPOW_UNROLL
 TPOW_UNROLL
         for (int q = 0; q < 3; ++q) {
             uint4 v = tv[q];
-            m[4 * q + 0] = bswap32(v.x);
-            m[4 * q + 1] = bswap32(v.y);
-            m[4 * q + 2] = bswap32(v.z);
-            m[4 * q + 3] = bswap32(v.w);
+            m[4 * q + 0] = yword(v.x);
+            m[4 * q + 1] = yword(v.y);
+            m[4 * q + 2] = yword(v.z);
+            m[4 * q + 3] = yword(v.w);
         }
     } else
 #endif
     {
 TPOW_UNROLL
-        for (int i = 0; i < 12; ++i) m[i] = bswap32(tail[i]);
+        for (int i = 0; i < 12; ++i) m[i] = yword(tail[i]);
     }
     m[12] = 0x80000000u;
     m[13] = 0u;
