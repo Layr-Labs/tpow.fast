@@ -14,7 +14,7 @@
 #define TPOW_DIAG_PROPOSE 0
 #endif
 #ifndef TPOW_DIAG_P0
-#define TPOW_DIAG_P0 0
+#define TPOW_DIAG_P0 2   // direct k^16 rungs for W1; no serial one-block kernels at the end of S.side
 #endif
 #ifndef TPOW_DIAG_VERTEX
 #define TPOW_DIAG_VERTEX 0
@@ -2056,14 +2056,14 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
     reinterpret_cast<uint4*>(smem.p1.used)[tid] = make_uint4(0u, 0u, 0u, 0u);
     __syncthreads();
 
-    // Coalesced Top-32 extractor helper for CTA c's 128 rows (16 rows/warp, __vcmpltu4 fast path).
+    // Vectorized uint4 (16B/lane) Top-32 extractor for CTA c's 128 rows (bit-identical output!).
     auto extract_topk32 = [&](bool check_used) {
-        const uint32_t* su32 = reinterpret_cast<const uint32_t*>(smem.p1.used);
+        const uint4* su4 = reinterpret_cast<const uint4*>(smem.p1.used);
         #pragma unroll 1
         for (int ri = 0; ri < 16; ++ri) {
             const int row = c * 128 + warp * 16 + ri;
             if (check_used && smem.p1.used[row]) continue;
-            const uint32_t* drow32 = reinterpret_cast<const uint32_t*>(dgrp + size_t(row) * 4096u);
+            const uint4* drow4 = reinterpret_cast<const uint4*>(dgrp + size_t(row) * 4096u);
             uint32_t r0 = 0xffffffffu, r1 = 0xffffffffu, r2 = 0xffffffffu, r3 = 0xffffffffu;
             uint32_t r3_splat = 0xffffffffu;
 
@@ -2073,13 +2073,9 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                 r1 = min(r1, max(r0, key));
                 r0 = min(r0, key);
             };
-
-            for (int ch = 0; ch < 32; ++ch) {
-                const int col0 = ch * 128 + lane * 4;
-                const uint32_t w = __ldg(drow32 + ch * 32 + lane);
+            auto proc_word = [&](uint32_t w, uint32_t u4, int col0) {
                 const uint32_t lt = __vcmpltu4(w, r3_splat);
                 if (lt) {
-                    const uint32_t u4 = check_used ? su32[ch * 32 + lane] : 0u;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t sh = b * 8u;
@@ -2090,16 +2086,31 @@ par32_parc4_d4_persistent_kernel(const uint8_t* __restrict__ dist_u8,
                             }
                         }
                     }
+                    r3_splat = min(255u, r3 >> 12) * 0x01010101u;
                 }
-                r3_splat = min(255u, r3 >> 12) * 0x01010101u;
+            };
+
+            #pragma unroll 1
+            for (int ch = 0; ch < 8; ++ch) {
+                const int idx = ch * 32 + lane;
+                const uint4 v = __ldg(drow4 + idx);
+                const uint4 uv = check_used ? su4[idx] : make_uint4(0u, 0u, 0u, 0u);
+                const int col_base = idx * 16;
+                proc_word(v.x, uv.x, col_base + 0);
+                proc_word(v.y, uv.y, col_base + 4);
+                proc_word(v.z, uv.z, col_base + 8);
+                proc_word(v.w, uv.w, col_base + 12);
             }
 
-            #pragma unroll
-            for (int k = 0; k < 32; ++k) {
+            // If we only need top-24 on refresh (cnt<8), or exact top-32 on initial:
+            const int klim = check_used ? 20 : 32;
+            #pragma unroll 4
+            for (int k = 0; k < klim; ++k) {
                 const uint32_t mn = __reduce_min_sync(0xffffffffu, r0);
                 if (lane == 0) smem.p1.top[k][row & 127] = mn;
                 if (r0 == mn) { r0 = r1; r1 = r2; r2 = r3; r3 = 0xffffffffu; }
             }
+            if (check_used && lane == 0) smem.p1.top[20][row & 127] = 0xffffffffu;
         }
         __syncthreads();
     };

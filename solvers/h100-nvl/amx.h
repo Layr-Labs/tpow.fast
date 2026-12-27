@@ -105,6 +105,9 @@ bool uses_cpu_pack();
 bool check(const Model* model, const uint8_t* seed, const uint8_t* reference);
 bool check_cpu(Model* model, const uint8_t* seed, const uint8_t* reference);
 void begin(const uint8_t* seed, uint64_t end, uint64_t units);
+// The same upward from `first`, at most `room` units; the digests of n done units are prefix()[0 .. 16 n).
+void begin_up(const uint8_t* seed, uint64_t first, uint64_t units, unsigned room);
+const uint8_t* prefix();
 void launch(const Model* model);
 void launch_cpu(Model* model, const uint8_t* seed);
 unsigned completed();

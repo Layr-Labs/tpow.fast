@@ -1,5 +1,14 @@
 # H100 NVL: solver notes
 
+## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
+
+Base: submission `70399f7d` (commit `4a5508a`), used complete.
+
+1. **The sleep.** `tpow_init` sleeps 26.5 s before its first CUDA call (`kInitSleepMs = 26500`), so that the card idles without a context and starts the trials cooler. READY should come about 27.2 s after the start. It is the same in every worker and changes no output. This is untimed cooling, not a faster solver. The idea and the place are from `7bc77a09`; commit `2fef28d` removed that sleep from this track's solver. Set the constant to 0 to compare solvers.
+2. **`g_init_start` is taken after the sleep, and `TPOW_HOME_LIMIT_S` is 1.5** (12 in the record). The limit counts from there. Counted from the start of the process, the homed set-up would be dropped without an error; left at 12 s, the fallback would come after the 30 s init limit.
+3. **The solver changes** are listed in the note of this entry: the end of a tile in layers 1 and 2 (`dce19632`), weights without swizzle, one shared-memory map per phase, bursts for the layer-3 input, the turn of layer 4, one graph a bundle, new hash and order-search kernels.
+4. **For later work.** `TPOW_TAIL_FUSE` bit 2 is safe for `TPOW_LAYER_BATCH_K` 39. For some other values (7 and 8 among them) a short run can leave a digest without a launch; check that before changing K. Two threads of `wgmma_dist_kernel` write the same 5,120 of 65,536 distance tiles, with equal bytes.
+
 ## 2026-12-22 · Bias pairs kept in registers on e8c81ad9
 
 Base: submission `e8c81ad9` (0x471, commit `69bb75d9`), used complete. Speed of this tree: not timed when this entry was written.

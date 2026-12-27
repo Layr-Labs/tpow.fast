@@ -434,6 +434,7 @@ amx_sha::DigestShaMid digest_sha;
 #endif
 tpow::DigestMidstate digest;
 uint64_t end_unit, wall_start, cpu_start, deadline;
+bool upward = false;   // true: end_unit is the first unit, and the results lie in order from results[0]
 unsigned capacity;
 bool unlimited;
 alignas(64) Atomic<bool> stop, closing, approaching;
@@ -1908,10 +1909,13 @@ void panel_head_30x16(uint64_t pi_cnt, const uint8_t* a_base, const uint8_t* wp_
 #undef VNNI_CLOBBER_ALL_ZMM
 
 // Exact 8-way/16-way L2-calibrated W-stationary stripe tiling for 30x16 {1to16} AVX-512 VNNI:
-//   - Zen 4 (1 MiB 8-way L2, 32 MiB CCD L3): stripe=12 panels (768 KiB W -> -7.8% total L2 misses, exact 64B Y lines!)
+//   - Zen 4 (1 MiB 8-way L2, 32 MiB CCD L3): stripe=8 panels (512 KiB W, 18 to 22 more units a trial than 12; must be a multiple of 4)
 //   - Xeon SPR (2 MiB 16-way L2):            stripe=24 panels (1.50 MiB W -> 0 W L2 evictions, 3.57 MiB/u tot L3!)
 struct VnniTile { unsigned chunk_u, stripe; };
-VnniTile vnni_tile = {3u, 12u};
+VnniTile vnni_tile = {3u, 8u};
+#ifndef TPOW_VNNI_BIG_L2_KB
+#define TPOW_VNNI_BIG_L2_KB 1536u   // from this L2 size on the wide stripe
+#endif
 
 constexpr unsigned kVnniClaimMax = 90u;
 constexpr size_t kVnniPageBytes = size_t(96u * 16u) * width; // 6,291,456 B (6.00 MiB)
@@ -2335,20 +2339,22 @@ void consume(Args& arg) {
     while (!stop.load() && !closing.load()) {
         auto job=claim(arg);
         if (!job.count) break;
-        auto* dst=results+(max_units-job.delta)*16;
+        const unsigned lead=job.delta-job.count;
+        auto* dst=results+(upward ? lead : max_units-job.delta)*16;
+        const uint64_t first=upward ? end_unit+lead : end_unit-job.delta;
 #if T8_NATIVE && TPOW_VNNI_SUFFIX
         if (vnni_mode) {
-            if (!calculate_vnni(arg, end_unit - job.delta, job.count, dst)) break;
+            if (!calculate_vnni(arg, first, job.count, dst)) break;
             ready[(job.delta - job.count) / grain].store(job.count);
             continue;
         }
 #endif
 #ifdef TPOW_AMX_BENCH
         if(mode==Mode::profile) {
-            if(!calculate<true>(arg,end_unit-job.delta,job.count,dst)) break;
+            if(!calculate<true>(arg,first,job.count,dst)) break;
         } else
 #endif
-        if(!calculate<false>(arg,end_unit-job.delta,job.count,dst)) break;
+        if(!calculate<false>(arg,first,job.count,dst)) break;
         ready[(job.delta-job.count)/grain].store(job.count);
     }
 }
@@ -2523,6 +2529,7 @@ void reset(const uint8_t* seed,uint64_t end,unsigned cap,bool cpuOnly) {
 #endif
     capacity=cpu_start && wall_start ? cap : 0;
     end_unit=end;
+    upward=false;
     unlimited=cpuOnly;
     deadline=0;
     auto sw=tpow::seed_words(seed);
@@ -2614,7 +2621,7 @@ bool supported() {
 #if TPOW_VNNI_SUFFIX
     if (vnni_mode) {
         const unsigned l2_kb = detect_l2_kb(args[0].cpu);
-        vnni_tile = (l2_kb >= 1536u) ? VnniTile{3u, 24u} : VnniTile{3u, 12u};
+        vnni_tile = (l2_kb >= TPOW_VNNI_BIG_L2_KB) ? VnniTile{3u, 24u} : VnniTile{3u, 8u};
     }
 #endif
 #ifdef MADV_HUGEPAGE
@@ -2649,6 +2656,12 @@ bool uses_cpu_pack() { return vnni_mode; }
 
 void begin(const uint8_t* seed,uint64_t end,uint64_t units) {
     reset(seed,end,policy::capacity(units),false);
+}
+void begin_up(const uint8_t* seed,uint64_t first,uint64_t units,unsigned room) {
+    reset(seed,first,policy::capacity(units),false);
+    upward=true;
+    room-=room%grain;
+    if (capacity>room) capacity=room;
 }
 void launch(const Model* weights) {
     do_cpu_pack = false;
@@ -2721,6 +2734,7 @@ unsigned join() {
     return wait_pool();
 }
 const uint8_t* suffix(unsigned n) { return results+(max_units-n)*16; }
+const uint8_t* prefix() { return results; }
 bool check(const Model* weights,const uint8_t* seed,const uint8_t* reference) {
     const unsigned count=plan.big*plan.batch*plan.workers+grain;
     return cpu_run(weights,seed,count,count,0)==count &&
@@ -2777,12 +2791,14 @@ bool uses_cpu_pack() { return false; }
 bool check(const Model*,const uint8_t*,const uint8_t*) { return false; }
 bool check_cpu(Model*,const uint8_t*,const uint8_t*) { return false; }
 void begin(const uint8_t*,uint64_t,uint64_t) {}
+void begin_up(const uint8_t*,uint64_t,uint64_t,unsigned) {}
 void launch(const Model*) {}
 void launch_cpu(Model*,const uint8_t*) {}
 unsigned completed() { return 0; }
 void observe(uint64_t,uint64_t,unsigned,unsigned) {}
 unsigned join() { return 0; }
 const uint8_t* suffix(unsigned) { return nullptr; }
+const uint8_t* prefix() { return nullptr; }
 #ifdef TPOW_AMX_BENCH
 int available() {return 0;}
 bool configure(Plan) {return false;}
