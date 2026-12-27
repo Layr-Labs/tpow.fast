@@ -4559,4 +4559,165 @@ inline void launch_lap_vcycle(const uint8_t* dist, const uint8_t* column_dist, c
 #endif
 #endif
 
+#if __CUDACC_VER_MAJOR__ >= 13 && TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+// Extend the quartet orientation idea of akki-rock05 PR 2576 to four
+// coupled quartets. The two diagonal choices disconnect the other pair.
+struct FourPlan {
+    unsigned out[4], src[16], dist[4][4][4], unary[4][24], link[4][24][25];
+    unsigned middle[576], warp[8], answer;
+};
+constexpr unsigned kAcross16 = 0u;
+__device__ __forceinline__ unsigned four_group(unsigned k, unsigned color) {
+    // Group displacements 1, 2 and 4 modulo eight must cross colors.
+    // Residues 2*c and (2*c+3)%8 do not interact.
+    return 8u*(k>>1) + ((2u*color+3u*(k&1u))&7u);
+}
+__device__ __forceinline__ unsigned four_q(unsigned root,unsigned u) {
+    return (root&~63u) | ((root+u)&63u);
+}
+__device__ __forceinline__ unsigned four_at(unsigned q, unsigned order, unsigned i) {
+    return 4u*q + wire_s4_idx(order, i);
+}
+__device__ __forceinline__ unsigned four_cost(const uint8_t* d, unsigned x, unsigned y) {
+    return d[4096u*x+y];
+}
+__device__ __forceinline__ unsigned four_unary(const FourPlan& f, const uint16_t* p,
+        const uint8_t* rows, const uint8_t* cols, unsigned root, unsigned layer, unsigned t) {
+    const unsigned u=t/24u, o=t%24u, q=four_q(root,u);
+    const bool late = (u & 2u) != 0u;
+    const unsigned outside = (q & ~63u) | ((q+(late ? 2u : 62u)) & 63u);
+    const bool inner = ((q ^ (q >> 4)) & 1u) != 0u;
+    const bool reverse = layer==2u;
+    const int delta = (!inner && reverse) ? -49 : 15;
+    const unsigned other = (q+((q&1u)?delta:-delta)) & 1023u;
+    const bool valid = inner || ((q>>5)&3u) != (((q&1u)^unsigned(reverse))?3u:0u);
+    unsigned val=0;
+    #pragma unroll
+    for (unsigned i=0u;i<4u;++i) {
+        const unsigned x=f.src[four_at(u,o,i)];
+        const unsigned z=f.src[four_at(u,o,(i+1u)&3u)];
+        const unsigned c=(i==0u)?35u:(i==1u)?31u:(i==2u)?34u:24u;
+        val+=c*four_cost(rows,x,z);
+        val+=3u*four_cost(rows,x,p[4u*outside+i]);
+        val+=11u*four_cost(rows,x,p[4u*outside+((i+(late?1u:3u))&3u)]);
+        if (layer<3u) {
+            if (i<2u) val+=16u*four_cost(cols,x,f.src[four_at(u,o,i+2u)]);
+            val+=4u*four_cost(cols,x,p[4u*(q^8u)+i]);
+            val+=2u*four_cost(cols,x,p[4u*(q^4u)+i]);
+            if (valid) {
+                val+=16u*four_cost(cols,x,p[4u*other+i]);
+                if ((i>>1)==(q&1u))
+                    val+=kAcross16*four_cost(cols,x,p[4u*other+(i^2u)]);
+            }
+        }
+    }
+    return val;
+}
+__device__ __forceinline__ unsigned four_pair(const FourPlan& f, unsigned e, unsigned lo, unsigned hi) {
+    unsigned v=0;
+    #pragma unroll
+    for (unsigned i=0u;i<4u;++i) {
+        const unsigned x=wire_s4_idx(lo,i);
+        const unsigned* d=f.dist[e][x];
+        if (e==1u || e==2u) {
+            v+=3u*d[wire_s4_idx(hi,i)]+11u*d[wire_s4_idx(hi,(i+1u)&3u)];
+        } else {
+            v+=16u*d[wire_s4_idx(hi,i)];
+            if (i>=2u) v+=kAcross16*d[wire_s4_idx(hi,i-2u)];
+        }
+    }
+    return v;
+}
+__device__ __forceinline__ unsigned four_solve(FourPlan& f,unsigned ad) {
+    const unsigned a=ad/24u, d=ad%24u;
+    unsigned wb=0xffffffffu, wc=0xffffffffu;
+    #pragma unroll 4
+    for (unsigned i=0u;i<24u;++i) {
+        unsigned b=f.unary[1][i]+f.link[0][a][i]+f.link[2][i][d];
+        unsigned c=f.unary[2][i]+f.link[1][a][i]+f.link[3][i][d];
+        b=(b<<5)|i; c=(c<<5)|i;
+        wb=b<wb?b:wb;
+        wc=c<wc?c:wc;
+    }
+    f.middle[ad]=(wb&31u)|((wc&31u)<<5);
+    const unsigned v=f.unary[0][a]+f.unary[3][d]+(wb>>5)+(wc>>5);
+    static_assert(4ull*(124u+56u+32u+24u+64u+16u+64u+16u)*255u*1024u<0xffffffffull);
+    return (v<<10)|ad;
+}
+__device__ __forceinline__ unsigned four_choice(const FourPlan& f, unsigned slot) {
+    const unsigned ad=f.answer&1023u, bc=f.middle[ad];
+    const unsigned u=slot>>2;
+    const unsigned o=u==0u ? ad/24u : u==1u ? bc&31u : u==2u ? bc>>5 : ad%24u;
+    return f.src[four_at(u,o,slot&3u)];
+}
+__global__ void __launch_bounds__(256)
+orient_four(const uint8_t* dist, const uint8_t* columns, uint16_t* perm, unsigned color) {
+    __shared__ FourPlan f;
+    const unsigned tid=threadIdx.x, l=blockIdx.y;
+    const unsigned root=4u*four_group(blockIdx.x,color&3u);
+    uint16_t* p=perm+4096u*l;
+    const uint8_t* rows=dist+(l<<24);
+    const uint8_t* cols=l<3u ? columns+(l<<24) : nullptr;
+    // Each quartet offers one channel. Keep the 16 inputs fixed until
+    // all assignments of the four offers have been scored.
+    if (tid<4u) {
+        const uint16_t* v=p+4u*(root+tid);
+        unsigned bid=0u, choice=0u;
+        #pragma unroll
+        for (unsigned i=0u;i<4u;++i) {
+            unsigned a=v[(i+3u)&3u], b=v[i], c=v[(i+1u)&3u];
+            unsigned cost=255u + four_cost(rows,a,b)+four_cost(rows,b,c)-four_cost(rows,a,c);
+            if (cost>bid) { bid=cost; choice=i; }
+        }
+        f.out[tid]=(color<4u)?choice:3u;
+    }
+    __syncthreads();
+    unsigned lowest=0xffffffffu, saved=0u;
+    #pragma unroll 1
+    for (unsigned m=0u;m<24u;++m) {
+        if (tid<16u) {
+            const unsigned u=tid/4u, i=tid&3u;
+            const unsigned a=wire_s4_idx(m,u);
+            const unsigned src=i==f.out[u] ? 4u*a+f.out[a] : tid;
+            f.src[tid]=p[4u*root+src];
+        }
+        __syncthreads();
+        if (tid<96u) f.unary[tid/24u][tid%24u]=four_unary(f,p,rows,cols,root,l,tid);
+        if (tid<64u) {
+            const unsigned e=tid>>4, x=(tid>>2)&3u, y=tid&3u;
+            const unsigned i=f.src[(e<2u?0u:e-1u)*4u+x];
+            const unsigned j=f.src[(e<2u?e+1u:3u)*4u+y];
+            f.dist[e][x][y]=(e==1u || e==2u) ? four_cost(rows,i,j) : (l<3u?four_cost(cols,i,j):0u);
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (unsigned t=tid;t<2304u;t+=256u) {
+            const unsigned e=t/576u, a=(t/24u)%24u, b=t%24u;
+            f.link[e][a][b]=four_pair(f,e,a,b);
+        }
+        __syncthreads();
+        unsigned best=0xffffffffu;
+        #pragma unroll 1
+        for (unsigned ad=tid;ad<576u;ad+=256u) {
+            unsigned key=four_solve(f,ad);
+            best=key<best?key:best;
+        }
+        unsigned win=__reduce_min_sync(0xffffffffu,best);
+        if ((tid&31u)==0u) f.warp[tid>>5]=win;
+        __syncthreads();
+        if (tid<32u) {
+            win=__reduce_min_sync(0xffffffffu,tid<8u?f.warp[tid]:0xffffffffu);
+            if (!tid) f.answer=win;
+        }
+        __syncthreads();
+        if (tid<16u && (f.answer>>10)<lowest) {
+            lowest=f.answer>>10;
+            saved=four_choice(f,tid);
+        }
+        __syncthreads();
+    }
+    if (tid<16u) p[4u*root+tid]=uint16_t(saved);
+}
+#endif
+
 } // namespace tpow_parc4
