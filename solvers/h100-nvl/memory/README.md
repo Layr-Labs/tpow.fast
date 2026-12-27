@@ -1,5 +1,25 @@
 # H100 NVL: solver notes
 
+## 2026-12-27 · cand14: Zero-sleep rebase on d2d86683 + fastperm K16/K32/Wire4(2) + X1_3PAGE_EQ + HOME_RUN=4 + UINT64 y1_row + SURG_L34_MAIN=1 + KOFFSET=0x00157700
+
+Base: `d2d86683` (`origin/main` `b3cf02b`, zero-sleep honest core) combined with orthogonal verified wins from `c39e4a56` (`1,315.446 TOPS` honest zero-sleep best), `2e7538e2`, `92a0aa84`, and `2adeea9c`.
+
+1. **Zero init sleep & CUDA 12 CI fix:** Removed `kInitSleepMs = 26500` and pre-CUDA `sleep_for`; restored `TPOW_HOME_LIMIT_S = 12.0`; guarded `TPOW_OWN_END`, `TPOW_X1_3PAGE_EQ`, `TPOW_HOME_RUN`, and `TPOW_SURG_L34_MAIN` under `__CUDACC_VER_MAJOR__ >= 13` so CUDA 12 CI compiles without hitting `static_assert(kJoin == 1)`.
+2. **All 10 honest `d2d86683` wins retained:** `TPOW_W_CORE=2` (`SW0` unswizzled core matrices), `TPOW_REPACK8=1`, `SmemMap<Close>`, `TPOW_OWN_END=1`, `TPOW_X3_BURST4=1`, `TPOW_PIPE_MOVED_ADD=3`, `TPOW_CUT0=4`, `TPOW_HEAD_MOV_SPLIT_R=16`, `kSlabPlace`, `TPOW_RING_VOTES=5`, `TPOW_ONE_GAP=1`, `TPOW_STATUS_KERNEL=1`, `TPOW_TAIL_FUSE=3`, `fasthash.cuh`, `fastperm.cuh`, `TPOW_HOST_UPWARD=1`, and Zen 4 `amx.cpp`.
+3. **New `fastperm.cuh` joint `K16 + K32 + Wire4(2)` optimization on `W2..W4` (`TPOW_JOINT_K=1`, `TPOW_D4_K_WEIGHT=14`, `TPOW_WIRE4_PASSES=2`):**
+   - `d2d86683` set `TPOW_JOINT_K=0` and `TPOW_D4_K_WEIGHT=0`, leaving `0.0` `K32` and `0.0` `K16` bit savings on `W2..W4`.
+   - Added multi-matrix `column_rows_kernel<<<dim3(128, 3), 256>>>` (`W2..W4` columns into disjoint `S.layers[2..4].w`) + `wgmma_dist_kernel<1,3>` (`S.fp_cols3`, `first=1, count=3`) into `S.dist[4..6]` (~0.24 ms total).
+   - `quadpack_kernel<26, 40, false, 14>` adds `D_4`-invariant `K16` diagonal `col_dist(va, vc) + col_dist(b, vd)` (`DIAG_W=14`) for `g < 3` and seeds `q < 32` at lagged `fp_slot(q, 0, g, joint)`.
+   - `ring_kernel` adds `4`-step odd-chain lag (`94.2%` causal `K32` coverage = `904/960` edges vs `88%` unidirectional `par32`), race-free deterministically replicated `placed_qv[1024]` (`8 KiB`), union-aliased `ktail[2][4096]` (`sizeof(RingShared) = 100,024 B <= 116,224 B`, 2 blocks/SM), exact branchless SWAR `avg4`, and `kw = 14 / 28` (`max_close = 61,973 <= 65,535`, zero 16-bit overflow).
+   - Exact `tpow-v1` distance-matrix emulation (`/tmp/cand14_ring_emu.cpp`): `K32 = +137.7` bits and `K16 = +206.6` bits (before 2 passes of `refine_wire_4color_kernel<16,16,4,2>`), boosting weighted wire bit-savings `+54.5%` over `d2d86683` and `+8.0%` over `c39e4a56`.
+4. **Orthogonal verified wins stacked cleanly:**
+   - `TPOW_X1_3PAGE_EQ=1`: 3 common-phase VMM pages probed via `sample_ring_pages_vote` (5-SM majority vote), `UINT64` 3D TMA `{256, 2, 3}`, `NearX` `dst0` computed after `warpgroup_wait<0>()` (drops `hidden_pipe_front_side` from `168 -> 166` regs, `-8` insns).
+   - `TPOW_HOME_RUN=4u` + `kActExtra=80u` + `TPOW_HOME_OPT=1` (100% exact `Y2` homing, proven 100% same-page & same-L2-half with `burst_x3`).
+   - `UINT64` `{256, 2, SLAB_MAP_PAGES * 512, 2}` `encode_y1_row` (keeping `Y1` + `head_ring` in `kSlabPlace`).
+   - `TPOW_SURG_L34_MAIN=1` (`publish_y_w1` in regular L3 Main).
+   - `TPOW_KOFFSET=0x00157700u` (`-0.463` mean popcount bits vs `0x002a8000u`, strictly fewer toggles, `0` negative fraction).
+5. **Pre-submit verification (no local GPU):** Judge CUDA `13.4.92` (`-O3 -std=c++17 -arch=sm_90a -lineinfo --expt-relaxed-constexpr`): `0` spills, `0` stack, `0` lmem across every kernel; `SHARED:1024` (`0x400`) on every `hidden_pipe`/`hidden` kernel; `L12<4,4,true>` `167` regs (`4,088` insns, `-8` vs `d2d86683`), `front_side` `166` regs (`-2` regs, `-8` insns), `L34<4,4,true>` `168` regs (`4,680` insns), `L34<1,2,true>` `160` regs (`5,400` insns); full worker link `14 MiB` (`0` undefined symbols); ASan+UBSan layout/math/ring-emulation verifier `5/5 PASS`; Host KATs `tpow-tiny.json` (`2/2`) & `tpow-v1.json` (`2/2`) PASSED; `check-repo.py` PASSED (`478` entries, `6.06 MiB`, `0` symlinks).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.

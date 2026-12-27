@@ -135,10 +135,13 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
 #endif
 }
 
-// The columns of W1 as rows, with their bit counts: 128 blocks of 32 columns, 512 rows at a time (128 before: 32 waits for memory, now 8).
+// The columns of one or more 4096x4096 matrices (blockIdx.y selects matrix) as rows, with their bit counts.
 __global__ void __launch_bounds__(256)
 column_rows_kernel(const int8_t* __restrict__ src, int8_t* __restrict__ dst, uint16_t* __restrict__ ones) {
     __shared__ __align__(16) uint32_t tile[512][9];
+    src  += size_t(blockIdx.y) * 4096u * 4096u;
+    dst  += size_t(blockIdx.y) * 4096u * 4096u;
+    ones += size_t(blockIdx.y) * 4096u;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, first = blockIdx.x * 32, col = first + warp * 4, r = tid >> 1, h = tid & 1;
     const uint4* in = reinterpret_cast<const uint4*>(src) + (first >> 4) + h;
     uint32_t* out = reinterpret_cast<uint32_t*>(dst);
@@ -223,11 +226,18 @@ __device__ __forceinline__ uint32_t qp_threshold(int n, float want) {
     return uint32_t(160.5f - 22.627f * z);
 }
 
-template<int NC, int MAXR, bool ONE = false>            // ONE: one closing side a lane is read instead of three (a little worse)
+// Ring slot with optional 4-step odd-chain lag for 94.2% causal K32 coverage on layers 0..2.
+__host__ __device__ constexpr int fp_slot(int ring, int pos, int g, bool joint) {
+    const int lag = (joint && g < 3) ? 4 * (ring & 1) : 0;
+    return (ring >> 1) * 64 + ((pos + 32 - lag) & 31) * 2 + (ring & 1);
+}
+
+template<int NC, int MAXR, bool ONE = false, int DIAG_W = 14> // DIAG_W: K16 diagonal col_dist weight in quadpack (0 = row-only)
 __global__ void __launch_bounds__(512, 1)
 quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ dist_p0, uint8_t* __restrict__ gs,
                 uint16_t* __restrict__ q_verts4, uint16_t* __restrict__ q_verts_p0, uint16_t* __restrict__ q_pi, uint8_t* __restrict__ q_used,
-                uint16_t* __restrict__ ch_first, uint16_t* __restrict__ pot, uint16_t* __restrict__ perm, long long* prof) {
+                uint16_t* __restrict__ ch_first, uint16_t* __restrict__ pot, uint16_t* __restrict__ perm, long long* prof,
+                const uint8_t* __restrict__ col_dist4 = nullptr) {
     static_assert(1 <= NC && NC <= 32, "meet() polls one warp of NC <= 32 group blocks");
     extern __shared__ __align__(16) uint8_t smraw[];
     using SM = QpShared<NC>;
@@ -235,8 +245,10 @@ quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ d
     constexpr int RP = SM::RP;                            // rows of a block
     const int c = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const bool open = g == 4;                            // P0: open 4-paths, no closing edge
+    const bool joint = (col_dist4 != nullptr) && (g < 3);
     const int r0 = c * RP, nr = min(RP, 4096 - r0);
     const uint8_t* dg = open ? dist_p0 : dist4 + size_t(g) * 4096u * 4096u;
+    const uint8_t* cdg = joint ? (col_dist4 + size_t(g) * 4096u * 4096u) : nullptr;
     uint8_t* gb = gs + size_t(g) * kQpGroup;
     uint8_t *gids = gb, *gnd = gb + 65536, *gprop = gb + 98304;
     uint32_t* bar = reinterpret_cast<uint32_t*>(gs + kQpBar + size_t(g) * 512u);
@@ -395,7 +407,14 @@ quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ d
                     const int va = S.ids[b][ai], vc = S.ids[b][ci], ab = S.nd[b][ai], bc = S.nd[b][ci];
                     const int vd = S.ids[vc][di], cd = S.nd[vc][di];
                     ok[j] = ab != 255 && bc != 255 && cd != 255 && vd != b && vd != va;
-                    base[j] = 51 * (ab + bc + cd) - 16 * (int(S.price[va]) + pb + int(S.price[vc]) + int(S.price[vd]));
+                    int sc = 51 * (ab + bc + cd) - 16 * (int(S.price[va]) + pb + int(S.price[vc]) + int(S.price[vd]));
+                    if constexpr (DIAG_W > 0) {
+                        if (ok[j] && cdg != nullptr) {
+                            const int dk = int(__ldg(cdg + size_t(va) * 4096u + vc)) + int(__ldg(cdg + size_t(b) * 4096u + vd));
+                            sc += DIAG_W * (dk - 320);
+                        }
+                    }
+                    base[j] = sc;
                     mx[j] = max(ab, max(bc, cd));
                     dda[j] = ok[j] ? int(__ldg(dg + size_t(va) * 4096u + vd)) : 0;
                 }
@@ -550,9 +569,10 @@ quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ d
                 q_used[gq] = q < 32 ? 1 : 0;
                 if (q < 32) {
                     const int st = (ori & 4) ? 3 : 1, s0 = ori & 3;
+                    const int slot0 = fp_slot(q, 0, g, joint);
                     auto at = [&](int i) { return uint16_t(i < 2 ? (qw.x >> (16 * i)) : (qw.y >> (16 * (i - 2)))); };
                     #pragma unroll
-                    for (int i = 0; i < 4; ++i) { const uint16_t v = at((s0 + i * st) & 3); ch_first[(g * 32 + q) * 4 + i] = v; perm[g * 4096 + 4 * ((q >> 1) * 64 + (q & 1)) + i] = v; }
+                    for (int i = 0; i < 4; ++i) { const uint16_t v = at((s0 + i * st) & 3); ch_first[(g * 32 + q) * 4 + i] = v; perm[g * 4096 + 4 * slot0 + i] = v; }
                 }
             }
         }
@@ -564,10 +584,11 @@ quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ d
 // one auction a step, which every block settles in the same way. The last 32 quads close the rings with both links in the price.
 struct RingShared {
     union {
-        uint32_t tail[2][4096];                          // distances of every row to the four rows of an end
+        struct { uint32_t tail[2][4096]; uint32_t ktail[2][4096]; }; // distances of every row to end rows + K32 partners
         struct { uint32_t owner[1024]; uint32_t arb[8][65]; uint32_t mat[32][33]; };
     };
     uint64_t qv[1024];
+    uint64_t placed_qv[1024];                            // deterministically replicated placed quads (0 races, 0 extra barriers)
     uint4    pi[1024];
     uint8_t  used[1024];
     uint32_t wtop[16][8];
@@ -575,14 +596,18 @@ struct RingShared {
     uint32_t cnt[8];
     uint16_t rows[2][4];
     uint16_t rq[32];
+    int      knb[2];
 };
 __global__ void __launch_bounds__(512, 1)
 ring_kernel(const uint8_t* __restrict__ dist4, uint8_t* __restrict__ gs, const uint16_t* __restrict__ q_verts4, const uint16_t* __restrict__ q_pi,
-            const uint16_t* __restrict__ pot, const uint16_t* __restrict__ ch_first, uint16_t* __restrict__ perm, long long* prof) {
+            const uint16_t* __restrict__ pot, const uint16_t* __restrict__ ch_first, uint16_t* __restrict__ perm, long long* prof,
+            const uint8_t* __restrict__ col_dist4 = nullptr) {
     extern __shared__ __align__(16) uint8_t smraw[];
     RingShared& S = *reinterpret_cast<RingShared*>(smraw);
     const int c = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, end = tid >> 8, t8 = tid & 255;
+    const bool joint = (col_dist4 != nullptr) && (g < 3);
     const uint8_t* dg = dist4 + size_t(g) * 4096u * 4096u;
+    const uint8_t* cdg = joint ? (col_dist4 + size_t(g) * 4096u * 4096u) : nullptr;
     uint32_t* cands = reinterpret_cast<uint32_t*>(gs + size_t(g) * kQpGroup);              // two turns of 512 words, then the closing matrix
     uint32_t* close = cands + 1024;
     uint32_t* bar = reinterpret_cast<uint32_t*>(gs + kRingBar + size_t(g) * 512u);
@@ -590,8 +615,15 @@ ring_kernel(const uint8_t* __restrict__ dist4, uint8_t* __restrict__ gs, const u
     int np = 0;
     auto stamp = [&]() { if (prof && tid == 0 && c == 0 && g == 0 && np < 120) prof[840 + np] = clock64(); ++np; };
     auto group_barrier = [&]() { meet(bar, c, 32, turn_no); };
+    auto orient_q = [](uint64_t q, int ori) -> uint64_t {
+        const int st = (ori & 4) ? 3 : 1, s0 = ori & 3;
+        uint64_t r = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) r |= ((q >> (16 * ((s0 + i * st) & 3))) & 0xffffull) << (16 * i);
+        return r;
+    };
     auto put = [&](int ring, int pos, uint64_t q, int ori, int e, bool keep) {             // quad q, turned by ori, at a place of a ring
-        const int st = (ori & 4) ? 3 : 1, s0 = ori & 3, slot = (ring >> 1) * 64 + pos * 2 + (ring & 1);
+        const int st = (ori & 4) ? 3 : 1, s0 = ori & 3, slot = fp_slot(ring, pos, g, joint);
         #pragma unroll
         for (int i = 0; i < 4; ++i) { const uint16_t v = uint16_t(q >> (16 * ((s0 + i * st) & 3))); perm[g * 4096 + 4 * slot + i] = v; if (keep) S.rows[e][i] = v; }
     };
@@ -601,24 +633,68 @@ ring_kernel(const uint8_t* __restrict__ dist4, uint8_t* __restrict__ gs, const u
         S.qv[q] = reinterpret_cast<const uint64_t*>(q_verts4)[g * 1024 + q];
         S.pi[q] = reinterpret_cast<const uint4*>(q_pi)[g * 1024 + q];
         S.used[q] = q < 32 ? 1 : 0;
+        S.placed_qv[q] = ~0ull;
     }
-    if (tid < 4) { const uint16_t v = ch_first[(g * 32 + c) * 4 + tid]; S.rows[0][tid] = v; S.rows[1][tid] = v; }
+    __syncthreads();
+    if (tid < 32) {
+        const uint64_t fq = reinterpret_cast<const uint64_t*>(ch_first)[g * 32 + tid];
+        S.placed_qv[fp_slot(tid, 0, g, joint)] = fq;
+        if (tid == c) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) { const uint16_t v = uint16_t(fq >> (16 * i)); S.rows[0][i] = v; S.rows[1][i] = v; }
+        }
+    }
     __syncthreads();
 
-    auto load_rows = [&]() {
+    auto avg4 = [](uint32_t a, uint32_t b) -> uint32_t { return (a & b) + (((a ^ b) >> 1) & 0x7f7f7f7fu); };
+    auto load_rows = [&](int pos0, int pos1) {
         uint4 v[4];
         #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = __ldg(reinterpret_cast<const uint4*>(dg + size_t(S.rows[end][i]) * 4096u) + t8);
+        uint4 kv[4];
+        int n_knb = 0;
+        if (joint) {
+            const int pos = end == 0 ? pos0 : pos1;
+            if (pos >= 0) {
+                const int slot = fp_slot(c, pos, g, true);
+                const uint64_t q_same = S.placed_qv[slot ^ 1];
+                const bool rev = (g == 2);
+                const bool intr = (((slot >> 4) ^ slot) & 1) != 0;
+                const int delta = (!intr && rev) ? -49 : 15;
+                const int other = (slot + ((slot & 1) ? delta : -delta)) & 1023;
+                const bool valid_o = intr || ((slot >> 5) & 3) != (((slot & 1) ^ int(rev)) ? 3 : 0);
+                const uint64_t q_other = valid_o ? S.placed_qv[other] : ~0ull;
+                n_knb = int(q_same != ~0ull) + int(q_other != ~0ull);
+                if (n_knb == 1) {
+                    const uint64_t qk = (q_same != ~0ull) ? q_same : q_other;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) kv[i] = __ldg(reinterpret_cast<const uint4*>(cdg + size_t(uint16_t(qk >> (16 * i))) * 4096u) + t8);
+                } else if (n_knb == 2) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint4 sa = __ldg(reinterpret_cast<const uint4*>(cdg + size_t(uint16_t(q_same  >> (16 * i))) * 4096u) + t8);
+                        const uint4 sb = __ldg(reinterpret_cast<const uint4*>(cdg + size_t(uint16_t(q_other >> (16 * i))) * 4096u) + t8);
+                        kv[i] = make_uint4(avg4(sa.x, sb.x), avg4(sa.y, sb.y), avg4(sa.z, sb.z), avg4(sa.w, sb.w));
+                    }
+                }
+            }
+        }
+        if (t8 == 0) S.knb[end] = n_knb;
         __syncthreads();                                 // the table shares its place with the last auction
-        auto pack = [&](int i, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+        auto pack = [&](uint32_t* dst_t, int i, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
             const uint32_t a = __byte_perm(w0, w1, 0x5140u), b = __byte_perm(w2, w3, 0x5140u), d = __byte_perm(w0, w1, 0x7362u), e = __byte_perm(w2, w3, 0x7362u);
-            reinterpret_cast<uint4*>(S.tail[end])[4 * t8 + i] = make_uint4(__byte_perm(a, b, 0x5410u), __byte_perm(a, b, 0x7632u), __byte_perm(d, e, 0x5410u), __byte_perm(d, e, 0x7632u));
+            reinterpret_cast<uint4*>(dst_t)[4 * t8 + i] = make_uint4(__byte_perm(a, b, 0x5410u), __byte_perm(a, b, 0x7632u), __byte_perm(d, e, 0x5410u), __byte_perm(d, e, 0x7632u));
         };
-        pack(0, v[0].x, v[1].x, v[2].x, v[3].x); pack(1, v[0].y, v[1].y, v[2].y, v[3].y); pack(2, v[0].z, v[1].z, v[2].z, v[3].z); pack(3, v[0].w, v[1].w, v[2].w, v[3].w);
+        pack(S.tail[end], 0, v[0].x, v[1].x, v[2].x, v[3].x); pack(S.tail[end], 1, v[0].y, v[1].y, v[2].y, v[3].y);
+        pack(S.tail[end], 2, v[0].z, v[1].z, v[2].z, v[3].z); pack(S.tail[end], 3, v[0].w, v[1].w, v[2].w, v[3].w);
+        if (n_knb > 0) {
+            pack(S.ktail[end], 0, kv[0].x, kv[1].x, kv[2].x, kv[3].x); pack(S.ktail[end], 1, kv[0].y, kv[1].y, kv[2].y, kv[3].y);
+            pack(S.ktail[end], 2, kv[0].z, kv[1].z, kv[2].z, kv[3].z); pack(S.ktail[end], 3, kv[0].w, kv[1].w, kv[2].w, kv[3].w);
+        }
         __syncthreads();
     };
-    // Links of a quad to an end for all eight turns, two turns in each word: 11 for the turned pair, 3 for the straight one.
-    auto links = [&](int e, uint64_t q, uint32_t (&o)[4]) {
+    // Links of a quad to an end for all eight turns, two turns in each word: 11 for the turned pair, 3 for the straight one, plus K32 col_dist.
+    auto links = [&](int e, uint64_t q, uint32_t (&o)[4], int knb) {
         uint32_t ev[4], od[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -629,6 +705,18 @@ ring_kernel(const uint8_t* __restrict__ dist4, uint8_t* __restrict__ gs, const u
         auto sw = [](uint32_t x) { return __byte_perm(x, 0u, 0x1032u); };
         o[0] = ev[0] + od[1] + sw(ev[2] + od[3]); o[1] = ev[1] + od[2] + sw(ev[3] + od[0]);
         o[2] = ev[0] + od[3] + sw(ev[2] + od[1]); o[3] = ev[1] + od[0] + sw(ev[3] + od[2]);
+        if (knb > 0) {
+            const uint32_t kw = (knb == 2) ? 28u : 14u;
+            uint32_t ke[4], ko[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t kp = S.ktail[e][uint16_t(q >> (16 * j))];
+                ke[j] = kw * (kp & 0x00ff00ffu);
+                ko[j] = kw * ((kp >> 8) & 0x00ff00ffu);
+            }
+            o[0] += ke[0] + ko[1] + sw(ke[2] + ko[3]); o[1] += ke[1] + ko[2] + sw(ke[3] + ko[0]);
+            o[2] += ke[0] + ko[3] + sw(ke[2] + ko[1]); o[3] += ke[1] + ko[0] + sw(ke[3] + ko[2]);
+        }
     };
     auto best_turn = [&](const uint32_t (&o)[4], const uint4& p) -> uint32_t {
         const uint32_t a = o[0] + __byte_perm(p.x, p.y, 0x5410u), b = o[1] + __byte_perm(p.x, p.y, 0x7632u), d = o[2] + __byte_perm(p.z, p.w, 0x5410u), e = o[3] + __byte_perm(p.z, p.w, 0x7632u);
@@ -639,14 +727,15 @@ ring_kernel(const uint8_t* __restrict__ dist4, uint8_t* __restrict__ gs, const u
     stamp();
     #pragma unroll 1
     for (int t = 1; t <= 15; ++t) {
-        load_rows();
+        load_rows(t, 32 - t);
         stamp();
+        const int my_knb = S.knb[end];
         uint32_t r[4] = {~0u, ~0u, ~0u, ~0u};
         #pragma unroll
         for (int m = 0; m < 4; ++m) {
             const int q = t8 + 256 * m;
             if (S.used[q]) continue;
-            uint32_t o[4]; links(end, S.qv[q], o);
+            uint32_t o[4]; links(end, S.qv[q], o, my_knb);
             const uint32_t bv = best_turn(o, S.pi[q]), key = ((bv >> 3) << 13) | (uint32_t(q) << 3) | (bv & 7u);
             r[3] = min(r[3], max(r[2], key)); r[2] = min(r[2], max(r[1], key)); r[1] = min(r[1], max(r[0], key)); r[0] = min(r[0], key);
         }
@@ -704,13 +793,17 @@ ring_kernel(const uint8_t* __restrict__ dist4, uint8_t* __restrict__ gs, const u
             }
             __syncwarp();
             S.used[wq[0]] = 1; S.used[wq[1]] = 1;
+            if (joint) {
+                S.placed_qv[fp_slot(lane, t, g, true)]      = orient_q(S.qv[wq[0]], wo[0]);
+                S.placed_qv[fp_slot(lane, 32 - t, g, true)] = orient_q(S.qv[wq[1]], wo[1]);
+            }
             if (lane == c) { put(c, t, S.qv[wq[0]], wo[0], 0, true); put(c, 32 - t, S.qv[wq[1]], wo[1], 1, true); }
         }
         __syncthreads();
         stamp();
     }
     // The last 32 quads.
-    load_rows();
+    load_rows(16, -1);
     {
         const uint32_t f = tid < 256 ? reinterpret_cast<const uint32_t*>(S.used)[tid] : ~0u;
         uint32_t fr = 0;
@@ -728,7 +821,7 @@ ring_kernel(const uint8_t* __restrict__ dist4, uint8_t* __restrict__ gs, const u
         __syncthreads();
     }
     if (tid < 32) {
-        const int q = S.rq[tid]; uint32_t a[4], b[4]; links(0, S.qv[q], a); links(1, S.qv[q], b);
+        const int q = S.rq[tid]; uint32_t a[4], b[4]; links(0, S.qv[q], a, S.knb[0]); links(1, S.qv[q], b, 0);
         #pragma unroll
         for (int i = 0; i < 4; ++i) a[i] += b[i];
         const uint32_t v = best_turn(a, S.pi[q]) - (uint32_t(pot[g * 4096 + q]) << 3);
