@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Send both first-layer activation panels together on a square, 2026-12-28 UTC
+
+[Use the same eight transfer owners on both opening layers and send each row in one request](joinedfront.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2859.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
