@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## 2026-12-27 · 28.0 s pre-CUDA sleep on d2d86683 (calibration)
+
+[Sleep 28.0 s instead of 26.5 s, homed set-up limit 1.0 s](sleep28.md). Declared cooling, no kernel change.
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
