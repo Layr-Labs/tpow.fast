@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Give each third-layer input strip its own placement bit, 2026-12-28 UTC
+
+[Use consecutive pages in three handles per group for the handoff from layer two to layer three](striptriples.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2857.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
