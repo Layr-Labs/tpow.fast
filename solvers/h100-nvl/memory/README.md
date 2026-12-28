@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Give each row-order vector one writer and use four pages per handle, 2026-12-28 UTC
+
+[Try the page grouping of PR 2518 on PR 2794 and remove overlapping output stores](uniquevectors.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2834.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
