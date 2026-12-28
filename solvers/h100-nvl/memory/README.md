@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Prefetch three interior boundaries of layer three from the eight middle blocks, 2026-12-28 UTC
+
+[Add a two-step lead for three uncovered sets of panels in the closing pass](boundaryreads.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2839.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
