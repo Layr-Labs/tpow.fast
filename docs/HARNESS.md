@@ -41,7 +41,7 @@ Every worker runs as a single process on all tracks, including `h100-sxm-gpucpu`
 
 `first_unit` is `0` on the conformance run and drawn uniformly at random below `2^40` on every timed trial, so solvers cannot hardcode a zero start index (S2). Valid unit ranges satisfy `first_unit + n <= floor(2^64 / (m*e/32))` (`2^59` for `tpow-v1`, `SPEC.md` §5), and `tpow-bench`, `tpow-cpu-solver`, and `worker/main.cpp` all reject out-of-domain ranges. `worker/main.cpp` also validates `PARAMS` (`d` and `e` `< 131072` for exact signed `int32` accumulation, alignment, layer cap `L <= 0x00FFFFFD`), retries `EINTR` on I/O, rejects negative or malformed `RUN` tokens, and guards `emit()` against `uint64_t` and `size_t` overflow.
 
-Contestants implement two C functions from `worker/tpow_solver.h`: `tpow_init` (untimed: contexts, allocation, autotuning, warm-up with any seed) and `tpow_run` (timed: everything seed-dependent). `emit()` streams digests in unit order so early batches leave over the pipe while later ones run on the GPU.
+Contestants implement two C functions from `worker/tpow_solver.h`: `tpow_init` (untimed: contexts, allocation, autotuning, warm-up with any seed) and `tpow_run` (timed: everything seed-dependent). A fixed cooldown/sleep inside `tpow_init` is allowed as long as total init stays within the track's `init_timeout_s` (`30 s` on `h100-nvl`) and the wait is identical across every trial. `emit()` streams digests in unit order so early batches leave over the pipe while later ones run on the GPU.
 
 ## 3. Timing semantics
 
