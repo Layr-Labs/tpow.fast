@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Prefetch two future third-layer inputs with one tensor map, 2026-12-28 UTC
+
+[Pair future inputs four steps apart and issue the hints in two bursts per strip](hintpairs.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2858.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
