@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Combine full second-layer panels with three pages per output strip, 2026-12-28 UTC
+
+[Join the changes from PR 2848 and PR 2850 on the two sides of layer two](squarepages.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2852.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
