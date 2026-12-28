@@ -447,7 +447,9 @@ inline const Api& api() { static const Api a; return a; }
 #include "tpow_solver.h"
 #include "amx.h"
 #include "tpow_device.cuh"
+#define TPOW_W_CORE 1
 #include "wire_layout.h"
+#define TPOW_Y3_OVERLAP 10u
 #include "schedule.cuh"
 
 #ifndef TPOW_AUX_OVERLAP
@@ -4393,8 +4395,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 };
 #if __CUDACC_VER_MAJOR__ >= 13
                 if constexpr (M == 1) {
-                    const size_t off_s = (size_t(tx.panel & 16u) << 16u) | (size_t((tx.panel >> 1u) & 7u) << 16u) | (size_t(col_t & 1u) << 15u);
-                    read_side_pair<112u>(c_pipe.w2_side + off_s, dst + FrontSmem::kWRel, bar, pol_el);
+                    load_weight(tx.panel, dst + FrontSmem::kWRel);
+                    load_weight(tx.panel + 1u, dst + kPanelBytes + FrontSmem::kWRel);
 #if TPOW_W2_REFRESH & 4
                     if (t >= 14u)
                         asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], 32768, %1;"
@@ -7755,7 +7757,7 @@ w0_apply_perm_kernel(const int8_t* __restrict__ raw_w0, const uint32_t* __restri
 #ifndef TPOW_REPACK8
 #define TPOW_REPACK8 1 // 1: weights without swizzle are packed eight rows a block, so that every 32-lane store writes four full 128-byte lines
 #endif
-#if !(TPOW_REPACK8 && TPOW_W_CORE == 2)
+#if !(TPOW_REPACK8 && (TPOW_W_CORE == 1 || TPOW_W_CORE == 2))
 // Batched 4-layer coalesced SMEM-staged repack of canonical W_l[4096][4096] into preswizzled SW128 32-panel 64-col-permuted W_l.
 __global__ void __launch_bounds__(256)
 repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_t* __restrict__ raw_b_all,
@@ -7836,7 +7838,7 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
 }
 #endif
 
-#if TPOW_REPACK8 && TPOW_W_CORE == 2
+#if TPOW_REPACK8 && (TPOW_W_CORE == 1 || TPOW_W_CORE == 2)
 // Lanes 8i..8i+7 hold rows 0..7 of one row group and one 16-byte K piece: one core matrix of the no-swizzle layout, one line.
 // Rows sit 4,112 bytes apart in shared memory, so those eight lanes read eight different banks.
 __global__ void __launch_bounds__(256)

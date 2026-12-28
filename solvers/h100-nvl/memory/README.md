@@ -1,5 +1,17 @@
 # H100 NVL: solver notes
 
+## 2026-12-28 · 16-byte weight slabs, W2 side loads and Y3 overlap
+
+Based on #2794 (b3cf02be). Keep the eight-row repacker for 16-byte
+unswizzled weight slabs. Use two 5D tensor loads for W2 side pairs on
+CUDA 13 and set the Y3 overlap to 10. Test whether the combined change
+reduces hidden-layer time without increasing register spills.
+
+At preparation the joint C++17 address model passed for all 4096 x 4096
+weight positions, both Y3 visit parities and both W2 side columns.
+Verdict remains inconclusive pending H100 NVL correctness and throughput.
+Reproduce with `./benchmark.sh --track h100-nvl` without overrides.
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
