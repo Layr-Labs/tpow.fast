@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Use three large pages per strip at the layer two to three boundary, 2026-12-28 UTC
+
+[Pair each warpgroup's two 4 KiB sectors in a 2 MiB page](tripletpages.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2848.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
