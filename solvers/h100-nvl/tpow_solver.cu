@@ -21,6 +21,9 @@
 #ifndef TPOW_PRODUCER_NAP
 #define TPOW_PRODUCER_NAP 0
 #endif
+#ifndef TPOW_L3_SIDE_LINEAR
+#define TPOW_L3_SIDE_LINEAR 1  // 1: regular L3 side weights use two 2D TMA requests from back_map; 0: rotating 3-request bulk split
+#endif
 // Wave 19 Opus 5.6 Max proposals (ALL default 0 = exact DPLUS parity):
 #ifndef TPOW_L4_X1_SPLIT
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
@@ -5309,13 +5312,16 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                         }
                     }
 #elif TPOW_LINEAR_BACK_MAP
-                    if constexpr (M == 1 && Regular == 1) {
+                    if constexpr (M == 1 && Regular == 1 && !TPOW_L3_SIDE_LINEAR) {
                         read_side_pair<112u>(c_pipe.w3 + (size_t(tx.panel) * 4096u + col) * 128u, dst + kXBytes, bar, pol_el);
                     } else if constexpr (M == 1) {
+                        const unsigned first = rq & 1u;
                         #pragma unroll
-                        for (unsigned p = 0; p < 2; ++p)
+                        for (unsigned i = 0; i < 2; ++i) {
+                            const unsigned p = i ^ first;
                             load_linear_back<false, true>(back_map, tx.panel + p, col_t,
                                     dst + p * kPanelBytes + kXBytes, bar, 0u, pol_el);
+                        }
                     } else {
                         const unsigned r_c = kRouted ? PipeRoute44::row(blockIdx.x) : blockIdx.x % M,
                                c_c = kRouted ? PipeRoute44::col(blockIdx.x) : blockIdx.x / M % N;
@@ -5552,7 +5558,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
