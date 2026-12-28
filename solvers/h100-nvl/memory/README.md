@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Prefetch three interior steps after the single-panel second layer, 2026-12-28 UTC
+
+[Combine the opening of PR 2848 with the third-layer prefetch of PR 2840](boundarypair.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2850.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
