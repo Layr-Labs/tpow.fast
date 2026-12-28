@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Assign one panel to each second-layer block and return three signals, 2026-12-28 UTC
+
+[Use the second rank bit to split activations from weights on the square](pairedlayer.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2847.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
