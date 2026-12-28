@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## 2026-12-28 · early1: TPOW_EARLY_STEP1 on d2d86683 (step-1 loads sent from inside the L1/L2 conversion)
+
+See [early1.md](early1.md). Same-day judge runs on this base: USE_SAT=1 scored 1323.031 (neutral); idle 28.5 s scored 1324.213; c39 ports scored 1323.411.
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.

@@ -17,6 +17,30 @@
 #define TPOW_KEEP_MID 8
 #define TPOW_KEEP_SIDE 8
 #endif
+// Layers 1 and 2 with TPOW_OWN_END: warp 0 sends the loads of the next tile's step 1 from inside the conversion (part N of the list) instead of
+// after it, so that they travel while the conversion runs. N0: only if slot 1 is already free at that point (a non-blocking test of the same
+// barrier issue_step waits on); otherwise a later N0 or the usual place at step 0 sends them. N1: waits for the slot there and sends them.
+// Exactly one send per step either way; the same bytes reach the same slot under the same barriers. 0 = the record.
+#ifndef TPOW_EARLY_STEP1
+#define TPOW_EARLY_STEP1 1
+#endif
+#if TPOW_OWN_END && TPOW_EARLY_STEP1
+#undef TPOW_TURN_L1
+#undef TPOW_TURN_L2
+#undef TPOW_TURN_MID
+#undef TPOW_TURN_SIDE
+#if TPOW_EARLY_STEP1 == 1
+#define TPOW_TURN_L1 N0A0B0L2L3A1B0S0S1N0Z1A2B0L4A3B0L5S2S3Z0A4B0L6Z2A5B0L7S4S5Z3A6B0Z4A7S6S7W0Z5Z6Z7
+#define TPOW_TURN_L2 N0A0B0L2L3A1B0S0S1N0Z1A2B0L4A3B0L5S2S3Z0A4B0L6Z2A5B0L7S4S5Z3A6B0Z4A7S6S7W0Z5Z6Z7
+#define TPOW_TURN_MID N0A0B0L2L3A1B0S0S1N0Z1A2B0L4A3B0L5S2S3Z0Z2A4B0L6Z3A5B0L7S4S5Z4A6B0Z5A7W0S6S7Z6Z7
+#define TPOW_TURN_SIDE N0A0B0L2L3A1B0S0S1N0Z1A2B0L4A3B0L5S2S3Z0Z2A4B0L6Z3A5B0L7S4S5Z4A6B0Z5A7W0S6S7Z6Z7
+#else
+#define TPOW_TURN_L1 A0B0L2L3A1B0S0S1N1Z1A2B0L4A3B0L5S2S3Z0A4B0L6Z2A5B0L7S4S5Z3A6B0Z4A7S6S7W0Z5Z6Z7
+#define TPOW_TURN_L2 A0B0L2L3A1B0S0S1N1Z1A2B0L4A3B0L5S2S3Z0A4B0L6Z2A5B0L7S4S5Z3A6B0Z4A7S6S7W0Z5Z6Z7
+#define TPOW_TURN_MID A0B0L2L3A1B0S0S1N1Z1A2B0L4A3B0L5S2S3Z0Z2A4B0L6Z3A5B0L7S4S5Z4A6B0Z5A7W0S6S7Z6Z7
+#define TPOW_TURN_SIDE A0B0L2L3A1B0S0S1N1Z1A2B0L4A3B0L5S2S3Z0Z2A4B0L6Z3A5B0L7S4S5Z4A6B0Z5A7W0S6S7Z6Z7
+#endif
+#endif
 // Producers that wait for free ring space sleep between two looks at the counter. From toufic0710 b20a3800, form of LotorSec f165c736.
 #ifndef TPOW_PRODUCER_NAP
 #define TPOW_PRODUCER_NAP 0
@@ -1805,6 +1829,7 @@ template<int Role4> constexpr bool own_complete(int bias_pairs) {
         else if (op == 'S') { if (store[x] || !sum[x & ~1] || !sum[x | 1]) return false; store[x] = true; }
         else if (op == 'Z') { if (start[x] || !sum[x]) return false; start[x] = true; }
         else if (op == 'W') { if (wait || x != 0) return false; wait = true; }
+        else if (op == 'N') { if (!TPOW_EARLY_STEP1 || x > 1) return false; }
         else if (op != 'B') return false;
     }
     for (int x = 0; x < 8; ++x) if (!store[x] || !start[x]) return false;
@@ -1819,6 +1844,8 @@ __device__ __forceinline__ void own_parts(TurnState& t, uint32_t* c, uint32_t* n
             asm volatile("pmevent 0;" ::: "memory");   // an event nobody listens to
         } else if constexpr (op == 'W') {
             hook(std::integral_constant<int, 0>{});
+        } else if constexpr (op == 'N') {
+            hook(std::integral_constant<int, 4 + x>{});
         } else if constexpr (op == 'L') {
             #pragma unroll
             for (int j = 4 * x; j < 4 * x + 4; ++j)
@@ -4506,6 +4533,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         asm volatile("" : "+r"(home_fix));
 #endif
     }
+    // TPOW_EARLY_STEP1: set by the issuing lane once the conversion has sent the next tile's step 1, cleared at that tile's step 0.
+    unsigned early1 = 0u;
     #pragma unroll 1
     for (unsigned iter = 0; iter < my_steps; ++iter) {
         uint32_t c[128];
@@ -4580,7 +4609,12 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             const unsigned t = (t_); \
             int s = t % kStages; \
             if (t < 15u) { \
-                if ((kJoin & 2) == 0 || t != 0u) { if (tid < 32 && elected) issue_step(iter, t + 1u); } \
+                if ((kJoin & 2) == 0 || t != 0u) { \
+                    if (tid < 32 && elected) { \
+                        if (!TPOW_EARLY_STEP1 || t != 0u || early1 == 0u) issue_step(iter, t + 1u); \
+                        if (TPOW_EARLY_STEP1 && t == 0u) early1 = 0u; \
+                    } \
+                } \
                 if ((kJoin & 1) == 0 || t != 0u) wait_stage(ready + 8 * s, (t / kStages) & 1); \
             } else { \
                 if (!(tid < 32 && elected)) wait_stage(ready + 8 * s, (t / kStages) & 1); \
@@ -4838,6 +4872,16 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 else if constexpr (part.value == 1) { if (tid < 32 && elected && have_next) issue_step(iter + 1u, 1u); }
                 else if constexpr (part.value == 2) {
                     asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], 0; selp.b32 %0, 1, 0, p; }" : "=r"(seen) : "r"(ready) : "memory");
+                } else if constexpr (part.value == 4 || part.value == 5) {
+                    // Send step 1 of the next tile now. 4: only if its slot is already free; the test reads the barrier that issue_step(., 1) waits on.
+                    if (tid < 32 && elected && have_next && early1 == 0u) {
+                        unsigned go = 1u;
+                        if constexpr (part.value == 4) {
+                            asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2; selp.b32 %0, 1, 0, p; }"
+                                         : "=r"(go) : "r"(empty + 8u * ((1u + 2u) & 3u)), "r"(((1u + 14u) >> 2) & 1u) : "memory");
+                        }
+                        if (go) { issue_step(iter + 1u, 1u); early1 = 1u; }
+                    }
                 } else wait_stage_if(ready, 0u, unsigned(have_next && seen == 0u));
             };
 #if TPOW_OWN_END
