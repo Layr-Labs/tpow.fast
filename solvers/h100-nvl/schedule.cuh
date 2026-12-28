@@ -24,7 +24,7 @@
 #define TPOW_STAGGER_T 15
 #endif
 #ifndef TPOW_USE_SAT
-#define TPOW_USE_SAT 0
+#define TPOW_USE_SAT 1   // .satfinite IGMMA; exact: every chain starts at kOffset/ACC_OFFSET/0 and adds <= 2^26, never near +-2^31
 #endif
 #ifndef TPOW_HOIST_MAPA
 #define TPOW_HOIST_MAPA 1

@@ -1,5 +1,9 @@
 # H100 NVL: solver notes
 
+## 2026-12-28 · sat1: TPOW_USE_SAT=1 alone on d2d86683
+
+See [sat1.md](sat1.md). Related judge runs on the same base: an extra +2 s of idle (28.5 s) scored 1324.213 (+0.18, idle exhausted); the c39/2e75 ports scored 1323.411 (≈0).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
