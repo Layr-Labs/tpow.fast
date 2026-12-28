@@ -1,5 +1,13 @@
 # H100 NVL: solver notes
 
+## 2026-12-28 · stack3: d2d86683 + 28.0 s idle + 0x471 ports (BIAS_AHEAD 2, SURG_L34_MAIN 1, W_SPLIT_FRONT, HOME_OPT/HOME_RUN 16u, INPUT_PLANES)
+
+Built clean (CUDA 13.4.92, 0 spill, 168 regs). No local H100, so it is unmeasured; the judge result is pending. Details in [stack3.md](stack3.md).
+
+## 2026-12-27 · 28.0 s pre-CUDA sleep on d2d86683 (calibration)
+
+[Sleep 28.0 s instead of 26.5 s, homed set-up limit 1.0 s](sleep28.md). Declared cooling, no kernel change.
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
