@@ -1,28 +1,32 @@
 #!/usr/bin/env bash
 # Fetch a minimal CUDA toolchain (nvcc + cudart + cuBLAS headers/libs) from
 # NVIDIA's public redistributables into $1 (default: .cuda), verifying exact
-# SHA-256 checksums against NVIDIA's official redistrib_12.8.1.json manifest.
+# SHA-256 checksums against NVIDIA's official redistrib_13.4.3.json manifest.
 # Used by CI to compile-check solvers and run tools/cuda-host-test without a GPU.
 set -euo pipefail
 
 DEST="${1:-.cuda}"
 BASE="https://developer.download.nvidia.com/compute/cuda/redist"
 
-# Pinned from https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json
+# Pinned from https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.4.3.json
+# In CUDA 13.4.3, cuda_crt and libnvvm (cicc + libdevice.10.bc) are separate from cuda_nvcc,
+# and cuda_cccl is named cccl.
 PKGS=(
-  "cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.8.93-archive.tar.xz:9961b3484b6b71314063709a4f9529654f96782ad39e72bf1e00f070db8210d3"
-  "cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz:8d566b5fe745c46842dc16945cf36686227536decd2302c372be86da37faca68"
-  "cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.8.90-archive.tar.xz:0740e9e01e4f15e17c5ab8d68bba4f8ec0eb6b84edccba4ac45112d2d2174e4b"
-  "libcublas/linux-x86_64/libcublas-linux-x86_64-12.8.4.1-archive.tar.xz:21718957c2cf000bacd69d36c95708a2319199e39e056f8b4f0f68e3b9f323bb"
+  "cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-13.4.92-archive.tar.xz:60998f40cc9df5826b2a846e2dcc328133fbc5ef539398ce0a21cf5dcac7193d"
+  "cuda_crt/linux-x86_64/cuda_crt-linux-x86_64-13.4.92-archive.tar.xz:c969e61ded12dbf0cf20ace72867f1622ec0e8ea1e1d305e27761012025f7aaa"
+  "libnvvm/linux-x86_64/libnvvm-linux-x86_64-13.4.92-archive.tar.xz:0e619cf3d5b27f7c812665599ca9761fc296e56129b24a85d822a5d8a1a3bd75"
+  "cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.4.92-archive.tar.xz:0ac5dbc538d04e9983bc493b410cce4b459e1ee9f5f6654b6464ef7b3e14a8b5"
+  "cccl/linux-x86_64/cccl-linux-x86_64-13.3.4.3.1-archive.tar.xz:6b7516074f42f80dd3feb9c11318c8e1c5ab56cdd9f18fff4c5ace2e7e0a8209"
+  "libcublas/linux-x86_64/libcublas-linux-x86_64-13.8.0.4-archive.tar.xz:bd6ffcce561672da6abb928214a6694f392741e7d1e2d7dfde0da4bd651706b6"
 )
 
-# Pinned SHA-256 of extracted compiler executables from cuda_nvcc 12.8.93 above,
+# Pinned SHA-256 of extracted compiler executables from cuda_nvcc + libnvvm 13.4.92 above,
 # verified on every cache hit so a tampered cache keeping only the stamp file is rejected.
 PINNED_BINS=(
-  "bin/nvcc:59e4e55f9a38b78c590df1e28a69dad91052958f18a03868ca4a547c043fbba7"
-  "bin/ptxas:c960a4f238b17d5c5d3c01ad2bbc1ebd2c5aecc459cb4d223bff10b45f9b8fca"
-  "bin/cudafe++:55e0cf419d081730daf98bc94d8d32513fd8be78c5fb3adb0677c9bed1940a1e"
-  "nvvm/bin/cicc:411f568b8acb34a4d03285b554fa6c839956c47eba182290914c8576fa9eef66"
+  "bin/nvcc:b6c72825585cb3d64d8cead9b43c165afed0f0f672319416261a0df76e6d600c"
+  "bin/ptxas:6f6a701573ac9f5c2409708b3b700cb9b2a0f11b13c20468153c13b597b2d6d3"
+  "bin/cudafe++:073ddcc393ccf3f161687dce87f1d72d8e562f1758f67543ca37420ae43d9fe7"
+  "nvvm/bin/cicc:09e8985466f43a5b9bb4db2fe41076da8a1a3dda380eec937eb65e7ef2e44863"
 )
 
 sha256_file() {
