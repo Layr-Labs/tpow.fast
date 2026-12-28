@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Keep the eight weight sectors of a closing panel on one page, 2026-12-28 UTC
+
+[Use a constant pitch between weight sectors with one measured label for the whole panel](closepitch.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2864.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
