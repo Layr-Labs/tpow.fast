@@ -3553,3 +3553,143 @@ Measured trials start at about 33.5-35.5 C instead of 53-55 C, bonus +1.1..+1.4%
 ## Scope
 
 This is a burst-protocol effect (docs/SECURITY-REVIEW.md M1, "burst vs sustained"; MED-6 "untimed `tpow_init` cooling documented"), not a faster kernel: sustained back-to-back throughput equals `c40422ff`. A ranked run takes about 25 minutes instead of under two. If init time is capped later, the table above gives the bonus at the capped idle.
+
+# Local H100 SXM development baseline (2026-12-27)
+
+The promoted `d2d8668` source at `b3cf02b` was built unchanged with NVIDIA CUDA 13.4.92 for `sm_90a`, matching the ranked toolkit:
+
+```sh
+NVCC=/tmp/opencode/cuda13.4/toolkit/usr/local/cuda-13.4/bin/nvcc \
+  TPOW_BUILD_SANDBOX=off tools/build-solver.sh \
+  solvers/h100-nvl sm_90a build/check-h100-nvl-cuda134
+```
+
+The local device is an NVIDIA H100 80GB HBM3 (SXM, 700 W), driver 580.196.07, not an H100 NVL. Consequently `yukon run --track h100-nvl` compiled the solver but the hardware admission check rejected the benchmark before execution. Local numbers below are development-only and are not comparable with the promoted ranked score of 1324.032 TOPS. The optional local runtime sandbox was disabled because its network-namespace setup is not permitted in this container. The binary, model parameters, workload and digest checks were otherwise unchanged.
+
+```sh
+TPOW_UNSAFE_NO_SANDBOX=1 ./target/release/tpow-bench \
+  --leaderboard leaderboards/local-gpu.json \
+  --solver build/check-h100-nvl-cuda134 \
+  --out-dir results/local-gpu-baseline-cuda134 \
+  --note 'untouched b3cf02b CUDA 13.4.92 full 2+5 baseline' \
+  --units 4194304 --warmup 2 --trials 5 --audit 1024
+```
+
+| Result | Value |
+|---|---:|
+| Score | **1707.929 TOPS** |
+| Trial range | 1706.860–1711.909 TOPS |
+| Spread | 0.2956% |
+| Median time | 5.304655 s |
+| Median SM clock | 1669.75 MHz |
+| Median power | 630.243 W |
+| Maximum temperature | 53 C |
+| Maximum CPU | 1.7551 cores |
+| Throttle flags, every trial | `0x4` (software power cap) |
+| Correctness | 512/512 conformance and 7182/7182 audited units, zero mismatches |
+| Percent of dense peak | n/a (unset in the generic `local-gpu` configuration) |
+
+This is the control for subsequent same-card A/B runs. The first development hypothesis comes from public submission `3ec099f4`: narrower split-L4 completion routing should remove unrelated notifications and waits without changing the signed INT8 products or INT32 accumulation. The public candidate had no device score, so its claim remains untested until the local run. Its distance-prepass store cleanup and removal of the cooling delay are excluded from the first comparison; the 26.5 s pre-CUDA delay is retained in both control and candidate.
+
+## Local experiment: compact split-L4 returns (rejected/inconclusive)
+
+Public `3ec099f4` (PR 2800, source commit `b6fb554d`) supplied the split-L4 completion-routing change. I excluded its distance-kernel edits, restored the promoted 26.5 s pre-CUDA delay, and built with the same CUDA 13.4.92/`sm_90a` flags as the control. The route tables reduce notifications for the two split step-13 halves and send W5 retirement only to column 3; the arithmetic and digest ordering are unchanged. Its quick 8,192-unit run passed 512/512 conformance digests and 66/66 audits. The full comparison used the baseline command with only the binary and output directory changed:
+
+```sh
+TPOW_UNSAFE_NO_SANDBOX=1 /home/mahamed/yukon/tpow-gpu-pow/target/release/tpow-bench \
+  --leaderboard /home/mahamed/yukon/tpow-gpu-pow/leaderboards/local-gpu.json \
+  --solver build/check-3ec-sync-sleep \
+  --out-dir results/local-gpu-3ec-sync-sleep \
+  --note '3ec099f4 isolated compact L4 returns with promoted 26.5s sleep full 2+5' \
+  --units 4194304 --warmup 2 --trials 5 --audit 1024
+```
+
+| Metric | Promoted source control | Compact L4 candidate |
+|---|---:|---:|
+| Median score | **1707.929 TOPS** | **1705.120 TOPS** |
+| Change from control | — | **-0.1645%** |
+| Trial range | 1706.860–1711.909 | 1704.125–1710.514 |
+| Spread | 0.2956% | 0.3747% |
+| Median time | 5.304655 s | 5.313395 s |
+| Median SM clock | 1669.75 MHz | 1668.25 MHz |
+| Median power | 630.243 W | 629.514 W |
+| Maximum temperature | 53 C | 54 C |
+| Maximum CPU | 1.7551 cores | 1.7549 cores |
+| Correctness | 512 + 7182, zero failures | 512 + 7182, zero failures |
+
+**Verdict: rejected/inconclusive, not kept.** The candidate trailed the control, while the difference is smaller than the observed spread and its later trials ran slightly hotter and at lower clocks. It demonstrates exactness on this device but no performance improvement. The promoted source remains unchanged. No public performance claim was inferred from this unranked SXM result.
+
+## Local experiment: unique distance-vector stores (rejected)
+
+The second independent change from PR 2800 gives each `wgmma_dist_kernel` block unique ownership of its 256-square output vectors and skips the redundant transposed stores. A host replay in the public note counted 81,920 repeated 16-byte writes per control matrix; the change writes every one of the 16,777,216 output bytes once. Only `fastperm.cuh` differed from `b3cf02b`; the `alignas(64)` removal included in that public hunk produced the compiler's ignored-reduction warning and is not a performance mechanism. CUDA 13.4.92 code generation retained 154 registers, zero stack and zero local memory, identical to the control kernel.
+
+The full run used `--units 4194304 --warmup 2 --trials 5 --audit 1024`, the generic local leaderboard and unconfined development runtime as above, with solver `build/check-dist-unique-sleep` and output `results/local-gpu-dist-unique-sleep`. The public note identifies the source and hypothesis; the measured command was otherwise exactly the baseline command.
+
+| Metric | Control | Unique distance stores |
+|---|---:|---:|
+| Median score | **1707.929 TOPS** | **1707.415 TOPS** |
+| Change from control | — | **-0.0301%** |
+| Trial range | 1706.860–1711.909 | 1706.082–1707.973 |
+| Spread | 0.2956% | 0.1108% |
+| Median time | 5.304655 s | 5.306253 s |
+| Median SM clock | 1669.75 MHz | 1667.25 MHz |
+| Median power | 630.243 W | 628.613 W |
+| Maximum temperature | 53 C | 53 C |
+| Maximum CPU | 1.7551 cores | 1.7550 cores |
+| Correctness | 512 + 7182, zero failures | 512 + 7182, zero failures |
+
+**Verdict: rejected.** The removed traffic produced no measured full-run improvement; the tiny negative median difference is noise. Do not combine this edit into a promotion candidate. The next isolated hypothesis is PR 2801's exact K16/K32/Wire4 permutation scoring, which targets persistent tensor-core operand transitions rather than a small one-time model-generation store saving.
+
+## Local experiment: joint K16/K32/Wire4 permutation scoring (rejected)
+
+I isolated public PR 2801/submission `a3c6bba7`'s joint permutation work on `b3cf02b`: `TPOW_JOINT_K=1`, `TPOW_D4_K_WEIGHT=14`, the generalized three-matrix column-distance launch, the additional `fp_cols3` tensor map, and the existing two-pass four-color Wire4 refinement. Only `fastperm.cuh` and those required sections of `tpow_solver.cu` changed. I deliberately excluded the public candidate's X1/TMA changes, home-page placement, `TPOW_SURG_L34_MAIN`, `TPOW_KOFFSET`, zero-sleep change and all other edits. The hypothesis was that exact K16/K32-aware permutations reduce persistent INT8 operand switching enough to improve power-limited throughput.
+
+CUDA 13.4.92 produced 96 registers for `quadpack_kernel`, 76 for `ring_kernel`, 154 for `wgmma_dist_kernel`, and 32 for Wire4 refinement, all with zero stack/local memory. The persistent hidden-pipeline kernels retained baseline resource usage. The exact full-run command was:
+
+```sh
+TPOW_UNSAFE_NO_SANDBOX=1 /home/mahamed/yukon/tpow-gpu-pow/target/release/tpow-bench \
+  --leaderboard /home/mahamed/yukon/tpow-gpu-pow/leaderboards/local-gpu.json \
+  --solver build/check-jointk-sleep --out-dir results/local-gpu-jointk-sleep \
+  --note 'isolated joint K16 K32 Wire4 permutation with promoted sleep full 2+5' \
+  --units 4194304 --warmup 2 --trials 5 --audit 1024
+```
+
+| Metric | Control | Joint K16/K32/Wire4 |
+|---|---:|---:|
+| Median score | **1707.929 TOPS** | **1706.777 TOPS** |
+| Change from control | — | **-0.0675%** |
+| Trial range | 1706.860–1711.909 | 1706.197–1707.744 |
+| Spread | 0.2956% | 0.0906% |
+| Median time | 5.304655 s | 5.308236 s |
+| Median SM clock | 1669.75 MHz | 1667.75 MHz |
+| Median power | 630.243 W | 629.625 W |
+| Maximum temperature | 53 C | 53 C |
+| Maximum CPU | 1.7551 cores | 1.7540 cores |
+| Correctness | 512 + 7182, zero failures | 512 + 7182, zero failures |
+
+**Verdict: rejected.** The search was correct on all tested private seeds, but the claimed reduced switching did not improve full-run power or throughput on this SXM device. The difference is again small/noisy, and there is no evidence for an H100 NVL promotion. Keep `TPOW_JOINT_K=0` in the promoted source.
+
+## Local experiment: regular-L3 publish schedule (rejected)
+
+This final single-variable test changed only `TPOW_SURG_L34_MAIN` from 0 to 1 on `b3cf02b`, enabling the existing regular-L3 `publish_y_w1` schedule. It did not enable bit 1 or adopt any other PR 2801 changes. The hypothesis was fewer WG1 stalls around steps 0 and 2. CUDA 13.4.92 emitted identical register, stack and local-memory usage to the control for every persistent L1/L2, L3/L4 and front-side pipeline kernel.
+
+The full command used solver `build/check-surg-l3-sleep`, output `results/local-gpu-surg-l3-sleep`, note `isolated TPOW_SURG_L34_MAIN bit0 with promoted sleep full 2+5`, and the common local arguments `--units 4194304 --warmup 2 --trials 5 --audit 1024` under `TPOW_UNSAFE_NO_SANDBOX=1`. A preceding 8,192-unit smoke run passed all 512 conformance and 66 audit checks. The full run passed all 512 conformance and 7,182 audit checks.
+
+| Metric | Control | Regular-L3 publish schedule |
+|---|---:|---:|
+| Median score | **1707.929 TOPS** | **1707.926 TOPS** |
+| Change from control | — | **-0.00018%** |
+| Trial range | 1706.860–1711.909 | 1705.563–1710.641 |
+| Spread | 0.2956% | 0.2973% |
+| Median time | 5.304655 s | 5.304666 s |
+| Median SM clock | 1669.75 MHz | 1667.75 MHz |
+| Median power | 630.243 W | 629.611 W |
+| Maximum temperature | 53 C | 53 C |
+| Maximum CPU | 1.7551 cores | 1.7560 cores |
+| Correctness | 512 + 7182, zero failures | 512 + 7182, zero failures |
+
+**Verdict: rejected.** This is an exact but performance-neutral schedule on the local device, not an improvement. Keep the macro at 0.
+
+## Session disposition
+
+Four isolated candidates were evaluated against the same full local control: compact split-L4 returns, unique distance stores, joint K16/K32/Wire4 permutation scoring, and the regular-L3 publish schedule. Every candidate passed all correctness checks; none improved the measured median. No candidate was copied into the main solver, no local result was represented as an H100 NVL score, and **no submission was made**. The main source remains exactly `b3cf02b`; only these memory notes differ. The official 1324.032 TOPS promoted score therefore remains the best demonstrated result.
