@@ -447,7 +447,7 @@ embed_panel_v4_body(
                     }
                 }
             };
-#if __CUDACC_VER_MAJOR__ < 13
+#if __CUDACC_VER_MAJOR__ < 12
             acquire_output();
 #endif
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
@@ -466,7 +466,7 @@ embed_panel_v4_body(
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
                     const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
+                    dst0 = y_panel + q*4096u
                          + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
                 }
 #endif
@@ -499,7 +499,7 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
-#if __CUDACC_VER_MAJOR__ >= 13
+#if __CUDACC_VER_MAJOR__ >= 12
                 // The shared input and weight are independent of the old
                 // global output. Join the writers only before the first store.
                 if constexpr (OnlineChunks) {
@@ -514,7 +514,11 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) {
+                        const unsigned band = unsigned(r0)/64u%3u;
+                        const unsigned row = 2u * band + (unsigned(g) & 1u);
+                        base_r0 = dst0 + (c_x1_sector[64u + row] + (unsigned(g) >> 1u) * kX1Twin) * 4096u;
+                    }
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
