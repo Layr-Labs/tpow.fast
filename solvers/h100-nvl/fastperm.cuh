@@ -129,7 +129,8 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
         { const int y = e >> 4, x = (e & 15) * 16;
           *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
         { const int y = e / 12, x = (e % 12) * 16;
-          *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
+          if (blockIdx.x != 0 || y >= 192)
+            *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
     }
     if constexpr (CL > 1) { asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 #endif
