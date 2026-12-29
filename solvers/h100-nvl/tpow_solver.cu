@@ -8951,6 +8951,28 @@ int make_model_back_fast(cudaStream_t st) {
     tpow_fast::ring_kernel<<<dim3(32, 4), 512, sizeof(tpow_fast::RingShared), st>>>(
         S.dist, gs, ws->q_verts, ws->q_pi, ws->pot, ws->ch_first, S.perm, nullptr);
     CK(cudaGetLastError());
+    // Compute W2..W4 column distances into S.dist[4..6] (reusing S.layers[2].w before repack)
+    // and run 4-color S_4 physical-wire refinement (K32/K16/K8/K4 + row cycle/links).
+    {
+        constexpr size_t kMatrix = 4096ull * 4096ull;
+        int8_t* columns = S.layers[2].w;
+        uint16_t* ones  = S.row_popc + 4u * 4096u;
+        uint8_t* col_costs = S.dist + 4ull * kMatrix;
+        tpow_parc4::column_rows<<<dim3(128, 3), 256, 0, st>>>(S.raw_w + kMatrix, columns, ones);
+        CK(cudaGetLastError());
+        tpow_parc4::bmma_dist_128x128_and_4096<<<dim3(528, 3), 256, tpow_parc4::kBmma128AndSmem, st>>>(
+            columns, col_costs, ones);
+        CK(cudaGetLastError());
+        for (unsigned pass = 0u; pass < 2u; ++pass) {
+            for (unsigned color = 0u; color < 4u; ++color) {
+                tpow_parc4::refine_wire_4color_kernel<
+                    unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
+                    unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>
+                    <<<dim3(32, 4u), 256, 0, st>>>(S.dist, col_costs, S.perm, color);
+                CK(cudaGetLastError());
+            }
+        }
+    }
     CK(cudaStreamWaitEvent(st, S.fp_p0, 0));
     TPOW_REPACK_KERNEL<<<dim3(TPOW_REPACK_BLOCKS, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, S.perm_w0,
