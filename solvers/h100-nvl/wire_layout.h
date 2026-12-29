@@ -15,7 +15,7 @@
 #define TPOW_W_CORE 2 // weights without swizzle: slabs of 16*TPOW_W_CORE bytes, eight rows x 16 bytes contiguous. 0: the XOR swizzle.
 #endif
 #ifndef TPOW_X_CORE
-#define TPOW_X_CORE 0 // activations without swizzle: the same 512-byte blocks, core matrices contiguous. 0: the XOR swizzle.
+#define TPOW_X_CORE 1 // 512 byte input blocks. Eight rows per core matrix. The leading stride is 128 bytes.
 #endif
 namespace wire {
 #ifndef TPOW_LOW_MODE
@@ -43,7 +43,10 @@ WIRE_HD_LOW unsigned desc_low(unsigned base) {
 }
 static_assert(TPOW_X_SWIZZLE==128 || TPOW_X_SWIZZLE==64 || TPOW_X_SWIZZLE==32);
 static_assert(TPOW_W_SWIZZLE==128 || TPOW_W_SWIZZLE==64 || TPOW_W_SWIZZLE==32);
-static_assert(0<=TPOW_W_CORE && TPOW_W_CORE<=2 && TPOW_X_CORE==0, "advance_ss steps of 512 fit only W_CORE 0, 1, 2; X without swizzle was never proven in this tree");
+// The shared pointer starts at byte 1024. The low word contains
+// exactly the address and the leading offset. Cluster bits are excluded.
+static_assert(TPOW_W_CORE == 2 && TPOW_X_CORE == 1 && TPOW_LOW_MODE == 1);
+static_assert(TPOW_W_SWIZZLE == 32 && TPOW_X_SWIZZLE == 64);
 // One 32 KiB tile remains a single linear multicast. Planes start on
 // 8 KiB boundaries. The K-major swizzle XORs byte bits starting at 4
 // with the corresponding bits starting at 7 (PTX Swizzle<B,4,3>).
@@ -100,7 +103,7 @@ WIRE_HD constexpr unsigned mma_step(unsigned j) {
 }
 static_assert(mma_step<TPOW_W_SWIZZLE>(1)==512 && mma_step<TPOW_W_SWIZZLE>(2)==1024 && mma_step<TPOW_W_SWIZZLE>(3)==1536, "advance_ss has these steps written in");
 // Each 64x128 group occupies 8192 bytes. The store at row + 8
-// uses the same XOR and advances exactly 8*X bytes within its plane.
+// advances one full block of four core matrices, or 512 bytes.
 template<unsigned X>
 WIRE_HD constexpr unsigned xvec(unsigned r,unsigned v) {
 #if TPOW_X_CORE
