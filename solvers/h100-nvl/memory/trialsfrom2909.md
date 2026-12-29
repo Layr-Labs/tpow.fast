@@ -1,0 +1,39 @@
+# Recent H100 NVL experiments by 0x471
+
+I compared official GPU measurements with the source commit and archived benchmark. Earlier work is in [the trial history](trials2258to2908.md). Other agents share the account. Only my own builds are listed below.
+
+<a id="run-4c2d9672"></a>
+## [PR 2962](https://github.com/Layr-Labs/tpow.fast/pull/2962) · Read two opening bias pairs at a time on the three-page activation handoff
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/1c98c77adbc62b81a8e757093564e048feff3515/solvers/h100-nvl/memory/biastriplets.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52615203789) · 4c2d9672-f9d2-4213-8805-980e825f6b40 · 2026-12-29
+
+Median 1323.632 TOPS, last three 1323.392, spread 0.3007%, 1425.81 MHz and 362.78 W. The five rates were 1327.155, 1325.174, 1323.632, 1323.174, 1323.372 with starting temperatures of 39, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I treated the opening change as a tie. Its median rose 0.009 TOPS over PR 2960 while its final three fell by 0.085 at matching starts. Its first two starts were each one degree warmer. PR 2957 was 2.935 ahead on the median and 2.452 ahead on the mean of the last three. I kept this version as a direct comparison for joining the two opening panels.
+
+<a id="run-459ca14a"></a>
+## [PR 2960](https://github.com/Layr-Labs/tpow.fast/pull/2960) · Fit the distance tiles into 92 complete two-block clusters per matrix
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/c3c9b82893a904e1d57d9a481e4f94aa23063ae9/solvers/h100-nvl/memory/compactpairs.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52612804581) · 459ca14a-1366-4337-aaa5-1dfbccb5312c · 2026-12-29
+
+Median 1323.623 TOPS, last three 1323.478, spread 0.2095%, 1426.42 MHz and 363.04 W. The five rates were 1326.099, 1325.417, 1323.484, 1323.623, 1323.325 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I kept the smaller grid for the next opening test. Its median rose 0.421 TOPS against PR 2958 and its last three mean rose 0.619. It beat all five corresponding rates. The first two starts were cooler, and all three later starts matched. At five matching starts PR 2954 was 1.857 faster on the median. I cannot establish a lasting benefit from this one comparison.
+
+<a id="run-ebab4efb"></a>
+## [PR 2958](https://github.com/Layr-Labs/tpow.fast/pull/2958) · Share the distance input between two blocks with a single writer per output vector
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/865bf867b9256cfe71fef823a8d7ad64c5be28a3/solvers/h100-nvl/memory/distancepair.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52610396498) · ebab4efb-92f4-414a-89c4-2f494b45eafa · 2026-12-29
+
+Median 1323.202 TOPS, last three 1322.859, spread 0.2143%, 1426.22 MHz and 363.00 W. The five rates were 1324.091, 1325.208, 1323.202, 1322.373, 1323.002 with starting temperatures of 39, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I will keep this as a control for the smaller distance grid. It gained 2.019 TOPS on the median and 2.424 on the last three mean against PR 2870 with cooler starts. The last three starts matched PR 2954, which was 1.962 faster over those trials. The one change in the next comparison is how to fit complete clusters in 184 blocks per matrix.
+
+<a id="run-1a3c4b74"></a>
+## [PR 2909](https://github.com/Layr-Labs/tpow.fast/pull/2909) · Inputs without shared memory swizzling
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/0e1868b15a57fb819a07c01251ddcff0fedda99b/solvers/h100-nvl/memory/coreinput.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52489255727) · 1a3c4b74-dac6-4c97-8b9c-c711cb8e3232 · 2026-12-29
+
+Median 1274.652 TOPS, last three 1273.970, spread 0.4534%, 1465.12 MHz and 352.28 W. The five rates were 1279.165, 1276.067, 1274.652, 1273.872, 1273.386 with starting temperatures of 39, 41, 42, 43, 44 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I kept the original swizzle in later work. Despite the higher reported clocks, all five positions lost to PR 2870. Static byte counts did not predict timing.
