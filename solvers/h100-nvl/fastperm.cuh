@@ -736,26 +736,47 @@ ring_kernel(const uint8_t* __restrict__ dist4, uint8_t* __restrict__ gs, const u
     }
     group_barrier();
     if (c == 0) {
+        __shared__ int32_t lap_u[33], lap_v[33], lap_minv[33];
+        __shared__ int8_t  lap_p[33], lap_way[33], lap_used[33];
         #pragma unroll
         for (int m = 0; m < 2; ++m) { const int i = tid + 512 * m; uint32_t v; asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(close + i) : "memory"); S.mat[i >> 5][i & 31] = v; }
         __syncthreads();
-        // Cheapest pair first. Warp w holds rings w and w + 16 in registers, lane = quad.
-        const uint32_t v0 = S.mat[warp][lane], v1 = S.mat[warp + 16][lane];
-        uint32_t ui = 0, uj = 0;
-        #pragma unroll 1
-        for (int it = 0; it < 32; ++it) {
-            uint32_t k = ~0u;
-            if (!((uj >> lane) & 1u)) {
-                if (!((ui >> warp) & 1u)) k = ((v0 >> 3) << 10) | uint32_t(warp << 5) | uint32_t(lane);
-                if (!((ui >> (warp + 16)) & 1u)) k = min(k, ((v1 >> 3) << 10) | uint32_t((warp + 16) << 5) | uint32_t(lane));
+        // Exact 32x32 Hungarian LAP (replaces greedy cheapest-pair-first with zero extra global loads).
+        if (tid == 0) {
+            constexpr int N = 32;
+            for (int i = 0; i <= N; ++i) { lap_u[i] = 0; lap_v[i] = 0; lap_p[i] = 0; lap_way[i] = 0; }
+            for (int i = 1; i <= N; ++i) {
+                lap_p[0] = int8_t(i);
+                int j0 = 0;
+                for (int j = 0; j <= N; ++j) { lap_minv[j] = 0x3fffffff; lap_used[j] = 0; }
+                do {
+                    lap_used[j0] = 1;
+                    int i0 = lap_p[j0], delta = 0x3fffffff, j1 = 0;
+                    for (int j = 1; j <= N; ++j) {
+                        if (!lap_used[j]) {
+                            int cur = int(S.mat[i0 - 1][j - 1] >> 3) - lap_u[i0] - lap_v[j];
+                            if (cur < lap_minv[j]) { lap_minv[j] = cur; lap_way[j] = int8_t(j0); }
+                            if (lap_minv[j] < delta) { delta = lap_minv[j]; j1 = j; }
+                        }
+                    }
+                    for (int j = 0; j <= N; ++j) {
+                        if (lap_used[j]) { lap_u[lap_p[j]] += delta; lap_v[j] -= delta; }
+                        else { lap_minv[j] -= delta; }
+                    }
+                    j0 = j1;
+                } while (lap_p[j0] != 0);
+                do {
+                    int j1 = lap_way[j0];
+                    lap_p[j0] = lap_p[j1];
+                    j0 = j1;
+                } while (j0 != 0);
             }
-            k = __reduce_min_sync(~0u, k);
-            if (lane == 0) S.wtop[warp][it & 1] = k;
-            __syncthreads();
-            k = __reduce_min_sync(~0u, S.wtop[lane & 15][it & 1]);
-            const int ring = (k >> 5) & 31, quad = k & 31;
-            ui |= 1u << ring; uj |= 1u << quad;
-            if (tid == ring) put(ring, 16, S.qv[S.rq[quad]], int(S.mat[ring][quad] & 7u), 0, false);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int quad = tid;
+            const int ring = int(lap_p[quad + 1]) - 1;
+            put(ring, 16, S.qv[S.rq[quad]], int(S.mat[ring][quad] & 7u), 0, false);
         }
     }
     stamp();
