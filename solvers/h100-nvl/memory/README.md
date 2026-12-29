@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## One observing warp per group on the third layer, 2026-12-29 UTC
+
+[Use three warps to observe the third layer data and join each 128 thread group](thirdpoll.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2906.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
