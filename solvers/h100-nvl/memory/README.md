@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Return to six activation handles with a guarded four-block distance grid, 2026-12-29 UTC
+
+[Combine four-block distance sharing and the unrolled opening on the six-handle layout](sixandfour.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
