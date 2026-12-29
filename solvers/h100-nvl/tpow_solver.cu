@@ -71,6 +71,9 @@
 #ifndef TPOW_Y1_HOME
 #define TPOW_Y1_HOME 1
 #endif
+#ifndef TPOW_Y1_FLIP
+#define TPOW_Y1_FLIP 1
+#endif
 #ifndef TPOW_Y1_WIDE
 #define TPOW_Y1_WIDE 0
 #endif
@@ -2564,6 +2567,19 @@ __device__ __forceinline__ unsigned home_cta(unsigned panel, unsigned q) {
 __device__ __forceinline__ unsigned home_line_at(unsigned cta, unsigned strip) {
     return (cta + ((strip & 1u) << 13)) ^ (((c_home_bits[strip >> 6] >> ((strip >> 1) & 31u)) & 1u) << 5);
 }
+// Y3 ring in the opposite L2 parity of the first strip-pair pages: disjoint
+// 4 KiB blocks, near uGPU_A (the L4 reader) instead of uGPU_B (the X3 home).
+__device__ __forceinline__ unsigned y3_home_line(unsigned strip, unsigned panel, unsigned q) {
+    const unsigned off = ((panel & 1u) << 7) | ((panel & 2u) << 5) | ((panel >> 2) << 8) | (q << 11) | ((strip & 1u) << 13);
+    const unsigned bit = (unsigned(__popc(off & ((TPOW_HOME_MASK & ~0x1000u) >> 7)))
+                          + ((c_home_bits[strip >> 6] >> ((strip >> 1) & 31u)) & 1u)
+                          + 1u + TPOW_HOME_FLIP) & 1u;
+    return off | (bit << 5);
+}
+__device__ __forceinline__ unsigned y3_home_line_at(unsigned cta, unsigned strip) {
+    return (cta + ((strip & 1u) << 13))
+         ^ (((((c_home_bits[strip >> 6] >> ((strip >> 1) & 31u)) & 1u) ^ 1u)) << 5);
+}
 struct XHomeMaps { alignas(128) CUtensorMap m[2]; };
 bool encode_x_home(CUtensorMap* out, int8_t* src, size_t bytes, unsigned blocks) {
     void* fn = nullptr;
@@ -2717,9 +2733,9 @@ __device__ __forceinline__ void post_h4_hi(unsigned base, unsigned meta, unsigne
         uint64_t pol;
         asm(TPOW_POLICY(TPOW_HX4) : "=l"(pol));
 #if TPOW_X_TMA128
-        const unsigned byte_off = y3_regular_base(row, it) + act_offset_tile(panel, row & 1u)
-                                + (slot >> 1u) * kActStride + delta;
-        load_x_half_tma(x_ring, byte_off / kXLine, dst, bar, xmask, pol);
+        const unsigned line = y3_home_line(it & 1u, panel + (slot >> 1u), row)
+                            + (slot & 1u) * unsigned(3u * kHomeStride / 128u);
+        load_x_home(x_ring, line, dst, bar, xmask, pol);
 #else
         const int8_t* src = c_pipe.ring_main + y3_regular_base(row, it)
                           + act_offset_tile(panel, row & 1u) + (slot >> 1u) * kActStride + delta;
@@ -2840,9 +2856,9 @@ __device__ __forceinline__ void post_retained_h4_t1(unsigned stage, unsigned til
     uint64_t pol;
     asm(TPOW_POLICY(TPOW_HX4) : "=l"(pol));
 #if TPOW_X_TMA128
-    const unsigned byte_off = y3_regular_base(rq, it) + act_offset_tile(panel, rq & 1u)
-                            + (col >> 1u) * kActStride + delta;
-    load_x_half_tma(x_ring, byte_off / kXLine, dst, bar, mask, pol);
+    const unsigned line = y3_home_line(it & 1u, panel + (col >> 1u), rq)
+                        + (col & 1u) * unsigned(3u * kHomeStride / 128u);
+    load_x_home(x_ring, line, dst, bar, mask, pol);
 #else
     const int8_t* src = c_pipe.ring_main + y3_regular_base(rq, it)
                       + act_offset_tile(panel, rq & 1u) + (col >> 1u) * kActStride + delta;
@@ -2881,8 +2897,8 @@ __device__ __forceinline__ void post_x1_early(unsigned base, unsigned meta, unsi
     uint64_t pol;
     asm(TPOW_POLICY(TPOW_HX4) : "=l"(pol));
 #if TPOW_X_TMA128
-    const unsigned byte_off = y3_regular_base(row, it + 1u) + act_offset_tile(panel, row & 1u) + slice;
-    load_x_half_tma(x_ring, byte_off / kXLine, dst, fast, xmask, pol);
+    const unsigned line = y3_home_line((it + 1u) & 1u, panel, row) + unsigned(3u * kHomeStride / 128u);
+    load_x_home(x_ring, line, dst, fast, xmask, pol);
 #else
     const int8_t* src = c_pipe.ring_main + y3_regular_base(row, it + 1u) + act_offset_tile(panel, row & 1u) + slice;
     asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster.L2::cache_hint "
@@ -2948,9 +2964,9 @@ __device__ __forceinline__ void post_x1_part(unsigned base, unsigned meta, unsig
     uint64_t pol;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
 #if TPOW_X_TMA128
-    const unsigned byte_off = y3_regular_base(row, it) + act_offset_tile(panel, row & 1u)
-                            + half * kActStride + delta;
-    load_x_half_tma(x_ring, byte_off / kXLine, dst, bar, xmask, pol);
+    const unsigned line = y3_home_line(it & 1u, panel + half, row)
+                        + (delta ? 1u : 0u) * unsigned(3u * kHomeStride / 128u);
+    load_x_home(x_ring, line, dst, bar, xmask, pol);
 #else
     const int8_t* src = c_pipe.ring_main + y3_regular_base(row, it)
                       + act_offset_tile(panel, row & 1u) + half * kActStride + delta;
@@ -5377,6 +5393,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
 #endif
 
             constexpr bool kY3Slm = (TPOW_Y3_SLM != 0) && (M == 4 || Regular == 1);
+            const unsigned y3_fix = home_cta(((cta_meta >> 4) & 15u) * 2u, (cta_meta >> 2) & 3u);
             uint4 hv;
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
             uint32_t l3_head_off = 0u;
@@ -5546,18 +5563,28 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 const bool is_sup_e = (Regular >= 0) ? (Regular == 0) : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false);
                 const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
                 const unsigned col_e = is_sup_e ? supplemental_col(iter, fc_e) : fc_e;
-                int8_t* y_base_e = kY3Slm ? y_pre : (c_pipe.ring_main + (is_sup_e ? kPipeRingMainBytes : y3_regular_base(rq_e, iter)));
-                const unsigned y_row_e = is_sup_e ? ((iter >> 3) & 1u) : (rq_e & 1u);
+                constexpr bool kY3Home = (Regular != 0);
+                int8_t* y_base_e;
+                unsigned y_row_e;
+                if constexpr (kY3Home) {
+                    y_base_e = c_pipe.act0 + size_t(y3_home_line_at(y3_fix, iter & 1u)) * 128u + kHomeStride / 2u;
+                    y_row_e = rq_e;
+                } else {
+                    y_base_e = kY3Slm ? y_pre : (c_pipe.ring_main + kPipeRingMainBytes);
+                    y_row_e = (iter >> 3) & 1u;
+                }
                 uint64_t epi_pol3 = 0ull;
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
                 } else {
-                    epilogue<true, false, kUseGprKoffH0, kFirstBiasPairsL3, (TPOW_Y3_EN_PURE != 0), 2, kAltMid || (TPOW_JIT_ZERO && kRouted && !TPOW_UA_HEAD_RING), false, kY3Slm,
+                    epilogue<true, false, kUseGprKoffH0, kFirstBiasPairsL3, (TPOW_Y3_EN_PURE != 0), 2, kAltMid || (TPOW_JIT_ZERO && kRouted && !TPOW_UA_HEAD_RING), kY3Home, kY3Slm,
                              (kRouted && __CUDACC_VER_MAJOR__ >= 13) ? 3 : 1, kPeelL3 ? TPOW_EARLY_L3 : 0, kPeelL3 ? TPOW_PAUSE_L3 : 0>(
                         c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
                         first_bias, next, epi_pol3, rkoff, base + kHeadBarOffset + 16);
@@ -5683,8 +5710,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                             asm(TPOW_POLICY(TPOW_HX4) : "=l"(pol_ef));
 #if TPOW_X_TMA128
                             if constexpr (kRouted) {
-                                const unsigned byte_off = y3_regular_base(rq, it) + act_offset_tile(tx.panel, x_row_t) + x_src_off_c;
-                                load_x_half_tma(x_ring, byte_off / kXLine, dst + x_dst_off_c, bar, x_mask_route, pol_ef);
+                                const unsigned line = y3_home_line(it & 1u, tx.panel + c_c / kPerPanel, rq)
+                                                    + (c_c % kPerPanel) * unsigned(3u * kHomeStride / 128u);
+                                load_x_home(x_pages, line, dst + x_dst_off_c, bar, x_mask_route, pol_ef);
                             } else
 #endif
                             {
@@ -5826,18 +5854,18 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
 #endif
 
 #if TPOW_BACK_NVL5D && TPOW_X_TMA128
-#define TPOW_L4_H4HI_EXTRA_ARGS , bweights, x_ring
+#define TPOW_L4_H4HI_EXTRA_ARGS , bweights, x_pages
 #elif TPOW_BACK_NVL5D
 #define TPOW_L4_H4HI_EXTRA_ARGS , bweights
 #elif TPOW_X_TMA128
-#define TPOW_L4_H4HI_EXTRA_ARGS , x_ring
+#define TPOW_L4_H4HI_EXTRA_ARGS , x_pages
 #else
 #define TPOW_L4_H4HI_EXTRA_ARGS
 #endif
                 // L4 stage macro and split final visit adapted from dadon 39498f23.
                 // Keep all 16 projection reductions local to this visit.
 #if TPOW_X_TMA128
-#define TPOW_L4_RING_ARG , x_ring
+#define TPOW_L4_RING_ARG , x_pages
 #else
 #define TPOW_L4_RING_ARG
 #endif
@@ -6184,7 +6212,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     base + kHeadBarOffset, iter & 1, wg, first_bias, next,
                     release, elected, epi_pol4, rkoff, iter + 1u < my_steps_l4
 #if TPOW_X_TMA128
-                    , x_ring
+                    , x_pages
 #endif
                     , [&]() { issue_l4(iter + 1u, 1u); }
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
@@ -10969,7 +10997,7 @@ void discover_ugpu_cluster_map() {
                     // All blocks at home in A, one after the other: 32 groups {0, 4, 16, 20} (+64 for the second panel) per page.
                     auto four = [&](unsigned k) {
                         const unsigned page = slab_ring(11u + (k >> 5u)), window = (k >> 3u) & 3u;
-                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page]) & 1u;
+                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page] ^ TPOW_Y1_FLIP) & 1u;
                         return page * 512u + window * 128u + (k & 3u) + ((k & 4u) << 1u) + (even << 5u);
                     };
                     unsigned tail_y1[88];
