@@ -19,7 +19,7 @@
 #endif
 // Producers that wait for free ring space sleep between two looks at the counter. From toufic0710 b20a3800, form of LotorSec f165c736.
 #ifndef TPOW_PRODUCER_NAP
-#define TPOW_PRODUCER_NAP 0
+#define TPOW_PRODUCER_NAP 1
 #endif
 // Wave 19 Opus 5.6 Max proposals (ALL default 0 = exact DPLUS parity):
 #ifndef TPOW_L4_X1_SPLIT
