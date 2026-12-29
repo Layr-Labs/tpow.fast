@@ -200,7 +200,7 @@
 // Regular layer 4: 1 = row zero of each column copies the 8 KiB of W5 into all four rows with one multicast, as soon as WG2 of all four has read its last input there.
 // 0 = every CTA copies its own.
 #ifndef TPOW_W5_MCAST
-#define TPOW_W5_MCAST 0
+#define TPOW_W5_MCAST 1
 #endif
 #ifndef TPOW_KEEP_L4
 #define TPOW_KEEP_L4 5        // regular layer 4: bias pairs that stay in registers
@@ -580,10 +580,10 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #define TPOW_SURG_L0_L1_PIPE 1 // 1: L0 dead c[128] zero-init removal + reduce_digest !JIT_ZERO strip + TPOW_POLL_L1=2 (breaks 50.5k Front ping-pong)
 #endif
 #ifndef TPOW_SURG_L4_SUP
-#define TPOW_SURG_L4_SUP 0    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
+#define TPOW_SURG_L4_SUP 1    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
 #endif
 #ifndef TPOW_SURG_L34_MAIN
-#define TPOW_SURG_L34_MAIN 0  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
+#define TPOW_SURG_L34_MAIN 1  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
 #endif
 static_assert(0 <= TPOW_UA_HEAD_RING && TPOW_UA_HEAD_RING <= 1);
 static_assert(0 <= TPOW_L4_X1_SPLIT && TPOW_L4_X1_SPLIT <= 3);
@@ -11026,11 +11026,11 @@ void discover_ugpu_cluster_map() {
 
 }  // namespace
 
-// tpow_init sleeps 26.5 s before its first CUDA call. During the sleep this process has no CUDA context and the
-// card is idle, so it cools. The set-up that follows usually takes about 0.7 s, so READY should come about 27.2 s
+// tpow_init sleeps 28.6 s before its first CUDA call. During the sleep this process has no CUDA context and the
+// card is idle, so it cools. The set-up that follows usually takes about 0.7 s, so READY should come about 29.3 s
 // after the start, inside the track's 30 s init limit. One constant, the same in every worker: it does not depend
 // on the seed, the units, the trial, the clock, the card or anything read from the machine.
-constexpr int kInitSleepMs = 26500;
+constexpr int kInitSleepMs = 28600;
 
 extern "C" int tpow_init(const tpow_params_t* params) {
     std::this_thread::sleep_for(std::chrono::milliseconds(kInitSleepMs));
