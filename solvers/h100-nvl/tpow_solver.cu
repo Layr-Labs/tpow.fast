@@ -11030,7 +11030,7 @@ void discover_ugpu_cluster_map() {
 // card is idle, so it cools. The set-up that follows usually takes about 0.7 s, so READY should come about 27.2 s
 // after the start, inside the track's 30 s init limit. One constant, the same in every worker: it does not depend
 // on the seed, the units, the trial, the clock, the card or anything read from the machine.
-constexpr int kInitSleepMs = 26500;
+constexpr int kInitSleepMs = 27800;
 
 extern "C" int tpow_init(const tpow_params_t* params) {
     std::this_thread::sleep_for(std::chrono::milliseconds(kInitSleepMs));
