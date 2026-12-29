@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Read a closing weight panel with a single two-dimensional pitch, 2026-12-29 UTC
+
+[Use sixteen evenly spaced weight rows within one large page](pitchtwo.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2889.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
