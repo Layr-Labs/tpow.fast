@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Retire the retained opening weights once after their second use, 2026-12-29 UTC
+
+[Keep one return barrier per opening slot and use seven weight phases per visit](secondread.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2904.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
