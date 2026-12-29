@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Acknowledge the second use of the third layer weights, 2026-12-29 UTC
+
+[Keep four return counters and remove the last two sets of weight votes in the third layer](thirdread.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2905.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
