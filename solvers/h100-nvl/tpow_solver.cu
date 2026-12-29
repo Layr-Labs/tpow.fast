@@ -1,7 +1,10 @@
 // Layers 1 and 2: the end of a tile in the order of patternrecognition9 (dce19632) (parts A, L, S, Z, B, W; see own_parts). The wait for the next tile's step 0 stands inside it.
-// 0: the order of turn_epilogue below.
+// 0 is no longer allowed: the front's bias table is in the order that own_parts reads.
 #ifndef TPOW_OWN_END
 #define TPOW_OWN_END 1
+#endif
+#if !TPOW_OWN_END
+#error "TPOW_OWN_END=0: turn_epilogue would read the front's bias table in the wrong order"
 #endif
 #if TPOW_OWN_END
 #define TPOW_TURN_L1 A0B0L2L3A1B0S0S1Z1A2B0L4A3B0L5S2S3Z0A4B0L6Z2A5B0L7S4S5Z3A6B0Z4A7S6S7W0Z5Z6Z7
@@ -12,8 +15,8 @@
 #define TPOW_JOIN_L2 1
 #define TPOW_JOIN_MID 1
 #define TPOW_JOIN_SIDE 1
-#define TPOW_KEEP_L1 11
-#define TPOW_KEEP_L2 11
+#define TPOW_KEEP_L1 8
+#define TPOW_KEEP_L2 10
 #define TPOW_KEEP_MID 8
 #define TPOW_KEEP_SIDE 8
 #endif
@@ -213,13 +216,13 @@
 #define TPOW_KEEP_L1 10
 #endif
 #ifndef TPOW_BORROW_L1
-#define TPOW_BORROW_L1 14
+#define TPOW_BORROW_L1 0
 #endif
 #ifndef TPOW_KEEP_L2
 #define TPOW_KEEP_L2 10
 #endif
 #ifndef TPOW_BORROW_L2
-#define TPOW_BORROW_L2 14
+#define TPOW_BORROW_L2 0
 #endif
 #ifndef TPOW_KEEP_MID
 #if TPOW_BIAS_AHEAD
@@ -229,7 +232,7 @@
 #endif
 #endif
 #ifndef TPOW_BORROW_MID
-#define TPOW_BORROW_MID 14
+#define TPOW_BORROW_MID 0
 #endif
 #ifndef TPOW_KEEP_SIDE
 #if TPOW_BIAS_AHEAD
@@ -239,7 +242,7 @@
 #endif
 #endif
 #ifndef TPOW_BORROW_SIDE
-#define TPOW_BORROW_SIDE 14
+#define TPOW_BORROW_SIDE 0
 #endif
 // Cache hints of the loads: 1 evict_first, 2 evict_normal, 3 evict_last, 4 evict_unchanged.
 #define TPOW_EVICT_1 "evict_first"
@@ -1357,6 +1360,14 @@ __device__ __forceinline__ void y1_epoch_wait(const uint32_t* ptr, unsigned visi
     if constexpr (Read) asm volatile("fence.proxy.async.global;" ::: "memory");
 }
 
+// Address of a polled flag by two 32-bit additions instead of the compiler's IMAD.WIDE. Measured on a second H100 NVL: about 0.03 % fewer core cycles per bundle. Why is not known.
+__device__ __forceinline__ const uint32_t* flag_address(const uint32_t* flags, unsigned word) {
+    const uint64_t address = reinterpret_cast<uint64_t>(flags);
+    uint32_t low, high;
+    asm("add.cc.u32 %0, %2, %4; addc.u32 %1, %3, 0;" : "=&r"(low), "=r"(high) : "r"(uint32_t(address)), "r"(uint32_t(address >> 32)), "r"(word * 4u));
+    return reinterpret_cast<const uint32_t*>(uint64_t(high) << 32 | low);
+}
+
 template<unsigned Target, unsigned SpinNs = 0u, bool InputPair = false>
 __device__ __forceinline__ void pipe_wait_ge(const uint32_t* p) {
     unsigned val;
@@ -1810,6 +1821,11 @@ template<int Role4> constexpr bool own_complete(int bias_pairs) {
     for (int x = 0; x < 8; ++x) if (!store[x] || !start[x]) return false;
     return wait;
 }
+// Layers 1 and 2 have a second bias table behind their first one, for the front's kernels only: a thread reads two of its pairs with one 128-bit load. Word of a 256-channel table for channel word t
+// (pair (t >> 3) & 31 of its tile, thread (t >> 1) & 3, word t & 1), and word of pair "pair" (0 to 31) for thread lane "lane" (0 to 3): pairs 2n and 2n + 1 of a thread side by side.
+constexpr unsigned kFrontBiasTable = 4096u;   // where the second table begins, in 32-bit words: the first one has one word for each of the 4,096 channels
+__host__ __device__ constexpr unsigned front_bias_slot(unsigned t) { return (t & ~15u) | ((t & 6u) << 1) | ((t & 8u) >> 2) | (t & 1u); }
+__host__ __device__ constexpr int front_bias_pair_word(int pair, int lane) { return (pair >> 1) * 16 + lane * 4 + (pair & 1) * 2; }
 template<int Role4, bool Homed, int BiasPairs, int K = 0, class Hook>
 __device__ __forceinline__ void own_parts(TurnState& t, uint32_t* c, uint32_t* next, unsigned bias, int8_t* dst0, uint64_t pol, const Hook& hook) {
     if constexpr (K < turn_len<Role4>()) {
@@ -1822,7 +1838,8 @@ __device__ __forceinline__ void own_parts(TurnState& t, uint32_t* c, uint32_t* n
         } else if constexpr (op == 'L') {
             #pragma unroll
             for (int j = 4 * x; j < 4 * x + 4; ++j)
-                if (j >= BiasPairs) asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(t.b[j].x), "=r"(t.b[j].y) : "r"(bias + unsigned(j) * 32u));
+                if (j >= BiasPairs && (j & 1) == 0)
+                    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(t.b[j].x), "=r"(t.b[j].y), "=r"(t.b[j + 1].x), "=r"(t.b[j + 1].y) : "r"(bias + unsigned(j) * 32u));
         } else if constexpr (op == 'A') {
             uint32_t p[2][8];
             #pragma unroll
@@ -1854,11 +1871,11 @@ __device__ __forceinline__ void own_parts(TurnState& t, uint32_t* c, uint32_t* n
 }
 template<int Role4, bool Homed, int BiasPairs, class Hook>
 __device__ __forceinline__ void own_epilogue(uint32_t* c, const uint32_t* bias, int8_t* dst0, const uint2* prefetched, uint32_t* next, uint64_t pol, const Hook& hook) {
-    static_assert(own_complete<Role4>(BiasPairs));
+    static_assert(own_complete<Role4>(BiasPairs) && BiasPairs % 2 == 0);
     TurnState t;
     #pragma unroll
     for (int j = 0; j < BiasPairs; ++j) t.b[j] = prefetched[j];
-    own_parts<Role4, Homed, BiasPairs>(t, c, next, unsigned(__cvta_generic_to_shared(bias)) + (threadIdx.x & 3u) * 8u, dst0, pol, hook);
+    own_parts<Role4, Homed, BiasPairs>(t, c, next, unsigned(__cvta_generic_to_shared(bias)) + (threadIdx.x & 3u) * 16u, dst0, pol, hook);
 }
 #endif
 template<int Role4, bool Homed, int BiasPairs, int Early, int K = 0, class Hook>
@@ -2128,6 +2145,14 @@ constexpr bool w5_route_ok() {
     return true;
 }
 static_assert(w5_route_ok());
+
+// As release_stage for the routed 4x4 grid with dense return, with its warp and lane tests formed once, before the tile loop.
+__device__ __forceinline__ void release_stage_with_known_warp(unsigned empty, unsigned slot, bool is_first_warp_of_group, bool is_warp_zero, bool is_sending_lane) {
+    if (!is_first_warp_of_group) return;
+    if (!is_warp_zero) { asm volatile("barrier.arrive %0, 96;" :: "r"(6u + slot) : "memory"); return; }
+    asm volatile("barrier.sync %0, 96;" :: "r"(6u + slot) : "memory");
+    if (is_sending_lane) asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];" :: "r"(empty + slot * 8u) : "memory");
+}
 
 template<int M, int N> constexpr bool remote_only = (M == 1 && N == 2) || (M == 4 && N == 2);
 
@@ -4097,7 +4122,7 @@ static_assert(TPOW_POLL_L1 == 4 && kFrontChunks == 8u &&
 #else
 #define IPC_FEED4()                         static_assert(chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4)); \
                         constexpr unsigned ahead = TPOW_POLL_L1 == 2 ? 1u : 3u; \
-                        if ((q & ahead) == ahead && q+1u < my_steps*chunks && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(q + ahead), pair); \
+                        if ((q & ahead) == ahead && q+1u < my_steps*chunks && tid < 32u) feed_wait(flag_address(c_pipe.sup_prod_done, 2u*(q + ahead)), pair); \
                         if (iter == 0u && t == 0u && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(ahead - 1u), pair)
 #endif
 // How often L1 looks whether its input is there. Every load of a flag takes 14 cycles from the running multiplies, whatever its ordering.
@@ -4147,8 +4172,6 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
     auto* cached = reinterpret_cast<uint32_t*>(storage + FrontSmem::kBiasOffset);
     constexpr bool kAsymInit = (TPOW_ASYM_REL != 0) && (M == 4);
     constexpr bool kRouted = Front && M == 4 && N == 4;
-    // LotorSec PR 1443. Use a single middle loop on the L1 square.
-    constexpr bool kOneLoop = kRouted && Role == 1 && __CUDACC_VER_MAJOR__ >= 13;
     constexpr bool kLivePair = M == 1 && N == 2 && (Front || __CUDACC_VER_MAJOR__ >= 13);
     constexpr bool kAltMid = kAlternateWeight && Front && (M == 4 && N == 2);
     const unsigned row_bit = kRouted ? PipeRoute44::row(blockIdx.x) : (blockIdx.x % M);
@@ -4278,7 +4301,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         // Acquire the first published strip before issuing its first TMA.
         if constexpr (Front) {
             if (is_L1 && it == 0u && t == 0u)
-                pipe_wait_ge<kFrontWriters, 0u, true>(c_pipe.sup_prod_done + (rq >> 1));
+                pipe_wait_ge<kFrontWriters, 0u, true>(flag_address(c_pipe.sup_prod_done, rq >> 1));
         }
         if (!is_L1 && it == 0u && t == 0u) {
             if (is_sup) {
@@ -4299,7 +4322,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
                          "[%0], [%1], %3, [%2];"
                          :: "r"(base + FrontSmem::kBiasOffset + bank_t * kBiasBytes),
-                            "l"((is_L1 ? c_pipe.b1 : c_pipe.b2) + col), "r"(bar), "n"(kBiasBytes) : "memory");
+                            "l"((is_L1 ? c_pipe.b1 : c_pipe.b2) + col + (Front ? kFrontBiasTable : 0u)), "r"(bar), "n"(kBiasBytes) : "memory");
         }
         if (tx.x) {
             uint64_t pol_ef;
@@ -4506,6 +4529,16 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         asm volatile("" : "+r"(home_fix));
 #endif
     }
+    // Layer 2's Main and Mid clusters add the thread's part of their store address, formed once, to the part of the tile.
+    constexpr bool kStoreByParts = Front && (Role == 0 || (M == 4 && N == 2));
+    static_assert(!kStoreByParts || (TPOW_EARLY_DST && TPOW_Y1_SLM));
+    unsigned store_offset_of_thread = 0u;
+    if constexpr (kStoreByParts) {
+        store_offset_of_thread = (tid >> 7) * unsigned(2u * kHomeStride) + unsigned(kHomeStride / 2u) + unsigned(wire::xvec<64>(((tid & 127u) >> 5) * 16u + ((tid & 31u) >> 2), tid & 3u));
+        asm volatile("" : "+r"(store_offset_of_thread));
+    }
+    constexpr bool kKnownWarpRelease = kRouted && kDenseReturn && kAdd14 == 0 && (TPOW_W4WAY & 1) == 0;
+    const bool is_first_warp_of_group = (tid & 127u) < 32u, is_warp_zero = tid < 32u, is_sending_lane_slot0 = tid < 5u, is_sending_lane_slot1 = tid - 2u < 5u;   // the lanes of release_stage
     #pragma unroll 1
     for (unsigned iter = 0; iter < my_steps; ++iter) {
         uint32_t c[128];
@@ -4528,6 +4561,13 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
 
         constexpr bool kEarlyDst = Front && TPOW_EARLY_DST;
         int8_t* y_pre = nullptr;
+        auto early_dst_by_parts = [&]() {
+            const unsigned long long tile_part = reinterpret_cast<unsigned long long>(c_pipe.act0) + (size_t(home_group(iter)) + home_line_at(home_fix, iter)) * 128u;
+            uint32_t low, high;
+            asm("add.cc.u32 %0, %2, %4; addc.u32 %1, %3, 0;" : "=&r"(low), "=r"(high) : "r"(uint32_t(tile_part)), "r"(uint32_t(tile_part >> 32)), "r"(store_offset_of_thread));
+            y_pre = reinterpret_cast<int8_t*>(uint64_t(high) << 32 | low);
+            asm volatile("" : "+l"(y_pre));
+        };
         auto early_dst = [&]() {
             unsigned v = iter;
             asm volatile("" : "+r"(v));
@@ -4639,11 +4679,11 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 if constexpr ((kGate & 8) != 0) gate_open<0u, 14u>(wg, 1u); \
             } \
             if (t == 1u) { if constexpr ((kGate & 16) != 0) gate_open<2u, 15u>(wg, 1u); } \
-            if constexpr (kEarlyDst) { if (t == TPOW_EARLY_T) { early_dst(); warm_dst(); } } \
+            if constexpr (kEarlyDst) { if (t == TPOW_EARLY_T) { if constexpr (kStoreByParts) early_dst_by_parts(); else early_dst(); warm_dst(); } } \
             if constexpr (kBorrow != 0u) { \
                 if (t == kBorrow) { \
                     for (int j = 0; j < kFirstBiasPairs; ++j) { \
-                        unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
+                        unsigned src = __cvta_generic_to_shared(tile_bias + (Front ? front_bias_pair_word(j, int(tid & 3)) : j * 8 + (tid & 3) * 2)); \
                         asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
                     } \
                 } \
@@ -4742,13 +4782,14 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 if (t & 1) { \
                 if constexpr (kBatch8En) cute::warpgroup_wait<1>(); \
                 else                     cute::warpgroup_wait<2>(); \
-                release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 8u * (t & 2u), 0); \
+                if constexpr (kKnownWarpRelease) release_stage_with_known_warp(release + 8u * (t & 2u), 0u, is_first_warp_of_group, is_warp_zero, is_sending_lane_slot0); \
+                else release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 8u * (t & 2u), 0); \
                 } \
             } \
             if (t == 15) { \
                 if (kBorrow == 0u && (!kPersistBiasL12 || iter == 0u)) { \
                     for (int j = 0; j < kFirstBiasPairs; ++j) { \
-                        unsigned src = __cvta_generic_to_shared(tile_bias + j * 8 + (tid & 3) * 2); \
+                        unsigned src = __cvta_generic_to_shared(tile_bias + (Front ? front_bias_pair_word(j, int(tid & 3)) : j * 8 + (tid & 3) * 2)); \
                         asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" \
                                      : "=r"(first_bias[j].x), "=r"(first_bias[j].y) : "r"(src) : "memory"); \
                     } \
@@ -4756,7 +4797,8 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             } \
             cute::warpgroup_wait<0>(); \
             for (auto& v : c) cute::warpgroup_fence_operand(v); \
-            if (!(kAdd14 != 0 && t == 14u && wg == 2)) \
+            if constexpr (kKnownWarpRelease) release_stage_with_known_warp(release + 8u * (t & 2u), s, is_first_warp_of_group, is_warp_zero, s == 0 ? is_sending_lane_slot0 : is_sending_lane_slot1); \
+            else if (!(kAdd14 != 0 && t == 14u && wg == 2)) \
             release_stage<M, N, kRouted, kLivePair, kAltMid, (TPOW_W4WAY & 1) != 0>(release + 8u * (t & 2u), s); \
             if constexpr (kEarlyBias != 0) { \
                 if (t == 13u && kAdd13 != 0) { add_bias<kAdd13>(c, unsigned(__cvta_generic_to_shared(tile_bias)) + (tid & 3u) * 8u); for (auto& v : c) cute::warpgroup_fence_operand(v); } \
@@ -4766,27 +4808,17 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         if constexpr (kPeel) {
             TPOW_L12_STAGE_INLINE(0u);
             TPOW_L12_STAGE_INLINE(1u);
-            #pragma unroll 2
-            for (unsigned tt = 2; tt < (kOneLoop ? 14u : 6u); ++tt) TPOW_L12_STAGE_INLINE(tt);
-            if constexpr (!kOneLoop) {
-                TPOW_L12_STAGE_INLINE(6u);
-                TPOW_L12_STAGE_INLINE(7u);
-                #pragma unroll 2
-                for (unsigned tt = 8; tt < 14u; ++tt) TPOW_L12_STAGE_INLINE(tt);
-            }
+            // Written out stage by stage: the compiler settles every test on the stage number. More code, but fewer vector instructions issued per tile. Counts: memory/README.md.
+            TPOW_L12_STAGE_INLINE(2u); TPOW_L12_STAGE_INLINE(3u); TPOW_L12_STAGE_INLINE(4u); TPOW_L12_STAGE_INLINE(5u);
+            TPOW_L12_STAGE_INLINE(6u); TPOW_L12_STAGE_INLINE(7u); TPOW_L12_STAGE_INLINE(8u); TPOW_L12_STAGE_INLINE(9u);
+            TPOW_L12_STAGE_INLINE(10u); TPOW_L12_STAGE_INLINE(11u); TPOW_L12_STAGE_INLINE(12u); TPOW_L12_STAGE_INLINE(13u);
             TPOW_L12_STAGE_INLINE(14u);
             TPOW_L12_STAGE_INLINE(15u);
         } else if constexpr (kPeelMidSide) {
-            if constexpr (kJoin != 0) {
-                TPOW_L12_STAGE_INLINE(0u);
-                TPOW_L12_STAGE_INLINE(1u);
-            }
-            #pragma unroll 2
-            for (unsigned tt = kJoin != 0 ? 2u : 0u; tt < (kAdd13 != 0 ? 14u : 12u); ++tt) TPOW_L12_STAGE_INLINE(tt);
-            if constexpr (kAdd13 == 0) {
-                TPOW_L12_STAGE_INLINE(12u);
-                TPOW_L12_STAGE_INLINE(13u);
-            }
+            TPOW_L12_STAGE_INLINE(0u); TPOW_L12_STAGE_INLINE(1u); TPOW_L12_STAGE_INLINE(2u); TPOW_L12_STAGE_INLINE(3u);
+            TPOW_L12_STAGE_INLINE(4u); TPOW_L12_STAGE_INLINE(5u); TPOW_L12_STAGE_INLINE(6u); TPOW_L12_STAGE_INLINE(7u);
+            TPOW_L12_STAGE_INLINE(8u); TPOW_L12_STAGE_INLINE(9u); TPOW_L12_STAGE_INLINE(10u); TPOW_L12_STAGE_INLINE(11u);
+            TPOW_L12_STAGE_INLINE(12u); TPOW_L12_STAGE_INLINE(13u);
             TPOW_L12_STAGE_INLINE(14u);
             TPOW_L12_STAGE_INLINE(15u);
         } else {
@@ -4846,10 +4878,12 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
 #else
             turn_epilogue<kRole4, (Front && Role != 1), kFirstBiasPairs, (kAdd14 | kAdd13), kJoin>(c, tile_bias, y_pre, first_bias, next, epi_pol, rkoff, hook);
 #endif
-        } else
+        } else {
+        static_assert(!Front, "the front's bias table is in the order of own_epilogue; epilogue would read it in the old one");
         epilogue<true, false, kUseGprKoff, kFirstBiasPairs, false, 2, false, (Front && Role != 1), kEarlyDst,
                  (kRouted && Role == 0 && __CUDACC_VER_MAJOR__ >= 13) ? 7 : 1>(c, int(y_row_e), int(col_e) * 256, tile_bias, kEarlyDst ? y_pre : y_base_e,
                                            first_bias, next, epi_pol, rkoff, base + FrontSmem::kHeadBarOffset + 16);
+        }
     }
 
     if constexpr (!(M == 4 && N == 2)) {
@@ -7791,6 +7825,7 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
         reinterpret_cast<uint4*>(s_row)[tid] = rv;
     }
     if (tid == 0) dst_b[TPOW_RF_BANK_SWAP ? (t ^ 1) : t] = raw_b[src_row];
+    if (tid == 0 && layer < 2) dst_b[kFrontBiasTable + front_bias_slot(TPOW_RF_BANK_SWAP ? (t ^ 1) : t)] = raw_b[src_row];
     __syncthreads();
 
     const int panel = tid >> 3;        // 0..31
@@ -7871,6 +7906,7 @@ repack_hidden_core8_kernel(const int8_t* __restrict__ raw_w_all, const uint32_t*
                      : "=r"(rv[i].x), "=r"(rv[i].y), "=r"(rv[i].z), "=r"(rv[i].w)
                      : "l"(reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u) + tid), "l"(ef_pol));
         if (tid == i) dst_b[TPOW_RF_BANK_SWAP ? ((t0 + i) ^ 1) : (t0 + i)] = raw_b[src_row];
+        if (tid == i && layer < 2) dst_b[kFrontBiasTable + front_bias_slot(TPOW_RF_BANK_SWAP ? ((t0 + i) ^ 1) : (t0 + i))] = raw_b[src_row];
     }
     if (P_in != nullptr) {
         const uint4* p4 = reinterpret_cast<const uint4*>(P_in);
@@ -11068,7 +11104,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         } else {
             CK(cudaMalloc(&L.w, size_t(L.out) * L.in));
         }
-        CK(cudaMalloc(&L.b, size_t(L.out) * 4));
+        CK(cudaMalloc(&L.b, size_t(L.out) * 4 * 2));   // room for the front's second bias table
     }
 #if !TPOW_ONE_SLAB
     CK(cudaMalloc(&S.raw_w, size_t(4) * 4096 * 4096));
