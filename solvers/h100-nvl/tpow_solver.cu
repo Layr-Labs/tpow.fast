@@ -29,7 +29,7 @@
 #define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
-#define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
+#define TPOW_KEEP_L3MID 1          // RS-global experiment: free bias registers for the A fragment slots.
 #endif
 #ifndef TPOW_LOG_L4_CLUSTERS
 #define TPOW_LOG_L4_CLUSTERS 0     // 1: %clock64/%globaltimer per-cluster logger at top of routed L4 visit loop (last full bundle)
@@ -203,7 +203,7 @@
 #define TPOW_W5_MCAST 0
 #endif
 #ifndef TPOW_KEEP_L4
-#define TPOW_KEEP_L4 5        // regular layer 4: bias pairs that stay in registers
+#define TPOW_KEEP_L4 1        // RS-global experiment: free bias registers for the A fragment slots.
 #endif
 #ifndef TPOW_TURN_LOGIC
 #define TPOW_TURN_LOGIC 1
@@ -964,7 +964,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #define TPOW_MAIN_4X4 1       // 1: Main<4,4> + Mid<4,2> + Side<1,2> (-50% W L2 reads, unified 12 KiB X TMA; +2.72 TOPS / -1.30 W / +0.00224 eff on Yukon!)
 #endif
 #ifndef TPOW_GPR_KOFF
-#define TPOW_GPR_KOFF 2       // Keep kOffset in a GPR in both hidden and head epilogues.
+#define TPOW_GPR_KOFF 0       // RS-global experiment: use immediate kOffset to free the GPR.
 #endif
 #ifndef TPOW_ASYM_REL
 #define TPOW_ASYM_REL 1       // 1: M==4 non-W-issuer rows (r_c=2,3) wait on N row consumers only (-21.8% cluster DSMEM mbarrier arrives & wait_empty stalls; 0 extra regs)
@@ -999,10 +999,13 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #define TPOW_WRITER_PROP_NAP 0 // 1: writer-only (!Read) proportional nanosleep (32 ns * min(missing, 16)) in y1/y3_epoch_wait
 #endif
 #ifndef TPOW_L34_BIAS_PAIRS
-#define TPOW_L34_BIAS_PAIRS 10     // Routed L3 only. L4 preloads six pairs.
+#define TPOW_L34_BIAS_PAIRS 1      // Routed L3 only. Freed registers feed the RS A prefetch slots.
 #endif
 #ifndef TPOW_L34_ADVANCE_SS
 #define TPOW_L34_ADVANCE_SS 1      // 1: advance_ss descriptor stepping in routed L3/L4 Main (mirrors Front L12)
+#endif
+#ifndef TPOW_L3_RS_GLOBAL
+#define TPOW_L3_RS_GLOBAL 1        // 1: layer 3 loads WGMMA A fragments from the home activation array through registers
 #endif
 #ifndef TPOW_L34_PEEL_L3
 #define TPOW_L34_PEEL_L3 1         // 1: peel t=0..3 and t=12..15 in routed L3 Main (removes inner t==2/13/15 tests)
@@ -1432,6 +1435,18 @@ __device__ __forceinline__ void advance_ss(uint64_t& a, uint64_t& b, int da, int
                  "mov.b64 %0, {a0, a1}; mov.b64 %1, {b0, b1}; }"
                  : "+l"(a), "+l"(b) : "r"(da), "r"(db));
 }
+__device__ __forceinline__ void advance_b(uint64_t& b, int db) {
+    asm volatile("{ .reg .u32 b0, b1; "
+                 "mov.b64 {b0, b1}, %0; "
+                 "add.u32 b0, b0, %1; "
+                 "mov.b64 %0, {b0, b1}; }"
+                 : "+l"(b) : "r"(db));
+}
+__device__ __forceinline__ uint32_t ldg_u32(const int8_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
 
 template<size_t... I>
 __device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
@@ -1442,6 +1457,21 @@ __device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool ad
     MMA_64x256x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
 #else
     MMA_64x256x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#else
+    (void)a; (void)b; (void)c; (void)add;
+#endif
+}
+
+template<size_t... I>
+__device__ __forceinline__ void mma_rs(uint4 a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+    using namespace cute::SM90::GMMA;
+    auto scale = add ? ScaleOut::One : ScaleOut::Zero;
+#if TPOW_USE_SAT
+    MMA_64x256x32_S32S8S8_RS_TN_SATURATE::fma(a.x, a.y, a.z, a.w, b, c[I]..., scale);
+#else
+    MMA_64x256x32_S32S8S8_RS_TN::fma(a.x, a.y, a.z, a.w, b, c[I]..., scale);
 #endif
 #else
     (void)a; (void)b; (void)c; (void)add;
@@ -5201,7 +5231,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     x_row_t = rq;
                 }
                 const Tile tile = {x_row_t, col_t, 0u, bank_t, lb_t, rw_t, rx_t, true};
-                const auto tx = transfer<false>(tile, it, t);
+                auto tx = transfer<false>(tile, it, t);
                 const unsigned col = col_t * 256u, s = t % kStages, dst = base + kX0At + s * kStageStride, bar = ready + 8 * s;
                 // Regular tiles: form the X line before the wait for the free slot, not between the wait and the loads.
                 unsigned x_line_pre = 0u;
@@ -5213,6 +5243,17 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                + home_line(strip, tx.panel + c_c / kPerPanel, x_row_t);
                     asm volatile("" : "+r"(x_line_pre));
                 }
+#if TPOW_L3_RS_GLOBAL
+                if constexpr (kRouted) {
+#if TPOW_X3_BURST4
+                    unsigned lc = 4u + (fc >> 2);
+                    asm volatile("" : "+r"(lc));
+                    burst_x3(x_pages, t, lc, x_line_pre);
+#endif
+                }
+                if (tx.x) tx.bytes -= 2u * kXBytes;
+                tx.x = false;
+#endif
                 if (it != 0 || t >= kStages) wait_empty(empty + 8 * ((t + 2u) & 3u), ((t + 14u) >> 2) & 1u);
                 if (!is_sup && t == 15u) {
                     asm volatile("mbarrier.expect_tx.shared::cta.b64 [%0], %1;"
@@ -5368,7 +5409,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
             constexpr bool kBatch8En = (TPOW_WGMMA_BATCH8 == 1 || TPOW_WGMMA_BATCH8 == 2);
 
 #if TPOW_BIAS_PERSIST
-            static_assert(2 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
+            static_assert(1 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
             constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4 || Regular == 1) && (__CUDACC_VER_MAJOR__ >= 13);
             constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (Regular == 1 || kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
             constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : TPOW_KEEP_L3MID) : TPOW_HOME_SIDE_BP;
@@ -5387,8 +5428,39 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 l3_head8_off = rq_h * 1536u + fc_h * 128u + (tid & 127u);
             }
 #endif
+            const bool l3_rs_sup = (Regular >= 0) ? (Regular == 0)
+                : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false);
+            const unsigned l3_rs_rq = (cta_meta >> 2) & 3u;
+            auto load_a_l3 = [&](unsigned it_, unsigned strip_, unsigned q_, unsigned s32_) -> uint4 {
+                const unsigned t_ = s32_ >> 3;
+                const unsigned q8_ = s32_ & 7u;
+                const unsigned i_ = q8_ >> 2;
+                const unsigned j_ = q8_ & 3u;
+                const unsigned kt_ = (TPOW_KREUSE && (it_ & 1u)) ? (t_ ^ 14u) : t_;
+                const unsigned panel_ = ((2u * kt_) & 31u) + i_;
+                const unsigned line_ = home_group(strip_) + home_line(strip_, panel_, q_);
+                const unsigned tidw_ = tid & 127u;
+                const unsigned t0_ = tidw_ & 3u;
+                const unsigned t1_ = (tidw_ >> 2) & 7u;
+                const unsigned t2_ = (tidw_ >> 5) & 3u;
+                const unsigned r64_ = t1_ + 16u * t2_;
+                const unsigned v0_ = 2u * j_;
+                const unsigned plane_ = v0_ >> 2;
+                const unsigned vin0_ = v0_ & 3u;
+                const unsigned vin1_ = vin0_ + 1u;
+                const unsigned h_ = 2u * unsigned(wg) + plane_;
+                const int8_t* blk_ = c_pipe.act0 + (size_t(line_) << 7) + size_t(h_) * kHomeStride;
+                const unsigned off0_ = wire::xvec<64>(r64_, vin0_) + 4u * t0_;
+                const unsigned off1_ = wire::xvec<64>(r64_, vin1_) + 4u * t0_;
+                return make_uint4(ldg_u32(blk_ + off0_), ldg_u32(blk_ + off0_ + 512u),
+                                  ldg_u32(blk_ + off1_), ldg_u32(blk_ + off1_ + 512u));
+            };
             #pragma unroll 1
             for (unsigned iter = 0; iter < my_steps_l3; ++iter) {
+                const unsigned rs_strip = l3_rs_sup ? (total_steps + (iter >> 5)) : iter;
+                const unsigned rs_q = l3_rs_sup ? ((iter >> 3) & 3u) : l3_rs_rq;
+                uint4 a_slots[2];
+                if constexpr (TPOW_L3_RS_GLOBAL != 0) a_slots[0] = load_a_l3(iter, rs_strip, rs_q, 0u);
                 uint32_t c[128];
                 #pragma unroll
                 for (int i = 0; i < 128; ++i) c[i] = next[i];
@@ -5396,13 +5468,34 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 const unsigned bank_cur = ((Regular >= 0) ? (Regular == 0) : (M == 1 && (!SwapAB || ((cta_meta & 2u) != 0u)))) ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
 #if !TPOW_BIAS_PERSIST
-                static_assert(2 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
+                static_assert(1 <= TPOW_L34_BIAS_PAIRS && TPOW_L34_BIAS_PAIRS <= 10);
                 constexpr bool kPeelL3 = TPOW_L34_PEEL_L3 && (M == 4 || Regular == 1) && (__CUDACC_VER_MAJOR__ >= 13);
                 constexpr bool kAdvL3 = TPOW_L34_ADVANCE_SS && (Regular == 1 || kRouted || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
                 constexpr int kFirstBiasPairsL3 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_L34_BIAS_PAIRS : TPOW_KEEP_L3MID) : TPOW_HOME_SIDE_BP;
                 constexpr bool kPersistBiasL3 = false;
                 uint2 first_bias[kFirstBiasPairsL3];
 #endif
+
+#define TPOW_L3_RS_SLICE(Q_, I_, J_) do { \
+                    constexpr unsigned qs_ = (Q_); \
+                    constexpr unsigned ri_ = (I_); \
+                    constexpr unsigned rj_ = (J_); \
+                    const unsigned next_s32_ = 8u * t + qs_ + 1u; \
+                    if (next_s32_ < 128u) a_slots[(qs_ + 1u) & 1u] = load_a_l3(iter, rs_strip, rs_q, next_s32_); \
+                    uint64_t dbs_ = db; \
+                    if constexpr (kAdvL3) { \
+                        if constexpr (qs_ == 1u || qs_ == 2u || qs_ == 3u || qs_ == 5u || qs_ == 6u || qs_ == 7u) advance_b(db, 512); \
+                        else if constexpr (qs_ == 4u) advance_b(db, 2048); \
+                        dbs_ = db; \
+                    } else { \
+                        const unsigned slab_ = (s * kStageStride + ri_ * kPanelBytes) / 16u; \
+                        dbs_ = high | (bw + slab_ + wire::mma_step<TPOW_W_SWIZZLE>(rj_)); \
+                    } \
+                    cute::warpgroup_arrive(); \
+                    mma_rs(a_slots[qs_ & 1u], dbs_, c, true, std::make_index_sequence<128>{}); \
+                    cute::warpgroup_commit_batch(); \
+                    cute::warpgroup_wait<0>(); \
+                } while (0)
 
 #define TPOW_L3_STAGE_INLINE(t_) do { \
                     const unsigned t = (t_); \
@@ -5416,32 +5509,45 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     for (auto& v : c) cute::warpgroup_fence_operand(v); \
                     cute::warpgroup_arrive(); \
                     unsigned start_slab = (s * kStageStride) / 16u; \
-                    uint64_t da = (2ull << 62 | 32ull << 32) | ax; \
-                    uint64_t db = high | bw; \
-                    if constexpr (kAdvL3) { \
-                        advance_ss(da, db, start_slab, start_slab); \
-                    } \
-                    for (int i = 0; i < 2; ++i) { \
-                        unsigned slab = (s * kStageStride + i * kPanelBytes) / 16; \
+                    if constexpr (TPOW_L3_RS_GLOBAL != 0) { \
+                        uint64_t db = high | bw; \
+                        if constexpr (kAdvL3) advance_b(db, start_slab); \
+                        TPOW_L3_RS_SLICE(0u, 0u, 0u); \
+                        TPOW_L3_RS_SLICE(1u, 0u, 1u); \
+                        TPOW_L3_RS_SLICE(2u, 0u, 2u); \
+                        TPOW_L3_RS_SLICE(3u, 0u, 3u); \
+                        TPOW_L3_RS_SLICE(4u, 1u, 0u); \
+                        TPOW_L3_RS_SLICE(5u, 1u, 1u); \
+                        TPOW_L3_RS_SLICE(6u, 1u, 2u); \
+                        TPOW_L3_RS_SLICE(7u, 1u, 3u); \
+                    } else { \
+                        uint64_t da = (2ull << 62 | 32ull << 32) | ax; \
+                        uint64_t db = high | bw; \
                         if constexpr (kAdvL3) { \
-                            for (int j = 0; j < 4; ++j) { \
-                                if (j == 0 && i == 1) { \
-                                    advance_ss(da, db, 3326, 2048); \
-                                } else if (j == 2) { \
-                                    advance_ss(da, db, 254, 512); \
-                                } else if (j != 0) { \
-                                    advance_ss(da, db, 2, 512); \
-                                } \
-                                mma(da, db, c, true, std::make_index_sequence<128>{}); \
-                            } \
-                        } else { \
-                            for (int j = 0; j < 4; ++j) { \
-                                mma((2ull << 62 | 32ull << 32) | (ax + slab + (j / 2) * 256u + (j % 2) * 2u), \
-                                    high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true, \
-                                    std::make_index_sequence<128>{}); \
-                            } \
+                            advance_ss(da, db, start_slab, start_slab); \
                         } \
-                        if (!kBatch8En || i == 1) cute::warpgroup_commit_batch(); \
+                        for (int i = 0; i < 2; ++i) { \
+                            unsigned slab = (s * kStageStride + i * kPanelBytes) / 16; \
+                            if constexpr (kAdvL3) { \
+                                for (int j = 0; j < 4; ++j) { \
+                                    if (j == 0 && i == 1) { \
+                                        advance_ss(da, db, 3326, 2048); \
+                                    } else if (j == 2) { \
+                                        advance_ss(da, db, 254, 512); \
+                                    } else if (j != 0) { \
+                                        advance_ss(da, db, 2, 512); \
+                                    } \
+                                    mma(da, db, c, true, std::make_index_sequence<128>{}); \
+                                } \
+                            } else { \
+                                for (int j = 0; j < 4; ++j) { \
+                                    mma((2ull << 62 | 32ull << 32) | (ax + slab + (j / 2) * 256u + (j % 2) * 2u), \
+                                        high | (bw + slab + wire::mma_step<TPOW_W_SWIZZLE>(j)), c, true, \
+                                        std::make_index_sequence<128>{}); \
+                                } \
+                            } \
+                            if (!kBatch8En || i == 1) cute::warpgroup_commit_batch(); \
+                        } \
                     } \
                     if (t == 0u && iter > 0u) { \
                         const bool is_sup_d = (Regular >= 0) ? (Regular == 0) : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false); \
@@ -5497,7 +5603,8 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     } \
                     if (wg == 2) { \
                         if (!(t & 1)) continue; \
-                        if constexpr (kBatch8En) cute::warpgroup_wait<1>(); \
+                        if constexpr (TPOW_L3_RS_GLOBAL != 0) cute::warpgroup_wait<2>(); \
+                        else if constexpr (kBatch8En) cute::warpgroup_wait<1>(); \
                         else                     cute::warpgroup_wait<2>(); \
                         release_stage<M, N, kRouted, kLivePairL34, kAltMid, (TPOW_W4WAY & 2) != 0>(release + 8u * (t & 2u), 0); \
                     } \
@@ -5542,6 +5649,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     for (unsigned tt = 0u; tt < 16u; ++tt) TPOW_L3_STAGE_INLINE(tt);
                 }
 #undef TPOW_L3_STAGE_INLINE
+#undef TPOW_L3_RS_SLICE
 
                 const bool is_sup_e = (Regular >= 0) ? (Regular == 0) : ((M == 1) ? (!SwapAB ? true : ((cta_meta & 2u) != 0u)) : false);
                 const unsigned rq_e = (cta_meta >> 2) & 3u, fc_e = (cta_meta >> 4) & 15u;
@@ -5552,7 +5660,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -5793,7 +5903,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
             constexpr bool kSupTurn = (TPOW_SURG_L4_SUP != 0) && (M == 1 && N == 2) && (TPOW_HEAD_REDG != 0) && (__CUDACC_VER_MAJOR__ >= 13);
 
 #if TPOW_BIAS_PERSIST
-            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? TPOW_KEEP_L4 : 6) : 4;
+            constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? TPOW_KEEP_L4 : 4;
             constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || kSupTurn || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
             constexpr bool kPersistBiasL4 = (M == 4);
             uint2 first_bias[kFirstBiasPairsL4];
@@ -5819,7 +5929,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 const unsigned bank_cur = is_sup_c ? (iter & 1u) : 0u;
                 const auto* tile_bias = cached + bank_cur * 256;
 #if !TPOW_BIAS_PERSIST
-                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? (kRouted ? 6 : 6) : 4;
+                constexpr int kFirstBiasPairsL4 = (M == 4 && __CUDACC_VER_MAJOR__ >= 13) ? TPOW_KEEP_L4 : 4;
                 constexpr bool kAdvL4 = TPOW_L34_ADVANCE_SS && (kRouted || kSupTurn || (M == 4 && __CUDACC_VER_MAJOR__ >= 13)) && (TPOW_W_SWIZZLE == 32);
                 constexpr bool kPersistBiasL4 = false;
                 uint2 first_bias[kFirstBiasPairsL4];
