@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -564,7 +564,7 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #define TPOW_PRE_EXTRA 0     // visits that the pre-final bundle takes over from the last one (with TPOW_HOST_UPWARD); 0: its digests keep the time of the whole last bundle to leave through the pipe
 #endif
 #ifndef TPOW_GRAPH_UPLOAD
-#define TPOW_GRAPH_UPLOAD 0     // 1: graphs go to the card during tpow_init; 0: with their first launch
+#define TPOW_GRAPH_UPLOAD 1     // 1: graphs go to the card during tpow_init; 0: with their first launch
 #endif
 #ifndef TPOW_TAIL_FUSE
 #define TPOW_TAIL_FUSE 3      // end and start of a run. 1: early join, last bundle queued behind the pre-final one, no blocking wake-ups, helper threads after the first GPU work; 2: the pre-final L0 hashes part of the last full bundle; 4: column costs of W2..W4 beside the permutation search; 0: off
