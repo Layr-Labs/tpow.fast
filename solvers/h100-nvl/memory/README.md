@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Move the other projection handoff one multiply into the next panel, 2026-12-29 UTC
+
+[Test five plus three at step zero with the last-step split restored to six](fifthfirst.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2871.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
