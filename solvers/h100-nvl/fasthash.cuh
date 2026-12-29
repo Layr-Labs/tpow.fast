@@ -15,7 +15,7 @@ namespace tpow_hash {
 #define TPOW_FH_ROLL 1    // 1: rounds 16..63 are a loop of 16, so that the code of the loop is small; 0: straight code
 #endif
 #ifndef TPOW_FH_LEAN
-#define TPOW_FH_LEAN 0    // digest: 1: every step reads just its own 16 words; 0: a step ahead, with 32 registers for the words in between
+#define TPOW_FH_LEAN 1    // digest: 1: every step reads just its own 16 words; 0: a step ahead, with 32 registers for the words in between
 #endif
 #ifndef TPOW_FH_THREADS
 #define TPOW_FH_THREADS 64 // threads a block of the digest; nothing is shared in a block, so small blocks only spread a short digest over more SMs
