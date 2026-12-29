@@ -171,7 +171,7 @@ column_rows_kernel(const int8_t* __restrict__ src, int8_t* __restrict__ dst, uin
 // One group = one matrix. NC blocks a group, resident together. Each block holds the short lists of all 4,096 rows, the taken flags, the
 // prices and the quads found so far in its own shared memory and settles the conflicts itself, so that a round costs two group barriers.
 constexpr int kLMax = 96, kSub = 64;
-constexpr int kTriRows = 3, kTriN = 32 * kTriRows;      // 96 triples find the same quality as all 224 with a + c + d <= 10
+constexpr int kTriRows = 5, kTriN = 32 * kTriRows;      // 160 triples (up from 96) for tighter 4-cycle packing
 struct Tri { uint16_t v[kTriN]; };
 constexpr Tri make_tri() {                               // (a, c, d) ranks with a != c, by rising sum
     Tri t{}; int n = 0;
