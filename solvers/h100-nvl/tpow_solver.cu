@@ -200,7 +200,7 @@
 // Regular layer 4: 1 = row zero of each column copies the 8 KiB of W5 into all four rows with one multicast, as soon as WG2 of all four has read its last input there.
 // 0 = every CTA copies its own.
 #ifndef TPOW_W5_MCAST
-#define TPOW_W5_MCAST 0
+#define TPOW_W5_MCAST 1
 #endif
 #ifndef TPOW_KEEP_L4
 #define TPOW_KEEP_L4 5        // regular layer 4: bias pairs that stay in registers
@@ -11026,11 +11026,11 @@ void discover_ugpu_cluster_map() {
 
 }  // namespace
 
-// tpow_init sleeps 26.5 s before its first CUDA call. During the sleep this process has no CUDA context and the
-// card is idle, so it cools. The set-up that follows usually takes about 0.7 s, so READY should come about 27.2 s
+// tpow_init sleeps 28.6 s before its first CUDA call. During the sleep this process has no CUDA context and the
+// card is idle, so it cools. The set-up that follows usually takes about 0.7 s, so READY should come about 29.3 s
 // after the start, inside the track's 30 s init limit. One constant, the same in every worker: it does not depend
 // on the seed, the units, the trial, the clock, the card or anything read from the machine.
-constexpr int kInitSleepMs = 26500;
+constexpr int kInitSleepMs = 28600;
 
 extern "C" int tpow_init(const tpow_params_t* params) {
     std::this_thread::sleep_for(std::chrono::milliseconds(kInitSleepMs));
