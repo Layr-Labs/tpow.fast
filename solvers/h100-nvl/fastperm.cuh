@@ -27,9 +27,9 @@ __device__ __forceinline__ void mb_arrive_remote(uint32_t b, uint32_t cta) {
 #define TPF_O16(c,i) TPF_O4(c,i), TPF_O4(c,i+4), TPF_O4(c,i+8), TPF_O4(c,i+12)
 #define TPF_O64(c,i) TPF_O16(c,i), TPF_O16(c,i+16), TPF_O16(c,i+32), TPF_O16(c,i+48)
 
-// Grid (12, 16 * layers), clusters (CL, 1, 1). Tile (t, J): rows 256 J + 192 t + 0..191 modulo 4096 against rows 256 J + 0..255.
-// Eleven tiles reach 2,112 rows; the pairs eight blocks of 256 apart need the twelfth, for one J of the two only. Both triangles are written.
-// 184 tiles a matrix: the 920 of W1..W4 and W1 by columns take seven turns of 132 SMs, 960 would take eight.
+// Two adjacent CTAs multicast B. Twelve panels take twelve CTAs each.
+// Four panels take ten each. Both counts are even, giving 92 complete
+// clusters without any missing sender or cross-panel multicast.
 // One launch serves W1 by columns (first in the order of the blocks) and W1..W4 by rows: `first` = 0 starts with the columns, 1 with the rows.
 struct DistIn { alignas(64) CUtensorMap map[2]; uint8_t* dist[2]; const uint16_t* pop[2]; };   // [0]: rows, [1]: columns
 template<int CL, int NS>
@@ -38,8 +38,20 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     extern __shared__ __align__(1024) uint8_t sm[];
     const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, wig = (tid >> 5) & 3;
-    if (CL == 1 && blockIdx.x == 11 && (blockIdx.y & 8)) return;
-    const int J = blockIdx.y & 15, matrix = int(blockIdx.y >> 4) + first, set = matrix == 0, layer = set ? 0 : matrix - 1, A0 = 256 * J + 192 * int(blockIdx.x);
+    static_assert(CL == 2 && (NS == 3 || NS == 4));
+    // B panels 0..7 cover themselves and eight successors. An odd upper
+    // panel gets the pair with its predecessor, as well as itself and
+    // seven successors. An even upper panel starts at successor two,
+    // walks through successor seven and finishes with its own panel.
+    const int bx = int(blockIdx.x);
+    const bool short_run = bx >= 144;
+    const bool shifted = bx >= 96 && !short_run;
+    const int group = short_run ? (bx - 144) / 10 : bx / 12;
+    const int J = short_run ? 8 + group * 2 : shifted ? 9 + (group - 8) * 2 : group;
+    const int sub = short_run ? bx - 144 - group * 10 : bx - group * 12;
+    const int delta = short_run ? (sub < 8 ? 512 : -1536) : shifted ? -256 : 0;
+    const int A0 = 256 * J + 192 * sub + delta;
+    const int matrix = int(blockIdx.y) + first, set = matrix == 0, layer = set ? 0 : matrix - 1;
     const uint32_t base = __cvta_generic_to_shared(sm), full = base + NS * kDStage, empty = full + 8 * NS;
     const int me = blockIdx.x % CL;
     const CUtensorMap* const map = &in.map[set];
@@ -123,13 +135,20 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
     }
     __syncthreads();
     uint8_t* out = in.dist[set] + size_t(layer) * 4096u * 4096u;
+    // Exclude the full diagonal from the transposed store. Only the
+    // last short tile contains padding, in its final 128 rows.
+    const int panel_start = 192 * sub;
+    const int panel_end = short_run ? 1792 : 2304;
+    const int self_start = short_run ? 1536 : shifted ? 256 : 0;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int e = tid + 384 * i;
         { const int y = e >> 4, x = (e & 15) * 16;
-          *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
+          if (panel_start + y < panel_end)
+              *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
         { const int y = e / 12, x = (e % 12) * 16;
-          *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
+          if (unsigned(panel_start + x - self_start) >= 256u && panel_start + x < panel_end)
+              *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
     }
     if constexpr (CL > 1) { asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 #endif
