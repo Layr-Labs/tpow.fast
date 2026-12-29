@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Fit the distance matrices into 46 complete four-block clusters apiece, 2026-12-29 UTC
+
+[Share a B tile four ways on the 184-block grid](compactquads.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
