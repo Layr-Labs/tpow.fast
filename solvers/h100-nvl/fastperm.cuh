@@ -388,7 +388,7 @@ quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ d
                 }
                 if (bs != 1 << 30) { const int da = int(__ldg(dg + size_t(wa) * 4096u + wd)); best = (uint32_t(bs + 51 * da - 12 * max(mx, da) + 65536) << 8) | uint32_t(lane + 32 * bj); }
                 } else {
-                int base[kTriRows], mx[kTriRows], dda[kTriRows]; bool ok[kTriRows];
+                int base[kTriRows], dda[kTriRows], dac[kTriRows], dbd[kTriRows]; bool ok[kTriRows];
                 #pragma unroll
                 for (int j = 0; j < kTriRows; ++j) {
                     const uint32_t t = kTri.v[lane + 32 * j]; const int ai = t & 7, ci = (t >> 4) & 7, di = (t >> 8) & 7;
@@ -396,11 +396,12 @@ quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ d
                     const int vd = S.ids[vc][di], cd = S.nd[vc][di];
                     ok[j] = ab != 255 && bc != 255 && cd != 255 && vd != b && vd != va;
                     base[j] = 51 * (ab + bc + cd) - 16 * (int(S.price[va]) + pb + int(S.price[vc]) + int(S.price[vd]));
-                    mx[j] = max(ab, max(bc, cd));
                     dda[j] = ok[j] ? int(__ldg(dg + size_t(va) * 4096u + vd)) : 0;
+                    dac[j] = ok[j] ? int(__ldg(dg + size_t(va) * 4096u + vc)) : 0;
+                    dbd[j] = ok[j] ? int(__ldg(dg + size_t(b)  * 4096u + vd)) : 0;
                 }
                 #pragma unroll
-                for (int j = 0; j < kTriRows; ++j) if (ok[j]) best = min(best, (uint32_t(base[j] + 51 * dda[j] - 12 * max(mx[j], dda[j]) + 65536) << 8) | uint32_t(lane + 32 * j));
+                for (int j = 0; j < kTriRows; ++j) if (ok[j]) best = min(best, (uint32_t(base[j] + 51 * dda[j] + 18 * (dac[j] + dbd[j]) + 65536) << 8) | uint32_t(lane + 32 * j));
                 }
                 best = __reduce_min_sync(~0u, best);
                 if (best != ~0u) {                       // no triple at all: nothing to look up
@@ -516,7 +517,7 @@ quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ d
                 #pragma unroll 1
                 for (int q = nq; q < 1024; ++q) {
                     const int a = (uint32_t(av) ? __ffs(int(uint32_t(av))) : 32 + __ffs(int(uint32_t(av >> 32)))) - 1; av &= ~(1ull << a);
-                    const int b = pick(a, a, 1, 0), cc = pick(b, b, 1, 0), d = open ? pick(cc, cc, 1, 0) : pick(cc, a, 34, 24);
+                    const int b = pick(a, a, 1, 0), cc = pick(b, b, 1, 0), d = open ? pick(cc, cc, 1, 0) : pick(cc, a, 1, 1);
                     if (lane == 0) { S.qv[q][0] = S.al[a]; S.qv[q][1] = S.al[b]; S.qv[q][2] = S.al[cc]; S.qv[q][3] = S.al[d]; }
                 }
             }
@@ -534,25 +535,15 @@ quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ d
             else {
                 const int gq = g * 1024 + q;
                 *reinterpret_cast<uint2*>(q_verts4 + 4 * gq) = qw;
-                const uint32_t a[4] = {qw.x & 0xffffu, qw.x >> 16, qw.y & 0xffffu, qw.y >> 16};
-                const uint32_t e0 = __ldg(dg + size_t(a[0]) * 4096u + a[1]), e1 = __ldg(dg + size_t(a[1]) * 4096u + a[2]);
-                const uint32_t e2 = __ldg(dg + size_t(a[2]) * 4096u + a[3]), e3 = __ldg(dg + size_t(a[3]) * 4096u + a[0]);
-                auto cost = [](uint32_t w, uint32_t x, uint32_t y, uint32_t z) { return 35u * w + 31u * x + 34u * y + 24u * z; };
-                const uint32_t r[8] = {cost(e0, e1, e2, e3), cost(e1, e2, e3, e0), cost(e2, e3, e0, e1), cost(e3, e0, e1, e2),
-                                       cost(e3, e2, e1, e0), cost(e0, e3, e2, e1), cost(e1, e0, e3, e2), cost(e2, e1, e0, e3)};
-                uint32_t mv = ~0u, sum = 0;
+                // SW0 (TPOW_W_CORE=2): all 4 cycle edges carry equal GMMA weight -> free D4 orientation in ring_kernel.
+                pot[g * 4096 + q] = uint16_t(2048u);
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) { mv = min(mv, (r[i] << 3) | uint32_t(i)); sum += r[i]; }
-                const uint32_t mn = mv >> 3, ori = mv & 7u, shift = 2048u - ((sum - 8u * mn) >> 4);
-                pot[g * 4096 + q] = uint16_t(shift);
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) q_pi[8 * gq + i] = uint16_t(r[i] - mn + shift);
+                for (int i = 0; i < 8; ++i) q_pi[8 * gq + i] = uint16_t(2048u);
                 q_used[gq] = q < 32 ? 1 : 0;
                 if (q < 32) {
-                    const int st = (ori & 4) ? 3 : 1, s0 = ori & 3;
                     auto at = [&](int i) { return uint16_t(i < 2 ? (qw.x >> (16 * i)) : (qw.y >> (16 * (i - 2)))); };
                     #pragma unroll
-                    for (int i = 0; i < 4; ++i) { const uint16_t v = at((s0 + i * st) & 3); ch_first[(g * 32 + q) * 4 + i] = v; perm[g * 4096 + 4 * ((q >> 1) * 64 + (q & 1)) + i] = v; }
+                    for (int i = 0; i < 4; ++i) { const uint16_t v = at(i); ch_first[(g * 32 + q) * 4 + i] = v; perm[g * 4096 + 4 * ((q >> 1) * 64 + (q & 1)) + i] = v; }
                 }
             }
         }
