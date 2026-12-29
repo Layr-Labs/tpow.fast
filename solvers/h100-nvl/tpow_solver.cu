@@ -71,6 +71,9 @@
 #ifndef TPOW_Y1_HOME
 #define TPOW_Y1_HOME 1
 #endif
+#ifndef TPOW_Y1_FLIP
+#define TPOW_Y1_FLIP 1
+#endif
 #ifndef TPOW_Y1_WIDE
 #define TPOW_Y1_WIDE 0
 #endif
@@ -5552,7 +5555,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -10969,7 +10974,7 @@ void discover_ugpu_cluster_map() {
                     // All blocks at home in A, one after the other: 32 groups {0, 4, 16, 20} (+64 for the second panel) per page.
                     auto four = [&](unsigned k) {
                         const unsigned page = slab_ring(11u + (k >> 5u)), window = (k >> 3u) & 3u;
-                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page]) & 1u;
+                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page] ^ TPOW_Y1_FLIP) & 1u;
                         return page * 512u + window * 128u + (k & 3u) + ((k & 4u) << 1u) + (even << 5u);
                     };
                     unsigned tail_y1[88];
