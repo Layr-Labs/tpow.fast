@@ -841,6 +841,9 @@ __device__ __forceinline__ void reduce_digest(DeferredDigest& prev, unsigned run
 #ifndef TPOW_DIG_OPT
 #define TPOW_DIG_OPT 1        // 1: STG.E.NA.128 (L1::no_allocate.L2::evict_first) on 64 MiB write-only out digests + hoisted bxy_inv (L1..L4 byte-identical)
 #endif
+#ifndef TPOW_Y3_STORE_EN
+#define TPOW_Y3_STORE_EN 1
+#endif
 #ifndef TPOW_POL_HOIST
 #define TPOW_POL_HOIST 0      // 0: keep cool per-store createpolicy in epilogue (live Yukon bisect: 1 added +1.44W/-9.8MHz)
 #endif
@@ -1621,15 +1624,19 @@ __device__ __forceinline__ void epilogue(uint32_t* c, int row, int col,
                 + wire::xvec<64>(r&63,(g%2)*4+lane)+i*512;
 #endif
 #if TPOW_Y_L1NO_EF
+            if constexpr (YPolEN) {
+                asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1,%2,%3,%4};"
+                             :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+            } else {
 #if TPOW_POL_HOIST
-            const uint64_t ypol = y_pol_in;
+                const uint64_t ypol = y_pol_in;
 #else
-            uint64_t ypol;
-            if constexpr (YPolEN) asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(ypol));
-            else                  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol));
+                uint64_t ypol;
+                asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol));
 #endif
-            asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                         :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w), "l"(ypol) : "memory");
+                asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                             :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w), "l"(ypol) : "memory");
+            }
 #else
             asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                          :: "l"(dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
@@ -1846,8 +1853,13 @@ __device__ __forceinline__ void own_parts(TurnState& t, uint32_t* c, uint32_t* n
             for (int k = 0; k < 16; k += 2) set_koff_pair<true, false>(next[16 * x + k], next[16 * x + k + 1]);
         } else {
             static_assert(op == 'S');
-            asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                         :: "l"(turn_dst<Homed>(dst0, x)), "r"(t.z[x].x), "r"(t.z[x].y), "r"(t.z[x].z), "r"(t.z[x].w), "l"(pol) : "memory");
+            if constexpr (Homed) {
+                asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                             :: "l"(turn_dst<Homed>(dst0, x)), "r"(t.z[x].x), "r"(t.z[x].y), "r"(t.z[x].z), "r"(t.z[x].w), "l"(pol) : "memory");
+            } else {
+                asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1,%2,%3,%4};"
+                             :: "l"(turn_dst<Homed>(dst0, x)), "r"(t.z[x].x), "r"(t.z[x].y), "r"(t.z[x].z), "r"(t.z[x].w) : "memory");
+            }
         }
         own_parts<Role4, Homed, BiasPairs, K + 2>(t, c, next, bias, dst0, pol, hook);
     }
@@ -1858,6 +1870,9 @@ __device__ __forceinline__ void own_epilogue(uint32_t* c, const uint32_t* bias, 
     TurnState t;
     #pragma unroll
     for (int j = 0; j < BiasPairs; ++j) t.b[j] = prefetched[j];
+    if constexpr (Homed && !TPOW_POL_HOIST) {
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    }
     own_parts<Role4, Homed, BiasPairs>(t, c, next, unsigned(__cvta_generic_to_shared(bias)) + (threadIdx.x & 3u) * 8u, dst0, pol, hook);
 }
 #endif
@@ -5557,7 +5572,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
                 } else {
-                    epilogue<true, false, kUseGprKoffH0, kFirstBiasPairsL3, (TPOW_Y3_EN_PURE != 0), 2, kAltMid || (TPOW_JIT_ZERO && kRouted && !TPOW_UA_HEAD_RING), false, kY3Slm,
+                    epilogue<true, false, kUseGprKoffH0, kFirstBiasPairsL3, (TPOW_Y3_EN_PURE != 0 || TPOW_Y3_STORE_EN != 0), 2, kAltMid || (TPOW_JIT_ZERO && kRouted && !TPOW_UA_HEAD_RING), false, kY3Slm,
                              (kRouted && __CUDACC_VER_MAJOR__ >= 13) ? 3 : 1, kPeelL3 ? TPOW_EARLY_L3 : 0, kPeelL3 ? TPOW_PAUSE_L3 : 0>(
                         c, int(y_row_e), int(col_e) * 256, tile_bias, y_base_e,
                         first_bias, next, epi_pol3, rkoff, base + kHeadBarOffset + 16);
