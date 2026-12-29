@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Select the two page addresses before timing each load, 2026-12-29 UTC
+
+[Isolate the page probes of PR 2876 with unchanged compute kernels](orderedpageprobes.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2878.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
