@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Give each half of the final transfer its own return counter, 2026-12-29 UTC
+
+[Check only the three remote readers and isolate both odd return phases](splitearlyreturns.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2873.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
