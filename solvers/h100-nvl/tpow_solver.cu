@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -987,7 +987,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
 // Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 3   // one strip more than PR 1435, so that the supplemental layer 4 pair does not finish after the 4x4 clusters
+#define TPOW_PIPE_MOVED_ADD 4   // one strip more than PR 1435, so that the supplemental layer 4 pair does not finish after the 4x4 clusters
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -11977,3 +11977,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel11 interleaved sequence marker: candidate first
