@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Return the previous stage while the final three groups are still in flight, 2026-12-29 UTC
+
+[Separate the fourth-layer even return from the projection reuse](previousphase.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2890.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
