@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Move the projection handoff behind seven of the final eight multiplies, 2026-12-29 UTC
+
+[Keep four early multiplies and test three plus one at the end of layer four](seventhlast.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2870.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
