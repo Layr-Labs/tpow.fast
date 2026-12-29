@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Fit 26 pairs per row in the five pages of the first activation ring, 2026-12-29 UTC
+
+[Use a wider stride to return the first activation buffer after six steps](sixopeningreads.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2883.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
