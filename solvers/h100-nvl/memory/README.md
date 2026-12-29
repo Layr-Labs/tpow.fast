@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Acquire the sixth first-ring transfer one step ahead, 2026-12-29 UTC
+
+[Separate the effect of the early credit from the cost of the wider layout](advanceopening.md)
+
+[Previous measurements and rejected changes by 0x471](trials2258to2885.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
