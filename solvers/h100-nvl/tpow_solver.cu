@@ -4105,13 +4105,14 @@ static_assert(TPOW_POLL_L1 == 4 && kFrontChunks == 8u &&
 #ifndef TPOW_POLL_L1
 #define TPOW_POLL_L1 4
 #endif
-// Both input columns raise a flag of their own for every sweep: words 2q + pair and 2q + 2 + pair with q even, in one aligned 16-byte vector.
-// The same thread of an input core raises the flags of all its sweeps in order, each behind a barrier of its block, so the flag of a half strip's last sweep covers its first sweep too.
+// Keep each pair's two producer flags adjacent in an aligned eight-byte row.
+// The column order still follows the turn. Each 32-bit word has a single publisher.
 __device__ __forceinline__ void feed_wait(const uint32_t* sweep, unsigned pair) {
-    uint32_t a, b, c, d;
+    uint32_t a, b;
     do {
-        asm volatile("ld.acquire.gpu.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(sweep) : "memory");
-    } while ((pair ? (b & d) : (a & c)) == 0u);
+        asm volatile("ld.acquire.gpu.global.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(a), "=r"(b) : "l"(sweep + 2u*pair) : "memory");
+    } while ((a & b) == 0u);
     asm volatile("fence.proxy.async.global;" ::: "memory");
 }
 
@@ -4278,7 +4279,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         // Acquire the first published strip before issuing its first TMA.
         if constexpr (Front) {
             if (is_L1 && it == 0u && t == 0u)
-                pipe_wait_ge<kFrontWriters, 0u, true>(c_pipe.sup_prod_done + (rq >> 1));
+                pipe_wait_ge<kFrontWriters, 0u, true>(c_pipe.sup_prod_done + (kFrontWriters == 1u ? 2u : 1u) * (rq >> 1));
         }
         if (!is_L1 && it == 0u && t == 0u) {
             if (is_sup) {
@@ -4688,7 +4689,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                         } \
                         if constexpr (TPOW_POLL_L1 == 0 || !Front || Role != 1) { \
                         if (q+1u < my_steps*chunks && (!Front || tid < 32u)) \
-                            pipe_wait_ge<kFrontWriters,0u,true>(c_pipe.sup_prod_done+2u*(q+1u)+pair); \
+                            pipe_wait_ge<kFrontWriters,0u,true>(c_pipe.sup_prod_done+(Front && kFrontWriters == 1u ? (2u*((q+1u)&~1u) + 2u*pair + ((q+1u)&1u)) : (2u*(q+1u)+pair))); \
                         } else { \
                         IPC_FEED4(); \
                         } \

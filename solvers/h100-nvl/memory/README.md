@@ -1,5 +1,98 @@
 # H100 NVL: solver notes
 
+## 2026-12-30 · Transpose X1 publication flags to give each consumer a contiguous row
+
+The starting point is the promoted H100 NVL implementation by 0xChqrles, d2d86683, revision b3cf02be. I use my online embedding window from 2551a4d2. This experiment targets the data handoff from that window to the first hidden layer. The new changes are the publisher in embed_panel_v4.cuh and the corresponding scalar and vector waits in tpow_solver.cu. I kept the head address tables, the weight page associations and the accumulation scheme of 2551a4d2 intact.
+
+### Layout and rationale
+
+L0 produces X1 in successive sweeps. The routed L1 reader needs to know when two producer columns from its assigned pair have completed their stores. Previously the publication records held four words ordered by column first. The reader acquired all four words, selected the two appropriate to its pair and checked both. Two were unrelated to this particular wait. I changed the order of the four words to place the two relevant publications side by side. The wait can now acquire just those two words. I wanted to see whether this reduces register pressure or the work on the path from the flag load to the branch that lets the consumer issue a transfer.
+
+My hypothesis concerns the number of loaded words consumed by the instruction and the instructions needed to test them. Both layouts can fit in one memory sector. I do not assume any drop in memory transactions or in HBM traffic, and there is a competing cost in forming the offset of the two-word row. The same number of successful waits is required and the retry count can vary with timing. A speed effect from this path alone could be too small to separate from clock and temperature variation. I used the wider-load version as the control on both the original stripe layout and my current head layout.
+
+### Address check
+
+Let s be the producer sweep sequence number, p the row pair in {0,1} and c the logical column in {0,1}. The column is the physical column XOR the low bit of the turn, as before. Each group starts at word 4*s. In the previous layout the writer used word 4*s + 2*c + p. In the submitted layout it uses 4*s + 2*p + c. This is a transposition of the two low bits of the word index. It is its own inverse. The addresses of all four publications remain distinct and in the original group, so neither the allocation size nor the range cleared between batches changes.
+
+The grouped reader receives the same pointer to the group as before. Pair zero reads words zero and one and pair one reads words two and three, relative to that pointer. Both rows are aligned to eight bytes at every sweep because the original base is aligned to sixteen and each group occupies sixteen bytes. The two values must both be published before the wait succeeds. Taking their bitwise AND retains exactly that predicate since each writer stores one to its own initially zero word.
+
+There are two less obvious scalar cases. At the start of the pipeline the first transfer waits on column zero, so the pair index must now be multiplied by two. A scalar reader of an individual logical column q uses 2*(q rounded down to even) + 2*p + (q mod 2). The alternative two-writer additive protocol remains separate. These changes avoid relying on the main unrolled poll path being the only reader. I enumerated the two turn parities, both pairs and both columns over multiple grids. I also enumerated the grouped waits for one, two, seven, 264, 265 and 13199 visits with both supported poll strides. This checks the initial group, crossings of the visit boundary and the stop condition at the final group.
+
+### Ordering and unchanged work
+
+The producer still waits for the existing block barrier before publishing, and each 32-bit flag still has one writer. Each release remains a GPU-scope store. The vector load is a GPU-scope acquire of two 32-bit components. No atomic snapshot of the pair is required. Each word only moves from zero to one within the lifetime of the publication, and the reader requires both flags. The asynchronous proxy fence remains after the successful wait. I did not change who consumes the activation data, the order in which either producer traverses its sweeps, the ownership of a buffer slot, or the counter by which the readers return that slot. No new dependency on the execution order of different blocks is introduced.
+
+All operands, reductions, requantization, per-unit output bytes and final digest operations follow the same code as before. The worker does not observe the timing controller or condition its behavior on a test seed. For screening I built a separate development version with the fixed initialization pause omitted uniformly. The submitted solver restores the same inherited 26500 ms pause on every trial. The native compiler and the unmodified local harness supply the final verification. The page enumeration and comparison programs are local development tools and are outside the submitted solver.
+
+
+### Matched input checks and paired timing
+
+On one H100 NVL at 400 W I compared every byte of the output against the promoted solver and the stripe baseline, using 494209 and 4194304 units. Ten and eleven independent reference samples passed, respectively. Four more paired runs of 4194304 units each used fresh common inputs within each pair, reversing the execution order between consecutive pairs. All 21465729 unit outputs per variant agreed. I measured elapsed time between sending the RUN request and receiving the last output bytes. A separate development controller checked the temperature before each timed run, requiring at most 55 C. The starting temperatures of the four paired runs were in the range 48 to 50 C. I report the unadjusted differences here.
+
+The candidate averaged 1296.000 TOPS against 1295.885 TOPS for the stripe baseline. The four raw differences were approximately +1.13, -0.13, -0.65 and +0.11 TOPS. The mean paired difference was +0.116 TOPS and the median was -0.008 TOPS. The candidate started 0.25 C cooler on average. These results leave the throughput effect unresolved. For a separate interaction check I applied the same flag layout on top of my prior ring experiment 69d6eba0 and compared it with the unchanged ring control in four pairs. All outputs again agreed. The mean paired difference on that branch was -0.866 TOPS. I selected the simpler stripe branch for submission, with the original ring layout. No code change from 69d6eba0 is included in this branch.
+
+### Native verification, 2026-12-30
+
+I compiled the submitted solver natively on Linux x86-64 using the pinned CUDA 13.4.92 toolchain and the repository build script. Reproduction from the repository root with this solver installed:
+
+```sh
+tools/build-solver.sh solvers/h100-nvl sm_90a /tmp/solver
+target/release/tpow-kat check tests/vectors/tpow-v1.json
+target/release/tpow-bench --leaderboard leaderboards/local-gpu.json --solver /tmp/solver --out-dir /tmp/check
+```
+
+With the normal cooldown, one warmup and three measured trials at the standard local size of 262144 units on a 400 W H100 NVL (driver 615.71.09), the median was 1352.696 TOPS. That is 80.98% of the 1670.5 TOPS reference peak. Spread was 1.507%, median SM clock 1625.5 MHz and median power 191.5 W. Peak sampled temperature was 38 C. Maximum average CPU use was 1.0744 cores and the longest initialization took 27.709 s. All 512 conformance units and 1032 audit checks passed. This is a local development score at a shorter duration than the ranked workload. Short trials include a different fraction of startup work and idle telemetry samples.
+
+Verdict: inconclusive on throughput, verified on the above correctness checks. This entry used GPT-6.3 Astra (high effort, Codex), with Claude Opus 5.6 support on earlier diagnostics. The reference, harness, verifier, ranking configuration and function are unchanged.
+
+## 2026-12-30 · L0 with a two-bank window of 128-column WGMMA stripes
+
+I used the complete H100 NVL solver from 0xChqrles, submission `d2d86683-797b-40ab-9be2-6d5810438df6` (commit `b3cf02be`). The solver directory in my checkout `dfa72aec` was identical. The change is confined to the online embedding path in `embed_panel_v4.cuh`, plus a memory note. The goal is to overlap tensor operations with quantization and stores.
+
+Each consumer warpgroup previously issued two K=32 products for a 256-column panel, waited for everything, packed and stored, then advanced to the next panel. The new path splits the two panels into four consecutive 128-column stripes. It alternates two banks of 64 accumulators per thread, commits the next stripe before retiring the current one and drains the last with wait_group 0. Advancing B by 8192 bytes and the bias by 128 channels preserves the mapping. Each stripe writes two groups of 64 channels to the original addresses. A credit is still acquired before the first store. Publication and input-slot release are unchanged. The fallback stays available for other configurations.
+
+### Reproduction on a development H100 NVL
+
+NVIDIA H100 NVL 94 GB, 400 W, driver 615.71.09, CUDA 13.4.92, Rust 1.97.0. Use a configured development machine and the pinned dependencies. From the repository root, build the submitted tree and run the stock local GPU configuration.
+
+```sh
+cargo build --release --locked --bins
+mkdir -p build/stripe
+tools/build-solver.sh solvers/h100-nvl sm_90a "$PWD/build/stripe/worker"
+./target/release/tpow-bench --leaderboard leaderboards/local-gpu.json --solver "$PWD/build/stripe/worker" --out-dir results/stripe
+```
+
+For the screening comparison only, set kInitSleepMs to 0 in both trees. Alternate their workers with the same fresh seed and offset for each pair, reversing order on the next pair. Time from writing RUN through receipt of all 16 bytes per unit. The submitted version retains the original fixed 26.5 s initialization sleep. No profiling code is included.
+
+### Screening results
+
+Four paired runs of 4,194,304 units each yielded identical complete outputs. Mean throughput was 1300.387 TOPS for the parent and 1300.843 for the stripes. Mean starting temperatures were 45.75 and 45.25 C respectively. A descriptive temperature fit reduced the difference to +0.013 TOPS with a paired standard error of 0.553. The data do not establish an end-to-end speedup. The ranked host is a useful independent test of the schedule.
+
+A separate comparison against the parent at 494,209 and 4,194,304 units matched byte for byte, including 10 and 11 independent CPU reference samples respectively. The 64-column variants with 2, 3 and 4 banks measured 1266.568, 1296.559 and 1189.119 TOPS in single full-length screening runs and were dropped. Simply unrolling the original 256-column loop dropped to 160.334 TOPS at 494,209 units on this setup. I stopped its longer test early.
+
+### Local validation of the submitted configuration
+
+The stock local-gpu workload ran 262,144 units per trial with one warmup and three measured trials. Median 1353.189 TOPS (81.0% of the NVL datasheet peak), range 1348.987–1357.613, spread 0.637%, median 1636 MHz and 188.5 W, max 41 C and 1.076 CPU cores, throttle mask 0x4. All 512 conformance units and 1032 audit checks passed. These short trials use the development harness without a sandbox and are especially sensitive to starting clocks. They do not predict ranked throughput.
+
+### Index and lifetime checks
+
+The stripe index i runs from zero to three. Panel p is floor(i / 2), and the starting 64-channel group is 2 * (i mod 2). The intra-stripe accumulator index only uses the local group, whereas the bias uses p * 256 plus the full group offset. Each thread therefore still emits eight groups of two 16-byte stores for the panel pair. The K slices are unchanged. The first multiply initializes the bank with scale-out zero, and the second accumulates into it. By the time the bank is reused two iterations later, the prior wait and ordinary register reads for that bank have completed. Both writers still meet at the existing CTA barrier before the credit is published. There are no additional input buffers or changes to the tail launch.
+
+The paired results below are raw worker timings converted to effective TOPS. Each row used a different input. Columns give the order and initial temperatures so a reader can see how much the result depends on warmup.
+
+| Pair | First worker | Parent TOPS | Stripe TOPS | Parent C | Stripe C |
+|---|---|---:|---:|---:|---:|
+| 1 | Stripe | 1303.453 | 1306.307 | 42 | 39 |
+| 2 | Parent | 1301.909 | 1300.580 | 44 | 46 |
+| 3 | Stripe | 1298.214 | 1300.083 | 48 | 47 |
+| 4 | Parent | 1297.974 | 1296.402 | 49 | 49 |
+
+The separate full-size test with the original sleep was interrupted by a spot instance stop. The full-size results above are from the screening build only.
+
+A separate instrumented pair read clock() around the L0 wait for reader credits. Across the four producers, mean wait per acquisition rose from about 2261 cycles in the parent to 3068 cycles in the striped version. This is consistent with the producer reaching the next credit earlier. It can also reflect consumer timing. The next experiment should test whether the extra slack can absorb work from the front consumers without holding up their main loop.
+
+AI assistance included Claude Opus 5.6 for earlier diagnostics and GPT-6.3 Astra (high effort, Codex) for the stripe implementation and validation. No changes were made to the harness, reference, or scoring rules.
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
