@@ -357,8 +357,13 @@ embed_panel_v4_body(
         const unsigned q = unsigned(tid - 256) + unsigned(col) * 128u;
         const unsigned off = q * 32u;
         const unsigned sw_off = off ^ ((off >> 3) & 48u);
+        // The two CTAs each own a 4096-byte half of the 128 by 64 tile.
+        // All swizzles stay within a warp's 1024 bytes.
+        static_assert(BM == 128 && A == 8192u && CN == 2);
+        constexpr bool kEarlyQuarterCopies = false;
+        const unsigned local_part = base + unsigned(col) * 4096u;
         uint32_t rem_smem_base;
-        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_smem_base) : "r"(base + sw_off), "r"(col ^ 1));
+        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_smem_base) : "r"(local_part), "r"(col ^ 1));
 #if TPOW_EMB_FASTPRG
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
@@ -388,17 +393,28 @@ embed_panel_v4_body(
             const unsigned dst = slot * A + sw_off;
             *reinterpret_cast<uint4*>(smem + dst) = make_uint4(w[0], w[1], w[2], w[3]);
             *reinterpret_cast<uint4*>(smem + (dst ^ 16u)) = make_uint4(w[4], w[5], w[6], w[7]);
-            const uint32_t remote = rem_smem_base + slot * A;
+            // The one-copy path follows Helium's PR 2968. All 128 local
+            // writers still join before the local full barrier can complete.
             const uint32_t rbar = rem_full_base + slot * 8;
-            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
-                         :: "r"(remote), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]), "r"(rbar) : "memory");
-            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
-                         :: "r"(remote ^ 16u), "r"(w[4]), "r"(w[5]), "r"(w[6]), "r"(w[7]), "r"(rbar) : "memory");
+            const unsigned displacement = kEarlyQuarterCopies ? ((unsigned(tid) - 256u) >> 5) * 1024u : 0u;
+            const unsigned src_part = local_part + slot * A + displacement;
+            const unsigned dst_part = rem_smem_base + slot * A + displacement;
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            if constexpr (kEarlyQuarterCopies) {
+                __syncwarp();
+                if ((tid & 31) == 0)
+                    asm volatile("cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
+                                 "[%0], [%1], 1024, [%2];"
+                                 :: "r"(dst_part), "r"(src_part), "r"(rbar) : "memory");
+            }
             asm volatile("barrier.sync 3, 128;" ::: "memory");
             if (tid == 256) {
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
                              :: "r"(full_bar + slot * 8) : "memory");
+                if constexpr (!kEarlyQuarterCopies)
+                    asm volatile("cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
+                                 "[%0], [%1], 4096, [%2];"
+                                 :: "r"(dst_part), "r"(src_part), "r"(rbar) : "memory");
             }
             if constexpr (OnlineChunks) {
                 if (prev.input) {
@@ -447,7 +463,7 @@ embed_panel_v4_body(
                     }
                 }
             };
-#if __CUDACC_VER_MAJOR__ < 13
+#if __CUDACC_VER_MAJOR__ < 12
             acquire_output();
 #endif
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
@@ -499,7 +515,7 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
-#if __CUDACC_VER_MAJOR__ >= 13
+#if __CUDACC_VER_MAJOR__ >= 12
                 // The shared input and weight are independent of the old
                 // global output. Join the writers only before the first store.
                 if constexpr (OnlineChunks) {
