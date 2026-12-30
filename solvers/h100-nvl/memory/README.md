@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Process the same 312 full grids in six batches while preserving the 18-grid remainder, 2026-12-30 UTC
+
+[Separate the batch count from the final group length](sixlargegroups.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
