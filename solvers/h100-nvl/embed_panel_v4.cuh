@@ -200,7 +200,7 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 }
 
 #ifndef TPOW_PRMT_OPT
-#define TPOW_PRMT_OPT 0
+#define TPOW_PRMT_OPT 1
 #endif
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
 #if TPOW_PRMT_OPT
