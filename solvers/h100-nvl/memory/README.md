@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Keep ten bias pairs and load the remaining pairs together, 2026-12-30 UTC
+
+[Read 176 shared bias bytes per thread on later visits in both large opening tiles](holdtenpairs.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
