@@ -31,6 +31,15 @@
 #ifndef TPOW_SURG_L0_L1_PIPE
 #define TPOW_SURG_L0_L1_PIPE 0 // 1: drop dead c[128] zero-init before ScaleOut::Zero WGMMA + strip dead packed_units in reduce_digest + TPOW_POLL_L1=2
 #endif
+#ifndef TPOW_NATIVE_W0
+#define TPOW_NATIVE_W0 (TPOW_EMB_FASTPRG && TPOW_EMB_RING > 0) // 1: ASTRA29-B native-word X0+W0 involution (k->k^3, omits bswap32 on X0 and W0)
+#endif
+#ifndef TPOW_EMB_BULK_X0
+#define TPOW_EMB_BULK_X0 1 // 1: ASTRA30-B single 4 KiB cp.async.bulk.shared::cluster.shared::cta (UBLKCP.S.S, STAS=0)
+#endif
+#ifndef TPOW_EMB_FH_IMAD
+#define TPOW_EMB_FH_IMAD 0 // 3: fasthash-style dual-pipe IMAD+mul.wide SHA-256 in fast_prg_block (FMA~ALU, IADD3 196->1); 0: plain
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -38,9 +47,16 @@ struct EmbedInput {
     tpow::PrgMidstate mid;
     uint64_t first;
     uint32_t blocks;
+#if TPOW_EMB_FH_IMAD
+    uint32_t fh_one, fh_m29, fh_m22, fh_m25, fh_m14;
+#endif
 };
 __global__ void init_input(EmbedInput* out, tpow::PrgMidstate mid, uint64_t first, uint32_t blocks) {
+#if TPOW_EMB_FH_IMAD
+    *out = {mid, first, blocks, 1u, 1u << 29, 1u << 22, 1u << 25, 1u << 14};
+#else
     *out = {mid, first, blocks};
+#endif
 }
 
 constexpr uint32_t kQMul             = 0x9E3779B1u;
@@ -93,6 +109,9 @@ struct FastPrgRegs {
     uint32_t act[8], w10, w16, w17, c18, c19, c20, c21, c22, c23, c24, c25, c31, c32;
     uint64_t first;
     uint32_t blocks;
+#if TPOW_EMB_FH_IMAD
+    uint32_t one, m29, m22, m25, m14;
+#endif
 };
 __device__ __forceinline__ FastPrgRegs make_fast_prg(const EmbedInput& in) {
     FastPrgRegs f;
@@ -112,8 +131,40 @@ __device__ __forceinline__ FastPrgRegs make_fast_prg(const EmbedInput& in) {
     f.c32 = m.w16 + emb_sha_s0(m.w17);
     f.first = in.first;
     f.blocks = in.blocks;
+#if TPOW_EMB_FH_IMAD
+    f.one = in.fh_one; f.m29 = in.fh_m29; f.m22 = in.fh_m22; f.m25 = in.fh_m25; f.m14 = in.fh_m14;
+#endif
     return f;
 }
+#if TPOW_EMB_FH_IMAD
+__device__ __forceinline__ uint32_t emb_fh_add(uint32_t a, uint32_t b, uint32_t one) {
+    uint32_t r; asm("mad.lo.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(one), "r"(b)); return r;
+}
+__device__ __forceinline__ uint64_t emb_fh_wide(uint32_t a, uint32_t m) {
+    uint64_t r; asm("mul.wide.u32 %0, %1, %2;" : "=l"(r) : "r"(a), "r"(m)); return r;
+}
+template<int T>
+__device__ __forceinline__ uint32_t emb_fh_lop(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t r; asm("lop3.b32 %0, %1, %2, %3, %4;" : "=r"(r) : "r"(a), "r"(b), "r"(c), "n"(T)); return r;
+}
+__device__ __forceinline__ uint32_t emb_fh_s0(uint32_t x, const FastPrgRegs& f) {
+#if TPOW_EMB_FH_IMAD >= 3
+    const uint64_t p = emb_fh_wide(x, f.m25), q = emb_fh_wide(x, f.m14), r = emb_fh_wide(x, f.m29);
+    return emb_fh_lop<0x96>(emb_fh_lop<0x96>(uint32_t(p), uint32_t(p >> 32), uint32_t(q)), uint32_t(q >> 32), uint32_t(r >> 32));
+#elif TPOW_EMB_FH_IMAD >= 2
+    return emb_fh_lop<0x96>(__funnelshift_r(x, x, 7), __funnelshift_r(x, x, 18), uint32_t(emb_fh_wide(x, f.m29) >> 32));
+#else
+    return emb_sha_s0(x);
+#endif
+}
+__device__ __forceinline__ uint32_t emb_fh_s1(uint32_t x, const FastPrgRegs& f) {
+#if TPOW_EMB_FH_IMAD >= 2
+    return emb_fh_lop<0x96>(__funnelshift_r(x, x, 17), __funnelshift_r(x, x, 19), uint32_t(emb_fh_wide(x, f.m22) >> 32));
+#else
+    return emb_sha_s1(x);
+#endif
+}
+#endif
 __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ctr, uint32_t out[8]) {
     constexpr uint32_t K[64] = TPOW_SHA256_K;
     uint32_t w[16];
@@ -122,6 +173,52 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
     w[0] = f.w16; w[1] = f.w17;
     uint32_t a = f.act[0], b = f.act[1], c = f.act[2], d = f.act[3];
     uint32_t e = f.act[4], ff = f.act[5], g = f.act[6], h = f.act[7];
+#if TPOW_EMB_FH_IMAD
+    auto A = [&](uint32_t x, uint32_t y) { return emb_fh_add(x, y, f.one); };
+    auto rnd = [&](uint32_t kw) {
+        uint32_t S1 = emb_fh_lop<0x96>(__funnelshift_r(e, e, 6), __funnelshift_r(e, e, 11), __funnelshift_r(e, e, 25));
+        uint32_t ch = emb_fh_lop<0xCA>(e, ff, g);
+        uint32_t t1 = A(A(h, kw), A(S1, ch));
+        uint32_t S0 = emb_fh_lop<0x96>(__funnelshift_r(a, a, 2), __funnelshift_r(a, a, 13), __funnelshift_r(a, a, 22));
+        uint32_t mj = emb_fh_lop<0xE8>(a, b, c);
+        uint32_t t2 = A(S0, mj);
+        h = g; g = ff; ff = e; e = A(d, t1); d = c; c = b; b = a; a = A(t1, t2);
+    };
+    rnd(A(K[11], w[11])); rnd(A(K[12], w[12])); rnd(K[13] + 0x80000000u); rnd(K[14]);
+    rnd(K[15] + 416u); rnd(A(K[16], f.w16)); rnd(A(K[17], f.w17));
+    w[2] = A(f.c18, w[11]); rnd(A(K[18], w[2]));
+    w[3] = A(f.c19, w[12]); rnd(A(K[19], w[3]));
+    w[4] = A(f.c20, emb_fh_s1(w[2], f)); rnd(A(K[20], w[4]));
+    w[5] = A(f.c21, emb_fh_s1(w[3], f)); rnd(A(K[21], w[5]));
+    w[6] = A(f.c22, emb_fh_s1(w[4], f)); rnd(A(K[22], w[6]));
+    w[7] = A(f.c23, emb_fh_s1(w[5], f)); rnd(A(K[23], w[7]));
+    w[8] = A(f.c24, emb_fh_s1(w[6], f)); rnd(A(K[24], w[8]));
+    w[9] = A(A(f.c25, w[2]), emb_fh_s1(w[7], f)); rnd(A(K[25], w[9]));
+    w[10] = A(A(f.w10, emb_fh_s0(w[11], f)), A(w[3], emb_fh_s1(w[8], f))); rnd(A(K[26], w[10]));
+    w[11] = A(A(w[11], emb_fh_s0(w[12], f)), A(w[4], emb_fh_s1(w[9], f))); rnd(A(K[27], w[11]));
+    constexpr uint32_t kS0_80 = (0x80000000u >> 7) ^ (0x80000000u >> 18) ^ (0x80000000u >> 3);
+    w[12] = A(A(w[12], kS0_80), A(w[5], emb_fh_s1(w[10], f))); rnd(A(K[28], w[12]));
+    w[13] = A(A(0x80000000u, w[6]), emb_fh_s1(w[11], f)); rnd(A(K[29], w[13]));
+    constexpr uint32_t kS0_416 = ((416u >> 7) | (416u << 25)) ^ ((416u >> 18) | (416u << 14)) ^ (416u >> 3);
+    w[14] = A(A(kS0_416, w[7]), emb_fh_s1(w[12], f)); rnd(A(K[30], w[14]));
+    w[15] = A(A(f.c31, w[8]), emb_fh_s1(w[13], f)); rnd(A(K[31], w[15]));
+    w[0] = A(A(f.c32, w[9]), emb_fh_s1(w[14], f)); rnd(A(K[32], w[0]));
+    #pragma unroll
+    for (int i = 33; i < 64; ++i) {
+        uint32_t wi = A(A(w[i & 15], emb_fh_s0(w[(i - 15) & 15], f)), A(w[(i - 7) & 15], emb_fh_s1(w[(i - 2) & 15], f)));
+        w[i & 15] = wi;
+        rnd(A(K[i], wi));
+    }
+#if TPOW_NATIVE_W0
+    out[0] = A(0x6a09e667u, a); out[1] = A(0xbb67ae85u, b); out[2] = A(0x3c6ef372u, c); out[3] = A(0xa54ff53au, d);
+    out[4] = A(0x510e527fu, e); out[5] = A(0x9b05688cu, ff); out[6] = A(0x1f83d9abu, g); out[7] = A(0x5be0cd19u, h);
+#else
+    out[0] = __byte_perm(A(0x6a09e667u, a), 0u, 0x0123u); out[1] = __byte_perm(A(0xbb67ae85u, b), 0u, 0x0123u);
+    out[2] = __byte_perm(A(0x3c6ef372u, c), 0u, 0x0123u); out[3] = __byte_perm(A(0xa54ff53au, d), 0u, 0x0123u);
+    out[4] = __byte_perm(A(0x510e527fu, e), 0u, 0x0123u); out[5] = __byte_perm(A(0x9b05688cu, ff), 0u, 0x0123u);
+    out[6] = __byte_perm(A(0x1f83d9abu, g), 0u, 0x0123u); out[7] = __byte_perm(A(0x5be0cd19u, h), 0u, 0x0123u);
+#endif
+#else
     auto rnd = [&](uint32_t kw) {
         uint32_t S1 = tpow::rotr(e, 6) ^ tpow::rotr(e, 11) ^ tpow::rotr(e, 25);
         uint32_t ch = (e & ff) ^ (~e & g);
@@ -155,6 +252,16 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
         w[i & 15] = wi;
         rnd(K[i] + wi);
     }
+#if TPOW_NATIVE_W0
+    out[0] = 0x6a09e667u + a;
+    out[1] = 0xbb67ae85u + b;
+    out[2] = 0x3c6ef372u + c;
+    out[3] = 0xa54ff53au + d;
+    out[4] = 0x510e527fu + e;
+    out[5] = 0x9b05688cu + ff;
+    out[6] = 0x1f83d9abu + g;
+    out[7] = 0x5be0cd19u + h;
+#else
     out[0] = __byte_perm(0x6a09e667u + a, 0u, 0x0123u);
     out[1] = __byte_perm(0xbb67ae85u + b, 0u, 0x0123u);
     out[2] = __byte_perm(0x3c6ef372u + c, 0u, 0x0123u);
@@ -163,6 +270,8 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
     out[5] = __byte_perm(0x9b05688cu + ff, 0u, 0x0123u);
     out[6] = __byte_perm(0x1f83d9abu + g, 0u, 0x0123u);
     out[7] = __byte_perm(0x5be0cd19u + h, 0u, 0x0123u);
+#endif
+#endif
 }
 #endif
 __device__ __forceinline__ void tma_load_cta(
@@ -217,6 +326,9 @@ struct DigestInput {
     uint64_t first;
     uint32_t valid_b;
     uint32_t padded_b;
+#if TPOW_EMB_FH_IMAD
+    uint32_t fh_one, fh_m29, fh_m22, fh_m25, fh_m14;
+#endif
 };
 
 struct DeferredDigest {
@@ -231,10 +343,103 @@ struct DeferredDigest {
 constexpr int kRunUnits = 32;
 constexpr int kRunPeriod = kRunUnits / 4;
 
+#if TPOW_EMB_FH_IMAD
+__device__ __forceinline__ uint32_t dig_fh_add(uint32_t a, uint32_t b, uint32_t one) {
+    uint32_t r; asm("mad.lo.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(one), "r"(b)); return r;
+}
+__device__ __forceinline__ uint32_t dig_fh_s0(uint32_t x, uint32_t m25, uint32_t m14, uint32_t m29) {
+#if TPOW_EMB_FH_IMAD >= 3
+    uint64_t p, q, r;
+    asm("mul.wide.u32 %0, %1, %2;" : "=l"(p) : "r"(x), "r"(m25));
+    asm("mul.wide.u32 %0, %1, %2;" : "=l"(q) : "r"(x), "r"(m14));
+    asm("mul.wide.u32 %0, %1, %2;" : "=l"(r) : "r"(x), "r"(m29));
+    return detail::emb_fh_lop<0x96>(detail::emb_fh_lop<0x96>(uint32_t(p), uint32_t(p >> 32), uint32_t(q)), uint32_t(q >> 32), uint32_t(r >> 32));
+#else
+    return detail::emb_sha_s0(x);
+#endif
+}
+__device__ __forceinline__ uint32_t dig_fh_s1(uint32_t x, uint32_t m22) {
+#if TPOW_EMB_FH_IMAD >= 2
+    uint64_t r;
+    asm("mul.wide.u32 %0, %1, %2;" : "=l"(r) : "r"(x), "r"(m22));
+    return detail::emb_fh_lop<0x96>(__funnelshift_r(x, x, 17), __funnelshift_r(x, x, 19), uint32_t(r >> 32));
+#else
+    return detail::emb_sha_s1(x);
+#endif
+}
+template<int First>
+__device__ __forceinline__ void dig_fh_compress(uint32_t st[8], uint32_t w[16],
+                                                uint32_t one, uint32_t m29, uint32_t m22, uint32_t m25, uint32_t m14) {
+    constexpr uint32_t K[64] = TPOW_SHA256_K;
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+    auto A = [&](uint32_t x, uint32_t y) { return dig_fh_add(x, y, one); };
+    auto rnd = [&](uint32_t kw) {
+        uint32_t S1 = detail::emb_fh_lop<0x96>(__funnelshift_r(e, e, 6), __funnelshift_r(e, e, 11), __funnelshift_r(e, e, 25));
+        uint32_t ch = detail::emb_fh_lop<0xCA>(e, f, g);
+        uint32_t t1 = A(A(h, kw), A(S1, ch));
+        uint32_t S0 = detail::emb_fh_lop<0x96>(__funnelshift_r(a, a, 2), __funnelshift_r(a, a, 13), __funnelshift_r(a, a, 22));
+        uint32_t mj = detail::emb_fh_lop<0xE8>(a, b, c);
+        uint32_t t2 = A(S0, mj);
+        h = g; g = f; f = e; e = A(d, t1); d = c; c = b; b = a; a = A(t1, t2);
+    };
+    #pragma unroll
+    for (int i = First; i < 16; ++i) rnd(A(w[i], K[i]));
+    #pragma unroll
+    for (int o = 16; o < 64; o += 16) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            uint32_t wi = A(A(w[i], dig_fh_s0(w[(i + 1) & 15], m25, m14, m29)), A(w[(i + 9) & 15], dig_fh_s1(w[(i + 14) & 15], m22)));
+            w[i] = wi;
+            rnd(A(wi, K[o + i]));
+        }
+    }
+    if constexpr (First > 0) {
+        st[0] = A(0x6a09e667u, a); st[1] = A(0xbb67ae85u, b); st[2] = A(0x3c6ef372u, c); st[3] = A(0xa54ff53au, d);
+        st[4] = A(0x510e527fu, e); st[5] = A(0x9b05688cu, f); st[6] = A(0x1f83d9abu, g); st[7] = A(0x5be0cd19u, h);
+    } else {
+        st[0] = A(st[0], a); st[1] = A(st[1], b); st[2] = A(st[2], c); st[3] = A(st[3], d);
+        st[4] = A(st[4], e); st[5] = A(st[5], f); st[6] = A(st[6], g); st[7] = A(st[7], h);
+    }
+}
+__device__ __forceinline__ void unit_digest_512_mid_imad(const DigestInput* din, uint64_t unit, const uint32_t* y32, uint8_t out[16]) {
+    const uint32_t one = din->fh_one, m29 = din->fh_m29, m22 = din->fh_m22, m25 = din->fh_m25, m14 = din->fh_m14;
+    uint32_t st[8], w[16];
+    #pragma unroll
+    for (int i = 0; i < 10; ++i) w[i] = din->mid.w[i];
+    w[10] = __byte_perm(uint32_t(unit), 0u, 0x0123u);
+    w[11] = __byte_perm(uint32_t(unit >> 32), 0u, 0x0123u);
+    w[12] = __byte_perm(y32[0], 0u, 0x0123u);
+    w[13] = __byte_perm(y32[1], 0u, 0x0123u);
+    w[14] = __byte_perm(y32[2], 0u, 0x0123u);
+    w[15] = __byte_perm(y32[3], 0u, 0x0123u);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) st[i] = din->mid.act[i];
+    dig_fh_compress<10>(st, w, one, m29, m22, m25, m14);
+    #pragma unroll 1
+    for (int blk = 0; blk < 7; ++blk) {
+        const uint32_t* p = y32 + 4 + blk * 16;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) w[i] = __byte_perm(p[i], 0u, 0x0123u);
+        dig_fh_compress<0>(st, w, one, m29, m22, m25, m14);
+    }
+    const uint32_t* tail = y32 + 116;
+    #pragma unroll
+    for (int i = 0; i < 12; ++i) w[i] = __byte_perm(tail[i], 0u, 0x0123u);
+    w[12] = 0x80000000u; w[13] = 0u; w[14] = 0u; w[15] = 560u * 8u;
+    dig_fh_compress<0>(st, w, one, m29, m22, m25, m14);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) *reinterpret_cast<uint32_t*>(out + 4 * i) = __byte_perm(st[i], 0u, 0x0123u);
+}
+#endif
+
 __device__ __noinline__ void single_digest(const DigestInput* input, unsigned offset,
                                            const uint32_t* row, uint8_t* result) {
     alignas(16) uint8_t dig[16];
+#if TPOW_EMB_FH_IMAD
+    unit_digest_512_mid_imad(input, input->first + offset, row, dig);
+#else
     tpow::unit_digest_512_mid(input->mid, input->first + offset, row, dig);
+#endif
     const uint4 d4 = *reinterpret_cast<const uint4*>(dig);
     uint64_t dpol;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(dpol));
@@ -358,7 +563,12 @@ embed_panel_v4_body(
         const unsigned off = q * 32u;
         const unsigned sw_off = off ^ ((off >> 3) & 48u);
         uint32_t rem_smem_base;
+#if TPOW_EMB_BULK_X0
+        const uint32_t loc_4k_base = base + unsigned(col) * 4096u;
+        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_smem_base) : "r"(loc_4k_base), "r"(col ^ 1));
+#else
         asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_smem_base) : "r"(base + sw_off), "r"(col ^ 1));
+#endif
 #if TPOW_EMB_FASTPRG
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
@@ -377,8 +587,10 @@ embed_panel_v4_body(
             uint32_t w[8]{};
             if (local < input->blocks) {
                 tpow::prg_block_mid(input->mid, input->first + local, w);
+#if !TPOW_NATIVE_W0
                 #pragma unroll
                 for (auto& word : w) word = tpow::bswap32(word);
+#endif
             }
 #endif
 #if TPOW_EMB_U8S8
@@ -388,6 +600,20 @@ embed_panel_v4_body(
             const unsigned dst = slot * A + sw_off;
             *reinterpret_cast<uint4*>(smem + dst) = make_uint4(w[0], w[1], w[2], w[3]);
             *reinterpret_cast<uint4*>(smem + (dst ^ 16u)) = make_uint4(w[4], w[5], w[6], w[7]);
+#if TPOW_EMB_BULK_X0
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            asm volatile("barrier.sync 3, 128;" ::: "memory");
+            if (tid == 256) {
+                const uint32_t loc_4k = loc_4k_base + slot * A;
+                const uint32_t rem_4k = rem_smem_base + slot * A;
+                const uint32_t rbar = rem_full_base + slot * 8;
+                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
+                             :: "r"(full_bar + slot * 8) : "memory");
+                asm volatile("cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
+                             "[%0], [%1], 4096, [%2];"
+                             :: "r"(rem_4k), "r"(loc_4k), "r"(rbar) : "memory");
+            }
+#else
             const uint32_t remote = rem_smem_base + slot * A;
             const uint32_t rbar = rem_full_base + slot * 8;
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
@@ -400,6 +626,7 @@ embed_panel_v4_body(
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
                              :: "r"(full_bar + slot * 8) : "memory");
             }
+#endif
             if constexpr (OnlineChunks) {
                 if (prev.input) {
                     const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;

@@ -32,14 +32,14 @@ __device__ __forceinline__ void mb_arrive_remote(uint32_t b, uint32_t cta) {
 // 184 tiles a matrix: the 920 of W1..W4 and W1 by columns take seven turns of 132 SMs, 960 would take eight.
 // One launch serves W1 by columns (first in the order of the blocks) and W1..W4 by rows: `first` = 0 starts with the columns, 1 with the rows.
 struct DistIn { alignas(64) CUtensorMap map[2]; uint8_t* dist[2]; const uint16_t* pop[2]; };   // [0]: rows, [1]: columns
-template<int CL, int NS>
+template<int CL, int NS, bool Blend = false>
 __global__ void __launch_bounds__(384, 1)
 wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict__ ready, uint32_t goal, int first) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     extern __shared__ __align__(1024) uint8_t sm[];
     const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, wig = (tid >> 5) & 3;
     if (CL == 1 && blockIdx.x == 11 && (blockIdx.y & 8)) return;
-    const int J = blockIdx.y & 15, matrix = int(blockIdx.y >> 4) + first, set = matrix == 0, layer = set ? 0 : matrix - 1, A0 = 256 * J + 192 * int(blockIdx.x);
+    const int J = blockIdx.y & 15, matrix = Blend ? int(blockIdx.y >> 4) : (int(blockIdx.y >> 4) + first), set = Blend ? 1 : (matrix == 0), layer = Blend ? matrix : (set ? 0 : matrix - 1), A0 = 256 * J + 192 * int(blockIdx.x);
     const uint32_t base = __cvta_generic_to_shared(sm), full = base + NS * kDStage, empty = full + 8 * NS;
     const int me = blockIdx.x % CL;
     const CUtensorMap* const map = &in.map[set];
@@ -101,6 +101,9 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
     __syncthreads();
     // Two padded byte tiles, one for each direction: 272 and 208 bytes a line keep the 32 lanes on different banks.
+    const int t_blk = int(blockIdx.x);
+    const bool hi_j = (J & 8) != 0;
+    if (!(CL > 1 && t_blk == 11 && hi_j)) {
     constexpr int PA = 272, PB = 208, kT = 192 * PA;
     static_assert(kT + 256 * PB + 1024 <= NS * kDStage);
     uint8_t *ta = sm, *tb = sm + kT;
@@ -122,14 +125,36 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
         tb[col * PB + r + 8] = uint8_t(v2); tb[(col + 1) * PB + r + 8] = uint8_t(v3);
     }
     __syncthreads();
-    uint8_t* out = in.dist[set] + size_t(layer) * 4096u * 4096u;
+    uint8_t* out = in.dist[Blend ? 0 : set] + size_t(layer) * 4096u * 4096u;
+    auto blend16 = [](uint4 oldv, uint4 newv) -> uint4 {
+        auto bw = [](uint32_t a, uint32_t b) -> uint32_t {
+            uint32_t r = 0u;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int x = int((a >> (8 * k)) & 255u), y = int((b >> (8 * k)) & 255u);
+                const int q = (x * 229 + y * 115 - 14124 + 128) >> 8;
+                r |= uint32_t(q < 0 ? 0 : (q > 255 ? 255 : q)) << (8 * k);
+            }
+            return r;
+        };
+        return make_uint4(bw(oldv.x, newv.x), bw(oldv.y, newv.y), bw(oldv.z, newv.z), bw(oldv.w, newv.w));
+    };
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int e = tid + 384 * i;
         { const int y = e >> 4, x = (e & 15) * 16;
-          *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
+          if (!(t_blk == 1 && y < 64 && x < 192) && !(t_blk == 10 && hi_j && y >= 128)) {
+              uint4* dp = reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x);
+              const uint4 nv = *reinterpret_cast<const uint4*>(ta + y * PA + x);
+              *dp = Blend ? blend16(*dp, nv) : nv;
+          } }
         { const int y = e / 12, x = (e % 12) * 16;
-          *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
+          if (!(t_blk == 0 && y < 192) && !(t_blk == 1 && x < 64) && !(t_blk == 10 && hi_j && x >= 128)) {
+              uint4* dp = reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095));
+              const uint4 nv = *reinterpret_cast<const uint4*>(tb + y * PB + x);
+              *dp = Blend ? blend16(*dp, nv) : nv;
+          } }
+    }
     }
     if constexpr (CL > 1) { asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 #endif
@@ -138,6 +163,9 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
 // The columns of W1 as rows, with their bit counts: 128 blocks of 32 columns, 512 rows at a time (128 before: 32 waits for memory, now 8).
 __global__ void __launch_bounds__(256)
 column_rows_kernel(const int8_t* __restrict__ src, int8_t* __restrict__ dst, uint16_t* __restrict__ ones) {
+    src += size_t(blockIdx.y) * (16ull << 20);
+    dst += size_t(blockIdx.y) * (16ull << 20);
+    ones += size_t(blockIdx.y) * 4096u;
     __shared__ __align__(16) uint32_t tile[512][9];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, first = blockIdx.x * 32, col = first + warp * 4, r = tid >> 1, h = tid & 1;
     const uint4* in = reinterpret_cast<const uint4*>(src) + (first >> 4) + h;
