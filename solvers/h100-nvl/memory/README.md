@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Precompute the activation line for each strip in the six-handle layout, 2026-12-30 UTC
+
+[Use a per-strip table for the shared part of the second and third layer addresses](striplineorigins.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
