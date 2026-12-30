@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -947,7 +947,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -5552,7 +5552,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -10504,9 +10506,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            unsigned* p0 = odd ? a : b;
+            unsigned* p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10545,9 +10551,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        unsigned* p0 = odd ? a : b;
+        unsigned* p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -10843,20 +10853,41 @@ void discover_ugpu_cluster_map() {
 #endif
                 if (!S.act_homed) return;
                 {
-                    uint8_t tab[512]{};
-                    for (unsigned q = 0; q < kMainBlocks; ++q)
-                        if (h_smids[q] < 256u) { tab[h_smids[q]] = uint8_t(q + 1u); tab[256u + h_smids[q]] = h_map[q / 16u] < 4u; }
+                    uint8_t tab[3][512]{};
+                    for (unsigned phase = 0; phase < 3u; ++phase)
+                        for (unsigned q = 0; q < kMainBlocks; ++q)
+                            if (h_smids[q] < 256u) {
+                                tab[phase][h_smids[q]] = uint8_t((q + phase * 37u) % kMainBlocks + 1u);
+                                tab[phase][256u + h_smids[q]] = h_map[q / 16u] < 4u;
+                            }
                     static uint8_t order[kActOwnPages];
+                    static uint8_t votes3[3][kActOwnPages];
                     uint8_t* d_tab = reinterpret_cast<uint8_t*>(S.raw_w);
+                    constexpr size_t kTabOff[3] = {0u, 1024u, 1536u};
+                    constexpr size_t kOrdOff = 4096u;
                     if (cudaFuncSetAttribute(sample_act_pages, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072) != cudaSuccess ||
-                        cudaMemcpy(d_tab, tab, sizeof(tab), cudaMemcpyHostToDevice) != cudaSuccess) { (void)cudaGetLastError(); return; }
-                    if (cudaMemsetAsync(d_tab + 512, 0, sizeof(order), S.stream) != cudaSuccess) {
-                        (void)cudaGetLastError();
-                        return;
+                        cudaMemcpy(d_tab + kTabOff[0], tab[0], sizeof(tab[0]), cudaMemcpyHostToDevice) != cudaSuccess ||
+                        cudaMemcpy(d_tab + kTabOff[1], tab[1], sizeof(tab[1]), cudaMemcpyHostToDevice) != cudaSuccess ||
+                        cudaMemcpy(d_tab + kTabOff[2], tab[2], sizeof(tab[2]), cudaMemcpyHostToDevice) != cudaSuccess) {
+                        (void)cudaGetLastError(); return;
                     }
-                    sample_act_pages<<<n_probe_sms, 32, 131072, S.stream>>>(S.act[0], unsigned(kActOwnPages), d_tab, d_tab + 256, kMainBlocks, d_tab + 512);
-                    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(S.stream) != cudaSuccess ||
-                        cudaMemcpy(order, d_tab + 512, sizeof(order), cudaMemcpyDeviceToHost) != cudaSuccess) { (void)cudaGetLastError(); return; }
+                    for (unsigned phase = 0; phase < 3u; ++phase) {
+                        if (cudaMemsetAsync(d_tab + kOrdOff + phase * sizeof(order), 0, sizeof(order), S.stream) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            return;
+                        }
+                        sample_act_pages<<<n_probe_sms, 32, 131072, S.stream>>>(
+                            S.act[0], unsigned(kActOwnPages), d_tab + kTabOff[phase], d_tab + kTabOff[phase] + 256,
+                            kMainBlocks, d_tab + kOrdOff + phase * sizeof(order));
+                        if (cudaGetLastError() != cudaSuccess) { (void)cudaGetLastError(); return; }
+                    }
+                    if (cudaStreamSynchronize(S.stream) != cudaSuccess) { (void)cudaGetLastError(); return; }
+                    for (unsigned phase = 0; phase < 3u; ++phase)
+                        if (cudaMemcpy(votes3[phase], d_tab + kOrdOff + phase * sizeof(order), sizeof(order), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            (void)cudaGetLastError(); return;
+                        }
+                    for (size_t q = 0; q < kActOwnPages; ++q)
+                        order[q] = uint8_t(votes3[0][q] + votes3[1][q] + votes3[2][q] >= 2u);
 #ifdef TPOW_HOME_DEBUG
                     size_t ones = 0; for (uint8_t o : order) ones += o;
                     std::fprintf(stderr, "[home] pages=%zu order1=%zu first=", kActOwnPages, ones);
@@ -11977,3 +12008,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel14 interleaved sequence marker: candidate second
