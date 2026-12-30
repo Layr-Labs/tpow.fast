@@ -3134,16 +3134,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
         for (int k = 0; k < 8; ++k) q[k] = (uint64_t(h[2 * k + 1]) << 32) | h[2 * k];
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
         if constexpr (Routed) {
-            // uGPU_A-homed 768 KiB head ring stays L2-resident (evict_normal) until L3 reads & zeroes it.
-            asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1; "
-                         "red.relaxed.gpu.global.add.u64 [%0+256], %2; "
-                         "red.relaxed.gpu.global.add.u64 [%0+512], %3; "
-                         "red.relaxed.gpu.global.add.u64 [%0+768], %4; "
-                         "red.relaxed.gpu.global.add.u64 [%0+1024], %5; "
-                         "red.relaxed.gpu.global.add.u64 [%0+1280], %6; "
-                         "red.relaxed.gpu.global.add.u64 [%0+1536], %7; "
-                         "red.relaxed.gpu.global.add.u64 [%0+1792], %8;"
-                         :: "l"(dst), "l"(q[0]), "l"(q[1]), "l"(q[2]), "l"(q[3]), "l"(q[4]), "l"(q[5]), "l"(q[6]), "l"(q[7]) : "memory");
+            // The ring additions are issued below as the next tile is initialized.
         } else
 #endif
         {
@@ -3224,6 +3215,21 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 #endif
     #pragma unroll
     for (int idx = 0; idx < 16; ++idx) {
+#if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
+        // Distribute independent additions over the accumulator refill.
+        // Leave the first 16 registers (aliasing h) until after the last packet.
+        if constexpr (Routed && kOneBlock) {
+            if (idx % 4 == 0) {
+                #pragma unroll
+                for (int j=0; j<2; ++j) {
+                    const int k=idx/2+8*j;
+                    const uint64_t bits=(uint64_t(h[k+1])<<32) | h[k];
+                    asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;"
+                                 :: "l"(dst+k*32), "l"(bits) : "memory");
+                }
+            }
+        }
+#endif
         if ((idx & 1) == 0) {
             const uint32_t lo = h[idx];
             const uint64_t pair = (uint64_t(h[idx + 1]) << 32) | lo;
