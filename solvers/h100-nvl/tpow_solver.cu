@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -70,6 +70,9 @@
 #endif
 #ifndef TPOW_Y1_HOME
 #define TPOW_Y1_HOME 1
+#endif
+#ifndef TPOW_Y1_FLIP
+#define TPOW_Y1_FLIP 1
 #endif
 #ifndef TPOW_Y1_WIDE
 #define TPOW_Y1_WIDE 0
@@ -123,6 +126,9 @@
 #endif
 #ifndef TPOW_PRMT_OPT
 #define TPOW_PRMT_OPT 0
+#endif
+#ifndef TPOW_HOME_OPT
+#define TPOW_HOME_OPT 1
 #endif
 #ifndef TPOW_TURN_EF
 #define TPOW_TURN_EF 0
@@ -947,7 +953,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -5552,7 +5558,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -8553,6 +8561,143 @@ cudaError_t act_map(const uint8_t* order) {
             for (size_t h = 0; h < kActOwn; ++h)
                 if (kind[h] == k) { six[m++] = h; if (m == 6u) { put(six); m = 0; } }
         m = 0;
+#if TPOW_HOME_OPT
+        if constexpr (kHomeRun <= 64u) {
+            static uint64_t hmask[kActOwn];
+            for (size_t h = 0; h < kActOwn; ++h) {
+                uint64_t bm = 0ull;
+                for (size_t q = 0; q < kHomeRun; ++q)
+                    if (order[h * kHomeRun + q]) bm |= (1ull << q);
+                hmask[h] = bm;
+            }
+            auto min6 = [&](uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) -> unsigned {
+                const uint64_t s0 = a ^ b ^ c, c0 = (a & b) | (c & (a ^ b));
+                const uint64_t s1 = d ^ e ^ f, c1 = (d & e) | (f & (d ^ e));
+                const uint64_t b0 = s0 ^ s1, k0 = s0 & s1;
+                const uint64_t b1 = c0 ^ c1 ^ k0;
+                const uint64_t b2 = (c0 & c1) | (k0 & (c0 ^ c1));
+                const uint64_t w2 = (b1 & ~b2) | (b2 & ~b1 & ~b0);
+                return unsigned(__builtin_popcountll(b0)) + 2u * unsigned(__builtin_popcountll(w2));
+            };
+            auto group_cost = [&](const uint32_t* g) -> unsigned {
+                return min6(hmask[g[0]], hmask[g[1]], hmask[g[2]], hmask[g[3]], hmask[g[4]], hmask[g[5]]);
+            };
+            if (n < kActOwn) {
+                static uint32_t rem[kActOwn];
+                size_t nrem = 0;
+                for (size_t h = 0; h < kActOwn; ++h) if (!used[h]) rem[nrem++] = uint32_t(h);
+                for (size_t pos = 0; pos + 6u <= nrem && n < kActOwn; pos += 6u) {
+                    const uint64_t seed = hmask[rem[pos]];
+                    for (size_t k = 1u; k < 6u; ++k) {
+                        size_t best_j = pos + k;
+                        unsigned best_d = 999u;
+                        for (size_t j = pos + k; j < nrem; ++j) {
+                            const unsigned d = unsigned(__builtin_popcountll(seed ^ hmask[rem[j]]));
+                            if (d < best_d) { best_d = d; best_j = j; if (d == 0u) break; }
+                        }
+                        std::swap(rem[pos + k], rem[best_j]);
+                    }
+                    for (unsigned x = 0; x < 6u; ++x) { used[rem[pos + x]] = true; place[n++] = rem[pos + x]; }
+                }
+            }
+            const size_t ng = n / 6u;
+            static unsigned gcost[kOwnGroups];
+            unsigned total_cost = 0u;
+            for (size_t g = 0; g < ng; ++g) { gcost[g] = group_cost(place + g * 6u); total_cost += gcost[g]; }
+            if (total_cost > 0u) {
+                for (int pass = 0; pass < 8 && !act_late(); ++pass) {
+                    bool improved = false;
+                    for (size_t g1 = 0; g1 < ng; ++g1) {
+                        if (!gcost[g1]) continue;
+                        uint32_t* p1 = place + g1 * 6u;
+                        for (size_t g2 = g1 + 1u; g2 < ng; ++g2) {
+                            if (!gcost[g2]) continue;
+                            const unsigned cur = gcost[g1] + gcost[g2];
+                            uint32_t* p2 = place + g2 * 6u;
+                            unsigned best = cur, bi = 0, bj = 0;
+                            for (unsigned i = 0; i < 6u; ++i)
+                                for (unsigned j = 0; j < 6u; ++j) {
+                                    std::swap(p1[i], p2[j]);
+                                    const unsigned c_new = group_cost(p1) + group_cost(p2);
+                                    std::swap(p1[i], p2[j]);
+                                    if (c_new < best) { best = c_new; bi = i; bj = j; }
+                                }
+                            if (best < cur) {
+                                std::swap(p1[bi], p2[bj]);
+                                gcost[g1] = group_cost(p1); gcost[g2] = group_cost(p2);
+                                improved = true;
+                                if (!gcost[g1]) break;
+                            }
+                        }
+                    }
+                    if (!improved) break;
+                }
+                static constexpr uint8_t kPair2[15][2] = {
+                    {0,1},{0,2},{0,3},{0,4},{0,5},{1,2},{1,3},{1,4},{1,5},{2,3},{2,4},{2,5},{3,4},{3,5},{4,5}
+                };
+                static constexpr uint8_t kTrip3[10][3] = {
+                    {0,1,2},{0,1,3},{0,1,4},{0,1,5},{0,2,3},{0,2,4},{0,2,5},{0,3,4},{0,3,5},{0,4,5}
+                };
+                static constexpr uint8_t kTrip3All[20][3] = {
+                    {0,1,2},{0,1,3},{0,1,4},{0,1,5},{0,2,3},{0,2,4},{0,2,5},{0,3,4},{0,3,5},{0,4,5},
+                    {1,2,3},{1,2,4},{1,2,5},{1,3,4},{1,3,5},{1,4,5},{2,3,4},{2,3,5},{2,4,5},{3,4,5}
+                };
+                for (int pass = 0; pass < 4 && !act_late(); ++pass) {
+                    bool improved = false;
+                    for (size_t g1 = 0; g1 < ng; ++g1) {
+                        if (!gcost[g1]) continue;
+                        if (act_late()) break;
+                        uint32_t* p1 = place + g1 * 6u;
+                        for (size_t g2 = g1 + 1u; g2 < ng; ++g2) {
+                            if (!gcost[g2]) continue;
+                            const unsigned cur = gcost[g1] + gcost[g2];
+                            if (cur <= 1u) continue;
+                            uint32_t* p2 = place + g2 * 6u;
+                            unsigned best = cur; int bmode = 0, ba = 0, bb = 0;
+                            for (int a = 0; a < 15; ++a) {
+                                const int a0 = kPair2[a][0], a1 = kPair2[a][1];
+                                for (int b = 0; b < 15; ++b) {
+                                    const int b0 = kPair2[b][0], b1 = kPair2[b][1];
+                                    std::swap(p1[a0], p2[b0]); std::swap(p1[a1], p2[b1]);
+                                    const unsigned c_new = group_cost(p1) + group_cost(p2);
+                                    std::swap(p1[a0], p2[b0]); std::swap(p1[a1], p2[b1]);
+                                    if (c_new < best) { best = c_new; bmode = 2; ba = a; bb = b; }
+                                }
+                            }
+                            for (int a = 0; a < 10; ++a) {
+                                const int a0 = kTrip3[a][0], a1 = kTrip3[a][1], a2 = kTrip3[a][2];
+                                for (int b = 0; b < 20; ++b) {
+                                    const int b0 = kTrip3All[b][0], b1 = kTrip3All[b][1], b2 = kTrip3All[b][2];
+                                    std::swap(p1[a0], p2[b0]); std::swap(p1[a1], p2[b1]); std::swap(p1[a2], p2[b2]);
+                                    const unsigned c_new = group_cost(p1) + group_cost(p2);
+                                    std::swap(p1[a0], p2[b0]); std::swap(p1[a1], p2[b1]); std::swap(p1[a2], p2[b2]);
+                                    if (c_new < best) { best = c_new; bmode = 3; ba = a; bb = b; }
+                                }
+                            }
+                            if (bmode == 2) {
+                                std::swap(p1[kPair2[ba][0]], p2[kPair2[bb][0]]); std::swap(p1[kPair2[ba][1]], p2[kPair2[bb][1]]);
+                                gcost[g1] = group_cost(p1); gcost[g2] = group_cost(p2); improved = true;
+                                if (!gcost[g1]) break;
+                            } else if (bmode == 3) {
+                                std::swap(p1[kTrip3[ba][0]], p2[kTrip3All[bb][0]]); std::swap(p1[kTrip3[ba][1]], p2[kTrip3All[bb][1]]); std::swap(p1[kTrip3[ba][2]], p2[kTrip3All[bb][2]]);
+                                gcost[g1] = group_cost(p1); gcost[g2] = group_cost(p2); improved = true;
+                                if (!gcost[g1]) break;
+                            }
+                        }
+                    }
+                    if (!improved) break;
+                }
+            }
+            std::fill(std::begin(bits), std::end(bits), 0u);
+            for (size_t g = 0; g < ng; ++g) {
+                for (size_t q = 0; q < kHomeRun; ++q) {
+                    unsigned ones = 0;
+                    for (unsigned x = 0; x < 6u; ++x) ones += order[place[g * 6u + x] * kHomeRun + q];
+                    if (ones < 3u) { const size_t pair = g * kHomeRun + q; bits[pair >> 5] |= 1u << (pair & 31u); }
+                }
+            }
+        } else
+#endif
         for (size_t h = 0; h < kActOwn; ++h)  // under six of a kind: any order is correct
             if (!used[h]) { six[m++] = h; if (m == 6u) { put(six); m = 0; } }
 #ifdef TPOW_HOME_DEBUG
@@ -10518,7 +10663,7 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
 // Ring-page majority vote, under 0.2 ms: each of the 14 ring pages (X1/Y1/head_ring) is probed
 // simultaneously by TPOW_RING_VOTES distinct SMs spanning both L2 halves on disjoint 8 KiB block pairs.
 #ifndef TPOW_RING_VOTES
-#define TPOW_RING_VOTES 5u
+#define TPOW_RING_VOTES 8u
 #endif
 __global__ void __launch_bounds__(32, 1)
 sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restrict__ rank,
@@ -10969,7 +11114,7 @@ void discover_ugpu_cluster_map() {
                     // All blocks at home in A, one after the other: 32 groups {0, 4, 16, 20} (+64 for the second panel) per page.
                     auto four = [&](unsigned k) {
                         const unsigned page = slab_ring(11u + (k >> 5u)), window = (k >> 3u) & 3u;
-                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page]) & 1u;
+                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page] ^ TPOW_Y1_FLIP) & 1u;
                         return page * 512u + window * 128u + (k & 3u) + ((k & 4u) << 1u) + (even << 5u);
                     };
                     unsigned tail_y1[88];
