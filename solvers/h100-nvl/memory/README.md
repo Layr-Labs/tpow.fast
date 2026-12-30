@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Pair each opening weight copy with a short activation request, 2026-12-30 UTC
+
+[Keep every pair at 56 KiB and every activation row at 112 KiB on full opening steps](shortsliceweight.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
