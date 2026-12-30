@@ -26,10 +26,10 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: raise TPOW_KEEP_L3MID 6->14 & TPOW_HOME_SIDE_BP 2->10
 #endif
 #ifndef TPOW_KEEP_L3MID
-#define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
+#define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 14 : 6)
 #endif
 #ifndef TPOW_LOG_L4_CLUSTERS
 #define TPOW_LOG_L4_CLUSTERS 0     // 1: %clock64/%globaltimer per-cluster logger at top of routed L4 visit loop (last full bundle)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -534,9 +534,9 @@ static_assert(TPOW_P0_K16_MATCH == 0 || TPOW_P0_K16_MATCH == 1);
 #define TPOW_X_TMA128 1       // 1: 128x96 2D TMA for Main 4x4 X1..X4 multicasts; 0: 1D UBLKCP
 #endif
 #ifndef TPOW_X_TMA_L2P
-#define TPOW_X_TMA_L2P 128    // 128: L2_128B; 64: L2_64B; 0: NONE
+#define TPOW_X_TMA_L2P 256    // 256: L2_256B; 128: L2_128B; 64: L2_64B; 0: NONE
 #endif
-static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 128);
+static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 128 || TPOW_X_TMA_L2P == 256);
 // 1: the admission words go to the host by a one-block kernel, so the next phase does not wait for a copy engine. 0: cudaMemcpyAsync.
 #ifndef TPOW_STATUS_KERNEL
 #define TPOW_STATUS_KERNEL 1
@@ -947,10 +947,10 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
-#define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
+#define TPOW_FP_NS 4      // slices of the distance tiles in shared memory
 #endif
 #endif
 #endif
@@ -1143,7 +1143,7 @@ __constant__ PipeCtx c_pipe;
 #define TPOW_HOME_SIDE_NOPERSIST 0
 #endif
 #ifndef TPOW_HOME_SIDE_BP
-#define TPOW_HOME_SIDE_BP (TPOW_L3_SPARE_REGS ? 4 : 2)
+#define TPOW_HOME_SIDE_BP (TPOW_L3_SPARE_REGS ? 10 : 2)
 #endif
 static_assert(1 <= TPOW_HOME_SIDE_BP && TPOW_HOME_SIDE_BP <= 32);
 constexpr size_t kHomePage = size_t(2) << 20;
@@ -2522,6 +2522,7 @@ bool encode_x_tma128(CUtensorMap* out, int8_t* src, size_t bytes) {
     const cuuint64_t size[] = {kXLine, bytes / kXLine}, stride[] = {kXLine};
     const cuuint32_t tile[] = {kXLine, 96u}, step[] = {1u, 1u};
     constexpr CUtensorMapL2promotion l2p =
+        (TPOW_X_TMA_L2P == 256) ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B :
         (TPOW_X_TMA_L2P == 128) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B :
         (TPOW_X_TMA_L2P == 64)  ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B :
                                   CU_TENSOR_MAP_L2_PROMOTION_NONE;
@@ -5552,7 +5553,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -10497,16 +10500,20 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
         int8_t* page = p + size_t(i) * kHomePage;
         int delta = 0;
         #pragma unroll 1
-        for (unsigned j = 0; j < 12u; ++j) {
+        for (unsigned j = 0; j < 24u; ++j) {
             const unsigned blk = (j * 37u + 5u) & 255u, line = ((j * 11u) & 31u) * 128u;
             const unsigned par = unsigned(__popc((blk << 13) & TPOW_HOME_MASK)) & 1u;
             unsigned* a = reinterpret_cast<unsigned*>(page + (blk << 13) + (par << 12) + line);
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            unsigned* p0 = odd ? a : b;
+            unsigned* p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10537,7 +10544,7 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
     int8_t* page = p + size_t(i) * kHomePage;
     int delta = 0;
     #pragma unroll 1
-    for (unsigned j = 0; j < 12u; ++j) {
+    for (unsigned j = 0; j < 24u; ++j) {
         const unsigned blk = ((v * 12u + j) * 5u + 5u) & 255u;
         const unsigned line = ((j * 11u + v * 6u) & 31u) * 128u;
         const unsigned par = unsigned(__popc((blk << 13) & TPOW_HOME_MASK)) & 1u;
@@ -10545,9 +10552,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        unsigned* p0 = odd ? a : b;
+        unsigned* p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -11977,3 +11988,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel14 interleaved sequence marker: candidate second
