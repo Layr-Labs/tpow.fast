@@ -31,6 +31,12 @@
 #ifndef TPOW_SURG_L0_L1_PIPE
 #define TPOW_SURG_L0_L1_PIPE 0 // 1: drop dead c[128] zero-init before ScaleOut::Zero WGMMA + strip dead packed_units in reduce_digest + TPOW_POLL_L1=2
 #endif
+#ifndef TPOW_NATIVE_W0
+#define TPOW_NATIVE_W0 (TPOW_EMB_FASTPRG && TPOW_EMB_RING > 0) // 1: ASTRA29-B native-word X0+W0 involution (k->k^3, omits bswap32 on X0 and W0)
+#endif
+#ifndef TPOW_EMB_BULK_X0
+#define TPOW_EMB_BULK_X0 1 // 1: ASTRA30-B single 4 KiB cp.async.bulk.shared::cluster.shared::cta (UBLKCP.S.S, STAS=0)
+#endif
 
 namespace tpow_embed_v4 {
 // A fixed input descriptor keeps captured launch arguments valid for every batch.
@@ -155,6 +161,16 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
         w[i & 15] = wi;
         rnd(K[i] + wi);
     }
+#if TPOW_NATIVE_W0
+    out[0] = 0x6a09e667u + a;
+    out[1] = 0xbb67ae85u + b;
+    out[2] = 0x3c6ef372u + c;
+    out[3] = 0xa54ff53au + d;
+    out[4] = 0x510e527fu + e;
+    out[5] = 0x9b05688cu + ff;
+    out[6] = 0x1f83d9abu + g;
+    out[7] = 0x5be0cd19u + h;
+#else
     out[0] = __byte_perm(0x6a09e667u + a, 0u, 0x0123u);
     out[1] = __byte_perm(0xbb67ae85u + b, 0u, 0x0123u);
     out[2] = __byte_perm(0x3c6ef372u + c, 0u, 0x0123u);
@@ -163,6 +179,7 @@ __device__ __forceinline__ void fast_prg_block(const FastPrgRegs& f, uint64_t ct
     out[5] = __byte_perm(0x9b05688cu + ff, 0u, 0x0123u);
     out[6] = __byte_perm(0x1f83d9abu + g, 0u, 0x0123u);
     out[7] = __byte_perm(0x5be0cd19u + h, 0u, 0x0123u);
+#endif
 }
 #endif
 __device__ __forceinline__ void tma_load_cta(
@@ -204,7 +221,7 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #endif
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
 #if TPOW_PRMT_OPT
-    return __byte_perm(__byte_perm(a, b, 0x3270), __byte_perm(c, d, 0x3270), 0x5713);
+    return __byte_perm(__byte_perm(b, a, 0x7403), __byte_perm(c, d, 0x7403), 0x7403);
 #else
     return __byte_perm(__byte_perm(a, b, 0x7373), __byte_perm(c, d, 0x7373), 0x5410);
 #endif
@@ -358,7 +375,12 @@ embed_panel_v4_body(
         const unsigned off = q * 32u;
         const unsigned sw_off = off ^ ((off >> 3) & 48u);
         uint32_t rem_smem_base;
+#if TPOW_EMB_BULK_X0
+        const uint32_t loc_4k_base = base + unsigned(col) * 4096u;
+        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_smem_base) : "r"(loc_4k_base), "r"(col ^ 1));
+#else
         asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_smem_base) : "r"(base + sw_off), "r"(col ^ 1));
+#endif
 #if TPOW_EMB_FASTPRG
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
@@ -377,8 +399,10 @@ embed_panel_v4_body(
             uint32_t w[8]{};
             if (local < input->blocks) {
                 tpow::prg_block_mid(input->mid, input->first + local, w);
+#if !TPOW_NATIVE_W0
                 #pragma unroll
                 for (auto& word : w) word = tpow::bswap32(word);
+#endif
             }
 #endif
 #if TPOW_EMB_U8S8
@@ -388,6 +412,20 @@ embed_panel_v4_body(
             const unsigned dst = slot * A + sw_off;
             *reinterpret_cast<uint4*>(smem + dst) = make_uint4(w[0], w[1], w[2], w[3]);
             *reinterpret_cast<uint4*>(smem + (dst ^ 16u)) = make_uint4(w[4], w[5], w[6], w[7]);
+#if TPOW_EMB_BULK_X0
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            asm volatile("barrier.sync 3, 128;" ::: "memory");
+            if (tid == 256) {
+                const uint32_t loc_4k = loc_4k_base + slot * A;
+                const uint32_t rem_4k = rem_smem_base + slot * A;
+                const uint32_t rbar = rem_full_base + slot * 8;
+                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
+                             :: "r"(full_bar + slot * 8) : "memory");
+                asm volatile("cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
+                             "[%0], [%1], 4096, [%2];"
+                             :: "r"(rem_4k), "r"(loc_4k), "r"(rbar) : "memory");
+            }
+#else
             const uint32_t remote = rem_smem_base + slot * A;
             const uint32_t rbar = rem_full_base + slot * 8;
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
@@ -400,6 +438,7 @@ embed_panel_v4_body(
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
                              :: "r"(full_bar + slot * 8) : "memory");
             }
+#endif
             if constexpr (OnlineChunks) {
                 if (prev.input) {
                     const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
