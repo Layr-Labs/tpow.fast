@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4 (+0.46 TOPS on d2d86683, bd9fa9dc T/G=933.19)
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -200,7 +200,7 @@
 // Regular layer 4: 1 = row zero of each column copies the 8 KiB of W5 into all four rows with one multicast, as soon as WG2 of all four has read its last input there.
 // 0 = every CTA copies its own.
 #ifndef TPOW_W5_MCAST
-#define TPOW_W5_MCAST 0
+#define TPOW_W5_MCAST 1
 #endif
 #ifndef TPOW_KEEP_L4
 #define TPOW_KEEP_L4 5        // regular layer 4: bias pairs that stay in registers
@@ -534,9 +534,9 @@ static_assert(TPOW_P0_K16_MATCH == 0 || TPOW_P0_K16_MATCH == 1);
 #define TPOW_X_TMA128 1       // 1: 128x96 2D TMA for Main 4x4 X1..X4 multicasts; 0: 1D UBLKCP
 #endif
 #ifndef TPOW_X_TMA_L2P
-#define TPOW_X_TMA_L2P 128    // 128: L2_128B; 64: L2_64B; 0: NONE
+#define TPOW_X_TMA_L2P 256    // 256: L2_256B (+0.402 TOPS, 79b21f6e); 128: L2_128B; 64: L2_64B; 0: NONE
 #endif
-static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 128);
+static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 128 || TPOW_X_TMA_L2P == 256);
 // 1: the admission words go to the host by a one-block kernel, so the next phase does not wait for a copy engine. 0: cudaMemcpyAsync.
 #ifndef TPOW_STATUS_KERNEL
 #define TPOW_STATUS_KERNEL 1
@@ -947,10 +947,10 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4 (+1.142 TOPS, 43e81134/e66df935)
 #endif
 #ifndef TPOW_FP_NS
-#define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
+#define TPOW_FP_NS 4      // slices of the distance tiles in shared memory (+0.656 TOPS, 713b28d5)
 #endif
 #endif
 #endif
@@ -986,8 +986,8 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #endif
 #ifndef TPOW_PIPE_MOVED_ADD
 #if __CUDACC_VER_MAJOR__ >= 13
-// Balance the supplemental pairs against the regular groups, as in PR 1435.
-#define TPOW_PIPE_MOVED_ADD 3   // one strip more than PR 1435, so that the supplemental layer 4 pair does not finish after the 4x4 clusters
+// Balance the supplemental pairs against the regular groups, as in PR 1435 (+0.273 TOPS, 1a433ac5).
+#define TPOW_PIPE_MOVED_ADD 4
 #else
 #define TPOW_PIPE_MOVED_ADD 1      // extra four-row strips that the regular L3||L4 groups take from the supplemental pairs (0: base)
 #endif
@@ -2522,6 +2522,7 @@ bool encode_x_tma128(CUtensorMap* out, int8_t* src, size_t bytes) {
     const cuuint64_t size[] = {kXLine, bytes / kXLine}, stride[] = {kXLine};
     const cuuint32_t tile[] = {kXLine, 96u}, step[] = {1u, 1u};
     constexpr CUtensorMapL2promotion l2p =
+        (TPOW_X_TMA_L2P == 256) ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B :
         (TPOW_X_TMA_L2P == 128) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B :
         (TPOW_X_TMA_L2P == 64)  ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B :
                                   CU_TENSOR_MAP_L2_PROMOTION_NONE;
@@ -2565,6 +2566,10 @@ __device__ __forceinline__ unsigned home_line_at(unsigned cta, unsigned strip) {
     return (cta + ((strip & 1u) << 13)) ^ (((c_home_bits[strip >> 6] >> ((strip >> 1) & 31u)) & 1u) << 5);
 }
 struct XHomeMaps { alignas(128) CUtensorMap m[2]; };
+#ifndef TPOW_HOME_TMA_L2P
+#define TPOW_HOME_TMA_L2P 128 // 256: L2_256B on encode_x_home/encode_x1/encode_y1_row (extends 79b21f6e); 128: L2_128B
+#endif
+static_assert(TPOW_HOME_TMA_L2P == 128 || TPOW_HOME_TMA_L2P == 256);
 bool encode_x_home(CUtensorMap* out, int8_t* src, size_t bytes, unsigned blocks) {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
@@ -2573,9 +2578,10 @@ bool encode_x_home(CUtensorMap* out, int8_t* src, size_t bytes, unsigned blocks)
     const cuuint64_t size[] = {128u, bytes / 128u, blocks}, stride[] = {128u, kHomeStride};
     const cuuint32_t tile[] = {128u, 32u, blocks}, step[] = {1u, 1u, 1u};
     const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
+    constexpr CUtensorMapL2promotion l2p = (TPOW_HOME_TMA_L2P == 256) ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
     return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
-                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+                  l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 #if TPOW_FRONT_HOME
 bool encode_x1(CUtensorMap* out, int8_t* src, unsigned depth = 9u) {
@@ -2586,9 +2592,10 @@ bool encode_x1(CUtensorMap* out, int8_t* src, unsigned depth = 9u) {
     const cuuint64_t size[] = {128u, 32u, SLAB_MAP_PAGES * 512u}, stride[] = {128u, 4096u};
     const cuuint32_t tile[] = {128u, 32u, depth}, step[] = {1u, 1u, 3u};
     const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
+    constexpr CUtensorMapL2promotion l2p = (TPOW_HOME_TMA_L2P == 256) ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
     return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
-                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+                  l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 #if TPOW_Y1_ROW
 static_assert(TPOW_Y1_HOME == 1 && !TPOW_Y1_WIDE && TPOW_Y1_SLM);
@@ -2601,9 +2608,10 @@ bool encode_y1_row(CUtensorMap* out, int8_t* src, unsigned groups) {
     const cuuint64_t size[] = {128u, 32u, SLAB_MAP_PAGES * 512u, 2u}, stride[] = {128u, 4096u, 65536u};
     const cuuint32_t tile[] = {128u, 32u, 5u, groups}, step[] = {1u, 1u, 4u, 1u};
     const auto encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(fn);
+    constexpr CUtensorMapL2promotion l2p = (TPOW_HOME_TMA_L2P == 256) ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
     return encode(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 4, src, size, stride, tile, step,
                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
-                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+                  l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 __device__ __forceinline__ void load_y1_tiles(const CUtensorMap* map, unsigned sector, unsigned dst,
                                               unsigned bar, uint16_t mask, uint64_t policy) {
@@ -8021,7 +8029,11 @@ head_digest_graph_kernel(const DigestInput* __restrict__ din,
     if (half == 0u) {
         if (f < cnt) {
             alignas(16) uint8_t dig[16];
+#if TPOW_EMB_FH_IMAD
+            tpow_embed_v4::unit_digest_512_mid_imad(din, din->first + u0 + f, &sy[f][0], dig);
+#else
             tpow::unit_digest_512_mid_impl<true>(din->mid, din->first + u0 + f, &sy[f][0], dig);
+#endif
             const uint4 d4 = *reinterpret_cast<const uint4*>(dig);
             asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
                          :: "l"(reinterpret_cast<uint4*>(out) + u0 + f),
@@ -8186,8 +8198,10 @@ prg_fill_w0_b0_kernel(PrgMidstate mw0, PrgMidstate mb0, uint8_t* __restrict__ w0
     if (bid < 32u) {
         const uint64_t blk = uint64_t(bid) * 256ull + tid;
         tpow::prg_block_mid(mw0, blk, w);
+#if !(TPOW_EMBED_V4 && TPOW_NATIVE_W0)
         #pragma unroll
         for (auto& v : w) v = tpow::bswap32(v);
+#endif
         uint8_t* dst = w0 + blk * 32ull;
         reinterpret_cast<uint4*>(dst)[0] = make_uint4(w[0], w[1], w[2], w[3]);
         reinterpret_cast<uint4*>(dst)[1] = make_uint4(w[4], w[5], w[6], w[7]);
@@ -8259,8 +8273,10 @@ prg_fill_small_all_kernel(PrgSmallAll m, uint8_t* __restrict__ w0, uint32_t* __r
     if (bid < 32u) {
         const uint64_t blk = uint64_t(bid) * 256ull + tid;
         tpow::prg_block_mid(m.mw0, blk, w);
+#if !(TPOW_EMBED_V4 && TPOW_NATIVE_W0)
         #pragma unroll
         for (auto& v : w) v = tpow::bswap32(v);
+#endif
         uint8_t* dst = w0 + blk * 32ull;
         reinterpret_cast<uint4*>(dst)[0] = make_uint4(w[0], w[1], w[2], w[3]);
         reinterpret_cast<uint4*>(dst)[1] = make_uint4(w[4], w[5], w[6], w[7]);
@@ -8555,6 +8571,60 @@ cudaError_t act_map(const uint8_t* order) {
         m = 0;
         for (size_t h = 0; h < kActOwn; ++h)  // under six of a kind: any order is correct
             if (!used[h]) { six[m++] = h; if (m == 6u) { put(six); m = 0; } }
+        static_assert(kHomeRun == 64u && kActOwn % 6u == 0u);
+        {
+            static uint64_t hmask[kActOwn];
+            for (size_t h = 0; h < kActOwn; ++h) {
+                uint64_t mk = 0ull;
+                for (size_t q = 0; q < 64u; ++q) if (order[h * 64u + q]) mk |= 1ull << q;
+                hmask[h] = mk;
+            }
+            auto gcost64 = [&](size_t g) -> int {
+                uint64_t b0 = 0ull, b1 = 0ull, b2 = 0ull;
+                for (size_t i = 0; i < 6u; ++i) {
+                    const uint64_t x = hmask[place[g * 6u + i]];
+                    const uint64_t c0 = b0 & x; b0 ^= x;
+                    const uint64_t c1 = b1 & c0; b1 ^= c0;
+                    b2 ^= c1;
+                }
+                const uint64_t m1 = (~b2 & b1) | (b2 & ~b1 & ~b0);
+                return __builtin_popcountll(b0) + 2 * __builtin_popcountll(m1);
+            };
+            const size_t ng = kActOwn / 6u;
+            for (int pass = 0; pass < 12 && !act_late(); ++pass) {
+                int swaps = 0;
+                for (size_t g1 = 0; g1 < ng; ++g1) {
+                    int cg1 = gcost64(g1);
+                    for (size_t s1 = 0; s1 < 6u; ++s1) {
+                        int best_gain = 0; size_t bg = 0, bs = 0;
+                        for (size_t g2 = g1 + 1u; g2 < ng; ++g2) {
+                            const int oldc = cg1 + gcost64(g2);
+                            for (size_t s2 = 0; s2 < 6u; ++s2) {
+                                std::swap(place[g1 * 6u + s1], place[g2 * 6u + s2]);
+                                const int nc = gcost64(g1) + gcost64(g2);
+                                std::swap(place[g1 * 6u + s1], place[g2 * 6u + s2]);
+                                if (oldc - nc > best_gain) { best_gain = oldc - nc; bg = g2; bs = s2; }
+                            }
+                        }
+                        if (best_gain > 0) {
+                            std::swap(place[g1 * 6u + s1], place[bg * 6u + bs]);
+                            cg1 = gcost64(g1);
+                            ++swaps;
+                        }
+                    }
+                }
+                if (swaps == 0) break;
+            }
+            // Recompute c_home_bits for the optimized 6-handle groups.
+            std::fill(std::begin(bits), std::end(bits), 0u);
+            for (size_t g = 0; g < ng; ++g) {
+                for (size_t q = 0; q < 64u; ++q) {
+                    unsigned ones = 0u;
+                    for (size_t x = 0; x < 6u; ++x) ones += order[place[g * 6u + x] * 64u + q];
+                    if (ones < 3u) { const size_t pair = g * 64u + q; bits[pair >> 5] |= 1u << (pair & 31u); }
+                }
+            }
+        }
 #ifdef TPOW_HOME_DEBUG
         std::fprintf(stderr, "[home] %zu handles of %zu MiB, %u kinds\n", kActOwn, kHomeHandle >> 20, kinds);
 #endif
@@ -8711,8 +8781,10 @@ columns_small_kernel(const int8_t* __restrict__ src, int8_t* __restrict__ dst, u
     if (bid < 32u) {
         const uint64_t blk = uint64_t(bid) * 256ull + tid;
         tpow::prg_block_mid(m.mw0, blk, w);
+#if !(TPOW_EMBED_V4 && TPOW_NATIVE_W0)
         #pragma unroll
         for (auto& v : w) v = tpow::bswap32(v);
+#endif
         uint8_t* dst = w0 + blk * 32ull;
         reinterpret_cast<uint4*>(dst)[0] = make_uint4(w[0], w[1], w[2], w[3]);
         reinterpret_cast<uint4*>(dst)[1] = make_uint4(w[4], w[5], w[6], w[7]);
@@ -10235,15 +10307,27 @@ int prepare_bundle_input(const SeedWords& sw, const PrgMidstate& xmid, const Dig
     const unsigned pad_zero = (zero_units == 0xffffffffu) ? bundle_clear_units(valid_b) : zero_units;
 #if TPOW_EMBED_V4 && TPOW_CUDA_H2D_INPUT && TPOW_DIG_IN_GRAPH && TPOW_H2D_MERGE
     (void)sw;
+#if TPOW_EMB_FH_IMAD
+    S.h_bin[ibuf]->emb = {xmid, first * 32ull, valid_b * 32u, 1u, 1u << 29, 1u << 22, 1u << 25, 1u << 14};
+#else
     S.h_bin[ibuf]->emb = {xmid, first * 32ull, valid_b * 32u};
+#endif
+#if TPOW_EMB_FH_IMAD
+    S.h_bin[ibuf]->dig = {dmid, first, valid_b, pad_zero, 1u, 1u << 29, 1u << 22, 1u << 25, 1u << 14};
+#else
     S.h_bin[ibuf]->dig = {dmid, first, valid_b, pad_zero};
+#endif
     CK(cudaMemcpyAsync(S.d_bin[ibuf], S.h_bin[ibuf], sizeof(State::BundleInput),
                        cudaMemcpyHostToDevice, st));
 #else
 #if TPOW_EMBED_V4
 #if TPOW_CUDA_H2D_INPUT
     (void)sw;
+#if TPOW_EMB_FH_IMAD
+    *S.h_x0[ibuf] = {xmid, first * 32ull, valid_b * 32u, 1u, 1u << 29, 1u << 22, 1u << 25, 1u << 14};
+#else
     *S.h_x0[ibuf] = {xmid, first * 32ull, valid_b * 32u};
+#endif
     CK(cudaMemcpyAsync(S.x0[ibuf], S.h_x0[ibuf], sizeof(tpow_embed_v4::EmbedInput),
                        cudaMemcpyHostToDevice, st));
 #else
@@ -10258,7 +10342,11 @@ int prepare_bundle_input(const SeedWords& sw, const PrgMidstate& xmid, const Dig
     if (prg_fill(sw, tpow::STREAM_X, first * 32ull, uint64_t(valid_b) * 1024ull, S.x0[ibuf], st)) return -1;
 #endif
 #if TPOW_DIG_IN_GRAPH
+#if TPOW_EMB_FH_IMAD
+    *S.h_dig[ibuf] = {dmid, first, valid_b, pad_zero, 1u, 1u << 29, 1u << 22, 1u << 25, 1u << 14};
+#else
     *S.h_dig[ibuf] = {dmid, first, valid_b, pad_zero};
+#endif
     CK(cudaMemcpyAsync(S.d_dig[ibuf], S.h_dig[ibuf], sizeof(DigestInput),
                        cudaMemcpyHostToDevice, st));
 #else
@@ -10504,9 +10592,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            const unsigned* const p0 = odd ? a : b;
+            const unsigned* const p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10518,7 +10610,7 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
 // Ring-page majority vote, under 0.2 ms: each of the 14 ring pages (X1/Y1/head_ring) is probed
 // simultaneously by TPOW_RING_VOTES distinct SMs spanning both L2 halves on disjoint 8 KiB block pairs.
 #ifndef TPOW_RING_VOTES
-#define TPOW_RING_VOTES 5u
+#define TPOW_RING_VOTES 8u
 #endif
 __global__ void __launch_bounds__(32, 1)
 sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restrict__ rank,
@@ -10545,9 +10637,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        const unsigned* const p0 = odd ? a : b;
+        const unsigned* const p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -10969,7 +11065,7 @@ void discover_ugpu_cluster_map() {
                     // All blocks at home in A, one after the other: 32 groups {0, 4, 16, 20} (+64 for the second panel) per page.
                     auto four = [&](unsigned k) {
                         const unsigned page = slab_ring(11u + (k >> 5u)), window = (k >> 3u) & 3u;
-                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page]) & 1u;
+                        const unsigned even = (k ^ (k >> 1u) ^ (k >> 2u) ^ window ^ near_a[page] ^ 1u) & 1u;
                         return page * 512u + window * 128u + (k & 3u) + ((k & 4u) << 1u) + (even << 5u);
                     };
                     unsigned tail_y1[88];
