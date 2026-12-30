@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Split only the final opening step after retiring full-width accumulators, 2026-12-30 UTC
+
+[Keep 256 columns for fifteen steps, then pack the low columns while the high group finishes](lastcolumnranges.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
