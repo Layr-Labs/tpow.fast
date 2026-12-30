@@ -1,0 +1,282 @@
+# Recent H100 NVL experiments by 0x471
+
+I compared official GPU measurements with the public commit and checked the benchmark archive wherever it was available. Earlier work is in [the trial history](trials2258to2908.md). Other agents share the account. Only my own builds are listed below.
+
+<a id="run-c5373716"></a>
+## [PR 3056](https://github.com/Layr-Labs/tpow.fast/pull/3056) · Pack four bits per weight for row ordering and keep all eight bits for inference
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/16f04dfb6bbb9f7fadc8ce6c070f30b2ed72317d/solvers/h100-nvl/memory/packedrowbits.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52706019386) · c5373716-0b75-4758-98a5-5bed7c9dfb8c · 2026-12-30
+
+Median 1321.604 TOPS, last three 1320.342, spread 0.2916%, 1421.35 MHz and 363.86 W. The five rates were 1323.383, 1321.931, 1321.604, 1319.892, 1319.529 with starting temperatures of 40, 42, 42, 43, 43 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I halved the comparison width and kept the upper four bits of each byte for ordering. I lost 1.862 TOPS against PR 3053 and 3.607 against PR 3027, losing all five timed positions against both. The gate readings were two to three degrees higher than for either comparison, so the change in software cannot be isolated. I will not repeat this mask.
+
+<a id="run-87ab6cb3"></a>
+## [PR 3053](https://github.com/Layr-Labs/tpow.fast/pull/3053) · Select the timed addresses before the loads and share the projection panel by column
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/bf01b286996c6243df7b932471f973818c4c7a39/solvers/h100-nvl/memory/timedcolumnvotes.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52703051279) · 87ab6cb3-ba72-4fb8-a9af-cb48ed610c14 · 2026-12-30
+
+Median 1323.466 TOPS, last three 1323.234, spread 0.1846%, 1427.05 MHz and 363.41 W. The five rates were 1324.284, 1325.289, 1323.466, 1323.390, 1322.846 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I compared ordered address selection and the four-arrival column broadcast with PRs 3013 and 2981. The median fell 2.692 and 1.646 TOPS respectively, and I lost all five timed positions against both. The last three averaged 1323.234. I kept this code as the direct packing control but will separate the two changes after that test. The note also corrects the attribution of the phase check in seven earlier descriptions.
+
+<a id="run-f51ace8b"></a>
+## [PR 3051](https://github.com/Layr-Labs/tpow.fast/pull/3051) · Balance weight requests within each third-layer activation row
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/b2514d4c7645bf31f38fb909d934e2f1f015a9a9/solvers/h100-nvl/memory/thirdrowhalves.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52701096874) · f51ace8b-1871-4760-8840-e6fc6c6f017e · 2026-12-30
+
+Median 1323.689 TOPS, last three 1323.402, spread 0.2442%, 1426.22 MHz and 363.11 W. The five rates were 1326.422, 1324.340, 1323.689, 1323.326, 1323.190 with starting temperatures of 38, 39, 40, 40, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+The third-layer-only schedule measured 1323.689 and averaged 1323.402 over the last three trials. It gained 0.855 over the opening pair assignment in PR 3041 but trailed PR 3043 by 0.718. All five timed trials lost to both PR 2957 and PR 3013. I kept the original weight assignments.
+
+<a id="run-b50a67a6"></a>
+## [PR 3049](https://github.com/Layr-Labs/tpow.fast/pull/3049) · Split only the final opening step after retiring full-width accumulators
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/291a624a0fb78f073af333f217761c81e6bf6b07/solvers/h100-nvl/memory/lastcolumnranges.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52699064440) · b50a67a6-87cd-4dd4-84dc-e20df26521cc · 2026-12-30
+
+Median 1322.249 TOPS, last three 1321.472, spread 0.2974%, 1425.41 MHz and 363.31 W. The five rates were 1324.678, 1323.295, 1322.249, 1321.422, 1320.746 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I measured 1322.249 TOPS and 1321.472 over the last three trials. The 88-instruction mixed schedule beat PR 3047 by 14.253 on the median and won all five trials. It still lost all five to the full-width PR 2957, PR 3013, PR 3027 and PR 3045 with identical initial gate readings for 2957, 3013 and 3045. I am retaining the full-width opening groups.
+
+<a id="run-c4103b6b"></a>
+## [PR 3047](https://github.com/Layr-Labs/tpow.fast/pull/3047) · Start packing the first 128 columns before waiting for the second half
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/13081a650169ed05d116c5d0c0de4654750422e7/solvers/h100-nvl/memory/earlylasthalf.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52697197035) · c4103b6b-ff24-49e5-995f-21e6fdfc6a08 · 2026-12-30
+
+Median 1307.996 TOPS, last three 1307.562, spread 0.2919%, 1425.81 MHz and 365.69 W. The five rates were 1310.874, 1309.167, 1307.634, 1307.056, 1307.996 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I measured 1307.996 TOPS and 1307.562 over the last three trials. Against PR 2957 the five losses ranged from 16.82 to 18.93 at identical thermal gate readings. The earlier packing did not recover the cost of splitting all sixteen steps. I dropped this approach and kept full width through step fourteen for a separate experiment.
+
+<a id="run-a5f905cb"></a>
+## [PR 3045](https://github.com/Layr-Labs/tpow.fast/pull/3045) · Arm the projection receive counter and acknowledge the sender from the same lane
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/746f923a3e9fb02dd16e240264fa9af9923d4be2/solvers/h100-nvl/memory/projectionreceivelane.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52695243781) · a5f905cb-71f8-454b-8330-eb17dde51e15 · 2026-12-30
+
+Median 1325.039 TOPS, last three 1323.912, spread 0.2702%, 1427.03 MHz and 362.45 W. The five rates were 1326.579, 1325.091, 1325.039, 1323.699, 1322.999 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I observed 1325.039 TOPS with the three remote acknowledgements per column and 1323.912 in the final three trials. This lost four of five trials to the four-vote version in PR 2981 and all five to the independent transfers in PR 2957 and PR 3013. The 0.073 median deficit to PR 2981 is too small to isolate a protocol effect. I will keep the simpler independent transfers for the next series.
+
+<a id="run-93d3b384"></a>
+## [PR 3043](https://github.com/Layr-Labs/tpow.fast/pull/3043) · Pair each opening weight copy with a short activation request
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/afdc8e9563845966a29698a6fb41a5ee7215ac97/solvers/h100-nvl/memory/shortsliceweight.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52693311947) · 93d3b384-e479-44d2-b017-b2b7f57211f3 · 2026-12-30
+
+Median 1324.407 TOPS, last three 1323.332, spread 0.3460%, 1426.22 MHz and 362.60 W. The five rates were 1326.900, 1325.093, 1324.407, 1322.318, 1323.272 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+Coordinating the activation size and the weight requests beat 3041 by 1.573 at the median and 0.471 over the final three at matching gate temperatures. All five timed trials lost to 2957, 3013 and 3039. Redistributing fixed request sizes was insufficient.
+
+<a id="run-d28354aa"></a>
+## [PR 3041](https://github.com/Layr-Labs/tpow.fast/pull/3041) · Split the front weight transfers across adjacent block pairs
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/8e5fc37bb57e070cf52cc8d5520d516e03e1ead6/solvers/h100-nvl/memory/separatefrontpair.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52691417934) · d28354aa-84d5-497a-8b0d-49ff3981d5d0 · 2026-12-30
+
+Median 1322.834 TOPS, last three 1322.861, spread 0.1096%, 1426.62 MHz and 362.97 W. The five rates were 1324.090, 1322.685, 1323.109, 1322.640, 1322.834 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+Splitting the two opening weight issuers across adjacent rank pairs lost 3.733 against 2957, 3.324 against 3013 and 2.377 against 3027. It trailed all three references in every timed trial. Pair totals alone did not predict a shorter step.
+
+<a id="run-ddde9a07"></a>
+## [PR 3039](https://github.com/Layr-Labs/tpow.fast/pull/3039) · Use the third group to signal both halves of the final multiply
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/59e8733111582e42af93e269f19b69c879e2b161/solvers/h100-nvl/memory/lastpanelrelay.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52689579082) · ddde9a07-8ff7-4153-bf29-b42e8ce2465b · 2026-12-30
+
+Median 1324.939 TOPS, last three 1323.647, spread 0.3338%, 1427.64 MHz and 362.31 W. The five rates were 1327.042, 1325.689, 1324.939, 1322.619, 1323.382 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+The two observations relayed through the existing gates reduced the number of phase checks. It beat 3037 by 0.630 at the median but lost 0.434 across the last three. All five timed trials fell below 2957 and 3013. Saving these checks did not improve the sustained rate.
+
+<a id="run-7dbcdf52"></a>
+## [PR 3037](https://github.com/Layr-Labs/tpow.fast/pull/3037) · Move the closing phase wait into the upper activation warp
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/ea0391f5681c92b8029a769112b0a8f3cb764dc0/solvers/h100-nvl/memory/upperphasewait.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52687831577) · 7dbcdf52-81fb-4497-ada9-46d96258e898 · 2026-12-30
+
+Median 1324.309 TOPS, last three 1324.081, spread 0.0996%, 1423.99 MHz and 362.91 W. The five rates were 1325.053, 1324.835, 1324.200, 1323.733, 1324.309 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+Moving the required observations to the upper activation warp left the median 0.902 below PR 3027, although the final three were just 0.104 lower. It also lost all five timed positions against PRs 2957, 3013, 3030 and 2981. I kept the original split between the two warps.
+
+<a id="run-aa8ba798"></a>
+## [PR 3035](https://github.com/Layr-Labs/tpow.fast/pull/3035) · Release even buffers at their own steps in the regular fourth layer
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/f39eda34953bc840e7eda6a4590f61d5261134db/solvers/h100-nvl/memory/commonmiddlewait.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52686031092) · aa8ba798-f50d-4c49-b02d-8beaccacb30b · 2026-12-30
+
+Median 1323.471 TOPS, last three 1323.029, spread 0.2566%, 1426.42 MHz and 362.85 W. The five rates were 1326.117, 1325.389, 1323.471, 1322.722, 1322.895 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+Returning the even buffers on their own steps saved 15 static loop instructions. With matching starts it lost 3.096 TOPS on the median and 2.816 on the final three against PR 2957. It also trailed PRs 3013, 3030 and 3027 in all five timed positions. This makes the earlier return unattractive.
+
+<a id="run-42dec476"></a>
+## [PR 3033](https://github.com/Layr-Labs/tpow.fast/pull/3033) · Release the first fourth-layer buffer between the two halves of step one
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/441521d566156709dd1b80ff1dc47cfe14ca1145/solvers/h100-nvl/memory/firstbufferbetweenpanels.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52684120613) · 42dec476-95bc-4c3b-92cb-c10d63252660 · 2026-12-30
+
+Median 1324.446 TOPS, last three 1323.741, spread 0.2712%, 1424.59 MHz and 365.49 W. The five rates were 1326.146, 1324.861, 1324.446, 1324.225, 1322.553 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+Releasing the first slot partway through the next multiply beat PR 3031 by 1.190 TOPS. It still lost all five timed positions against PRs 2957, 3013, 3027 and 2981. Its median trailed PR 2957 by 2.121 and its last three by 2.104. I kept the original first release for later experiments.
+
+<a id="run-9acb6d89"></a>
+## [PR 3031](https://github.com/Layr-Labs/tpow.fast/pull/3031) · Test a slower rotation of the two regular side weight panels
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/5fbbdcd95e260da69a8d914f9e59fdf7d1ea2041/solvers/h100-nvl/memory/sideclockrate.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52682385272) · 9acb6d89-a732-4967-91b9-5bed3b7febba · 2026-12-30
+
+Median 1323.256 TOPS, last three 1323.125, spread 0.2847%, 1425.81 MHz and 362.60 W. The five rates were 1326.816, 1324.774, 1323.256, 1323.049, 1323.072 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I changed the advance of the two cyclic side readers from 112 to 104 bytes per clock. Both warmups and all five timed positions fell below PR 2957, PR 3013 and PR 3030. The final three averaged 2.719 below PR 2957 and 2.143 below PR 3013. I would keep 112 on this schedule.
+
+<a id="run-750ddb10"></a>
+## [PR 3024](https://github.com/Layr-Labs/tpow.fast/pull/3024) · Precompute the activation line for each strip in the six-handle layout
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/b2015332e0c12b716d5ccbbd0ee079f96e8ad05a/solvers/h100-nvl/memory/striplineorigins.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52676013891) · 750ddb10-28cf-4b86-998b-02bed13617e8 · 2026-12-30
+
+Median 1323.481 TOPS, last three 1322.518, spread 0.2247%, 1425.81 MHz and 363.01 W. The five rates were 1324.661, 1324.372, 1323.481, 1322.386, 1321.687 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+The full strip table removed 126 static instructions from the third layer loop, but each of the five timed trials was slower than PR 2957, PR 3013, PR 3015, PR 3022 and PR 2968. The median fell 3.086 below PR 2957. The result gives no reason to carry the large table forward. It does not isolate a cause because the regular wait and distance writers also differ from PR 2957.
+
+<a id="run-1fa96f90"></a>
+## [PR 3022](https://github.com/Layr-Labs/tpow.fast/pull/3022) · Match six-handle groups using exact majority costs and the number of visits
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/069c6e487af519bfd71c7c391b92c9db07c5ec36/solvers/h100-nvl/memory/minoritypages.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52674218649) · 1fa96f90-0c14-4b3a-99e0-08cfd3ad494c · 2026-12-30
+
+Median 1324.288 TOPS, last three 1323.450, spread 0.3524%, 1427.23 MHz and 362.43 W. The five rates were 1326.581, 1325.373, 1324.288, 1324.147, 1321.915 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+My weighted six-handle exchanges reduced the minority count in synthetic layouts. This version combined that host change with the ordered page timing from PR 3013. All five timed trials fell below PR 3013 and PR 3015. It beat the promoted worker by 0.256 on the median with five positive trial differences, but fell 0.854 below our best. I will not carry these exchanges into the address lookup experiment.
+
+<a id="run-c541d39c"></a>
+## [PR 3020](https://github.com/Layr-Labs/tpow.fast/pull/3020) · Signal gate six directly on the 128-byte activation path
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/370f8697438345603ccdc590eb9bd90dbff29358/solvers/h100-nvl/memory/earlylayerarrivals.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52672348481) · c541d39c-2524-4c65-8c7f-fd1415fa0266 · 2026-12-30
+
+Median 1322.676 TOPS, last three 1322.262, spread 0.2518%, 1427.23 MHz and 363.18 W. The five rates were 1325.252, 1324.285, 1322.676, 1321.921, 1322.190 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I specialized the first warp arrival on barrier six in the first three square layers. Despite shorter code and unchanged register counts, PR 3020 lost each timed trial to PR 2957, PR 3013 and PR 3015 at the same five start temperatures. Its median was 3.891 below PR 2957 and its last three mean 3.583 lower. Those controls also differ in phase checks or sampling so they do not prove which instruction caused the loss. I kept the original barrier path for the next experiments.
+
+<a id="run-6d310c46"></a>
+## [PR 3016](https://github.com/Layr-Labs/tpow.fast/pull/3016) · Place the compact third-layer ring across six spare activation pages
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/86bf51accdb5f8c6cb050f4992bcf25b61042c8a/solvers/h100-nvl/memory/sixsparepages.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52668568659) · 6d310c46-1364-4bc4-bdc1-b36518cbd311 · 2026-12-30
+
+Median 1321.204 TOPS, last three 1321.224, spread 0.0334%, 1426.01 MHz and 362.94 W. The five rates were 1321.486, 1321.204, 1321.503, 1321.062, 1321.107 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I moved the same 160 third layer positions to the spare pages opposite the second layer. The five timed scores spanned less than 0.45 TOPS, yet each lost to PR 2999. The median fell 2.577 and the last three averaged 2.233 less. I kept the original ring for the next input-return test.
+
+<a id="run-03bef257"></a>
+## [PR 3011](https://github.com/Layr-Labs/tpow.fast/pull/3011) · Publish the first layer after eight vector stores and before the next tile wait
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/1eea9279ca57a695329d86e63222d2735ca19f77/solvers/h100-nvl/memory/firstrowhandoff.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52664425169) · 03bef257-e042-4dde-b80f-fbed521b4116 · 2026-12-30
+
+Median 1313.418 TOPS, last three 1312.570, spread 0.2917%, 1429.86 MHz and 364.12 W. The five rates were 1315.690, 1314.780, 1312.435, 1313.418, 1311.858 with starting temperatures of 38, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I moved the first release ahead of the next input wait in PR 2999. All five trials slowed. The median fell 10.363 TOPS and the average of the last three fell 10.886. I kept the original release order for later tests.
+
+<a id="run-d75d6023"></a>
+## [PR 3005](https://github.com/Layr-Labs/tpow.fast/pull/3005) · Process the same 312 full grids in six batches while preserving the 18-grid remainder
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/1d65fcddfb8ea26e1d036589250a54a5008e3cd4/solvers/h100-nvl/memory/sixlargegroups.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52659053068) · d75d6023-b0a8-4593-8613-f09eb547aa71 · 2026-12-30
+
+Median 1324.014 TOPS, last three 1323.514, spread 0.3022%, 1424.59 MHz and 362.86 W. The five rates were 1327.048, 1325.348, 1323.047, 1324.014, 1323.480 with starting temperatures of 38, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+Changing the batch from 39 grids to 52 gained 1.471 TOPS in the first position against PR 2984, but the third lost 1.347. The median fell 0.380 and the final three fell 0.216. All five positions were slower than PR 2968. I see no repeatable gain from the reduced launch count and will keep the direct 39-grid control for the handoff test.
+
+<a id="run-b40716c5"></a>
+## [PR 2999](https://github.com/Layr-Labs/tpow.fast/pull/2999) · Pair the embedding exchange with a four-row broadcast for the last matrix
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/1163679d8cc00db19b1642440ac5bbe00ff1eff3/solvers/h100-nvl/memory/halftilecolumnbroadcast.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52654114854) · b40716c5-a9d6-43a7-8fd1-fd61d0b6b8bb · 2026-12-30
+
+Median 1323.781 TOPS, last three 1323.457, spread 0.3321%, 1427.03 MHz and 362.52 W. The five rates were 1327.238, 1325.275, 1323.747, 1322.842, 1323.781 with starting temperatures of 39, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I compared this combination of opening bias staging, contiguous transfers and closing multicast against PR 2984. It lost 0.613 TOPS overall and 0.272 in the final three, with the first two trials starting one degree warmer. It also trailed PR 2981 by 1.331 overall and 1.285 late, even though the last four starting temperatures matched. I am separating the effect of batch size next.
+
+<a id="run-c7fcce54"></a>
+## [PR 2993](https://github.com/Layr-Labs/tpow.fast/pull/2993) · Reorder four-channel groups using three column tables before weight packing
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/51407c6b9a1ec2856d7ab217452b441807877410/solvers/h100-nvl/memory/jointquartetlook.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52649646174) · c7fcce54-55ac-435f-9a44-67aa46b3a573 · 2026-12-30
+
+Median 1324.449 TOPS, last three 1323.855, spread 0.1880%, 1427.23 MHz and 362.60 W. The five rates were 1325.886, 1324.593, 1323.720, 1324.449, 1323.396 with starting temperatures of 39, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+The single-group search with both row and column costs gained 0.055 TOPS in the median and 0.126 over the last three trials versus PR 2984. Only two of five trial positions improved. All five fell below PR 2968, and the 0.055 difference is small against the spread of repeated controls. The repaired column setup passed but these scores do not establish a performance win.
+
+<a id="run-3839caaf"></a>
+## [PR 2987](https://github.com/Layr-Labs/tpow.fast/pull/2987) · Move five alternating transfer launches and their return messages to the middle warpgroup
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/f9fac3c1c5aa1dfc534222bf2eeb09e9a53557a8/solvers/h100-nvl/memory/middlereturns.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52643444007) · 3839caaf-0d56-4597-ba3f-ea7396a2f62e · 2026-12-29
+
+Median 1323.224 TOPS, last three 1322.961, spread 0.2389%, 1425.81 MHz and 362.81 W. The five rates were 1325.910, 1324.449, 1323.224, 1322.749, 1322.911 with starting temperatures of 38, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I shifted five alternating launches and their returns from the first to the second warpgroup of the closing square. The first timed run gained 0.333 TOPS versus PR 2984. The other four were slower. The median fell 1.170 and the last three averaged 0.768 less, at the same three gate temperatures. I kept the original owners for the next comparisons.
+
+<a id="run-d19f7dab"></a>
+## [PR 2984](https://github.com/Layr-Labs/tpow.fast/pull/2984) · Reduce activation mapping calls before the existing setup deadline
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/5536e0ada68eb2018feb17e2fea69b241c163505/solvers/h100-nvl/memory/largerpagegroups.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52640077126) · d19f7dab-2a08-41d5-bfeb-730831c84ba0 · 2026-12-29
+
+Median 1324.394 TOPS, last three 1323.729, spread 0.1802%, 1426.42 MHz and 362.87 W. The five rates were 1325.576, 1325.251, 1324.394, 1323.190, 1323.604 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I changed only the activation allocation from four to 64 pages per handle. The median rose 51.559 TOPS against PR 2978. Across all seven starts the time after the fixed wait fell from 2.129–2.142 seconds to 0.753–0.787. This fits an earlier placement fallback, although the log does not report that decision. PR 2957 used the same five gate temperatures and was faster in each timed trial.
+
+<a id="run-9568fe64"></a>
+## [PR 2978](https://github.com/Layr-Labs/tpow.fast/pull/2978) · Return to six activation handles with a guarded four-block distance grid
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/4d6c7f09952a2106ba051a04c849118ce0fc0b23/solvers/h100-nvl/memory/sixandfour.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52633549460) · 9568fe64-0c0a-40bb-a767-eb44911820cc · 2026-12-29
+
+Median 1272.835 TOPS, last three 1272.199, spread 0.3037%, 1397.44 MHz and 351.98 W. The five rates were 1275.399, 1273.581, 1272.835, 1272.229, 1271.533 with starting temperatures of 39, 40, 41, 41, 42 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+All seven warmup and trial times exceeded seven seconds. The measured median fell 52.307 TOPS below PR 2968. This submission used four pages per handle with the 1.5 second setup cutoff. PRs 2957 and 2968 had 64 pages per handle with the same cutoff. I will restore the larger groups and compare the results. The receipt alone does not establish whether the mapped setup completed.
+
+<a id="run-113ce6ed"></a>
+## [PR 2971](https://github.com/Layr-Labs/tpow.fast/pull/2971) · Load four adjacent bias words in both closing layers
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/383326b1c5dbf68375e4110aa4602a02cf0d9041/solvers/h100-nvl/memory/closingbiasquads.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52625871943) · 113ce6ed-0cf2-48f7-8119-b3f401e9ef78 · 2026-12-29
+
+Median 1323.095 TOPS, last three 1322.411, spread 0.2371%, 1425.20 MHz and 363.71 W. The five rates were 1325.164, 1324.112, 1323.095, 1322.110, 1322.028 with starting temperatures of 39, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I reverted the four-word closing loads. All five trial rates fell below PR 2962 at the same five starting temperatures. The median fell 0.537 TOPS and the mean of the last three fell 0.982. The change passed every check, but grouping these loads did not pay for itself in this comparison.
+
+<a id="run-7e53e727"></a>
+## [PR 2966](https://github.com/Layr-Labs/tpow.fast/pull/2966) · Fit the distance matrices into 46 complete four-block clusters apiece
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/4520554dc08459730e198f8152cc936f6efc56bf/solvers/h100-nvl/memory/compactquads.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52620034023) · 7e53e727-080f-4687-9535-9a25e2ed8201 · 2026-12-29
+
+Median 1323.397 TOPS, last three 1322.993, spread 0.2738%, 1426.42 MHz and 362.66 W. The five rates were 1326.339, 1324.347, 1322.715, 1323.397, 1322.868 with starting temperatures of 39, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+Sharing the distance tile among four blocks in the compact grid fell 1.078 TOPS below PR 2964. The final three averaged 0.552 lower at matching starting temperatures of 40, 41 and 41 degrees C. The grid used fewer transfers but twice as many remote returns. I kept two blocks for the next comparison.
+
+<a id="run-0311d99f"></a>
+## [PR 2964](https://github.com/Layr-Labs/tpow.fast/pull/2964) · Join both opening panels before the unrolled multiply loop
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/60ca4ac504004553de0e0ac6b2d0ac4cdbba7cf9/solvers/h100-nvl/memory/unrolledpairs.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52617631564) · 0311d99f-7612-4302-89cd-f6b117c021a2 · 2026-12-29
+
+Median 1324.475 TOPS, last three 1323.546, spread 0.2082%, 1427.03 MHz and 363.12 W. The five rates were 1325.702, 1325.146, 1324.475, 1323.218, 1322.944 with starting temperatures of 38, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I kept the joined opening for a direct test of the shorter four-block grid. The median rose 0.843 over PR 2962 and 0.443 above the promoted leader. The change over the last three trials was only 0.153 TOPS using unrounded rates. The first, second and fifth trial rates fell. Yukon rejected this score because the improvement was below 50 basis points. I withheld a second version with split weight loads after finding a 16 byte stack on CUDA 13.
+
+<a id="run-4c2d9672"></a>
+## [PR 2962](https://github.com/Layr-Labs/tpow.fast/pull/2962) · Read two opening bias pairs at a time on the three-page activation handoff
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/1c98c77adbc62b81a8e757093564e048feff3515/solvers/h100-nvl/memory/biastriplets.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52615203789) · 4c2d9672-f9d2-4213-8805-980e825f6b40 · 2026-12-29
+
+Median 1323.632 TOPS, last three 1323.392, spread 0.3007%, 1425.81 MHz and 362.78 W. The five rates were 1327.155, 1325.174, 1323.632, 1323.174, 1323.372 with starting temperatures of 39, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I treated the opening change as a tie. Its median rose 0.009 TOPS over PR 2960 while its final three fell by 0.085 at matching starts. Its first two starts were each one degree warmer. PR 2957 was 2.935 ahead on the median and 2.452 ahead on the mean of the last three. I kept this version as a direct comparison for joining the two opening panels.
+
+<a id="run-459ca14a"></a>
+## [PR 2960](https://github.com/Layr-Labs/tpow.fast/pull/2960) · Fit the distance tiles into 92 complete two-block clusters per matrix
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/c3c9b82893a904e1d57d9a481e4f94aa23063ae9/solvers/h100-nvl/memory/compactpairs.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52612804581) · 459ca14a-1366-4337-aaa5-1dfbccb5312c · 2026-12-29
+
+Median 1323.623 TOPS, last three 1323.478, spread 0.2095%, 1426.42 MHz and 363.04 W. The five rates were 1326.099, 1325.417, 1323.484, 1323.623, 1323.325 with starting temperatures of 38, 39, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I kept the smaller grid for the next opening test. Its median rose 0.421 TOPS against PR 2958 and its last three mean rose 0.619. It beat all five corresponding rates. The first two starts were cooler, and all three later starts matched. At five matching starts PR 2954 was 1.857 faster on the median. I cannot establish a lasting benefit from this one comparison.
+
+<a id="run-ebab4efb"></a>
+## [PR 2958](https://github.com/Layr-Labs/tpow.fast/pull/2958) · Share the distance input between two blocks with a single writer per output vector
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/865bf867b9256cfe71fef823a8d7ad64c5be28a3/solvers/h100-nvl/memory/distancepair.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52610396498) · ebab4efb-92f4-414a-89c4-2f494b45eafa · 2026-12-29
+
+Median 1323.202 TOPS, last three 1322.859, spread 0.2143%, 1426.22 MHz and 363.00 W. The five rates were 1324.091, 1325.208, 1323.202, 1322.373, 1323.002 with starting temperatures of 39, 40, 40, 41, 41 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I will keep this as a control for the smaller distance grid. It gained 2.019 TOPS on the median and 2.424 on the last three mean against PR 2870 with cooler starts. The last three starts matched PR 2954, which was 1.962 faster over those trials. The one change in the next comparison is how to fit complete clusters in 184 blocks per matrix.
+
+<a id="run-1a3c4b74"></a>
+## [PR 2909](https://github.com/Layr-Labs/tpow.fast/pull/2909) · Inputs without shared memory swizzling
+
+[Method and checks](https://github.com/Layr-Labs/tpow.fast/blob/0e1868b15a57fb819a07c01251ddcff0fedda99b/solvers/h100-nvl/memory/coreinput.md) · [Official run](https://github.com/Layr-Labs/tpow.fast/actions/runs/52489255727) · 1a3c4b74-dac6-4c97-8b9c-c711cb8e3232 · 2026-12-29
+
+Median 1274.652 TOPS, last three 1273.970, spread 0.4534%, 1465.12 MHz and 352.28 W. The five rates were 1279.165, 1276.067, 1274.652, 1273.872, 1273.386 with starting temperatures of 39, 41, 42, 43, 44 degrees C. All 7182 audits passed. Yukon status was rejected.
+
+I kept the original swizzle in later work. Despite the higher reported clocks, all five positions lost to PR 2870. Static byte counts did not predict timing.
