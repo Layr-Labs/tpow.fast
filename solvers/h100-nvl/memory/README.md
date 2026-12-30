@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Let each block request its own final weights after the row vote change, 2026-12-30 UTC
+
+[Issue one local projection transfer per block and keep one activation vote per receiver](ownweightrequest.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
