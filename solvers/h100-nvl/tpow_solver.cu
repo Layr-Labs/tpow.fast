@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -947,7 +947,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -8692,7 +8692,7 @@ int launch_prg_w14(const SeedWords& sw, cudaStream_t st) {
     PrgMid4 mids;
     for (unsigned idx = 0; idx < 4; ++idx) mids.m[idx] = make_fast_w14_mid(tpow::make_prg_midstate(sw, tpow::stream_w(idx + 1)));
 #if TPOW_FAST_PRG
-    tpow_hash::prg_rows_kernel<<<2048, 256, 0, st>>>(mids, S.raw_w, S.row_popc, tpow_hash::kFh);
+    tpow_hash::prg_rows_kernel<<<2048, 256, 0, st>>>(mids, S.raw_w, S.act[0], S.row_popc, tpow_hash::kFh);
 #else
     prg_fill_w14_popc_kernel<<<dim3(4096, 4), 128, 0, st>>>(mids, S.raw_w, S.row_popc);
 #endif
@@ -8790,17 +8790,17 @@ int make_model_front_beside(const SeedWords& sw, cudaStream_t st) {
     constexpr unsigned kBlocks = 132u;
     PrgMid4 mids;
     for (unsigned idx = 0; idx < 4; ++idx) mids.m[idx] = make_fast_w14_mid(tpow::make_prg_midstate(sw, tpow::stream_w(idx + 1)));
-    tpow_hash::prg_rows_kernel<<<512, 256, 0, st>>>(mids, S.raw_w, S.row_popc, tpow_hash::kFh);
+    tpow_hash::prg_rows_kernel<<<512, 256, 0, st>>>(mids, S.raw_w, S.act[0], S.row_popc, tpow_hash::kFh);
     CK(cudaGetLastError());
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeLaunchCompletionEvent;
     attr.val.launchCompletionEvent.event = S.fp_in;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = kBlocks; cfg.blockDim = 128; cfg.dynamicSmemBytes = tpow_hash::kBesideSmem; cfg.stream = st; cfg.attrs = &attr; cfg.numAttrs = 1;
-    CK(cudaLaunchKernelEx(&cfg, tpow_hash::prg_beside_kernel<PrgMid4>, mids, S.raw_w, S.row_popc, S.prg_ready, 4096u));
+    CK(cudaLaunchKernelEx(&cfg, tpow_hash::prg_beside_kernel<PrgMid4>, mids, S.raw_w, S.act[0], S.row_popc, S.prg_ready, 4096u));
     CK(cudaStreamWaitEvent(S.side, S.fp_in, 0));         // W1 is done and every block of the hash is on its SM: a waiting tile cannot keep it out
     const PrgSmallAll small = small_mids(sw);
-    columns_small_kernel<<<128 + 59, 256, 0, S.side>>>(S.raw_w, S.layers[1].w, S.col_popc_w1, small, reinterpret_cast<uint8_t*>(S.raw_w0), S.raw_b0,
+    columns_small_kernel<<<128 + 59, 256, 0, S.side>>>(S.act[0], S.layers[1].w, S.col_popc_w1, small, reinterpret_cast<uint8_t*>(S.raw_w0), S.raw_b0,
         S.raw_b, reinterpret_cast<uint8_t*>(S.layers[5].w), S.layers[5].b);
     CK(cudaGetLastError());
     ++S.prg_models;
@@ -10504,9 +10504,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            const unsigned* const p0 = odd ? a : b;
+            const unsigned* const p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10545,9 +10549,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        const unsigned* const p0 = odd ? a : b;
+        const unsigned* const p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -11288,7 +11296,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
 #if TPOW_X_TMA128
                 encode_x_tma128(&S.x_ring, S.pipe_ring, kPipeRingMainBytes + kPipeRingSupBytes) &&
-                encode_x_home(&S.x_pages.m[0], S.act[0], kActHomeBytes, 3u) && encode_x_home(&S.x_pages.m[1], S.act[0], kActHomeBytes, 6u) &&
+                (!S.fastperm_ok || encode_fast_map(&S.fp_rows, S.act[0], 4u * 4096u)) && encode_x_home(&S.x_pages.m[0], S.act[0], kActHomeBytes, 3u) && encode_x_home(&S.x_pages.m[1], S.act[0], kActHomeBytes, 6u) &&
 #endif
                 cudaMemcpyToSymbol(c_pipe, &h_pipe, sizeof(h_pipe)) == cudaSuccess &&
                 cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&

@@ -210,7 +210,7 @@ tail_digest_kernel(const Input* __restrict__ din, uint32_t* __restrict__ part, c
 // W1..W4 with their row counts. A warp hashes a whole row in four turns, so the count needs neither shared memory nor a barrier.
 template<class Mid4>
 __global__ void __launch_bounds__(256)
-prg_rows_kernel(Mid4 mids, int8_t* __restrict__ raw_w, uint16_t* __restrict__ row_popc, const __grid_constant__ FhC one) {   // 512 blocks a layer
+prg_rows_kernel(Mid4 mids, int8_t* __restrict__ raw_w, int8_t* __restrict__ masked_w, uint16_t* __restrict__ row_popc, const __grid_constant__ FhC one) {   // 512 blocks a layer
     const uint32_t line = blockIdx.x * 8u + (threadIdx.x >> 5), lane = threadIdx.x & 31u, layer = line >> 12, row = line & 4095u;
     constexpr int M = TPOW_FH_MAD_PRG;
     const auto& f = mids.m[layer];
@@ -244,10 +244,17 @@ prg_rows_kernel(Mid4 mids, int8_t* __restrict__ raw_w, uint16_t* __restrict__ ro
         const uint32_t o[8] = {0x6a09e667u + s.a, 0xbb67ae85u + s.b, 0x3c6ef372u + s.c, 0xa54ff53au + s.d,
                                0x510e527fu + s.e, 0x9b05688cu + s.f, 0x1f83d9abu + s.g, 0x5be0cd19u + s.h};
         #pragma unroll
-        for (int i = 0; i < 8; ++i) pc += __popc(o[i]);
-        uint4* dst = reinterpret_cast<uint4*>(raw_w + size_t(line) * 4096u + (t * 32u + lane) * 32u);
-        dst[0] = make_uint4(fh_swap(o[0]), fh_swap(o[1]), fh_swap(o[2]), fh_swap(o[3]));
-        dst[1] = make_uint4(fh_swap(o[4]), fh_swap(o[5]), fh_swap(o[6]), fh_swap(o[7]));
+        for (int i = 0; i < 8; ++i) pc += __popc(o[i] & 0xaaaaaaaau);
+        const size_t woff = size_t(line) * 4096u + (t * 32u + lane) * 32u;
+        const uint4 w0 = make_uint4(fh_swap(o[0]), fh_swap(o[1]), fh_swap(o[2]), fh_swap(o[3]));
+        const uint4 w1 = make_uint4(fh_swap(o[4]), fh_swap(o[5]), fh_swap(o[6]), fh_swap(o[7]));
+        uint4* dst = reinterpret_cast<uint4*>(raw_w + woff);
+        dst[0] = w0; dst[1] = w1;
+        if (masked_w) {
+            uint4* md = reinterpret_cast<uint4*>(masked_w + woff);
+            md[0] = make_uint4(w0.x & 0xaaaaaaaau, w0.y & 0xaaaaaaaau, w0.z & 0xaaaaaaaau, w0.w & 0xaaaaaaaau);
+            md[1] = make_uint4(w1.x & 0xaaaaaaaau, w1.y & 0xaaaaaaaau, w1.z & 0xaaaaaaaau, w1.w & 0xaaaaaaaau);
+        }
     }
     pc = __reduce_add_sync(0xffffffffu, pc);
     if (lane == 0u) row_popc[line] = uint16_t(pc);
@@ -269,7 +276,7 @@ constexpr int kBesideSmem = 56 << 10;
 #endif
 template<class Mid4>
 __global__ void TPOW_FH_32
-prg_beside_kernel(Mid4 mids, int8_t* __restrict__ raw_w, uint16_t* __restrict__ row_popc, uint32_t* __restrict__ ready, uint32_t first) {
+prg_beside_kernel(Mid4 mids, int8_t* __restrict__ raw_w, int8_t* __restrict__ masked_w, uint16_t* __restrict__ row_popc, uint32_t* __restrict__ ready, uint32_t first) {
     extern __shared__ __align__(16) uint32_t s_pc[][4];
     constexpr uint32_t K[64] = TPOW_SHA256_K;
 #if TPOW_FH_BESIDE & 2
@@ -319,10 +326,15 @@ prg_beside_kernel(Mid4 mids, int8_t* __restrict__ raw_w, uint16_t* __restrict__ 
                 rnd(K[i] + w[i & 15]);
             }
             s.a += 0x6a09e667u; s.b += 0xbb67ae85u; s.c += 0x3c6ef372u; s.d += 0xa54ff53au; s.e += 0x510e527fu; s.f += 0x9b05688cu; s.g += 0x1f83d9abu; s.h += 0x5be0cd19u;
-            const uint32_t pc = __reduce_add_sync(0xffffffffu, __popc(s.a) + __popc(s.b) + __popc(s.c) + __popc(s.d) + __popc(s.e) + __popc(s.f) + __popc(s.g) + __popc(s.h));
-            uint4* dst = reinterpret_cast<uint4*>(raw_w + size_t(line) * 4096u + threadIdx.x * 32u);
-            dst[0] = make_uint4(fh_swap(s.a), fh_swap(s.b), fh_swap(s.c), fh_swap(s.d));
-            dst[1] = make_uint4(fh_swap(s.e), fh_swap(s.f), fh_swap(s.g), fh_swap(s.h));
+            const uint32_t pc = __reduce_add_sync(0xffffffffu, __popc(s.a & 0xaaaaaaaau) + __popc(s.b & 0xaaaaaaaau) + __popc(s.c & 0xaaaaaaaau) + __popc(s.d & 0xaaaaaaaau) + __popc(s.e & 0xaaaaaaaau) + __popc(s.f & 0xaaaaaaaau) + __popc(s.g & 0xaaaaaaaau) + __popc(s.h & 0xaaaaaaaau));
+            const size_t woff = size_t(line) * 4096u + threadIdx.x * 32u;
+            const uint4 w0 = make_uint4(fh_swap(s.a), fh_swap(s.b), fh_swap(s.c), fh_swap(s.d));
+            const uint4 w1 = make_uint4(fh_swap(s.e), fh_swap(s.f), fh_swap(s.g), fh_swap(s.h));
+            uint4* dst = reinterpret_cast<uint4*>(raw_w + woff);
+            dst[0] = w0; dst[1] = w1;
+            uint4* md = reinterpret_cast<uint4*>(masked_w + woff);
+            md[0] = make_uint4(w0.x & 0xaaaaaaaau, w0.y & 0xaaaaaaaau, w0.z & 0xaaaaaaaau, w0.w & 0xaaaaaaaau);
+            md[1] = make_uint4(w1.x & 0xaaaaaaaau, w1.y & 0xaaaaaaaau, w1.z & 0xaaaaaaaau, w1.w & 0xaaaaaaaau);
             if ((threadIdx.x & 31u) == 0u) s_pc[turn][threadIdx.x >> 5] = pc;
         }
         __syncthreads();      // one a row: thread 0 has read a slot before anyone writes it again two rows later
