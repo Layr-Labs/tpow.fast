@@ -8521,6 +8521,58 @@ cudaError_t act_plain() {
     return cudaMalloc(&S.act[0], size_t(kLayerK + 1u) * kGridActBytes);
 }
 // order: probed bit of every owned page, in handle order (null: map the handles as they were created).
+// Six handles share one choice per page. For each handle, the other five
+// determine the marginal cost of replacing it, even at a three-three tie.
+// Bound the search to two passes. Only the mapping changes, never the data.
+template<size_t Count>
+static void refine_activation_groups(const uint8_t* order, uint32_t (&place)[Count]) {
+    static_assert(Count % 6 == 0 && Count <= 1024);
+    uint64_t pattern[Count]{}, vote[Count];
+    int penalty[Count];
+    for (size_t h = 0; h < Count; ++h)
+        for (unsigned q = 0; q < 64; ++q)
+            pattern[h] |= uint64_t(order[64*h + q] != 0) << q;
+    auto refresh = [&](size_t g) {
+        uint64_t lo = 0, mid = 0, hi = 0;
+        for (size_t i = g; i < g + 6; ++i) {
+            const uint64_t x = pattern[place[i]];
+            hi ^= mid & lo & x;
+            mid ^= lo & x;
+            lo ^= x;
+        }
+        // hi counts four or more. Exactly three leaves a strict majority
+        // among the five remaining handles opposite to the current bit.
+        for (size_t i = g; i < g + 6; ++i) {
+            const uint64_t x = pattern[place[i]];
+            vote[i] = hi | (mid & lo & ~x);
+            penalty[i] = __builtin_popcountll(x ^ vote[i]);
+        }
+    };
+    for (size_t g = 0; g < Count; g += 6) refresh(g);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        bool moved = false;
+        for (size_t i = 0; i < Count; ++i) {
+            const size_t g = i - i%6;
+            int best = 0;
+            size_t pick = i;
+            for (size_t j = g + 6; j < Count; ++j) {
+                if (penalty[i] + penalty[j] <= best) continue;
+                const int gain = penalty[i] + penalty[j]
+                    - __builtin_popcountll(pattern[place[j]] ^ vote[i])
+                    - __builtin_popcountll(pattern[place[i]] ^ vote[j]);
+                if (gain > best) { best = gain; pick = j; }
+            }
+            if (best) {
+                const uint32_t spare = place[i];
+                place[i] = place[pick]; place[pick] = spare;
+                refresh(g); refresh(pick - pick%6);
+                moved = true;
+            }
+        }
+        if (!moved) break;
+    }
+}
+
 cudaError_t act_map(const uint8_t* order) {
     const CUdeviceptr va = g_act_va;
     static uint32_t place[kActOwn];
@@ -8555,6 +8607,15 @@ cudaError_t act_map(const uint8_t* order) {
         m = 0;
         for (size_t h = 0; h < kActOwn; ++h)  // under six of a kind: any order is correct
             if (!used[h]) { six[m++] = h; if (m == 6u) { put(six); m = 0; } }
+        if constexpr (kHomeRun == 64u && kActOwn <= 1024) {
+            refine_activation_groups(order, place);
+            for (auto& word : bits) word = 0u;
+            n = 0;
+            for (size_t g = 0; g < kActOwn; g += 6u) {
+                for (unsigned j = 0; j < 6u; ++j) six[j] = place[g+j];
+                put(six);
+            }
+        }
 #ifdef TPOW_HOME_DEBUG
         std::fprintf(stderr, "[home] %zu handles of %zu MiB, %u kinds\n", kActOwn, kHomeHandle >> 20, kinds);
 #endif
