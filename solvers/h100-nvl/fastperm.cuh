@@ -101,6 +101,9 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
     __syncthreads();
     // Two padded byte tiles, one for each direction: 272 and 208 bytes a line keep the 32 lanes on different banks.
+    const int t_blk = int(blockIdx.x);
+    const bool hi_j = (J & 8) != 0;
+    if (!(CL > 1 && t_blk == 11 && hi_j)) {
     constexpr int PA = 272, PB = 208, kT = 192 * PA;
     static_assert(kT + 256 * PB + 1024 <= NS * kDStage);
     uint8_t *ta = sm, *tb = sm + kT;
@@ -127,9 +130,12 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
     for (int i = 0; i < 8; ++i) {
         const int e = tid + 384 * i;
         { const int y = e >> 4, x = (e & 15) * 16;
-          *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
+          if (!(t_blk == 1 && y < 64 && x < 192) && !(t_blk == 10 && hi_j && y >= 128))
+              *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
         { const int y = e / 12, x = (e % 12) * 16;
-          *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
+          if (!(t_blk == 0 && y < 192) && !(t_blk == 1 && x < 64) && !(t_blk == 10 && hi_j && x >= 128))
+              *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
+    }
     }
     if constexpr (CL > 1) { asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 #endif
