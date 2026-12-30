@@ -18,7 +18,7 @@ namespace tpow_hash {
 #define TPOW_FH_LEAN 0    // digest: 1: every step reads just its own 16 words; 0: a step ahead, with 32 registers for the words in between
 #endif
 #ifndef TPOW_FH_THREADS
-#define TPOW_FH_THREADS 64 // threads a block of the digest; nothing is shared in a block, so small blocks only spread a short digest over more SMs
+#define TPOW_FH_THREADS 128 // threads a block of the digest; nothing is shared in a block, so small blocks only spread a short digest over more SMs
 #endif
 // M: 0: as the compiler likes; 1: sums as multiply-adds; 2: also the plain shifts of the schedule; 3: also the rotations of s0; 4: also those of every other s1;
 // 5, 6: as 2, but three or two sums of a round are three-input sums on the shift pipe: fewer instructions, less balance
