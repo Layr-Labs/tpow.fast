@@ -1,6 +1,6 @@
 #pragma once
 // fastperm.cuh: shorter kernels for the row order search of W1..W4 and P0. They choose an order only; the outputs do not depend on it.
-//  1. wgmma_dist_kernel: the same u8 distance matrix as bmma_dist_128x128_and_4096, byte for byte, by 1-bit wgmma on 192x256 tiles.
+//  1. Label the row bytes for ordering, retain the original W1 columns and compute distances on 192 x 256 tiles.
 //  3. ring_kernel: the rings of 32 quads (phases 4 and 5 of par32), grown from both sides of the first quad: 15 steps instead of 30.
 //  2. quadpack_kernel: the 4-cycle packing (phases 0..3 of par32) with every shared table replicated in shared memory.
 #include <cuda_runtime.h>
@@ -31,10 +31,47 @@ __device__ __forceinline__ void mb_arrive_remote(uint32_t b, uint32_t cta) {
 // Eleven tiles reach 2,112 rows; the pairs eight blocks of 256 apart need the twelfth, for one J of the two only. Both triangles are written.
 // 184 tiles a matrix: the 920 of W1..W4 and W1 by columns take seven turns of 132 SMs, 960 would take eight.
 // One launch serves W1 by columns (first in the order of the blocks) and W1..W4 by rows: `first` = 0 starts with the columns, 1 with the rows.
+// Compare all bits except 3, with two copies of the sign.
+// The full eight-bit weights stay in their original buffers for every model product.
+__device__ __forceinline__ uint32_t label_weights(uint32_t w) {
+    const uint32_t sign = w & 0x80808080u;
+    return (w & 0xf7f7f7f7u) | (sign >> 4);
+}
+
+__global__ void __launch_bounds__(256, 1)
+project_distance_rows(const uint4* rows, uint4* packed, uint16_t* ones,
+                      const uint32_t* ready, uint32_t goal) {
+    __shared__ uint32_t sums[8];
+    const unsigned tid = threadIdx.x;
+    const unsigned layer = blockIdx.y;
+    if (ready != nullptr && layer != 0) {
+        if (tid == 0) {
+            uint32_t v;
+            do {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ready + layer) : "memory");
+            } while (int(v - goal) < 0);
+        }
+        __syncthreads();
+    }
+    const unsigned input = layer * 4096u + blockIdx.x;
+    const uint4 bytes = rows[input * 256u + tid];
+    const uint4 label = make_uint4(label_weights(bytes.x), label_weights(bytes.y), label_weights(bytes.z), label_weights(bytes.w));
+    const unsigned target = input;
+    packed[target * 256u + tid] = label;
+    const unsigned bits = __popc(label.x) + __popc(label.y) + __popc(label.z) + __popc(label.w);
+    const unsigned row_part = __reduce_add_sync(0xffffffffu, bits);
+    if ((tid & 31u) == 0u) sums[tid >> 5] = row_part;
+    __syncthreads();
+    if (tid < 32u) {
+        const unsigned row_total = __reduce_add_sync(0xffffffffu, tid < 8u ? sums[tid] : 0u);
+        if (tid == 0u) ones[target] = uint16_t(row_total);
+    }
+}
+
 struct DistIn { alignas(64) CUtensorMap map[2]; uint8_t* dist[2]; const uint16_t* pop[2]; };   // [0]: rows, [1]: columns
 template<int CL, int NS>
 __global__ void __launch_bounds__(384, 1)
-wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict__ ready, uint32_t goal, int first) {
+wgmma_dist_kernel(const __grid_constant__ DistIn in, int first) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     extern __shared__ __align__(1024) uint8_t sm[];
     const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, wig = (tid >> 5) & 3;
@@ -44,8 +81,6 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
     const int me = blockIdx.x % CL;
     const CUtensorMap* const map = &in.map[set];
     if (tid == 0) {
-        // ready: the rows are still being written; this layer is complete when its count reaches the goal.
-        if (ready != nullptr && layer != 0) { uint32_t v; do { asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ready + layer) : "memory"); } while (int(v - goal) < 0); }
         #pragma unroll
         for (int s = 0; s < NS; ++s) { mb_init(full + 8 * s, 1); if (CL > 1) mb_init(empty + 8 * s, CL); }
         if constexpr (CL > 1) asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -123,13 +158,20 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
     }
     __syncthreads();
     uint8_t* out = in.dist[set] + size_t(layer) * 4096u * 4096u;
+    // Write each 16-byte vector once. For the 16 panels around the ring,
+    // a panel owns the next seven and, in the lower half, its opposite.
+    // The full diagonal panel is covered by the forward copy alone.
+    const int panel_start = 192 * int(blockIdx.x);
+    const int panel_end = J < 8 ? 2304 : 2048;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int e = tid + 384 * i;
         { const int y = e >> 4, x = (e & 15) * 16;
-          *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
+          if (panel_start + y < panel_end)
+              *reinterpret_cast<uint4*>(out + size_t((A0 + y) & 4095) * 4096u + 256 * J + x) = *reinterpret_cast<const uint4*>(ta + y * PA + x); }
         { const int y = e / 12, x = (e % 12) * 16;
-          *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
+          if (panel_start + x >= 256 && panel_start + x < panel_end)
+              *reinterpret_cast<uint4*>(out + size_t(256 * J + y) * 4096u + ((A0 + x) & 4095)) = *reinterpret_cast<const uint4*>(tb + y * PB + x); }
     }
     if constexpr (CL > 1) { asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 #endif
@@ -214,13 +256,14 @@ __device__ __forceinline__ void meet(uint32_t* bar, int c, int nc, uint32_t& tur
     __syncthreads();
 }
 
-// Threshold below which a row meets `want` of `n` live rows on average: distances are Binomial(32768, 1/2), stored as (v - 15744) / 4.
-__device__ __forceinline__ uint32_t qp_threshold(int n, float want) {
+// Threshold below which a row meets `want` of `n` live rows on average: distances are weighted sums, stored as (v - 15744) / 4.
+// Raw W1 columns use sqrt(8192). The weighted rows use sqrt(10240) before division.
+__device__ __forceinline__ uint32_t qp_threshold(int n, float want, bool open) {
     const float p = want / float(n);
     if (p > 0.4f) return 255u;
     const float t = sqrtf(-2.0f * logf(p));
     const float z = t - (2.515517f + t * (0.802853f + t * 0.010328f)) / (1.0f + t * (1.432788f + t * (0.189269f + t * 0.001308f)));
-    return uint32_t(160.5f - 22.627f * z);
+    return uint32_t(160.5f - (open ? 22.627f : 25.298221f) * z);
 }
 
 template<int NC, int MAXR, bool ONE = false>            // ONE: one closing side a lane is read instead of three (a little worse)
@@ -473,14 +516,14 @@ quadpack_kernel(const uint8_t* __restrict__ dist4, const uint8_t* __restrict__ d
 
     int seen = 4096, last = 1;                           // live rows at the last scan, quads of the last round
     own();
-    scan(qp_threshold(4096, 64.0f));
+    scan(qp_threshold(4096, 64.0f, open));
     stamp();
     #pragma unroll 1
     for (int rd = 0; rd < MAXR; ++rd) {
         const int live = 4096 - 4 * nq;
         if (live <= kSub) break;
         if (rd) own();
-        if (last == 0 || 10 * live < 3 * seen) { scan(last == 0 ? 255u : qp_threshold(live, 56.0f)); seen = live; }
+        if (last == 0 || 10 * live < 3 * seen) { scan(last == 0 ? 255u : qp_threshold(live, 56.0f, open)); seen = live; }
         stamp();
         select(); group_barrier(); stamp();
         fetch(); stamp();
