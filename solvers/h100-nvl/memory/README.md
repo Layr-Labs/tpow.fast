@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Issue two matrix groups before returning the first opening buffer, 2026-12-30 UTC
+
+[Extend the two-step retirement sequence to the second reader of the regular opening tiles](pairedreader.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
