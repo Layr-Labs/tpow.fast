@@ -1,5 +1,53 @@
 # H100 NVL: solver notes
 
+## 2026-12-30 · Active-path bias persistence, TMA L2 promotion, fastperm slices and longer page probes
+
+No H100 NVL was attached to this development environment (RTX 5090 only), so no
+local ranked TOPS is claimed. The edits below are exact scheduling, layout or
+cache-metadata changes; arithmetic, accumulation order, digest definition and
+the fixed 26.5 s pre-context sleep are unchanged.
+
+Base: current tree (Phoenix base `4548e291`/`5a55383c` plus the CS2R probe timing fix).
+
+1. **L3/L4 bias persistence extension.** `TPOW_KEEP_L3MID` 11 -> 14 and
+   `TPOW_HOME_SIDE_BP` 4 -> 10, the next step on the axis that raised them from
+   6/2 to 11/4 in the Phoenix base. The L34 Mid (4x2) and Side (1x2) kernels
+   keep three and six more bias pairs in registers instead of reloading them
+   from shared memory on every visit. The earlier public `k13-h2k12` trial
+   (Front KEEP_L1/L2/MID/SIDE 13/13/12/12) scored 1324.461 and was not
+   included; this L3-only extension is untested on the ranked host.
+2. **`TPOW_X_TMA_L2P` 128 -> 256** on the 128x96 activation TMA descriptor
+   (`CU_TENSOR_MAP_L2_PROMOTION_L2_256B`), the cache-retention hint kept in the
+   public V5 solver (interleaved average +0.402 TOPS over its 128B control).
+3. **`TPOW_FP_NS` 3 -> 4** for the fastperm distance kernel; shared memory
+   224.06 KiB <= 227 KiB, occupancy still one block per SM. Kept in the public
+   V5 solver together with the 256B promotion.
+4. **Fastperm single-writer guard.** `wgmma_dist_kernel` skips the fully covered
+   `t_blk == 11 && hi_j` epilogue and predicates the overlapping boundary
+   stores. Replayed all 1,048,576 uint4 cells for CL=1,2,4: misses 0, extra 0.
+   Same distance bytes, fewer stores in model setup.
+5. **Page-probe sample count 12 -> 24** in `sample_act_pages` and
+   `sample_ring_pages_vote`. Init-only placement metadata; each page now
+   averages 24 paired latency differences instead of 12. The CS2R probe timing
+   fix is retained. Probe cost remains a few ms inside the 30 s init limit.
+
+Public history notes: `TPOW_PARC4=3` and `TPOW_BIAS_AHEAD=1` are no-ops on this
+tree's active fastperm / `TPOW_OWN_END=1` path (the former only changes a
+fallback branch; the latter only feeds skipped `#ifndef` defaults), so their
+reported interleaved deltas are noise and they were not used. `TPOW_KEEP_L4=6`
+spills (8-byte stack in `hidden_pipe_l34<4,4>`) and was rejected.
+`TPOW_USE_SAT=1`, `TPOW_EMB_RING=8`, `TPOW_PIPE_MOVED_ADD=4`,
+`TPOW_GRAPH_UPLOAD=1`, `TPOW_PRMT_OPT=1`, and the V5 embedding path all scored
+at or below the base in the public single-run screens and were not included.
+
+Checks run after the edits:
+- `NVCC=.cuda/bin/nvcc tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2` -> HOST TEST OK (2 units)
+- `NVCC=.cuda/bin/nvcc tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-tiny.json 8` -> HOST TEST OK (8 units)
+- `python3 tools/check-repo.py` -> REPO CHECK OK (6 workflows, 6 leaderboards)
+- `TPOW_BUILD_SANDBOX=off tools/build-solver.sh solvers/h100-nvl sm_90a build/check-candidate` -> rc 0
+- `ptxas -v`: all `hidden_pipe_*` and `wgmma_dist_kernel<4,4>` STACK:0, spills 0/0, registers <=168 (L34 Mid 168, L34 Main 168, L12 Main 167, Front Side 168, dist 154)
+- `du -sb solvers/h100-nvl` ≈ 6.03 MB (< 8,388,608 bytes)
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
