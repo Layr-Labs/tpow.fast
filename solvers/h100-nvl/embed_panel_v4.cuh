@@ -306,14 +306,13 @@ embed_panel_v4_body(
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2 || OnlineChunks == 4));
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4 || TPOW_EMB_RING == 8);
-    // Eight slots decouple the next three source tiles from all
-    // sweeps of the current three and the periodic deferred completion.
-    constexpr int kXSlots = OnlineChunks ? 8 : TPOW_EMB_RING;
+    // Keep at least two complete turns of input tiles in the online ring.
+    constexpr int kXSlots = OnlineChunks ? 6 : TPOW_EMB_RING;
     constexpr int BM = 128, BN = 256, NC = 16 / CN;
     constexpr uint32_t A = BM * 64, B = BN * 64;
     constexpr uint32_t W_OFF = kXSlots * A;
     constexpr uint32_t BAR = W_OFF + NC * B, BIAS_OFF = BAR + 256;
-    static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
+    static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (6 - TPOW_EMB_RING) * A : 0u));
     const int first = OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
     const int stride = OnlineChunks ? 2 : gridDim.x / CN;
     if (first >= M_tiles) return;
@@ -364,8 +363,8 @@ embed_panel_v4_body(
 #endif
         for (int step = 0; step < n_steps; ++step) {
             const int mt = OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
-            const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
-            const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
+            const unsigned slot = unsigned(step) % unsigned(kXSlots);
+            const unsigned phase = (unsigned(step) / unsigned(kXSlots)) & 1u;
 #if TPOW_EMB_FASTPRG
             if (step >= kXSlots) wait_parity(empty_bar + slot * 8, phase ^ 1u);
             const unsigned local = unsigned(x0_row_base + mt * BM) * 2u + q;
@@ -424,8 +423,8 @@ embed_panel_v4_body(
             const int chunk=serial/rows%chunks;
             const int seq=serial/rows;
             const int wp=(chunk ^ ((turn&1) ? chunks-1 : 0)) * (NC/chunks);
-            const unsigned slot = unsigned(step) & unsigned(kXSlots-1);
-            const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
+            const unsigned slot = unsigned(step) % unsigned(kXSlots);
+            const unsigned phase = (unsigned(step) / unsigned(kXSlots)) & 1u;
             if (chunk==0) {
                 wait_parity(full_bar + slot * 8, phase);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -447,7 +446,7 @@ embed_panel_v4_body(
                     }
                 }
             };
-#if __CUDACC_VER_MAJOR__ < 13
+#if __CUDACC_VER_MAJOR__ < 12
             acquire_output();
 #endif
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
@@ -499,7 +498,7 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
-#if __CUDACC_VER_MAJOR__ >= 13
+#if __CUDACC_VER_MAJOR__ >= 12
                 // The shared input and weight are independent of the old
                 // global output. Join the writers only before the first store.
                 if constexpr (OnlineChunks) {
