@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Pack four bits per weight for row ordering and keep all eight bits for inference, 2026-12-30 UTC
+
+[Pack the upper bits in a separate pass and halve the inner loop for row ordering](packedrowbits.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
