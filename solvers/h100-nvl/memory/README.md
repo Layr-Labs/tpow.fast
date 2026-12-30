@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Start packing the first 128 columns before waiting for the second half, 2026-12-30 UTC
+
+[Separate the opening accumulators at column 128 and hold the final credit until both groups finish](earlylasthalf.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
