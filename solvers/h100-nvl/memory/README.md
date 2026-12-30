@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Assign whole third-layer panels to alternating ranks and return three signals, 2026-12-30 UTC
+
+[Use a six-sector activation map and two-bit rank parity in the main third-layer squares](thirdpanelreturns.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
