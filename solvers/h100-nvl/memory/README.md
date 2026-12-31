@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Wait for each lower slice when its panel is needed, 2026-12-31 UTC
+
+[Keep the lower senders and separate the two lower completion counts in the regular fourth layer](lowerpaircounts.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
