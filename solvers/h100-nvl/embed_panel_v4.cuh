@@ -306,14 +306,13 @@ embed_panel_v4_body(
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2 || OnlineChunks == 4));
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4 || TPOW_EMB_RING == 8);
-    // Eight slots decouple the next three source tiles from all
-    // sweeps of the current three and the periodic deferred completion.
-    constexpr int kXSlots = OnlineChunks ? 8 : TPOW_EMB_RING;
+    // The online path holds the three tiles of this turn and one more.
+    constexpr int kXSlots = OnlineChunks ? 6 : TPOW_EMB_RING;
     constexpr int BM = 128, BN = 256, NC = 16 / CN;
     constexpr uint32_t A = BM * 64, B = BN * 64;
     constexpr uint32_t W_OFF = kXSlots * A;
     constexpr uint32_t BAR = W_OFF + NC * B, BIAS_OFF = BAR + 256;
-    static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
+    static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (6 - TPOW_EMB_RING) * A : 0u));
     const int first = OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
     const int stride = OnlineChunks ? 2 : gridDim.x / CN;
     if (first >= M_tiles) return;
@@ -340,6 +339,14 @@ embed_panel_v4_body(
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 2;" :: "r"(empty_bar + s * 8) : "memory");
         }
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(weights) : "memory");
+        if constexpr (NearX) {
+            static_assert(OnlineChunks == 4 && kXSlots == 6 && NC == 8);
+            #pragma unroll
+            for (unsigned i = 0; i < kStripStages; ++i) {
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 3;" :: "r"(base + kStripBar + i*8u) : "memory");
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(base + kStripBar + 24u + i*8u) : "memory");
+            }
+        }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(weights), "r"(NC * B) : "memory");
         #pragma unroll
@@ -353,6 +360,7 @@ embed_panel_v4_body(
     asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_full_base)  : "r"(full_bar),  "r"(col ^ 1));
     asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_empty_base) : "r"(empty_bar), "r"(col ^ 1));
     const int n_steps = (M_tiles - first + stride - 1) / stride;
+    const unsigned strips = unsigned(n_steps) / 3u;
     if (wg == 2) {
         const unsigned q = unsigned(tid - 256) + unsigned(col) * 128u;
         const unsigned off = q * 32u;
@@ -363,9 +371,11 @@ embed_panel_v4_body(
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
         for (int step = 0; step < n_steps; ++step) {
-            const int mt = OnlineChunks ? ((step / 3) * 6 + first * 3 + step % 3) : (first + step * stride);
-            const unsigned slot = unsigned(step) & unsigned(kXSlots - 1);
-            const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
+            bool extra;
+            const int source_turn = NearX ? int(strip_index(unsigned(step) / 3u, strips, extra)) : step / 3;
+            const int mt = OnlineChunks ? (source_turn * 6 + first * 3 + step % 3) : (first + step * stride);
+            const unsigned slot = unsigned(step) % unsigned(kXSlots);
+            const unsigned phase = (unsigned(step) / unsigned(kXSlots)) & 1u;
 #if TPOW_EMB_FASTPRG
             if (step >= kXSlots) wait_parity(empty_bar + slot * 8, phase ^ 1u);
             const unsigned local = unsigned(x0_row_base + mt * BM) * 2u + q;
@@ -407,6 +417,12 @@ embed_panel_v4_body(
                     reduce_digest(prev, run, unsigned(step % kRunPeriod), sy, unsigned(tid - 256));
                 }
             }
+            if constexpr (NearX) {
+                // At the meeting both groups already have the next
+                // three source tiles. The previous three become scratch.
+                if (step>=5 && unsigned(step)%3u==2u)
+                    maybe_paired_strip<true>(base,2u*first+col,unsigned(step)/3u-1u,strips,consumed);
+            }
         }
     } else {
         wait_parity(weights, 0);
@@ -419,13 +435,18 @@ embed_panel_v4_body(
         // Keep each source until the final sweep.
         #pragma unroll 1
         for (int serial=0; serial<n_steps*chunks; ++serial) {
-            const int turn=serial/(rows*chunks), lane=serial%rows;
-            const int step=turn*rows+lane;
+            const int raw=serial/(rows*chunks), lane=serial%rows;
+            const int step=raw*rows+lane;
             const int chunk=serial/rows%chunks;
-            const int seq=serial/rows;
+            bool extra=false;
+            const int mapped = NearX ? int(strip_index(unsigned(raw), strips, extra)) : raw;
+            // A tail strip writes to private storage in natural K order.
+            // Only the compact regular number participates in the feed.
+            const int turn=extra ? 0 : mapped;
+            const int seq=turn*chunks+chunk;
             const int wp=(chunk ^ ((turn&1) ? chunks-1 : 0)) * (NC/chunks);
-            const unsigned slot = unsigned(step) & unsigned(kXSlots-1);
-            const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
+            const unsigned slot = unsigned(step) % unsigned(kXSlots);
+            const unsigned phase = (unsigned(step) / unsigned(kXSlots)) & 1u;
             if (chunk==0) {
                 wait_parity(full_bar + slot * 8, phase);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -447,7 +468,7 @@ embed_panel_v4_body(
                     }
                 }
             };
-#if __CUDACC_VER_MAJOR__ < 13
+#if __CUDACC_VER_MAJOR__ < 12
             acquire_output();
 #endif
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
@@ -455,7 +476,13 @@ embed_panel_v4_body(
             int8_t* dst0 = y_panel
                 + tpow_schedule::act_offset_64(unsigned(col*(adjacent ? 4 : 2) + chunk*(32/chunks)), unsigned(r0 & ~63))
                 + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
-            const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
+            unsigned cur_wg=unsigned(wg);
+            if constexpr (NearX) {
+                unsigned current;
+                asm volatile("mov.u32 %0, %%tid.x;" : "=r"(current));
+                cur_wg=current>>7;
+            }
+            const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + cur_wg * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
             int p_lim = NC/chunks;
@@ -465,9 +492,17 @@ embed_panel_v4_body(
 #if TPOW_FRONT_HOME
                 if constexpr (NearX) {
                     static_assert(OnlineChunks == 4 && adjacent && NC == 8);
-                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
-                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
-                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+                    unsigned who;
+                    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(who));
+                    const unsigned ri = unsigned(tile_out * BM) + (who / 32u)*16u + ((who & 31u) >> 2u);
+                    const unsigned panel = 4*chunk + 2*col + p;
+                    const unsigned vec = wire::xvec<64>(ri & 63u, who & 3u);
+                    if (extra) {
+                        dst0 = strip_ring() + (ri/128u)*524288u + panel*32768u + ((ri/64u)&1u)*4096u + vec;
+                    } else {
+                        const unsigned q = x1_base(ri / 192u, panel);
+                        dst0 = y_panel + q*4096u + (ri/64u%3u)*24576u + vec;
+                    }
                 }
 #endif
                 const uint64_t da0 = kDescHi | uint64_t(da_lo);
@@ -499,7 +534,7 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
-#if __CUDACC_VER_MAJOR__ >= 13
+#if __CUDACC_VER_MAJOR__ >= 12
                 // The shared input and weight are independent of the old
                 // global output. Join the writers only before the first store.
                 if constexpr (OnlineChunks) {
@@ -514,7 +549,7 @@ embed_panel_v4_body(
                 for (int g = 0; g < 4; ++g) {
                     int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
 #if TPOW_FRONT_HOME
-                    if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+                    if constexpr (NearX) base_r0 = dst0 + (extra ? g*8192u : (g>>1)*1048576u + (g&1)*12288u);
 #endif
                     uint32_t o0[4], o1[4];
                     #pragma unroll
@@ -545,29 +580,58 @@ embed_panel_v4_body(
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
             }
-            if (lane==rows-1 || chunk==chunks-1) {
-                asm volatile("barrier.sync 4, 256;" ::: "memory");
-                if (tid==0) {
-                    if constexpr (OnlineChunks) {
-                        if (lane==rows-1) {
-                            if constexpr (adjacent) {
-                                // The second column owns the first two steps on odd turns.
-                                const int pub = 2*seq + (col ^ (turn & 1));
-                                asm volatile("st.release.gpu.global.u32 [%0], %1;"
-                                             :: "l"(produced+2*pub+first), "r"(1u) : "memory");
-                            } else {
-                                asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                             :: "l"(produced+2*seq+first) : "memory");
+
+            // Recompute the publication coordinates after packing the output
+            // so the matrix loop does not carry the full set of coordinates.
+            {
+                int done=serial;
+                if constexpr (NearX) asm volatile("" : "+r"(done));
+                const int raw=done/(rows*chunks), lane=done%rows;
+                const int step=raw*rows+lane;
+                const int chunk=done/rows%chunks;
+                bool extra=false;
+                const int mapped = NearX ? int(strip_index(unsigned(raw), strips, extra)) : raw;
+                // A tail strip writes to private storage in natural K order.
+                // Only the compact regular number participates in the feed.
+                const int turn=extra ? 0 : mapped;
+                const int seq=turn*chunks+chunk;
+                const unsigned slot = unsigned(step) % unsigned(kXSlots);
+                if (lane==rows-1 || chunk==chunks-1) {
+                    asm volatile("barrier.sync 4, 256;" ::: "memory");
+                    if (tid==0) {
+                        if constexpr (OnlineChunks) {
+                            if (lane==rows-1) {
+                                if (extra) {
+                                    if (chunk==chunks-1) {
+                                        const unsigned group = unsigned(raw) / kStripPeriod;
+                                        asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                                     :: "l"(consumed + 4u*strips + 4u*group + 2u*first + col), "r"(1u) : "memory");
+                                    }
+                                } else if constexpr (adjacent) {
+                                    // The second column owns the first two steps on odd turns.
+                                    const int pub = 2*seq + (col ^ (turn & 1));
+                                    asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                                 :: "l"(produced+2*pub+first), "r"(1u) : "memory");
+                                } else {
+                                    asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                                 :: "l"(produced+2*seq+first) : "memory");
+                                }
                             }
                         }
-                    }
-                    if (chunk==chunks-1) {
-                        asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
-                                     :: "r"(empty_bar+slot*8) : "memory");
-                        asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
-                                     :: "r"(rem_empty_base+slot*8) : "memory");
+                        if (chunk==chunks-1) {
+                            asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
+                                         :: "r"(empty_bar+slot*8) : "memory");
+                            asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];"
+                                         :: "r"(rem_empty_base+slot*8) : "memory");
+                        }
                     }
                 }
+            }
+            if constexpr (NearX) {
+                int again=serial;
+                asm volatile("" : "+r"(again));
+                if (unsigned(again)%12u==11u)
+                    maybe_paired_strip<false>(base,2u*first+col,unsigned(again)/12u,strips,consumed);
             }
         }
     }
