@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Issue the fourth layer weight before the regular row input, 2026-12-31 UTC
+
+[Prioritize the 32 KiB weight on the selected senders of layer four while preserving retained pairs](fourthweightlead.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
