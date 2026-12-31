@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Read two consecutive panels for each side column of W2, 2026-12-31 UTC
+
+[Keep the existing two MiB page and put the odd panel immediately after its even partner](adjacentpanelreader.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
