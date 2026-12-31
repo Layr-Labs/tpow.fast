@@ -290,6 +290,11 @@ constexpr int embed_panel_v4_smem_bytes() {
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
+// Count both writers for each half in the same word. A pair still
+// has its original 128-byte row. Word two is the first-transfer flag.
+constexpr unsigned kEpochStride = 32u;
+constexpr unsigned kReturnWord = 0u;
+constexpr unsigned kPublishStep = 34u, kReaderStep = 34u;
 template <int CN = 2, uint32_t ACC_OFFSET = kDefaultAccOffset, int OnlineChunks = 0, bool NearX = false>
 __device__ __forceinline__ void
 embed_panel_v4_body(
@@ -435,19 +440,23 @@ embed_panel_v4_body(
                     // Each output region needs 2 rows x 16 reader returns.
                     if (seq>=chunks && lane==0 && (seq % (chunks/2)==0)) {
                         if (tid==0) {
-                            const uint32_t* credit=consumed+2*((seq-chunks)/(chunks/2))+first;
+                            const unsigned half=(unsigned(seq)>>1u)&1u;
+                            const uint32_t* credit=adjacent
+                                ? produced+kEpochStride*unsigned(first)+kReturnWord+half
+                                : consumed+2*((seq-chunks)/(chunks/2))+first;
+                            const unsigned expected=adjacent ? kReaderStep*(unsigned(seq)>>2u) : 32u;
                             unsigned count;
                             do {
                                 asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                              : "=r"(count) : "l"(credit) : "memory");
-                                if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
-                            } while (count != 32);
+                                if (count < expected) asm volatile("nanosleep.u32 256;" ::: "memory");
+                            } while (count < expected);
                         }
                         asm volatile("barrier.sync 5, 256;" ::: "memory");
                     }
                 }
             };
-#if __CUDACC_VER_MAJOR__ < 13
+#if __CUDACC_VER_MAJOR__ < 12
             acquire_output();
 #endif
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
@@ -499,7 +508,7 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
-#if __CUDACC_VER_MAJOR__ >= 13
+#if __CUDACC_VER_MAJOR__ >= 12
                 // The shared input and weight are independent of the old
                 // global output. Join the writers only before the first store.
                 if constexpr (OnlineChunks) {
@@ -551,10 +560,16 @@ embed_panel_v4_body(
                     if constexpr (OnlineChunks) {
                         if (lane==rows-1) {
                             if constexpr (adjacent) {
-                                // The second column owns the first two steps on odd turns.
-                                const int pub = 2*seq + (col ^ (turn & 1));
-                                asm volatile("st.release.gpu.global.u32 [%0], %1;"
-                                             :: "l"(produced+2*pub+first), "r"(1u) : "memory");
+                                if (seq&1) {
+                                    unsigned index=kEpochStride*unsigned(first)+((unsigned(seq)>>1u)&1u);
+                                    asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
+                                                 :: "l"(produced+index) : "memory");
+                                } else if (!seq && !col) {
+                                    unsigned first_word=kEpochStride*unsigned(first)+2u;
+                                    asm volatile("" : "+r"(first_word));
+                                    asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                                 :: "l"(produced+first_word), "r"(1u) : "memory");
+                                }
                             } else {
                                 asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
                                              :: "l"(produced+2*seq+first) : "memory");
