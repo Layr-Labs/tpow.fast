@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -576,6 +576,9 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #ifndef TPOW_Y3_SLM
 #define TPOW_Y3_SLM 0         // 1: precompute 2-slot regular L3 Y3 store base in SMEM (ready+48..63), form y_pre at t=15 (PreDst=true)
 #endif
+#ifndef TPOW_Y2_EF
+#define TPOW_Y2_EF 1          // 1: L2 Y2 stores use an explicit L2::evict_first policy in own_epilogue
+#endif
 #ifndef TPOW_SURG_L0_L1_PIPE
 #define TPOW_SURG_L0_L1_PIPE 1 // 1: L0 dead c[128] zero-init removal + reduce_digest !JIT_ZERO strip + TPOW_POLL_L1=2 (breaks 50.5k Front ping-pong)
 #endif
@@ -947,7 +950,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -4829,6 +4832,9 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         }
         uint64_t epi_pol = 0ull;
         if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol));
+        else if constexpr (TPOW_Y2_EF && Front) {
+            if (!is_L1_e) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol));
+        }
         if constexpr (kRole4 >= 0 && turn_len<kRole4 < 0 ? 0 : kRole4>() > 1) {
             static_assert(kEarlyDst);
             unsigned seen = 0u;
@@ -5552,7 +5558,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -10504,9 +10512,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            unsigned* p0 = odd ? a : b;
+            unsigned* p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10545,9 +10557,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        unsigned* p0 = odd ? a : b;
+        unsigned* p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -11977,3 +11993,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel14 interleaved sequence marker: candidate second
