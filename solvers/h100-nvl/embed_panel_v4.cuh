@@ -831,7 +831,7 @@ struct CachedEmbedPanelV4Op {
         if (detail::make_tmap_sw64(&tmap_w0, w0_ptr, 64, 4096,                    64, 256) != 0) return -1;
 
         auto kern = embed_panel_v4_kernel<CN, ACC_OFFSET>;
-        if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {
+        if ((cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes)) != cudaSuccess) {
             return -1;
         }
         n_pairs = sm_count / CN;

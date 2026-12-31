@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -947,7 +947,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -8994,10 +8994,10 @@ int init_fastperm() {
     CK(cudaEventCreateWithFlags(&S.fp_quads, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&S.fp_p0, cudaEventDisableTiming));
     using Quad = tpow_fast::QpShared<26>;
-    const bool attr = cudaFuncSetAttribute((tpow_fast::wgmma_dist_kernel<TPOW_FP_CL, TPOW_FP_NS>), cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fast::kDSmem<TPOW_FP_NS>) == cudaSuccess &&
-        cudaFuncSetAttribute((tpow_fast::quadpack_kernel<26, 40>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Quad))) == cudaSuccess &&
+    const bool attr = (cudaFuncSetAttribute((tpow_fast::wgmma_dist_kernel<TPOW_FP_CL, TPOW_FP_NS>), cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute((tpow_fast::wgmma_dist_kernel<TPOW_FP_CL, TPOW_FP_NS>), cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fast::kDSmem<TPOW_FP_NS>)) == cudaSuccess &&
+        (cudaFuncSetAttribute((tpow_fast::quadpack_kernel<26, 40>), cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute((tpow_fast::quadpack_kernel<26, 40>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Quad)))) == cudaSuccess &&
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&qp, (tpow_fast::quadpack_kernel<26, 40>), 512, sizeof(Quad)) == cudaSuccess &&
-        cudaFuncSetAttribute(tpow_fast::ring_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(tpow_fast::RingShared))) == cudaSuccess &&
+        (cudaFuncSetAttribute(tpow_fast::ring_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(tpow_fast::ring_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(tpow_fast::RingShared)))) == cudaSuccess &&
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ch, tpow_fast::ring_kernel, 512, sizeof(tpow_fast::RingShared)) == cudaSuccess;
     if (!attr) (void)cudaGetLastError();
     // Both kernels wait for each other's blocks, so all of them must fit at once.
@@ -10588,11 +10588,11 @@ void discover_ugpu_cluster_map() {
     if (kAct0Slots * kGridActBytes < (216ull << 20)) return;
 
     if (cudaFuncSetAttribute(ugpu_topo_main16_k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess ||
-        cudaFuncSetAttribute(ugpu_topo_main16_k, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess ||
-        cudaFuncSetAttribute(ugpu_topo_mid8_k, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess ||
-        cudaFuncSetAttribute(ugpu_topo_side2_k, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess ||
-        cudaFuncSetAttribute(ugpu_warm_sm_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072) != cudaSuccess ||
-        cudaFuncSetAttribute(ugpu_chase_sm_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072) != cudaSuccess) {
+        (cudaFuncSetAttribute(ugpu_topo_main16_k, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(ugpu_topo_main16_k, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) != cudaSuccess ||
+        (cudaFuncSetAttribute(ugpu_topo_mid8_k, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(ugpu_topo_mid8_k, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) != cudaSuccess ||
+        (cudaFuncSetAttribute(ugpu_topo_side2_k, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(ugpu_topo_side2_k, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) != cudaSuccess ||
+        (cudaFuncSetAttribute(ugpu_warm_sm_k, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(ugpu_warm_sm_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072)) != cudaSuccess ||
+        (cudaFuncSetAttribute(ugpu_chase_sm_k, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(ugpu_chase_sm_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072)) != cudaSuccess) {
         (void)cudaGetLastError();
         return;
     }
@@ -10802,7 +10802,7 @@ void discover_ugpu_cluster_map() {
                 WeightProbeNvl samples[256];
                 static_assert(sizeof(samples) < (1u << 20));
                 if (((reinterpret_cast<uintptr_t>(S.raw_w) & ((1ull << 21) - 1ull)) != 0ull) ||
-                    cudaFuncSetAttribute(sample_weights_nvl, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072) != cudaSuccess ||
+                    (cudaFuncSetAttribute(sample_weights_nvl, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(sample_weights_nvl, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072)) != cudaSuccess ||
                     cudaMemsetAsync(S.raw_w + slab_w12(), 0x5b, (TPOW_BACK_NVL5D ? 32ull : 16ull) << 21, S.stream) != cudaSuccess) {
                     (void)cudaGetLastError();
                     return;
@@ -10848,7 +10848,7 @@ void discover_ugpu_cluster_map() {
                         if (h_smids[q] < 256u) { tab[h_smids[q]] = uint8_t(q + 1u); tab[256u + h_smids[q]] = h_map[q / 16u] < 4u; }
                     static uint8_t order[kActOwnPages];
                     uint8_t* d_tab = reinterpret_cast<uint8_t*>(S.raw_w);
-                    if (cudaFuncSetAttribute(sample_act_pages, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072) != cudaSuccess ||
+                    if ((cudaFuncSetAttribute(sample_act_pages, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(sample_act_pages, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072)) != cudaSuccess ||
                         cudaMemcpy(d_tab, tab, sizeof(tab), cudaMemcpyHostToDevice) != cudaSuccess) { (void)cudaGetLastError(); return; }
                     if (cudaMemsetAsync(d_tab + 512, 0, sizeof(order), S.stream) != cudaSuccess) {
                         (void)cudaGetLastError();
@@ -10899,7 +10899,7 @@ void discover_ugpu_cluster_map() {
                     uint8_t near_a[kSlabRingMin + kRingPages]{};
                     if (kMainBlocks >= TPOW_RING_VOTES * kRingPages) {
                         uint8_t ring_votes[kRingPages * TPOW_RING_VOTES]{};
-                        if (cudaFuncSetAttribute(sample_ring_pages_vote, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072) != cudaSuccess ||
+                        if ((cudaFuncSetAttribute(sample_ring_pages_vote, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(sample_ring_pages_vote, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072)) != cudaSuccess ||
                             cudaMemsetAsync(d_tab + 512, 0, sizeof(ring_votes), S.stream) != cudaSuccess) {
                             (void)cudaGetLastError(); return;
                         }
@@ -11077,8 +11077,8 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #if TPOW_PARC4 >= 2
     CK(cudaMalloc(&S.dist, size_t((TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE) ? 7 : 4) * 4096 * 4096 * sizeof(uint8_t)));
     CK(cudaMalloc(&S.pc4_ws, sizeof(tpow_parc4::Workspace)));
-    CK(cudaFuncSetAttribute(tpow_parc4::bmma_dist_128x128_and_4096,
-                            cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_parc4::kBmma128AndSmem));
+    CK((cudaFuncSetAttribute(tpow_parc4::bmma_dist_128x128_and_4096, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(tpow_parc4::bmma_dist_128x128_and_4096,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_parc4::kBmma128AndSmem)));
 #elif TPOW_PARC4 == 1
     CK(cudaMalloc(&S.dist, size_t(8) * 2048 * 2048 * sizeof(uint8_t)));
     CK(cudaMalloc(&S.pc4_ws, sizeof(tpow_parc4::Workspace)));
@@ -11087,7 +11087,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #elif TPOW_QUAD_4096 == 2
     CK(cudaMalloc(&S.dist, size_t(4) * 4096 * 4096 * sizeof(uint8_t)));
 #if !TPOW_SILICON_PERM
-    CK(cudaFuncSetAttribute(bmma_dist_128x128_4096, cudaFuncAttributeMaxDynamicSharedMemorySize, kBmma128Smem));
+    CK((cudaFuncSetAttribute(bmma_dist_128x128_4096, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(bmma_dist_128x128_4096, cudaFuncAttributeMaxDynamicSharedMemorySize, kBmma128Smem)));
 #endif
 #else
     CK(cudaMalloc(&S.dist, size_t(16) * 1024 * 1024 * sizeof(uint8_t)));
@@ -11112,9 +11112,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaMalloc(&S.row_popc, size_t((TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE) ? 7 : 4) * 4096 * sizeof(uint16_t)));
 #endif
 #if TPOW_DIG_IN_GRAPH
-    CK(cudaFuncSetAttribute(head_digest_graph_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDigestSmem));
+    CK((cudaFuncSetAttribute(head_digest_graph_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(head_digest_graph_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDigestSmem)));
 #else
-    CK(cudaFuncSetAttribute(head_digest_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDigestSmem));
+    CK((cudaFuncSetAttribute(head_digest_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(head_digest_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDigestSmem)));
 #endif
     for (int buf = 0; buf < kBuffers; ++buf) {
 #if TPOW_EMBED_V4 && TPOW_CUDA_H2D_INPUT && TPOW_DIG_IN_GRAPH && TPOW_H2D_MERGE
@@ -11186,29 +11186,29 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaMalloc(&S.prg_ready, 4 * sizeof(uint32_t)));
     CK(cudaMemset(S.prg_ready, 0, 4 * sizeof(uint32_t)));
     CK(cudaEventCreateWithFlags(&S.fp_in, cudaEventDisableTiming));
-    CK(cudaFuncSetAttribute(tpow_hash::prg_beside_kernel<PrgMid4>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_hash::kBesideSmem));
+    CK((cudaFuncSetAttribute(tpow_hash::prg_beside_kernel<PrgMid4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(tpow_hash::prg_beside_kernel<PrgMid4>, cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_hash::kBesideSmem)));
 #endif
 
-    CK(cudaFuncSetAttribute(hidden<false, kSideM, kSideN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CK(cudaFuncSetAttribute(hidden<true, kSideM, kSideN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CK(cudaFuncSetAttribute(hidden<false, kMidM, kMidN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CK(cudaFuncSetAttribute(hidden<true, kMidM, kMidN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CK(cudaFuncSetAttribute(hidden<false, kSideM, kSideN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CK(cudaFuncSetAttribute(hidden<true, kSideM, kSideN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CK(cudaFuncSetAttribute(hidden<false, kMidM, kMidN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CK(cudaFuncSetAttribute(hidden<true, kMidM, kMidN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    CK((cudaFuncSetAttribute(hidden<false, kSideM, kSideN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<false, kSideM, kSideN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)));
+    CK((cudaFuncSetAttribute(hidden<true, kSideM, kSideN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<true, kSideM, kSideN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)));
+    CK((cudaFuncSetAttribute(hidden<false, kMidM, kMidN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<false, kMidM, kMidN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)));
+    CK((cudaFuncSetAttribute(hidden<true, kMidM, kMidN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<true, kMidM, kMidN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)));
+    CK((cudaFuncSetAttribute(hidden<false, kSideM, kSideN, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<false, kSideM, kSideN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)));
+    CK((cudaFuncSetAttribute(hidden<true, kSideM, kSideN, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<true, kSideM, kSideN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)));
+    CK((cudaFuncSetAttribute(hidden<false, kMidM, kMidN, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<false, kMidM, kMidN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)));
+    CK((cudaFuncSetAttribute(hidden<true, kMidM, kMidN, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<true, kMidM, kMidN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)));
 
     // Probe non-portable 16-CTA cluster support; cleanly fall back to portable 8-CTA Cluster if rejected.
     S.use_cluster16 = false;
 #if !TPOW_FORCE_PORTABLE_CLUSTER
     if (cudaFuncSetAttribute(hidden<true, kMainM, kMainN>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<true, kMainM, kMainN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        (cudaFuncSetAttribute(hidden<true, kMainM, kMainN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<true, kMainM, kMainN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<true, kMainM, kMainN, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<true, kMainM, kMainN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        (cudaFuncSetAttribute(hidden<true, kMainM, kMainN, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<true, kMainM, kMainN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<false, kMainM, kMainN>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<false, kMainM, kMainN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+        (cudaFuncSetAttribute(hidden<false, kMainM, kMainN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<false, kMainM, kMainN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
         cudaFuncSetAttribute(hidden<false, kMainM, kMainN, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-        cudaFuncSetAttribute(hidden<false, kMainM, kMainN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess) {
+        (cudaFuncSetAttribute(hidden<false, kMainM, kMainN, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden<false, kMainM, kMainN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess) {
         cudaLaunchConfig_t probe_cfg{};
         probe_cfg.gridDim = kMainBlocks;
         probe_cfg.blockDim = 384;
@@ -11292,13 +11292,13 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
                 cudaMemcpyToSymbol(c_pipe, &h_pipe, sizeof(h_pipe)) == cudaSuccess &&
                 cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN, true>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-                cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-                cudaFuncSetAttribute(hidden_pipe_l12<kMidM, kMidN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-                cudaFuncSetAttribute(hidden_pipe_front_side, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+                (cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
+                (cudaFuncSetAttribute(hidden_pipe_l12<kMidM, kMidN, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden_pipe_l12<kMidM, kMidN, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
+                (cudaFuncSetAttribute(hidden_pipe_front_side, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden_pipe_front_side, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
                 cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-                cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-                cudaFuncSetAttribute(hidden_pipe_l12<kMidM, kMidN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-                cudaFuncSetAttribute(hidden_pipe_l12<kSideM, kSideN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess;
+                (cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden_pipe_l12<kMainM, kMainN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
+                (cudaFuncSetAttribute(hidden_pipe_l12<kMidM, kMidN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden_pipe_l12<kMidM, kMidN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
+                (cudaFuncSetAttribute(hidden_pipe_l12<kSideM, kSideN>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden_pipe_l12<kSideM, kSideN>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess;
             if (attrs_ok) {
                 cudaLaunchConfig_t pcfg{};
                 pcfg.gridDim = kMainBlocks;
@@ -11328,9 +11328,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
                 if (attrs_ok) {
                     attrs_ok =
                         cudaFuncSetAttribute(hidden_pipe_l34<kMainM, kMainN, kSwap>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
-                        cudaFuncSetAttribute(hidden_pipe_l34<kMainM, kMainN, kSwap>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-                        cudaFuncSetAttribute(hidden_pipe_l34<kMidM, kMidN, kSwap>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
-                        cudaFuncSetAttribute(hidden_pipe_l34<kSideM, kSideN, kSwap>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess;
+                        (cudaFuncSetAttribute(hidden_pipe_l34<kMainM, kMainN, kSwap>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden_pipe_l34<kMainM, kMainN, kSwap>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
+                        (cudaFuncSetAttribute(hidden_pipe_l34<kMidM, kMidN, kSwap>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden_pipe_l34<kMidM, kMidN, kSwap>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess &&
+                        (cudaFuncSetAttribute(hidden_pipe_l34<kSideM, kSideN, kSwap>, cudaFuncAttributePreferredSharedMemoryCarveout, 100), cudaFuncSetAttribute(hidden_pipe_l34<kSideM, kSideN, kSwap>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)) == cudaSuccess;
                 }
                 if (attrs_ok) {
                     int ncl34 = 0;
@@ -11977,3 +11977,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel18 interleaved sequence marker: candidate first
