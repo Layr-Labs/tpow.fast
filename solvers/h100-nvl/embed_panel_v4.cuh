@@ -309,6 +309,8 @@ embed_panel_v4_body(
     // Eight slots decouple the next three source tiles from all
     // sweeps of the current three and the periodic deferred completion.
     constexpr int kXSlots = OnlineChunks ? 8 : TPOW_EMB_RING;
+    constexpr bool kGroupX0 = OnlineChunks == 4 && NearX;
+    static_assert(!kGroupX0 || (kXSlots == 8 && kRunPeriod == 8));
     constexpr int BM = 128, BN = 256, NC = 16 / CN;
     constexpr uint32_t A = BM * 64, B = BN * 64;
     constexpr uint32_t W_OFF = kXSlots * A;
@@ -389,16 +391,19 @@ embed_panel_v4_body(
             *reinterpret_cast<uint4*>(smem + dst) = make_uint4(w[0], w[1], w[2], w[3]);
             *reinterpret_cast<uint4*>(smem + (dst ^ 16u)) = make_uint4(w[4], w[5], w[6], w[7]);
             const uint32_t remote = rem_smem_base + slot * A;
-            const uint32_t rbar = rem_full_base + slot * 8;
+            const unsigned token = kGroupX0 ? (unsigned(step) / 3u) & 7u : slot;
+            const uint32_t rbar = rem_full_base + token * 8;
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
                          :: "r"(remote), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]), "r"(rbar) : "memory");
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
                          :: "r"(remote ^ 16u), "r"(w[4]), "r"(w[5]), "r"(w[6]), "r"(w[7]), "r"(rbar) : "memory");
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            asm volatile("barrier.sync 3, 128;" ::: "memory");
-            if (tid == 256) {
-                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
-                             :: "r"(full_bar + slot * 8) : "memory");
+            const bool publish = !kGroupX0 || step % 3 == 2;
+            if (publish) asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            if (publish || (prev.input && step != 0 && step % kRunPeriod == 0))
+                asm volatile("barrier.sync 3, 128;" ::: "memory");
+            if (publish && tid == 256) {
+                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                             :: "r"(full_bar + token * 8), "n"(kGroupX0 ? 12288 : 4096) : "memory");
             }
             if constexpr (OnlineChunks) {
                 if (prev.input) {
@@ -426,8 +431,9 @@ embed_panel_v4_body(
             const int wp=(chunk ^ ((turn&1) ? chunks-1 : 0)) * (NC/chunks);
             const unsigned slot = unsigned(step) & unsigned(kXSlots-1);
             const unsigned phase = (unsigned(step) >> (kXSlots == 8 ? 3 : kXSlots == 4 ? 2 : 1)) & 1u;
-            if (chunk==0) {
-                wait_parity(full_bar + slot * 8, phase);
+            if (chunk==0 && (!kGroupX0 || lane==0)) {
+                if constexpr (kGroupX0) wait_parity(full_bar + (unsigned(turn) & 7u) * 8, (unsigned(turn) >> 3) & 1u);
+                else wait_parity(full_bar + slot * 8, phase);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             }
             auto acquire_output = [&]() {
