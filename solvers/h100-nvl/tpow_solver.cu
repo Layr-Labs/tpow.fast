@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -947,10 +947,13 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
+#endif
+#ifndef TPOW_FAST_IDENTITY
+#define TPOW_FAST_IDENTITY 1   // 1: diagnostic identity permutation, skip fastperm distance/search
 #endif
 #endif
 #endif
@@ -5552,7 +5555,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -7751,6 +7756,11 @@ w0_apply_perm_kernel(const int8_t* __restrict__ raw_w0, const uint32_t* __restri
 #endif
 }
 #endif
+__global__ void __launch_bounds__(256)
+identity_perm_kernel(uint16_t* __restrict__ p, unsigned n) {
+    const unsigned i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n) p[i] = uint16_t(i);
+}
 
 #ifndef TPOW_REPACK8
 #define TPOW_REPACK8 1 // 1: weights without swizzle are packed eight rows a block, so that every 32-lane store writes four full 128-byte lines
@@ -8626,9 +8636,13 @@ int launch_w0_perm_direct(cudaStream_t st) {
     // disjoint S.layers[1].w (W1^T) + S.col_popc_w1 + S.dist_w0 + S.w0_pc4_ws -> -302.4 bits/col W1 K+32, 0 N-loss!
 #if TPOW_FASTPERM
     if (S.fastperm_ok) {
+#if TPOW_FAST_IDENTITY
+        return 0;
+#else
         tpow_fast::column_rows_kernel<<<128, 256, 0, st>>>(S.raw_w, S.layers[1].w, S.col_popc_w1);
         CK(cudaGetLastError());
         return launch_fast_dist(0, 1u, st);
+#endif
     }
 #endif
     tpow_parc4::column_rows<<<dim3(128, 1), 256, 0, st>>>(S.raw_w, S.layers[1].w, S.col_popc_w1);
@@ -8798,13 +8812,19 @@ int make_model_front_beside(const SeedWords& sw, cudaStream_t st) {
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = kBlocks; cfg.blockDim = 128; cfg.dynamicSmemBytes = tpow_hash::kBesideSmem; cfg.stream = st; cfg.attrs = &attr; cfg.numAttrs = 1;
     CK(cudaLaunchKernelEx(&cfg, tpow_hash::prg_beside_kernel<PrgMid4>, mids, S.raw_w, S.row_popc, S.prg_ready, 4096u));
+    CK(cudaEventRecord(S.fp_quads, st));
     CK(cudaStreamWaitEvent(S.side, S.fp_in, 0));         // W1 is done and every block of the hash is on its SM: a waiting tile cannot keep it out
+#if TPOW_FAST_IDENTITY
+    CK(cudaStreamWaitEvent(S.side, S.fp_quads, 0));      // identity skips the distance kernel that normally waits for prg_beside
+#endif
     const PrgSmallAll small = small_mids(sw);
     columns_small_kernel<<<128 + 59, 256, 0, S.side>>>(S.raw_w, S.layers[1].w, S.col_popc_w1, small, reinterpret_cast<uint8_t*>(S.raw_w0), S.raw_b0,
         S.raw_b, reinterpret_cast<uint8_t*>(S.layers[5].w), S.layers[5].b);
     CK(cudaGetLastError());
     ++S.prg_models;
+#if !TPOW_FAST_IDENTITY
     if (launch_fast_dist(0, 5u, S.side, S.prg_ready, kBlocks * S.prg_models)) return -1;
+#endif
     CK(cudaEventRecord(S.w0_perm_done, S.side));
     return 0;
 }
@@ -8895,7 +8915,11 @@ int make_model_front_bmma(const SeedWords& sw, cudaStream_t st) {
 
 #if TPOW_FASTPERM
     if (S.fastperm_ok) {
+#if TPOW_FAST_IDENTITY
+        return 0;
+#else
         return launch_fast_dist(1, 4u, st);
+#endif
     }
 #endif
 #if TPOW_PARC4 >= 2
@@ -8938,6 +8962,13 @@ int make_model_back_fast(cudaStream_t st) {
     auto* ws = S.pc4_ws;
     uint8_t* gs = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(ws->topk) + 127u) & ~uintptr_t(127));
     static_assert(tpow_fast::kQpScratch + 128u <= sizeof(ws->topk));
+#if TPOW_FAST_IDENTITY
+    identity_perm_kernel<<<64, 256, 0, st>>>(S.perm, 4u * 4096u);
+    identity_perm_kernel<<<16, 256, 0, st>>>(S.perm_w0, 4096u);
+    CK(cudaGetLastError());
+    w0_apply_perm_kernel<<<16, 256, 0, st>>>(S.raw_w0, S.raw_b0, S.perm_w0, S.layers[0].w, S.layers[0].b);
+    CK(cudaGetLastError());
+#else
     CK(cudaMemsetAsync(gs + tpow_fast::kQpBar, 0, 9u * 512u, st));
     tpow_fast::quadpack_kernel<26, 40><<<dim3(26, 5), 512, sizeof(tpow_fast::QpShared<26>), st>>>(
         S.dist, S.dist_w0, gs, ws->q_verts, S.w0_pc4_ws->q_verts, ws->q_pi, ws->q_used, ws->ch_first, ws->pot, S.perm, nullptr);
@@ -8952,6 +8983,7 @@ int make_model_back_fast(cudaStream_t st) {
         S.dist, gs, ws->q_verts, ws->q_pi, ws->pot, ws->ch_first, S.perm, nullptr);
     CK(cudaGetLastError());
     CK(cudaStreamWaitEvent(st, S.fp_p0, 0));
+#endif
     TPOW_REPACK_KERNEL<<<dim3(TPOW_REPACK_BLOCKS, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, S.perm_w0,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
@@ -9221,8 +9253,12 @@ int make_model_back_perm(cudaStream_t st, bool cluster2) {
 #if TPOW_FASTPERM
     if (S.fastperm_ok) {   // S.w0_perm_done: the distances of W1^T
         CK(cudaStreamWaitEvent(st, S.w0_perm_done, 0));
+#if TPOW_FAST_IDENTITY
+        if (make_model_back_perm_direct(st)) return -1;
+#else
         if (S.has_perm_graph) CK(cudaGraphLaunch(S.perm_graph, st));
         else if (make_model_back_perm_direct(st)) return -1;
+#endif
         return 0;
     }
 #endif
@@ -10504,9 +10540,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            unsigned* p0 = odd ? a : b;
+            unsigned* p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10545,9 +10585,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        unsigned* p0 = odd ? a : b;
+        unsigned* p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -11442,6 +11486,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         S.has_w0_perm_graph = false;
     }
 #endif
+#if TPOW_FAST_IDENTITY
+    S.has_perm_graph = false;
+#else
     if (capture_one_graph(S.perm_graph, [&]() { return make_model_back_perm_direct(S.stream); })) {
         S.has_perm_graph = true;
     } else {
@@ -11450,6 +11497,7 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         if (S.perm_graph) { cudaGraphExecDestroy(S.perm_graph); S.perm_graph = nullptr; }
         S.has_perm_graph = false;
     }
+#endif
 #if TPOW_PREFINAL_GRAPH && TPOW_W0_PERM_ACTIVE
     if (capture_one_graph(S.repack_graph, [&]() { return launch_repack_w1_direct(S.stream); })) {
         S.has_repack_graph = true;
@@ -11977,3 +12025,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel14 interleaved sequence marker: candidate second
