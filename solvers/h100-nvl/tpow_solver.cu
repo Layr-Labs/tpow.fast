@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -203,7 +203,7 @@
 #define TPOW_W5_MCAST 0
 #endif
 #ifndef TPOW_KEEP_L4
-#define TPOW_KEEP_L4 5        // regular layer 4: bias pairs that stay in registers
+#define TPOW_KEEP_L4 (TPOW_W5_REGROUP ? 1 : 5) // leave room for the K32 selectors
 #endif
 #ifndef TPOW_TURN_LOGIC
 #define TPOW_TURN_LOGIC 1
@@ -781,6 +781,9 @@ __device__ __forceinline__ void reduce_digest(DeferredDigest& prev, unsigned run
 #ifndef TPOW_W5_TMA
 #define TPOW_W5_TMA 0         // 0: cool L1-resident 4x cp.async.ca W5 in sequential fallback (C751=0); 1: global 1x L2 TMA bulk 8 KiB W5
 #endif
+#ifndef TPOW_W5_REGROUP
+#define TPOW_W5_REGROUP (TPOW_HEAD_OPT && TPOW_HEAD_WGMMA) // 1: stable-partition eligible W5 columns through P4, DP-select 32-column groups, negate W5, complement b4/b5
+#endif
 #ifndef TPOW_PUB_BRAUNI
 #define TPOW_PUB_BRAUNI 1     // 1: warp-uniform bra.uni in publish_y_w8 (eliminates BSSY/BSYNC around BAR.ARV 5)
 #endif
@@ -947,7 +950,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -1066,6 +1069,8 @@ static_assert(0 <= TPOW_HEAD_UBLK_OPT && TPOW_HEAD_UBLK_OPT <= 1);
 static_assert(0 <= TPOW_HEAD_UBLK_DEFER && TPOW_HEAD_UBLK_DEFER <= 1);
 static_assert(0 <= TPOW_W5_TMA && TPOW_W5_TMA <= 1);
 static_assert(0 <= TPOW_W5_MCAST && TPOW_W5_MCAST <= 1);
+static_assert(0 <= TPOW_W5_REGROUP && TPOW_W5_REGROUP <= 1);
+static_assert(!TPOW_W5_REGROUP || (TPOW_HEAD_OPT && TPOW_HEAD_WGMMA && TPOW_EARLY_L4 == 0));
 static_assert(0 <= TPOW_RED_EF && TPOW_RED_EF <= 1);
 static_assert(0 <= TPOW_ISSUE_DIET && TPOW_ISSUE_DIET <= 1);
 static_assert(0 <= TPOW_RF_BANK_SWAP && TPOW_RF_BANK_SWAP <= 1);
@@ -1462,6 +1467,19 @@ __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c,
 #define TPOW_KOFFSET 0x002a8000u
 #endif
 constexpr uint32_t kOffset = TPOW_KOFFSET;
+constexpr uint32_t kQNeg = 0u - tpow::Q_MUL;
+constexpr unsigned kW5GroupTiles = 16u;   // 4096 columns / (256-column L4 tile)
+#if TPOW_W5_REGROUP
+__device__ uint32_t g_w5_flip[kW5GroupTiles];   // bit kc of tile t: 32-column group flipped
+#endif
+__device__ __forceinline__ uint32_t w5_flip_mask(unsigned tile) {
+#if TPOW_W5_REGROUP
+    return g_w5_flip[tile];
+#else
+    (void)tile;
+    return 0u;
+#endif
+}
 
 // Carry-free SWAR paired 64-bit head reduction offset (adapted from 0x471 53523dd4).
 // Each partial sums 256 signed int8 products (|sum| <= 2^22). Starting every accumulator
@@ -2968,7 +2986,7 @@ struct NoEarlyT1 {};
 static_assert(!(TPOW_L4_X1_SPLIT & 2) || !(TPOW_W16_HEAD & 1));
 
 template<int M, int N, bool UseGprKoff = false, bool UblkOpt = (TPOW_HEAD_UBLK_OPT != 0), bool W5Tma = (TPOW_W5_TMA != 0), bool Routed = false, int BiasPairs = 4, bool LivePair = false, bool SupTurn = false, class EarlyT1 = NoEarlyT1>
-__device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_row, const uint32_t* bias,
+__device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_row, uint32_t flip_mask, const uint32_t* bias,
                                                      uint32_t* __restrict__ part, unsigned stage,
                                                      unsigned hbar, int parity, int wg,
                                                      const uint2* prefetched, uint32_t* next,
@@ -2992,6 +3010,7 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
 
     auto quant_kc = [&](int kc, uint32_t out_a[4]) {
         uint32_t v[2][8];
+        constexpr bool pin = Routed && TPOW_PAUSE_L4 != 0;
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
             const bool early = Routed && ((TPOW_EARLY_L4 >> kc) & 1) != 0;
@@ -3001,16 +3020,19 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
             const uint32_t b1_val = TPOW_RF_BANK_SWAP ? b.x : b.y;
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                constexpr bool pin = Routed && TPOW_PAUSE_L4 != 0;
                 const uint32_t c0 = c[kc * 16 + jj * 4 + i * 2], c1 = c[kc * 16 + jj * 4 + i * 2 + 1];
                 v[i][jj * 2] = early ? mul_q<pin>(c0) : mul_q<pin>(c0, b0_val);
                 v[i][jj * 2 + 1] = early ? mul_q<pin>(c1) : mul_q<pin>(c1, b1_val);
             }
         }
-        out_a[0] = pack_top_p<Routed && TPOW_PAUSE_L4 != 0>(v[0][0], v[0][1], v[0][2], v[0][3]);
-        out_a[1] = pack_top_p<Routed && TPOW_PAUSE_L4 != 0>(v[1][0], v[1][1], v[1][2], v[1][3]);
-        out_a[2] = pack_top_p<Routed && TPOW_PAUSE_L4 != 0>(v[0][4], v[0][5], v[0][6], v[0][7]);
-        out_a[3] = pack_top_p<Routed && TPOW_PAUSE_L4 != 0>(v[1][4], v[1][5], v[1][6], v[1][7]);
+        // For a flipped group, topbyte(-c*K + ~b) = ~topbyte(c*K + b).
+        // Invert the packed output bytes instead of keeping a runtime
+        // multiplier register live across the 4x4 L34 epilogue.
+        const uint32_t mask = ((flip_mask >> kc) & 1u) ? ~0u : 0u;
+        out_a[0] = pack_top_p<Routed && TPOW_PAUSE_L4 != 0>(v[0][0], v[0][1], v[0][2], v[0][3]) ^ mask;
+        out_a[1] = pack_top_p<Routed && TPOW_PAUSE_L4 != 0>(v[1][0], v[1][1], v[1][2], v[1][3]) ^ mask;
+        out_a[2] = pack_top_p<Routed && TPOW_PAUSE_L4 != 0>(v[0][4], v[0][5], v[0][6], v[0][7]) ^ mask;
+        out_a[3] = pack_top_p<Routed && TPOW_PAUSE_L4 != 0>(v[1][4], v[1][5], v[1][6], v[1][7]) ^ mask;
     };
 
     uint32_t h[16];
@@ -3894,7 +3916,7 @@ hidden(const int8_t* __restrict__ x,
         if constexpr (HEAD) {
 #if TPOW_HEAD_WGMMA
 #if TPOW_HEAD_OPT
-            head_epilogue_wg_opt<M, N, kUseGprKoff>(c, tile.row, tile_bias, part, base + kX1At,
+            head_epilogue_wg_opt<M, N, kUseGprKoff>(c, tile.row, w5_flip_mask(tile.col), tile_bias, part, base + kX1At,
                                                     base + kHeadBarOffset, iter & 1, wg, first_bias, next,
                                                     release, elected, pol_ef, rkoff);
 #else
@@ -5552,7 +5574,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -6179,8 +6203,10 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     : (4u * (TPOW_JIT_ZERO ? (iter & (kHeadRing - 1u)) : iter) + ((cta_meta >> 2) & 3u));
                 uint64_t epi_pol4 = 0ull;
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol4));
+                const unsigned fc_ep4 = (cta_meta >> 4) & 15u;
+                const unsigned col_ep4 = is_sup_c ? supplemental_col(iter, fc_ep4) : fc_ep4;
                 head_epilogue_wg_opt<M, N, kUseGprKoffH1, (TPOW_HEAD_UBLK_OPT != 0), (TPOW_PIPE_W5_TMA != 0), kRouted, kFirstBiasPairsL4, kLivePairL34, kSupTurn>(
-                    c, part_row, tile_bias, part, base + kX1At,
+                    c, part_row, w5_flip_mask(col_ep4), tile_bias, part, base + kX1At,
                     base + kHeadBarOffset, iter & 1, wg, first_bias, next,
                     release, elected, epi_pol4, rkoff, iter + 1u < my_steps_l4
 #if TPOW_X_TMA128
@@ -6264,6 +6290,134 @@ hidden_pipe_l34(uint32_t* __restrict__ part, unsigned total_steps, unsigned side
 #endif // TPOW_UGPU_PIPE >= 2
 #endif // TPOW_UGPU_PIPE_ACTIVE
 
+#if TPOW_W5_REGROUP
+// Stable-partition eligible W5 columns through P4, run the reference two-state
+// group DP over 128 contiguous 32-column groups, and publish the per-tile flags.
+// Physical column p reads canonical W5[:, s_new[p]]; allowed groups are exactly
+// the first floor(E/32) groups, so no -128 entry can be negated.
+__global__ void __launch_bounds__(256)
+w5_regroup_kernel(const int8_t* __restrict__ w5, uint16_t* __restrict__ p4) {
+    __shared__ uint16_t s_p4[4096];
+    __shared__ uint16_t s_new[4096];
+    __shared__ uint8_t s_ok[4096];
+    __shared__ uint8_t s_allowed[128];
+    __shared__ int s_local[128][2];
+    __shared__ int s_bound[128][2][2];
+    __shared__ int8_t s_parent[128][2];
+    __shared__ uint8_t s_flags[128];
+    const int tid = threadIdx.x;
+    for (int p = tid; p < 4096; p += 256) s_p4[p] = p4[p];
+    __syncthreads();
+    for (int p = tid; p < 4096; p += 256) {
+        const int c = s_p4[p];
+        bool ok = true;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j)
+            if (w5[size_t(j) * 4096u + c] == int8_t(-128)) { ok = false; break; }
+        s_ok[p] = ok ? 1 : 0;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int e = 0;
+        for (int p = 0; p < 4096; ++p) e += s_ok[p];
+        int a = 0, b = e;
+        for (int p = 0; p < 4096; ++p) {
+            const uint16_t c = s_p4[p];
+            if (s_ok[p]) { s_new[a] = c; p4[a++] = c; }
+            else { s_new[b] = c; p4[b++] = c; }
+        }
+        for (int g = 0; g < 128; ++g) s_allowed[g] = ((g + 1) * 32 <= e) ? 1 : 0;
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const int g = tid;
+        auto value = [&](int j, int p, int flip) -> uint8_t {
+            const int8_t wv = w5[size_t(j) * 4096u + s_new[p]];
+            return uint8_t(flip ? -int(wv) : int(wv));
+        };
+        for (int s = 0; s <= int(s_allowed[g]); ++s) {
+            int local = 0;
+            const int start = g * 32;
+            for (int j = 0; j < 32; ++j) {
+                for (int k = start; k < start + 32; ++k) {
+                    const uint8_t v = value(j, k, s);
+                    if (j) local += __popc(v ^ value(j - 1, k, s));
+                    if (k > start) local += __popc(v ^ value(j, k - 1, s));
+                }
+            }
+            s_local[g][s] = local;
+        }
+        if (g > 0) {
+            for (int ps = 0; ps < 2; ++ps)
+                for (int s = 0; s <= int(s_allowed[g]); ++s) {
+                    int bnd = 0;
+                    for (int j = 0; j < 32; ++j)
+                        bnd += __popc(value(j, g * 32 - 1, ps) ^ value(j, g * 32, s));
+                    s_bound[g][ps][s] = bnd;
+                }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        constexpr int inf = 100000000;
+        int cost[2] = {0, inf};
+        for (int g = 0; g < 128; ++g) {
+            int next[2] = {inf, inf};
+            for (int s = 0; s <= int(s_allowed[g]); ++s) {
+                for (int prev = 0; prev < 2; ++prev) {
+                    if (cost[prev] >= inf) continue;
+                    int total = cost[prev] + s_local[g][s] + (g ? s_bound[g][prev][s] : 0);
+                    if (total < next[s]) { next[s] = total; s_parent[g][s] = int8_t(prev); }
+                }
+            }
+            cost[0] = next[0]; cost[1] = next[1];
+        }
+        int s = (cost[1] < cost[0]) ? 1 : 0;
+        for (int g = 127; g >= 0; --g) {
+            s_flags[g] = uint8_t(s);
+            if (g) s = s_parent[g][s];
+        }
+        for (int t = 0; t < int(kW5GroupTiles); ++t) {
+            uint32_t m = 0;
+            for (int kc = 0; kc < 8; ++kc)
+                if (s_flags[t * 8 + kc]) m |= 1u << kc;
+            g_w5_flip[t] = m;
+        }
+    }
+}
+
+// Subtract each output row's sum of flipped original W5 weights from the folded b5.
+__global__ void __launch_bounds__(128)
+w5_flip_bias_kernel(const int8_t* __restrict__ w5, const uint16_t* __restrict__ p4,
+                    uint32_t* __restrict__ b5) {
+    const int j = blockIdx.x, tid = threadIdx.x;
+    const int8_t* row = w5 + size_t(j) * 4096u;
+    int sum = 0;
+    for (int p = tid; p < 4096; p += 128) {
+        const int g = p >> 5;
+        if ((g_w5_flip[g >> 3] >> (g & 7)) & 1u) sum += int(row[p4[p]]);
+    }
+    __shared__ int s[128];
+    s[tid] = sum;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if (tid < off) s[tid] += s[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0) b5[j] -= uint32_t(s[0]) * tpow::Q_MUL;
+}
+
+// Complement the folded b4 storage words of flipped 32-column groups. RF_BANK_SWAP
+// only swaps adjacent words inside a group, so group g is words [32g, 32g+32).
+__global__ void __launch_bounds__(256)
+w5_complement_b4_kernel(uint32_t* __restrict__ b4) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= 4096) return;
+    const int g = idx >> 5;
+    if ((g_w5_flip[g >> 3] >> (g & 7)) & 1u) b4[idx] = ~b4[idx];
+}
+#endif
+
 // Pack natural row-major W5[32][4096] into m16n8k32 B fragments matching head_epilogue's A
 // packing: w5p[k32][n8][lane] = {W5[8n8+g][32k32 + {2t, 2t+1, 8+2t, 9+2t}],
 //                                W5[8n8+g][32k32 + 16 + {2t, 2t+1, 8+2t, 9+2t}]}.
@@ -6272,8 +6426,17 @@ __global__ void __launch_bounds__(128) pack_w5_kernel(const int8_t* __restrict__
     int lane = idx & 31, n8 = (idx >> 5) & 3, k32 = idx >> 7;
     int t = lane & 3;
     const uint8_t* r = reinterpret_cast<const uint8_t*>(w5) + size_t(n8 * 8 + lane / 4) * 4096;
-    uint32_t b0 = r[P4[k32 * 32 + 2 * t]] | (r[P4[k32 * 32 + 2 * t + 1]] << 8) | (r[P4[k32 * 32 + 8 + 2 * t]] << 16) | (uint32_t(r[P4[k32 * 32 + 9 + 2 * t]]) << 24);
-    uint32_t b1 = r[P4[k32 * 32 + 16 + 2 * t]] | (r[P4[k32 * 32 + 17 + 2 * t]] << 8) | (r[P4[k32 * 32 + 24 + 2 * t]] << 16) | (uint32_t(r[P4[k32 * 32 + 25 + 2 * t]]) << 24);
+#if TPOW_W5_REGROUP
+    const uint32_t flip = (g_w5_flip[k32 >> 3] >> (k32 & 7)) & 1u;
+    auto rd = [&](int i) -> uint32_t {
+        const int v = int(reinterpret_cast<const int8_t*>(r)[P4[i]]);
+        return uint32_t(uint8_t(flip ? -v : v));
+    };
+#else
+    auto rd = [&](int i) -> uint32_t { return uint32_t(r[P4[i]]); };
+#endif
+    uint32_t b0 = rd(k32 * 32 + 2 * t) | (rd(k32 * 32 + 2 * t + 1) << 8) | (rd(k32 * 32 + 8 + 2 * t) << 16) | (rd(k32 * 32 + 9 + 2 * t) << 24);
+    uint32_t b1 = rd(k32 * 32 + 16 + 2 * t) | (rd(k32 * 32 + 17 + 2 * t) << 8) | (rd(k32 * 32 + 24 + 2 * t) << 16) | (rd(k32 * 32 + 25 + 2 * t) << 24);
     w5p[idx] = make_uint2(b0, b1);
 }
 
@@ -7920,7 +8083,11 @@ pack_w5s_perm_kernel(const int8_t* __restrict__ w5, const uint16_t* __restrict__
     int kc = 4 * q + (o >> 5), vk = o & 31, m = vk & 15, b = m & 3;
     int lc = (vk & 16) + 8 * (b >> 1) + 2 * (m >> 2) + (b & 1);
     int k_phys = tile * 256 + kc * 32 + lc;
-    w5s[idx] = reinterpret_cast<const uint8_t*>(w5)[size_t(n) * 4096u + P4[k_phys]];
+    int v = int(reinterpret_cast<const int8_t*>(w5)[size_t(n) * 4096u + P4[k_phys]]);
+#if TPOW_W5_REGROUP
+    if ((g_w5_flip[tile] >> kc) & 1u) v = -v;
+#endif
+    w5s[idx] = uint8_t(v);
 }
 
 // Head requant (bias5 * Q_MUL pre-folded) + SHA-256 digest over the reduced L5 partials.
@@ -8932,6 +9099,24 @@ int make_model_front_bmma(const SeedWords& sw, cudaStream_t st) {
     return 0;
 }
 
+#if TPOW_W5_REGROUP
+inline int w5_regroup_prepare(cudaStream_t st) {
+    w5_regroup_kernel<<<1, 256, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u);
+    CK(cudaGetLastError());
+    w5_flip_bias_kernel<<<32, 128, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, S.layers[5].b);
+    CK(cudaGetLastError());
+    return 0;
+}
+inline int w5_regroup_after_repack(cudaStream_t st) {
+    w5_complement_b4_kernel<<<16, 256, 0, st>>>(S.layers[4].b);
+    CK(cudaGetLastError());
+    return 0;
+}
+#else
+inline int w5_regroup_prepare(cudaStream_t) { return 0; }
+inline int w5_regroup_after_repack(cudaStream_t) { return 0; }
+#endif
+
 #if TPOW_FASTPERM
 // Quads of W1..W4 and P0 together, then the chains next to the rungs of P0 and the layout of W0, then all four weights at once.
 int make_model_back_fast(cudaStream_t st) {
@@ -8952,11 +9137,13 @@ int make_model_back_fast(cudaStream_t st) {
         S.dist, gs, ws->q_verts, ws->q_pi, ws->pot, ws->ch_first, S.perm, nullptr);
     CK(cudaGetLastError());
     CK(cudaStreamWaitEvent(st, S.fp_p0, 0));
+    if (w5_regroup_prepare(st)) return -1;
     TPOW_REPACK_KERNEL<<<dim3(TPOW_REPACK_BLOCKS, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, S.perm_w0,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
         S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
     CK(cudaGetLastError());
+    if (w5_regroup_after_repack(st)) return -1;
     pack_w5s_perm_kernel<<<512, 256, 0, st>>>(S.layers[5].w, S.perm + 3 * 4096u, reinterpret_cast<uint8_t*>(S.w5p));
     CK(cudaGetLastError());
     if (S.use_ugpu_pipe) {
@@ -9147,11 +9334,13 @@ int make_model_back_perm_direct(cudaStream_t st) {
 #endif
     // Repack W4..W2 + W5 inside perm_graph while S.side drains P0!
     constexpr int groups = TPOW_W0_PERM_ACTIVE ? 3 : 4;
+    if (w5_regroup_prepare(st)) return -1;
     TPOW_REPACK_KERNEL<<<dim3(TPOW_REPACK_BLOCKS, groups), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, nullptr,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
         S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
     CK(cudaGetLastError());
+    if (w5_regroup_after_repack(st)) return -1;
 #if !TPOW_W0_PERM_ACTIVE && TPOW_UGPU_PIPE_ACTIVE
     if (S.use_ugpu_pipe) {
 #if !TPOW_LINEAR_FRONT_W
@@ -9294,6 +9483,7 @@ int make_model_back_perm(cudaStream_t st, bool cluster2) {
 #else
     chain1024_u8<<<16,64,0,st>>>(S.dist,S.perm);
 #endif
+    if (w5_regroup_prepare(st)) return -1;
     TPOW_REPACK_KERNEL<<<dim3(TPOW_REPACK_BLOCKS, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm,
 #if TPOW_W0_PERM_ACTIVE
@@ -9304,6 +9494,7 @@ int make_model_back_perm(cudaStream_t st, bool cluster2) {
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
         S.layers[1].b, S.layers[2].b, S.layers[3].b, S.layers[4].b);
     CK(cudaGetLastError());
+    if (w5_regroup_after_repack(st)) return -1;
 #if TPOW_UGPU_PIPE_ACTIVE
     if (S.use_ugpu_pipe) {
 #if !TPOW_LINEAR_FRONT_W
@@ -10504,9 +10695,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            unsigned* p0 = odd ? a : b;
+            unsigned* p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10545,9 +10740,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        unsigned* p0 = odd ? a : b;
+        unsigned* p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -11977,3 +12176,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel14 interleaved sequence marker: candidate second
