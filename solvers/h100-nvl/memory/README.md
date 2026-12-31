@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Use thirty-seven grids per batch with the PR 3230 panel order, 2026-12-31 UTC
+
+[Reduce the activation allocation at the same number of full batches and keep a large partial batch](smallergridbatches.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
