@@ -28,6 +28,10 @@
 #ifndef TPOW_EMB_U8S8
 #define TPOW_EMB_U8S8 1 // 1: unsigned X0 (x^0x80) + U8xS8 IGMMA on K=64 L0 (-2.1 W embed power; -128*rowsum(W0)*Q_MUL folded in w0_apply_perm_kernel)
 #endif
+#ifndef TPOW_EMB_SIGN
+#define TPOW_EMB_SIGN (TPOW_EMB_RING > 0) // 1: exact simultaneous channel complement on X0/W0, data-driven chain-Ising mask, row/weight sum corrections
+#endif
+static_assert(!TPOW_EMB_SIGN || TPOW_EMB_RING > 0, "TPOW_EMB_SIGN uses the async X0 ring and its per-slot row-sum correction");
 #ifndef TPOW_SURG_L0_L1_PIPE
 #define TPOW_SURG_L0_L1_PIPE 0 // 1: drop dead c[128] zero-init before ScaleOut::Zero WGMMA + strip dead packed_units in reduce_digest + TPOW_POLL_L1=2
 #endif
@@ -202,6 +206,11 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #ifndef TPOW_PRMT_OPT
 #define TPOW_PRMT_OPT 0
 #endif
+// Expand four channel bits to one 0x01 byte each. The same selector builds the
+// XOR mask for the two's-complement identity ~v = -v-1 (0x80 <-> 0x7F, so -128 is exact).
+__device__ __forceinline__ uint32_t sign_sel_word(uint32_t bits) {
+    return (bits & 1u) | ((bits & 2u) << 7) | ((bits & 4u) << 14) | ((bits & 8u) << 21);
+}
 __device__ __forceinline__ uint32_t pack_top(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
 #if TPOW_PRMT_OPT
     return __byte_perm(__byte_perm(a, b, 0x3270), __byte_perm(c, d, 0x3270), 0x5713);
@@ -286,7 +295,8 @@ __device__ __forceinline__ void reduce_digest(const DeferredDigest& prev, unsign
 template <int CN = 2>
 constexpr int embed_panel_v4_smem_bytes() {
     constexpr int kXSlots = (TPOW_EMB_RING > 0) ? TPOW_EMB_RING : 2;
-    return kXSlots * 128 * 64 + (16 / CN) * 256 * 64 + 256 + (16 / CN) * 1024;
+    constexpr int kRowB = (TPOW_EMB_RING > 0 && TPOW_EMB_SIGN) ? kXSlots * 128 * int(sizeof(int32_t)) : 0;
+    return kXSlots * 128 * 64 + (16 / CN) * 256 * 64 + 256 + (16 / CN) * 1024 + kRowB;
 }
 
 // Keep eight W0 panels in each CTA. Stage X0 in two 8192-byte slots.
@@ -296,6 +306,7 @@ embed_panel_v4_body(
     const EmbedInput* __restrict__ input,
     const CUtensorMap* tmap_w0,
     const uint32_t* __restrict__ b0_adj,
+    const uint64_t* __restrict__ signmask,
     int8_t* __restrict__ y_panel,
     int M_rows,
     int M_tiles,
@@ -304,6 +315,7 @@ embed_panel_v4_body(
 {
     using namespace detail;
     static_assert(CN == 2 && (OnlineChunks == 0 || OnlineChunks == 2 || OnlineChunks == 4));
+    static_assert(!TPOW_EMB_SIGN || ACC_OFFSET == 0u, "TPOW_EMB_SIGN assumes the zero embed accumulator offset");
 #if TPOW_EMB_RING > 0
     static_assert(TPOW_EMB_RING == 2 || TPOW_EMB_RING == 4 || TPOW_EMB_RING == 8);
     // Eight slots decouple the next three source tiles from all
@@ -313,7 +325,9 @@ embed_panel_v4_body(
     constexpr uint32_t A = BM * 64, B = BN * 64;
     constexpr uint32_t W_OFF = kXSlots * A;
     constexpr uint32_t BAR = W_OFF + NC * B, BIAS_OFF = BAR + 256;
-    static_assert(BIAS_OFF + NC * 1024 == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * A : 0u));
+    constexpr uint32_t ROW_B_OFF = BIAS_OFF + NC * 1024;
+    constexpr uint32_t ROW_B_BYTES = TPOW_EMB_SIGN ? kXSlots * 128u * uint32_t(sizeof(int32_t)) : 0u;
+    static_assert(ROW_B_OFF + ROW_B_BYTES == embed_panel_v4_smem_bytes<CN>() + (OnlineChunks ? (8 - TPOW_EMB_RING) * (A + (TPOW_EMB_SIGN ? 128u * uint32_t(sizeof(int32_t)) : 0u)) : 0u));
     const int first = OnlineChunks ? feed_pair : blockIdx.x / CN, col = blockIdx.x % CN;
     const int stride = OnlineChunks ? 2 : gridDim.x / CN;
     if (first >= M_tiles) return;
@@ -329,6 +343,7 @@ embed_panel_v4_body(
         return p * CN + col;
     };
     auto* cached = reinterpret_cast<uint32_t*>(smem + BIAS_OFF);
+    auto* row_b = reinterpret_cast<int32_t*>(smem + ROW_B_OFF);
     for (int j = tid; j < NC * BN; j += 384) {
         const uint32_t bv = b0_adj[output_panel(j / BN) * BN + ((j & 240) | ((j & 12) >> 1) | ((j & 2) << 2) | (j & 1))];
         cached[j ^ 1] = bv;
@@ -357,8 +372,17 @@ embed_panel_v4_body(
         const unsigned q = unsigned(tid - 256) + unsigned(col) * 128u;
         const unsigned off = q * 32u;
         const unsigned sw_off = off ^ ((off >> 3) & 48u);
-        uint32_t rem_smem_base;
+        uint32_t rem_smem_base, rem_row_b_base;
         asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_smem_base) : "r"(base + sw_off), "r"(col ^ 1));
+        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_row_b_base) : "r"(base + ROW_B_OFF), "r"(col ^ 1));
+        uint32_t sign_sel[8]{};
+        uint64_t sign_bits = 0ull;
+        if constexpr (TPOW_EMB_SIGN) {
+            sign_bits = *signmask;
+            const uint32_t m32 = (q & 1u) ? uint32_t(sign_bits >> 32) : uint32_t(sign_bits);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sign_sel[j] = detail::sign_sel_word((m32 >> (4 * j)) & 15u);
+        }
 #if TPOW_EMB_FASTPRG
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
@@ -381,7 +405,14 @@ embed_panel_v4_body(
                 for (auto& word : w) word = tpow::bswap32(word);
             }
 #endif
-#if TPOW_EMB_U8S8
+#if TPOW_EMB_SIGN
+            int bsum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                bsum = __dp4a(int(w[j]), int(sign_sel[j]), bsum);
+                w[j] ^= (TPOW_EMB_U8S8 ? 0x80808080u : 0u) ^ (sign_sel[j] * 0xFFu);
+            }
+#elif TPOW_EMB_U8S8
             #pragma unroll
             for (int k = 0; k < 8; ++k) w[k] ^= 0x80808080u;
 #endif
@@ -390,6 +421,18 @@ embed_panel_v4_body(
             *reinterpret_cast<uint4*>(smem + (dst ^ 16u)) = make_uint4(w[4], w[5], w[6], w[7]);
             const uint32_t remote = rem_smem_base + slot * A;
             const uint32_t rbar = rem_full_base + slot * 8;
+#if TPOW_EMB_SIGN
+            const int bsum_total = bsum + __shfl_xor_sync(0xffffffffu, bsum, 1);
+            const int b1 = __shfl_down_sync(0xffffffffu, bsum_total, 2);
+            const int b2 = __shfl_down_sync(0xffffffffu, bsum_total, 4);
+            const int b3 = __shfl_down_sync(0xffffffffu, bsum_total, 6);
+            if ((q & 1u) == 0u) row_b[slot * 128u + (q >> 1)] = bsum_total;
+            if ((q & 7u) == 0u) {
+                const uint32_t bdst = rem_row_b_base + slot * 512u + (q >> 1) * 4u;
+                asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+                             :: "r"(bdst), "r"(bsum_total), "r"(b1), "r"(b2), "r"(b3), "r"(rbar) : "memory");
+            }
+#endif
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
                          :: "r"(remote), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]), "r"(rbar) : "memory");
             asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
@@ -397,13 +440,13 @@ embed_panel_v4_body(
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             asm volatile("barrier.sync 3, 128;" ::: "memory");
             if (tid == 256) {
-                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
-                             :: "r"(full_bar + slot * 8) : "memory");
+                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                             :: "r"(full_bar + slot * 8), "r"(4096u + (TPOW_EMB_SIGN ? 256u : 0u)) : "memory");
             }
             if constexpr (OnlineChunks) {
                 if (prev.input) {
                     const unsigned run = (step / kRunPeriod) * 4u + 2u * first + col;
-                    auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + BIAS_OFF + NC * 1024);
+                    auto* sy = reinterpret_cast<uint32_t (*)[132]>(smem + ROW_B_OFF + ROW_B_BYTES);
                     reduce_digest(prev, run, unsigned(step % kRunPeriod), sy, unsigned(tid - 256));
                 }
             }
@@ -429,6 +472,13 @@ embed_panel_v4_body(
             if (chunk==0) {
                 wait_parity(full_bar + slot * 8, phase);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            }
+            const unsigned local_r = unsigned(wg * 64 + warp_in_wg * 16 + gid);
+            uint32_t neg_b0 = 0u, neg_b1 = 0u;
+            if constexpr (TPOW_EMB_SIGN) {
+                const int32_t* b_row = row_b + slot * 128u;
+                neg_b0 = uint32_t(-b_row[local_r]);
+                neg_b1 = uint32_t(-b_row[local_r + 8u]);
             }
             auto acquire_output = [&]() {
                 if constexpr (OnlineChunks) {
@@ -475,7 +525,13 @@ embed_panel_v4_body(
                 const uint64_t db0 = kDescHi | uint64_t(db_lo);
                 const uint64_t db2 = kDescHi | uint64_t(db_lo + 2u);
                 db_lo += B >> 4;
-#if TPOW_SURG_L0_L1_PIPE
+#if TPOW_EMB_SIGN
+                uint32_t c[128];
+                #pragma unroll
+                for (int i = 0; i < 128; ++i) c[i] = ACC_OFFSET + (((i & 2) == 0) ? neg_b0 : neg_b1);
+                #pragma unroll
+                for (auto& v : c) cute::warpgroup_fence_operand(v);
+#elif TPOW_SURG_L0_L1_PIPE
                 uint32_t c[128];
                 if constexpr (ACC_OFFSET != 0u) {
                     #pragma unroll
@@ -496,7 +552,11 @@ embed_panel_v4_body(
                 for (auto& v : c) cute::warpgroup_fence_operand(v);
 #endif
                 cute::warpgroup_arrive();
+#if TPOW_EMB_SIGN
+                mma_64x256x32(da0, db0, c, true, std::make_index_sequence<128>{});
+#else
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
+#endif
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
 #if __CUDACC_VER_MAJOR__ >= 13
@@ -799,13 +859,14 @@ embed_panel_v4_kernel(
     const EmbedInput* __restrict__ input,
     const __grid_constant__ CUtensorMap tmap_w0,
     const uint32_t* __restrict__ b0_adj,
+    const uint64_t* __restrict__ signmask,
     int8_t* __restrict__ y_panel,
     int M_rows,
     int M_tiles,
     int x0_row_base,
     uint32_t* produced, uint32_t* consumed)
 {
-    embed_panel_v4_body<CN, ACC_OFFSET, OnlineChunks>(input, &tmap_w0, b0_adj, y_panel, M_rows, M_tiles,
+    embed_panel_v4_body<CN, ACC_OFFSET, OnlineChunks>(input, &tmap_w0, b0_adj, signmask, y_panel, M_rows, M_tiles,
                                                 x0_row_base, produced, consumed, int(blockIdx.x / CN));
 }
 
@@ -816,6 +877,7 @@ struct CachedEmbedPanelV4Op {
     const EmbedInput* input = nullptr;
     CUtensorMap tmap_w0{};
     const uint32_t* b0_adj = nullptr;
+    const uint64_t* signmask = nullptr;
     int8_t* y_panel = nullptr;
     int M_rows = 0;
     int n_pairs = 0;
@@ -823,9 +885,11 @@ struct CachedEmbedPanelV4Op {
     // The X0 descriptor covers all kBundle slices.
     int init(int M_rows_per_grid, int total_x0_rows,
              const int8_t* x0_ptr, const int8_t* w0_ptr,
-             const uint32_t* b0_adj_ptr, int8_t* y_panel_ptr, int sm_count) {
+             const uint32_t* b0_adj_ptr, const uint64_t* signmask_ptr,
+             int8_t* y_panel_ptr, int sm_count) {
         M_rows = M_rows_per_grid;
         b0_adj = b0_adj_ptr;
+        signmask = signmask_ptr;
         y_panel = y_panel_ptr;
         input = reinterpret_cast<const EmbedInput*>(x0_ptr);
         if (detail::make_tmap_sw64(&tmap_w0, w0_ptr, 64, 4096,                    64, 256) != 0) return -1;
@@ -844,7 +908,7 @@ struct CachedEmbedPanelV4Op {
         const int mt = mr / 128;
         embed_panel_v4_kernel<CN, ACC_OFFSET>
             <<<dim3(unsigned(pairs * CN), 1u, 1u), 384, kSmemBytes, stream>>>(
-                input, tmap_w0, b0_adj, y_panel, mr, mt, x0_row_base, nullptr, nullptr);
+                input, tmap_w0, b0_adj, signmask, y_panel, mr, mt, x0_row_base, nullptr, nullptr);
         return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
     }
 
