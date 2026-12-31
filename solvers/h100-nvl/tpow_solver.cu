@@ -655,19 +655,19 @@ __device__ __forceinline__ unsigned y1_tail(unsigned rq, unsigned visit, unsigne
 #endif
 #if TPOW_UA_HEAD_RING
 // 8 strips x 48 units x 2048 B = 768 KiB packed into 192 uGPU_A-homed 4 KiB blocks of one 2 MiB page.
-// Free parity-invariant bits {16, 18, 20} hold strip & 7; bits {13, 14, 15, 17, 19} hold blk = rq*6 + (unit12>>1) in 0..23;
+// Free parity-invariant bits {16,14,20} hold strip & 7; bits {13,18,15,17,19} hold blk = rq*6 + (unit12>>1) in 0..23;
 // bit 12 closes the 0x0ab000 parity to uGPU_A; bit 11 holds unit12 & 1; bits 0..10 hold the 2048 B unit.
 __constant__ int8_t* c_head_ring;
 __constant__ unsigned c_head_ring_par;
 __constant__ uint64_t c_head_slot_base[8];
 __constant__ uint32_t c_head_warp_off[48];
 __device__ __forceinline__ unsigned head_ring_blk_byte(unsigned blk) {
-    const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
+    const unsigned off = ((blk & 1u) << 13) | ((blk & 2u) << 17) | ((blk & 4u) << 13) | ((blk & 8u) << 14) | ((blk & 16u) << 15);
     const unsigned par = (unsigned(__popc(off & 0x0aa000u)) ^ c_head_ring_par) & 1u;
     return off | (par << 12);
 }
 __host__ __device__ __forceinline__ unsigned head_ring_slot_byte(unsigned slot) {
-    return ((slot & 1u) << 16) | ((slot & 2u) << 17) | ((slot & 4u) << 18);
+    return ((slot & 1u) << 16) | ((slot & 2u) << 13) | ((slot & 4u) << 18);
 }
 __device__ __forceinline__ uint4* head_ring_vec_ptr(unsigned slot, unsigned rq, unsigned unit12, unsigned f) {
     const unsigned blk = rq * 6u + (unit12 >> 1);
@@ -1337,6 +1337,14 @@ __device__ __forceinline__ void y3_epoch_wait(const uint32_t* ptr, unsigned visi
             producer_nap(goal, seen);
         } else if constexpr (!Read && TPOW_PIPE_L3_SPIN_NS > 0u) {
             asm volatile("nanosleep.u32 %0;" :: "n"(TPOW_PIPE_L3_SPIN_NS) : "memory");
+        }
+        // The intermediate probes do not authorize any dependent access.
+        // Leave the fast path alone and recheck with acquire before exit.
+        if constexpr (!Read) {
+            do {
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                             : "=r"(seen) : "l"(ptr) : "memory");
+            } while (seen < goal);
         }
         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(seen) : "l"(ptr) : "memory");
     }
@@ -3095,8 +3103,8 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     uint32_t* dst;
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
     if constexpr (Routed) {
-        // c_head_slot_base[head_slot] is 2 MiB-aligned + slot bits {16,18,20}; head_warp_off holds
-        // bits {11..15,17,19}; lane<<3 holds bits {3..7}. All three are disjoint and < 2 MiB (no 64b carry).
+        // c_head_slot_base[head_slot] is 2 MiB-aligned + slot bits {16,14,20}; head_warp_off holds
+        // bits {11,12,13,18,15,17,19}; lane<<3 holds bits {3..7}. All three are disjoint and < 2 MiB (no 64b carry).
         dst = reinterpret_cast<uint32_t*>(c_head_slot_base[head_slot] + (head_warp_off | (unsigned(lane) << 3)));
     } else
 #endif
@@ -4828,7 +4836,13 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
             }
         }
         uint64_t epi_pol = 0ull;
-        if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol));
+        // Y2 is streamed into the following phase. Give its stores lower
+        // retention priority without changing the short-lived Y1 handoff.
+        constexpr unsigned kStreamY2 = 2u;  // 1 regular, 2 edge columns
+        constexpr bool stream_store = Front && ((kRole4 == 1 && (kStreamY2 & 1u)) ||
+                                      ((kRole4 == 2 || kRole4 == 3) && (kStreamY2 & 2u)));
+        if constexpr (TPOW_POL_HOIST || stream_store)
+            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(epi_pol));
         if constexpr (kRole4 >= 0 && turn_len<kRole4 < 0 ? 0 : kRole4>() > 1) {
             static_assert(kEarlyDst);
             unsigned seen = 0u;
@@ -10943,7 +10957,7 @@ void discover_ugpu_cluster_map() {
                     for (unsigned rq = 0; rq < 4u; ++rq) {
                         for (unsigned w = 0; w < 12u; ++w) {
                             const unsigned blk = rq * 6u + (w >> 1);
-                            const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
+                            const unsigned off = ((blk & 1u) << 13) | ((blk & 2u) << 17) | ((blk & 4u) << 13) | ((blk & 8u) << 14) | ((blk & 16u) << 15);
                             const unsigned par = (unsigned(__builtin_popcount(off & 0x0aa000u)) ^ head_ring_par) & 1u;
                             h_warp_off[rq * 12u + w] = off | (par << 12) | ((w & 1u) << 11);
                         }
