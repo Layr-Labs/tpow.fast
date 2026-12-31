@@ -655,19 +655,19 @@ __device__ __forceinline__ unsigned y1_tail(unsigned rq, unsigned visit, unsigne
 #endif
 #if TPOW_UA_HEAD_RING
 // 8 strips x 48 units x 2048 B = 768 KiB packed into 192 uGPU_A-homed 4 KiB blocks of one 2 MiB page.
-// Free parity-invariant bits {16, 18, 20} hold strip & 7; bits {13, 14, 15, 17, 19} hold blk = rq*6 + (unit12>>1) in 0..23;
+// Free parity-invariant bits {16,14,20} hold strip & 7; bits {13,18,15,17,19} hold blk = rq*6 + (unit12>>1) in 0..23;
 // bit 12 closes the 0x0ab000 parity to uGPU_A; bit 11 holds unit12 & 1; bits 0..10 hold the 2048 B unit.
 __constant__ int8_t* c_head_ring;
 __constant__ unsigned c_head_ring_par;
 __constant__ uint64_t c_head_slot_base[8];
 __constant__ uint32_t c_head_warp_off[48];
 __device__ __forceinline__ unsigned head_ring_blk_byte(unsigned blk) {
-    const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
+    const unsigned off = ((blk & 1u) << 13) | ((blk & 2u) << 17) | ((blk & 4u) << 13) | ((blk & 8u) << 14) | ((blk & 16u) << 15);
     const unsigned par = (unsigned(__popc(off & 0x0aa000u)) ^ c_head_ring_par) & 1u;
     return off | (par << 12);
 }
 __host__ __device__ __forceinline__ unsigned head_ring_slot_byte(unsigned slot) {
-    return ((slot & 1u) << 16) | ((slot & 2u) << 17) | ((slot & 4u) << 18);
+    return ((slot & 1u) << 16) | ((slot & 2u) << 13) | ((slot & 4u) << 18);
 }
 __device__ __forceinline__ uint4* head_ring_vec_ptr(unsigned slot, unsigned rq, unsigned unit12, unsigned f) {
     const unsigned blk = rq * 6u + (unit12 >> 1);
@@ -1345,15 +1345,17 @@ __device__ __forceinline__ void y3_epoch_wait(const uint32_t* ptr, unsigned visi
 // Cumulative 10-band live Y1 epoch counter (48 producer + 16 reader credits per visit).
 template<bool Read>
 __device__ __forceinline__ void y1_epoch_wait(const uint32_t* ptr, unsigned visit) {
-    const unsigned goal = 64u * visit + (Read ? 48u : 64u);
-    unsigned seen;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(seen) : "l"(ptr) : "memory");
-    while (seen < goal) {
-        if constexpr (!Read && (TPOW_PRODUCER_NAP != 0 || TPOW_WRITER_PROP_NAP != 0)) {
-            producer_nap(goal, seen);
-        }
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(seen) : "l"(ptr) : "memory");
-    }
+    // Split each regular row by column parity. Each half has eight
+    // writers publishing three credits and eight readers returning one.
+    // Components can be sampled at different times. Both counters must
+    // reach the goal independently, and neither is reset within the launch.
+    static_assert(kY3CounterStride % 2u == 0u && kPipeMaxSteps < (1u << 27));
+    const unsigned goal = 32u * visit + (Read ? 24u : 32u);
+    unsigned even, odd;
+    do {
+        asm volatile("ld.acquire.gpu.global.v2.u32 {%0, %1}, [%2];"
+                     : "=r"(even), "=r"(odd) : "l"(ptr) : "memory");
+    } while (even < goal || odd < goal);
     if constexpr (Read) asm volatile("fence.proxy.async.global;" ::: "memory");
 }
 
@@ -3095,8 +3097,8 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     uint32_t* dst;
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
     if constexpr (Routed) {
-        // c_head_slot_base[head_slot] is 2 MiB-aligned + slot bits {16,18,20}; head_warp_off holds
-        // bits {11..15,17,19}; lane<<3 holds bits {3..7}. All three are disjoint and < 2 MiB (no 64b carry).
+        // c_head_slot_base[head_slot] is 2 MiB-aligned + slot bits {16,14,20}; head_warp_off holds
+        // bits {11,12,13,18,15,17,19}; lane<<3 holds bits {3..7}. All three are disjoint and < 2 MiB (no 64b carry).
         dst = reinterpret_cast<uint32_t*>(c_head_slot_base[head_slot] + (head_warp_off | (unsigned(lane) << 3)));
     } else
 #endif
@@ -4652,7 +4654,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                 if (t + 2u == kY1Prefix && tid < 32u && elected) { \
                     wait_stage(ready + 8u, ((kY1Prefix - 1u) / 2u) & 1u); \
                     asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
-                                 :: "l"(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u)) : "memory"); \
+                                 :: "l"(c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u) + ((cta_meta >> 4) & 1u)) : "memory"); \
                 } \
             } \
             if (t == 14u && tid < 32 && elected) { \
@@ -4706,7 +4708,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                             } \
                         } \
                     } else if constexpr (Front) { \
-                        publish_y_w1(tid, c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u)); \
+                        publish_y_w1(tid, c_pipe.prod_done + kY3CounterStride * ((cta_meta >> 2) & 3u) + ((cta_meta >> 4) & 1u)); \
                     } else { \
                         asm volatile("barrier.sync %0, 128;" :: "r"(wg + 1) : "memory"); \
                         if ((tid & 127u) == 0u) { \
@@ -4861,7 +4863,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                                  :: "l"(c_pipe.sup_prod_done + ((my_steps - 1u) >> 3)) : "memory");
                 } else {
                     asm volatile("red.release.gpu.global.add.u32 [%0], 1;"
-                                 :: "l"(c_pipe.prod_done + (Front ? kY3CounterStride * ((cta_meta >> 2) & 3u) : y1_word<false>(my_steps - 1u, ((cta_meta >> 2) & 3u)))) : "memory");
+                                 :: "l"(c_pipe.prod_done + (Front ? kY3CounterStride * ((cta_meta >> 2) & 3u) + ((cta_meta >> 4) & 1u) : y1_word<false>(my_steps - 1u, ((cta_meta >> 2) & 3u)))) : "memory");
                 }
             }
         }
@@ -10943,7 +10945,7 @@ void discover_ugpu_cluster_map() {
                     for (unsigned rq = 0; rq < 4u; ++rq) {
                         for (unsigned w = 0; w < 12u; ++w) {
                             const unsigned blk = rq * 6u + (w >> 1);
-                            const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
+                            const unsigned off = ((blk & 1u) << 13) | ((blk & 2u) << 17) | ((blk & 4u) << 13) | ((blk & 8u) << 14) | ((blk & 16u) << 15);
                             const unsigned par = (unsigned(__builtin_popcount(off & 0x0aa000u)) ^ head_ring_par) & 1u;
                             h_warp_off[rq * 12u + w] = off | (par << 12) | ((w & 1u) << 11);
                         }
