@@ -23,10 +23,10 @@
 #endif
 // Wave 19 Opus 5.6 Max proposals (ALL default 0 = exact DPLUS parity):
 #ifndef TPOW_L4_X1_SPLIT
-#define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
+#define TPOW_L4_X1_SPLIT 3         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -503,7 +503,7 @@ static_assert(TPOW_NVL5D_L2P == 0 || TPOW_NVL5D_L2P == 64 || TPOW_NVL5D_L2P == 1
 #define TPOW_W0_COL_W1 1      // 1: P0 = KStep-OpenPath(D_col(W1)) (-302.4 bits/col W1 K+32, 0 N-loss, 0 ms setup on S.side); 0: W0-row fallback
 #endif
 #ifndef TPOW_JOINT_K
-#define TPOW_JOINT_K 0        // 1: P1..P3 joint (row W_l + col W_{l+1}) K+32 exchange on W2..W4 (disjoint S.layers[2..4].w); 0: off
+#define TPOW_JOINT_K 1        // 1: P1..P3 joint (row W_l + col W_{l+1}) K+32 exchange on W2..W4 (disjoint S.layers[2..4].w); 0: off
 #endif
 #ifndef TPOW_WIRE4_PASSES
 #define TPOW_WIRE4_PASSES 2   // 0: off (bit-identical to pr1647); >=1: 4-color physical-wire S_4 refinement passes before repack
@@ -564,7 +564,7 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #define TPOW_PRE_EXTRA 0     // visits that the pre-final bundle takes over from the last one (with TPOW_HOST_UPWARD); 0: its digests keep the time of the whole last bundle to leave through the pipe
 #endif
 #ifndef TPOW_GRAPH_UPLOAD
-#define TPOW_GRAPH_UPLOAD 0     // 1: graphs go to the card during tpow_init; 0: with their first launch
+#define TPOW_GRAPH_UPLOAD 1     // 1: graphs go to the card during tpow_init; 0: with their first launch
 #endif
 #ifndef TPOW_TAIL_FUSE
 #define TPOW_TAIL_FUSE 3      // end and start of a run. 1: early join, last bundle queued behind the pre-final one, no blocking wake-ups, helper threads after the first GPU work; 2: the pre-final L0 hashes part of the last full bundle; 4: column costs of W2..W4 beside the permutation search; 0: off
@@ -574,16 +574,16 @@ static_assert(TPOW_X_TMA_L2P == 0 || TPOW_X_TMA_L2P == 64 || TPOW_X_TMA_L2P == 1
 #endif
 // Wave #6 X-Ray surgical knobs (independent, compile-time gated, default 0):
 #ifndef TPOW_Y3_SLM
-#define TPOW_Y3_SLM 0         // 1: precompute 2-slot regular L3 Y3 store base in SMEM (ready+48..63), form y_pre at t=15 (PreDst=true)
+#define TPOW_Y3_SLM 1         // 1: precompute 2-slot regular L3 Y3 store base in SMEM (ready+48..63), form y_pre at t=15 (PreDst=true)
 #endif
 #ifndef TPOW_SURG_L0_L1_PIPE
 #define TPOW_SURG_L0_L1_PIPE 1 // 1: L0 dead c[128] zero-init removal + reduce_digest !JIT_ZERO strip + TPOW_POLL_L1=2 (breaks 50.5k Front ping-pong)
 #endif
 #ifndef TPOW_SURG_L4_SUP
-#define TPOW_SURG_L4_SUP 0    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
+#define TPOW_SURG_L4_SUP 1    // 1: L4_Sup bar14 turn gate (prevents WG2 t0 beating WG0 head) + early t=1 TMA + kOneBlock + kAdvL4 + BATCH8 t=3,7,11
 #endif
 #ifndef TPOW_SURG_L34_MAIN
-#define TPOW_SURG_L34_MAIN 0  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
+#define TPOW_SURG_L34_MAIN 3  // bit 0: regular L3 publish_y_w1 (fixes WG1 t02=1.9k..2.1k); bit 1: L4_Main defer post_retained_h4_t1 into t=0 WGMMA shadow
 #endif
 static_assert(0 <= TPOW_UA_HEAD_RING && TPOW_UA_HEAD_RING <= 1);
 static_assert(0 <= TPOW_L4_X1_SPLIT && TPOW_L4_X1_SPLIT <= 3);
@@ -8939,6 +8939,21 @@ int make_model_back_fast(cudaStream_t st) {
     uint8_t* gs = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(ws->topk) + 127u) & ~uintptr_t(127));
     static_assert(tpow_fast::kQpScratch + 128u <= sizeof(ws->topk));
     CK(cudaMemsetAsync(gs + tpow_fast::kQpBar, 0, 9u * 512u, st));
+#if TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+    {
+        constexpr size_t kMatrix = 4096ull * 4096ull;
+        int8_t* columns = S.layers[2].w;
+        uint16_t* ones  = S.row_popc + 4u * 4096u;
+        uint8_t* costs  = S.dist + 4ull * kMatrix;
+        CK(cudaEventRecord(S.input_ready, st));
+        CK(cudaStreamWaitEvent(S.side_mid, S.input_ready, 0));
+        tpow_parc4::column_rows<<<dim3(128, 3), 256, 0, S.side_mid>>>(S.raw_w + kMatrix, columns, ones);
+        CK(cudaGetLastError());
+        tpow_parc4::bmma_dist_128x128_and_4096<<<dim3(528, 3), 256, tpow_parc4::kBmma128AndSmem, S.side_mid>>>(columns, costs, ones);
+        CK(cudaGetLastError());
+        CK(cudaEventRecord(S.mid_done, S.side_mid));
+    }
+#endif
     tpow_fast::quadpack_kernel<26, 40><<<dim3(26, 5), 512, sizeof(tpow_fast::QpShared<26>), st>>>(
         S.dist, S.dist_w0, gs, ws->q_verts, S.w0_pc4_ws->q_verts, ws->q_pi, ws->q_used, ws->ch_first, ws->pot, S.perm, nullptr);
     CK(cudaGetLastError());
@@ -8952,6 +8967,31 @@ int make_model_back_fast(cudaStream_t st) {
         S.dist, gs, ws->q_verts, ws->q_pi, ws->pot, ws->ch_first, S.perm, nullptr);
     CK(cudaGetLastError());
     CK(cudaStreamWaitEvent(st, S.fp_p0, 0));
+#if TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+    {
+        constexpr size_t kMatrix = 4096ull * 4096ull;
+        const uint8_t* costs = S.dist + 4ull * kMatrix;
+        CK(cudaStreamWaitEvent(st, S.mid_done, 0));
+        for (unsigned pass = 0u; pass < 8u; ++pass) {
+            for (unsigned color = 0u; color < 2u; ++color) {
+                tpow_parc4::joint_exchange<<<dim3(32, 3), 256, 0, st>>>(S.dist, costs, S.perm, color, pass);
+                CK(cudaGetLastError());
+            }
+        }
+#if TPOW_WIRE4_PASSES > 0
+        constexpr unsigned kWireLayers = TPOW_WIRE4_W4 ? 4u : 3u;
+        for (unsigned pass = 0u; pass < unsigned(TPOW_WIRE4_PASSES); ++pass) {
+            for (unsigned color = 0u; color < 4u; ++color) {
+                tpow_parc4::refine_wire_4color_kernel<
+                    unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
+                    unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>
+                    <<<dim3(32, kWireLayers), 256, 0, st>>>(S.dist, costs, S.perm, color);
+                CK(cudaGetLastError());
+            }
+        }
+#endif
+    }
+#endif
     TPOW_REPACK_KERNEL<<<dim3(TPOW_REPACK_BLOCKS, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, S.perm_w0,
         S.layers[1].w, S.layers[2].w, S.layers[3].w, S.layers[4].w,
@@ -11030,7 +11070,7 @@ void discover_ugpu_cluster_map() {
 // card is idle, so it cools. The set-up that follows usually takes about 0.7 s, so READY should come about 27.2 s
 // after the start, inside the track's 30 s init limit. One constant, the same in every worker: it does not depend
 // on the seed, the units, the trial, the clock, the card or anything read from the machine.
-constexpr int kInitSleepMs = 26500;
+constexpr int kInitSleepMs = 28500;
 
 extern "C" int tpow_init(const tpow_params_t* params) {
     std::this_thread::sleep_for(std::chrono::milliseconds(kInitSleepMs));
