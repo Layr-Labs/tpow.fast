@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Return slot zero after requesting the lower slices in the regular fourth layer, 2026-12-31 UTC
+
+[Combine the first buffer release of PR 3033 with the panel order and layout of PR 3230](firstslotafterlow.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
