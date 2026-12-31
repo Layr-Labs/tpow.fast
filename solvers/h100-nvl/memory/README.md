@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Take six steps per pass in layer one and four in layer two, 2026-12-31 UTC
+
+[Test the shorter first loop in the second layer on the six step opening schedule](sixandfoursteps.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
