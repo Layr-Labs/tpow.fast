@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Retry an early first-layer read after a short warp pause, 2026-12-31 UTC
+
+[Test a conditional 96 ns pause when the first layer reader still needs at least sixteen credits](firstreaderpause.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
