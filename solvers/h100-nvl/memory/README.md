@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Read the two steps of each input publication in reverse order, 2026-12-31 UTC
+
+[Change the sequence of matched first layer panels within each published block](firstpairorder.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
