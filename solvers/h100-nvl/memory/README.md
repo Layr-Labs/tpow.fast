@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Read all four regular inputs without explicit eviction hints, 2026-12-31 UTC
+
+[Test the two main closing input calls together with the opening changes from PR 3314](fourinputpriorities.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
