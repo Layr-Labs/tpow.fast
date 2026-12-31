@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Send each prepared input half with one four KiB cluster copy, 2026-12-31 UTC
+
+[Keep the existing eight input slots and replace per-thread remote stores with one bulk transfer per block](sendwholehalf.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.

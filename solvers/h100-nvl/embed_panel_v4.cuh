@@ -358,7 +358,7 @@ embed_panel_v4_body(
         const unsigned off = q * 32u;
         const unsigned sw_off = off ^ ((off >> 3) & 48u);
         uint32_t rem_smem_base;
-        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_smem_base) : "r"(base + sw_off), "r"(col ^ 1));
+        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(rem_smem_base) : "r"(base + (OnlineChunks && __CUDACC_VER_MAJOR__ >= 13 ? unsigned(col) * 4096u : sw_off)), "r"(col ^ 1));
 #if TPOW_EMB_FASTPRG
         const FastPrgRegs fpr = make_fast_prg(*input);
 #endif
@@ -388,17 +388,36 @@ embed_panel_v4_body(
             const unsigned dst = slot * A + sw_off;
             *reinterpret_cast<uint4*>(smem + dst) = make_uint4(w[0], w[1], w[2], w[3]);
             *reinterpret_cast<uint4*>(smem + (dst ^ 16u)) = make_uint4(w[4], w[5], w[6], w[7]);
-            const uint32_t remote = rem_smem_base + slot * A;
-            const uint32_t rbar = rem_full_base + slot * 8;
-            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
-                         :: "r"(remote), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]), "r"(rbar) : "memory");
-            asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
-                         :: "r"(remote ^ 16u), "r"(w[4]), "r"(w[5]), "r"(w[6]), "r"(w[7]), "r"(rbar) : "memory");
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            asm volatile("barrier.sync 3, 128;" ::: "memory");
-            if (tid == 256) {
-                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
-                             :: "r"(full_bar + slot * 8) : "memory");
+            if constexpr (OnlineChunks && __CUDACC_VER_MAJOR__ >= 13) {
+                // Both groups must retire the old slot before either block can replace its half.
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                asm volatile("barrier.sync 3, 128;" ::: "memory");
+                if (tid == 256) {
+                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
+                                 :: "r"(full_bar + slot * 8) : "memory");
+                }
+                if (tid == 256) {
+                    const unsigned part = 0u;
+                    const uint32_t from = base + slot * A + unsigned(col) * 4096u + part;
+                    const uint32_t to = rem_smem_base + slot * A + part;
+                    const uint32_t peer = rem_full_base + slot * 8;
+                    asm volatile("cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
+                                 "[%0], [%1], 4096, [%2];"
+                                 :: "r"(to), "r"(from), "r"(peer) : "memory");
+                }
+            } else {
+                const uint32_t remote = rem_smem_base + slot * A;
+                const uint32_t rbar = rem_full_base + slot * 8;
+                asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+                             :: "r"(remote), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]), "r"(rbar) : "memory");
+                asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+                             :: "r"(remote ^ 16u), "r"(w[4]), "r"(w[5]), "r"(w[6]), "r"(w[7]), "r"(rbar) : "memory");
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                asm volatile("barrier.sync 3, 128;" ::: "memory");
+                if (tid == 256) {
+                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 4096;"
+                                 :: "r"(full_bar + slot * 8) : "memory");
+                }
             }
             if constexpr (OnlineChunks) {
                 if (prev.input) {
@@ -447,7 +466,7 @@ embed_panel_v4_body(
                     }
                 }
             };
-#if __CUDACC_VER_MAJOR__ < 13
+#if __CUDACC_VER_MAJOR__ < 12
             acquire_output();
 #endif
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
@@ -499,7 +518,7 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
-#if __CUDACC_VER_MAJOR__ >= 13
+#if __CUDACC_VER_MAJOR__ >= 12
                 // The shared input and weight are independent of the old
                 // global output. Join the writers only before the first store.
                 if constexpr (OnlineChunks) {
