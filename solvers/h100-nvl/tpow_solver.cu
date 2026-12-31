@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -104,7 +104,7 @@
 #define TPOW_L3_ZERO_PART (TPOW_JIT_ZERO ? 0 : 1)
 #endif
 #ifndef TPOW_WIRE4_PASSES
-#define TPOW_WIRE4_PASSES 2
+#define TPOW_WIRE4_PASSES 16
 #endif
 #ifndef TPOW_P0_K16_MATCH
 #define TPOW_P0_K16_MATCH 1
@@ -130,7 +130,7 @@
 // Activation layout, early line and large runs adapted from 0xChqrles PR 1380.
 // X3 lines of L3's regular tiles are formed before the slot wait.
 #ifndef TPOW_D4_K_WEIGHT
-#define TPOW_D4_K_WEIGHT 0
+#define TPOW_D4_K_WEIGHT 14
 #endif
 // The conversion at the end of a tile as a fixed list of parts, see turn_epilogue. The bias words of a quarter are read one quarter ahead: reads of shared memory queue behind
 // the two stores of a quarter, so a read directly in front of its use would wait for them. 0 = the order of epilogue().
@@ -502,11 +502,14 @@ static_assert(TPOW_NVL5D_L2P == 0 || TPOW_NVL5D_L2P == 64 || TPOW_NVL5D_L2P == 1
 #ifndef TPOW_W0_COL_W1
 #define TPOW_W0_COL_W1 1      // 1: P0 = KStep-OpenPath(D_col(W1)) (-302.4 bits/col W1 K+32, 0 N-loss, 0 ms setup on S.side); 0: W0-row fallback
 #endif
+#ifndef TPOW_P0_RING
+#define TPOW_P0_RING 1        // 1: closed 4-cycles + 32-ring K32 chaining on P0 (W1 columns) in fastperm
+#endif
 #ifndef TPOW_JOINT_K
-#define TPOW_JOINT_K 0        // 1: P1..P3 joint (row W_l + col W_{l+1}) K+32 exchange on W2..W4 (disjoint S.layers[2..4].w); 0: off
+#define TPOW_JOINT_K 1        // 1: P1..P3 joint (row W_l + col W_{l+1}) K16/K32/Wire4 optimization on W2..W4; 0: off
 #endif
 #ifndef TPOW_WIRE4_PASSES
-#define TPOW_WIRE4_PASSES 2   // 0: off (bit-identical to pr1647); >=1: 4-color physical-wire S_4 refinement passes before repack
+#define TPOW_WIRE4_PASSES 16  // 0: off; >=1: 4-color physical-wire local + paired-assignment passes before repack
 #endif
 #ifndef TPOW_WIRE4_K32
 #define TPOW_WIRE4_K32 16     // Complete K32 column weight (all 960/layer = 2,880 edges, recovering 416 missing edges)
@@ -947,7 +950,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -5552,7 +5555,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -8441,6 +8446,9 @@ struct State {
     uint32_t* raw_b = nullptr;       // 4 x 16 KiB scratch for canonical folded b1..b4
     uint8_t* dist = nullptr;         // clipped Hamming distance matrix
     uint16_t* perm = nullptr;        // 4 x 8 KiB P1..P4 permutations
+#if TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+    uint32_t* wire_cost = nullptr;   // 4 x 1024 memoized quartet costs for the paired wire4 refinement
+#endif
 #if TPOW_W0_PERM_ACTIVE
     int8_t* raw_w0 = nullptr;        // 256 KiB canonical W0
     uint32_t* raw_b0 = nullptr;      // 16 KiB canonical folded b0
@@ -8450,7 +8458,7 @@ struct State {
     cudaEvent_t w0_start = nullptr, w0_ready = nullptr, w1_raw_ready = nullptr, w0_perm_done = nullptr;
 #if TPOW_FASTPERM
     bool fastperm_ok = false;
-    alignas(128) CUtensorMap fp_rows{}; alignas(128) CUtensorMap fp_cols{};   // W1..W4 by rows, W1 by columns
+    alignas(128) CUtensorMap fp_rows{}; alignas(128) CUtensorMap fp_cols{}; alignas(128) CUtensorMap fp_cols3{}; // W1..W4 rows, W1 cols, W2..W4 cols
     cudaEvent_t fp_quads = nullptr, fp_p0 = nullptr;
 #endif
     uint16_t* col_popc_w1 = nullptr; // 4096 u16 column popcounts for W1^T
@@ -8617,6 +8625,20 @@ int launch_fast_dist(int first, unsigned count, cudaStream_t st, const uint32_t*
     attr[0].val.clusterDim.x = TPOW_FP_CL; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
     if (TPOW_FP_CL > 1) { cfg.attrs = attr; cfg.numAttrs = 1; }
     CK(cudaLaunchKernelEx(&cfg, tpow_fast::wgmma_dist_kernel<TPOW_FP_CL, TPOW_FP_NS>, in, ready, goal, first));
+    return 0;
+}
+int launch_fast_dist_cols3(cudaStream_t st) {
+    tpow_fast::DistIn in{};
+    in.map[0] = S.fp_cols3; in.map[1] = S.fp_cols3;
+    in.dist[0] = S.dist + 4ull * 4096u * 4096u; in.dist[1] = in.dist[0];
+    in.pop[0] = S.row_popc + 4u * 4096u; in.pop[1] = in.pop[0];
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(12, 16u * 3u); cfg.blockDim = dim3(384); cfg.dynamicSmemBytes = tpow_fast::kDSmem<TPOW_FP_NS>; cfg.stream = st;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = TPOW_FP_CL; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr; cfg.numAttrs = TPOW_FP_CL > 1 ? 1 : 0;
+    CK(cudaLaunchKernelEx(&cfg, tpow_fast::wgmma_dist_kernel<TPOW_FP_CL, TPOW_FP_NS>, in, static_cast<const uint32_t*>(nullptr), 0u, 1));
     return 0;
 }
 #endif
@@ -8932,16 +8954,72 @@ int make_model_front_bmma(const SeedWords& sw, cudaStream_t st) {
     return 0;
 }
 
+#if TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+// Each color is refreshed with a local S_4 pass, then moved by paired same-color row-set assignments.
+// The local pass memoizes the exact current quartet costs; every pair pass computes only the cross
+// placement deltas, prunes non-improving swaps, and updates the memoized costs in place.
+static int launch_wire4_refine(const uint8_t* dist, const uint8_t* col_dist,
+                               uint16_t* perm, uint32_t* cost_cache,
+                               unsigned layers, cudaStream_t st) {
+    constexpr unsigned kPasses = unsigned(TPOW_WIRE4_PASSES);
+    constexpr unsigned kRounds = (kPasses + 3u) / 4u;
+    constexpr unsigned kMasks[16] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+                                     3u, 6u, 12u, 24u, 48u, 96u, 192u, 129u};
+    for (unsigned round = 0u; round < kRounds; ++round) {
+        for (unsigned color = 0u; color < 4u; ++color) {
+            tpow_parc4::refine_wire_4color_kernel<
+                unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
+                unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>
+                <<<dim3(32, layers), 256, 0, st>>>(dist, col_dist, perm, color, cost_cache);
+            CK(cudaGetLastError());
+            for (unsigned pair = 0u; pair < 3u && round * 4u + pair + 1u < kPasses; ++pair) {
+                const unsigned step = round * 3u + pair;
+                const unsigned mask = kMasks[(step + color * 3u) & 15u];
+                tpow_parc4::refine_wire_pair_kernel<
+                    unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
+                    unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>
+                    <<<dim3(32, layers), 256, 0, st>>>(dist, col_dist, perm, cost_cache, color, mask);
+                CK(cudaGetLastError());
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 #if TPOW_FASTPERM
 // Quads of W1..W4 and P0 together, then the chains next to the rungs of P0 and the layout of W0, then all four weights at once.
 int make_model_back_fast(cudaStream_t st) {
     auto* ws = S.pc4_ws;
     uint8_t* gs = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(ws->topk) + 127u) & ~uintptr_t(127));
     static_assert(tpow_fast::kQpScratch + 128u <= sizeof(ws->topk));
-    CK(cudaMemsetAsync(gs + tpow_fast::kQpBar, 0, 9u * 512u, st));
-    tpow_fast::quadpack_kernel<26, 40><<<dim3(26, 5), 512, sizeof(tpow_fast::QpShared<26>), st>>>(
-        S.dist, S.dist_w0, gs, ws->q_verts, S.w0_pc4_ws->q_verts, ws->q_pi, ws->q_used, ws->ch_first, ws->pot, S.perm, nullptr);
+    const uint8_t* col_dist = nullptr;
+#if TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+    {
+        constexpr size_t kMatrix = 4096ull * 4096ull;
+        tpow_fast::column_rows_kernel<<<dim3(128, 3), 256, 0, st>>>(S.raw_w + kMatrix, S.layers[2].w, S.row_popc + 4u * 4096u);
+        CK(cudaGetLastError());
+        if (launch_fast_dist_cols3(st)) return -1;
+        col_dist = S.dist + 4ull * kMatrix;
+    }
+#endif
+    CK(cudaMemsetAsync(gs + tpow_fast::kQpBar, 0, 10u * 512u, st));
+    tpow_fast::quadpack_kernel<26, 40, false, 14, (TPOW_P0_RING != 0)><<<dim3(26, 5), 512, sizeof(tpow_fast::QpShared<26>), st>>>(
+        S.dist, S.dist_w0, gs, ws->q_verts, S.w0_pc4_ws->q_verts, ws->q_pi, ws->q_used, ws->ch_first, ws->pot, S.perm, nullptr, col_dist,
+        S.w0_pc4_ws->ch_first, S.perm_w0);
     CK(cudaGetLastError());
+#if TPOW_P0_RING
+    tpow_fast::ring_kernel<<<dim3(32, 4), 512, sizeof(tpow_fast::RingShared), st>>>(
+        S.dist, gs, ws->q_verts, ws->q_pi, ws->pot, ws->ch_first, S.perm, nullptr, col_dist);
+    CK(cudaGetLastError());
+    CK(cudaEventRecord(S.fp_quads, st));
+    CK(cudaStreamWaitEvent(S.side, S.fp_quads, 0));
+    tpow_fast::ring_p0_kernel<<<32, 512, sizeof(tpow_fast::P0RingShared), S.side>>>(
+        S.dist_w0, gs, S.w0_pc4_ws->q_verts, S.w0_pc4_ws->ch_first, S.perm_w0);
+    w0_apply_perm_kernel<<<16, 256, 0, S.side>>>(S.raw_w0, S.raw_b0, S.perm_w0, S.layers[0].w, S.layers[0].b);
+    CK(cudaGetLastError());
+    CK(cudaEventRecord(S.fp_p0, S.side));
+#else
     CK(cudaEventRecord(S.fp_quads, st));
     CK(cudaStreamWaitEvent(S.side, S.fp_quads, 0));
     tpow_parc4::p0_rungs_direct_kernel<<<4, 256, 0, S.side>>>(S.w0_pc4_ws->q_verts, S.perm_w0);
@@ -8949,8 +9027,13 @@ int make_model_back_fast(cudaStream_t st) {
     CK(cudaGetLastError());
     CK(cudaEventRecord(S.fp_p0, S.side));
     tpow_fast::ring_kernel<<<dim3(32, 4), 512, sizeof(tpow_fast::RingShared), st>>>(
-        S.dist, gs, ws->q_verts, ws->q_pi, ws->pot, ws->ch_first, S.perm, nullptr);
+        S.dist, gs, ws->q_verts, ws->q_pi, ws->pot, ws->ch_first, S.perm, nullptr, col_dist);
     CK(cudaGetLastError());
+#endif
+#if TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+    if (launch_wire4_refine(S.dist, col_dist, S.perm, S.wire_cost,
+                            TPOW_WIRE4_W4 ? 4u : 3u, st)) return -1;
+#endif
     CK(cudaStreamWaitEvent(st, S.fp_p0, 0));
     TPOW_REPACK_KERNEL<<<dim3(TPOW_REPACK_BLOCKS, 4), 256, 0, st>>>(
         S.raw_w, S.raw_b, S.perm, S.perm_w0,
@@ -8989,19 +9072,24 @@ bool encode_fast_map(CUtensorMap* out, const void* p, uint64_t rows) {
         CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 int init_fastperm() {
-    int sm = 0, qp = 0, ch = 0;
+    int sm = 0, qp = 0, ch = 0, p0_ch = 0;
     CK(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, 0));
     CK(cudaEventCreateWithFlags(&S.fp_quads, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&S.fp_p0, cudaEventDisableTiming));
     using Quad = tpow_fast::QpShared<26>;
     const bool attr = cudaFuncSetAttribute((tpow_fast::wgmma_dist_kernel<TPOW_FP_CL, TPOW_FP_NS>), cudaFuncAttributeMaxDynamicSharedMemorySize, tpow_fast::kDSmem<TPOW_FP_NS>) == cudaSuccess &&
-        cudaFuncSetAttribute((tpow_fast::quadpack_kernel<26, 40>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Quad))) == cudaSuccess &&
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&qp, (tpow_fast::quadpack_kernel<26, 40>), 512, sizeof(Quad)) == cudaSuccess &&
+        cudaFuncSetAttribute((tpow_fast::quadpack_kernel<26, 40, false, 14, (TPOW_P0_RING != 0)>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Quad))) == cudaSuccess &&
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&qp, (tpow_fast::quadpack_kernel<26, 40, false, 14, (TPOW_P0_RING != 0)>), 512, sizeof(Quad)) == cudaSuccess &&
         cudaFuncSetAttribute(tpow_fast::ring_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(tpow_fast::RingShared))) == cudaSuccess &&
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ch, tpow_fast::ring_kernel, 512, sizeof(tpow_fast::RingShared)) == cudaSuccess;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ch, tpow_fast::ring_kernel, 512, sizeof(tpow_fast::RingShared)) == cudaSuccess &&
+        cudaFuncSetAttribute(tpow_fast::ring_p0_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(tpow_fast::P0RingShared))) == cudaSuccess &&
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&p0_ch, tpow_fast::ring_p0_kernel, 512, sizeof(tpow_fast::P0RingShared)) == cudaSuccess;
     if (!attr) (void)cudaGetLastError();
     // Both kernels wait for each other's blocks, so all of them must fit at once.
-    S.fastperm_ok = attr && qp * sm >= 130 && ch * sm >= 128 && encode_fast_map(&S.fp_rows, S.raw_w, 4u * 4096u) && encode_fast_map(&S.fp_cols, S.layers[1].w, 4096u);
+    S.fastperm_ok = attr && qp * sm >= 130 && ch * sm >= 128 && (!TPOW_P0_RING || p0_ch * sm >= 32) &&
+        encode_fast_map(&S.fp_rows, S.raw_w, 4u * 4096u) &&
+        encode_fast_map(&S.fp_cols, S.layers[1].w, 4096u) &&
+        encode_fast_map(&S.fp_cols3, S.layers[2].w, 3u * 4096u);
     return 0;
 }
 #endif
@@ -9132,17 +9220,8 @@ int make_model_back_perm_direct(cudaStream_t st) {
     if (S.par32_one_ok) {
         constexpr size_t kMatrix = 4096ull * 4096ull;
         const uint8_t* col_costs = S.dist + 4ull * kMatrix;
-        constexpr unsigned kWireLayers = TPOW_WIRE4_W4 ? 4u : 3u;
-        for (unsigned pass = 0u; pass < unsigned(TPOW_WIRE4_PASSES); ++pass) {
-            for (unsigned color = 0u; color < 4u; ++color) {
-                tpow_parc4::refine_wire_4color_kernel<
-                    unsigned(TPOW_WIRE4_K32), unsigned(TPOW_WIRE4_K16),
-                    unsigned(TPOW_WIRE4_K8),  unsigned(TPOW_WIRE4_K4)>
-                    <<<dim3(32, kWireLayers), 256, 0, st>>>(
-                        S.dist, col_costs, S.perm, color);
-                CK(cudaGetLastError());
-            }
-        }
+        if (launch_wire4_refine(S.dist, col_costs, S.perm, S.wire_cost,
+                                TPOW_WIRE4_W4 ? 4u : 3u, st)) return -1;
     }
 #endif
     // Repack W4..W2 + W5 inside perm_graph while S.side drains P0!
@@ -10504,9 +10583,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            unsigned* p0 = odd ? a : b;
+            unsigned* p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10545,9 +10628,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        unsigned* p0 = odd ? a : b;
+        unsigned* p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -11093,6 +11180,9 @@ extern "C" int tpow_init(const tpow_params_t* params) {
     CK(cudaMalloc(&S.dist, size_t(16) * 1024 * 1024 * sizeof(uint8_t)));
 #endif
     CK(cudaMalloc(&S.perm,  size_t(4) * 4096 * sizeof(uint16_t)));
+#if TPOW_WIRE4_PASSES > 0 && TPOW_JOINT_K && TPOW_PAR32_PARC4_ACTIVE
+    CK(cudaMalloc(&S.wire_cost, size_t(4) * 1024u * sizeof(uint32_t)));
+#endif
 #if TPOW_W0_PERM_ACTIVE
     CK(cudaMalloc(&S.raw_w0, 4096u * 64u));
     CK(cudaMalloc(&S.raw_b0, 4096u * sizeof(uint32_t)));
@@ -11977,3 +12067,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel14 interleaved sequence marker: candidate second

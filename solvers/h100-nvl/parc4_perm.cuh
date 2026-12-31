@@ -3584,30 +3584,31 @@ __host__ __device__ constexpr unsigned wire_s4_idx(unsigned ori, unsigned pos) {
     return (0x00B4D8E4u >> ((pt << 3) + (k << 1))) & 3u;
 }
 
-template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
-__global__ void __launch_bounds__(256)
-refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
-                          const uint8_t* __restrict__ column_dist,
-                          uint16_t* __restrict__ perm,
-                          unsigned color) {
-    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
-                  "refine_wire_4color_kernel cost<<5 overflow guard");
-    const unsigned tid   = threadIdx.x;
-    const unsigned warp  = tid >> 5;
-    const unsigned lane  = tid & 31u;
-    const unsigned layer = blockIdx.y;
-    const unsigned idx   = blockIdx.x * 8u + warp; // 0..255
-    const unsigned q     = wire_color_quartet(idx, color);
+// Pack four row ids in the orientation selected by ori (ori == 0 keeps the order).
+__device__ __forceinline__ uint64_t wire_pack_oriented(uint64_t qv, unsigned ori) {
+    const unsigned wp = wire_s4_idx(ori, 0u) | (wire_s4_idx(ori, 1u) << 2) |
+                        (wire_s4_idx(ori, 2u) << 4) | (wire_s4_idx(ori, 3u) << 6);
+    const uint64_t nv0 = (qv >> (16u * (wp & 3u))) & 0xffffull;
+    const uint64_t nv1 = (qv >> (16u * ((wp >> 2) & 3u))) & 0xffffull;
+    const uint64_t nv2 = (qv >> (16u * ((wp >> 4) & 3u))) & 0xffffull;
+    const uint64_t nv3 = (qv >> (16u * ((wp >> 6) & 3u))) & 0xffffull;
+    return nv0 | (nv1 << 16) | (nv2 << 32) | (nv3 << 48);
+}
 
-    uint16_t* p = perm + size_t(layer) * 4096u;
-    const uint8_t* rows = dist + (size_t(layer) << 24);
-    const bool has_col  = (layer < 3u) && (column_dist != nullptr);
-    const uint8_t* cols = has_col ? (column_dist + (size_t(layer) << 24)) : nullptr;
-    (void)cols;
-
-    const uint64_t qv_self  = *reinterpret_cast<const uint64_t*>(p + q * 4u);
-    const unsigned left     = (q & ~63u) | ((q + 62u) & 63u);
-    const unsigned right    = (q & ~63u) | ((q + 2u) & 63u);
+// Exact cost and best S_4 orientation of row set qv placed at quartet position q.
+// Returns (cost << 5) | ori. All 32 lanes participate; only lane 0 needs the packed result.
+template<unsigned W_K32, unsigned W_K16, unsigned W_K8, unsigned W_K4>
+__device__ __forceinline__ uint32_t wire_eval_quartet(
+        const uint8_t* __restrict__ rows,
+        const uint8_t* __restrict__ cols,
+        bool has_col,
+        const uint16_t* __restrict__ p,
+        unsigned q,
+        uint64_t qv,
+        unsigned lane,
+        bool reverse) {
+    const unsigned left  = (q & ~63u) | ((q + 62u) & 63u);
+    const unsigned right = (q & ~63u) | ((q + 2u) & 63u);
     const uint64_t qv_left  = *reinterpret_cast<const uint64_t*>(p + left * 4u);
     const uint64_t qv_right = *reinterpret_cast<const uint64_t*>(p + right * 4u);
 
@@ -3615,7 +3616,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
     //    lanes 0..15 load (v[j], left[i]), lanes 16..31 load (v[j], right[i]).
     const unsigned j = (lane >> 2) & 3u;
     const unsigned i = lane & 3u;
-    const uint16_t vj = uint16_t(qv_self >> (16u * j));
+    const uint16_t vj = uint16_t(qv >> (16u * j));
     const size_t row_off = size_t(vj) * 4096u;
     const uint16_t nb_r = (lane < 16u)
         ? uint16_t(qv_left  >> (16u * i))
@@ -3631,21 +3632,25 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
     // 2. Parallel 32-lane load of complete K32 (all 960/layer), K8 (q^8), and K4 (q^4) column distances.
     if constexpr (W_K32 > 0u || W_K8 > 0u || W_K4 > 0u) {
         if (has_col) {
-            const size_t col_off = size_t(vj) * 4096u;
+            const size_t col_off = row_off;
             if constexpr (W_K32 > 0u) {
                 const unsigned same = q ^ 1u;
-                const bool reverse  = (layer == 2u);
                 const bool internal = (((q >> 4) ^ q) & 1u) != 0u;
                 const int delta     = (!internal && reverse) ? -49 : 15;
                 const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
                 const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
                 const uint64_t qv_same  = *reinterpret_cast<const uint64_t*>(p + same * 4u);
-                const uint64_t qv_other = valid ? *reinterpret_cast<const uint64_t*>(p + other * 4u) : 0ull;
+                const uint64_t qv_other = valid ? *reinterpret_cast<const uint64_t*>(p + other * 4u)
+                                                : *reinterpret_cast<const uint64_t*>(p + lap_seam(q, reverse, true) * 4u);
                 uint32_t d_k32 = 0u;
                 if (lane < 16u) {
                     d_k32 = __ldg(cols + col_off + uint16_t(qv_same >> (16u * i)));
-                } else if (valid) {
+                } else {
                     d_k32 = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
+                    if (!valid) {
+                        const uint64_t qv_down = *reinterpret_cast<const uint64_t*>(p + lap_seam(q, reverse, false) * 4u);
+                        d_k32 = (d_k32 + __ldg(cols + col_off + uint16_t(qv_down >> (16u * i)))) >> 1;
+                    }
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
                 my_link += W_K32 * (d_k32 + d_other);
@@ -3672,7 +3677,7 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
     // 3. Parallel load of the 6 intra-quartet row distances & 6 intra-quartet col (K16) distances.
     uint32_t raw_int = 0u;
     if (j < i) {
-        const uint16_t vb = uint16_t(qv_self >> (16u * i));
+        const uint16_t vb = uint16_t(qv >> (16u * i));
         if (lane < 16u) {
             raw_int = __ldg(rows + row_off + vb);
         } else {
@@ -3719,18 +3724,101 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
 
     const uint32_t cost = c_link + c_row_int + c_k16;
     const uint32_t key  = (lane < 24u) ? ((cost << 5) | lane) : 0xffffffffu;
-    const uint32_t best = __reduce_min_sync(0xffffffffu, key);
-    const unsigned win_ori = best & 31u;
+    return __reduce_min_sync(0xffffffffu, key);
+}
 
-    if (win_ori != 0u) {
-        const uint32_t wp = __shfl_sync(0xffffffffu, p0 | (p1 << 2) | (p2 << 4) | (p3 << 6), win_ori);
-        if (lane == 0u) {
-            const uint64_t nv0 = (qv_self >> (16u * (wp & 3u))) & 0xffffull;
-            const uint64_t nv1 = (qv_self >> (16u * ((wp >> 2) & 3u))) & 0xffffull;
-            const uint64_t nv2 = (qv_self >> (16u * ((wp >> 4) & 3u))) & 0xffffull;
-            const uint64_t nv3 = (qv_self >> (16u * ((wp >> 6) & 3u))) & 0xffffull;
-            *reinterpret_cast<uint64_t*>(p + q * 4u) =
-                nv0 | (nv1 << 16) | (nv2 << 32) | (nv3 << 48);
+// Single-quartet 4-color S_4 refinement. Also memoizes each quartet's exact current cost
+// in cost_cache[layer][q], which the paired pass below uses as the delta baseline.
+template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
+__global__ void __launch_bounds__(256)
+refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
+                          const uint8_t* __restrict__ column_dist,
+                          uint16_t* __restrict__ perm,
+                          unsigned color,
+                          uint32_t* __restrict__ cost_cache) {
+    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+                  "refine_wire_4color_kernel cost<<5 overflow guard");
+    const unsigned tid   = threadIdx.x;
+    const unsigned warp  = tid >> 5;
+    const unsigned lane  = tid & 31u;
+    const unsigned layer = blockIdx.y;
+    const unsigned idx   = blockIdx.x * 8u + warp; // 0..255
+    const unsigned q     = wire_color_quartet(idx, color);
+
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const bool has_col  = (layer < 3u) && (column_dist != nullptr);
+    const uint8_t* cols = has_col ? (column_dist + (size_t(layer) << 24)) : nullptr;
+    (void)cols;
+
+    const uint64_t qv_self = *reinterpret_cast<const uint64_t*>(p + q * 4u);
+    const uint32_t best = wire_eval_quartet<W_K32, W_K16, W_K8, W_K4>(
+        rows, cols, has_col, p, q, qv_self, lane, layer == 2u);
+    if (lane == 0u) {
+        const unsigned win_ori = best & 31u;
+        if (cost_cache != nullptr) cost_cache[size_t(layer) * 1024u + q] = best >> 5;
+        if (win_ori != 0u) *reinterpret_cast<uint64_t*>(p + q * 4u) = wire_pack_oriented(qv_self, win_ori);
+    }
+}
+
+// Paired-assignment refinement. Two disjoint same-color quartets (qa, qb) are paired by idx ^ mask.
+// Because same-color quartets share no scored edge, their costs are independent and a row-set swap
+// changes only the two destinations. Each warp evaluates its own row set at the partner's position;
+// the cached current costs give the exact delta, so non-improving swaps are pruned without writes.
+// One warp per side keeps the two warps of a pair in the same block for the shared exchange and barrier.
+template<unsigned W_K32 = 16u, unsigned W_K16 = 16u, unsigned W_K8 = 4u, unsigned W_K4 = 2u>
+__global__ void __launch_bounds__(256)
+refine_wire_pair_kernel(const uint8_t* __restrict__ dist,
+                        const uint8_t* __restrict__ column_dist,
+                        uint16_t* __restrict__ perm,
+                        uint32_t* __restrict__ cost_cache,
+                        unsigned color,
+                        unsigned mask) {
+    static_assert((236u + 8u * W_K32 + 2u * W_K16 + 4u * W_K8 + 4u * W_K4) * 255u < (1u << 27),
+                  "refine_wire_pair_kernel cost<<5 overflow guard");
+    __shared__ uint32_t s_cost[4][2];
+    __shared__ uint64_t s_pack[4][2];
+    const unsigned tid   = threadIdx.x;
+    const unsigned warp  = tid >> 5;
+    const unsigned lane  = tid & 31u;
+    const unsigned layer = blockIdx.y;
+    const unsigned pair_local = warp >> 1;          // 0..3 within a block
+    const unsigned side  = warp & 1u;               // 0: qa row set, 1: qb row set
+    const unsigned pid   = blockIdx.x * 4u + pair_local; // 0..127
+    const unsigned hb    = 31u - __clz(mask);       // highest set bit of the 8-bit mask
+    const unsigned low_mask = (1u << hb) - 1u;
+    const unsigned idx_a = (pid & low_mask) | ((pid & ~low_mask) << 1);
+    const unsigned idx_b = idx_a ^ mask;
+    const unsigned qa    = wire_color_quartet(idx_a, color);
+    const unsigned qb    = wire_color_quartet(idx_b, color);
+    const unsigned q_own   = (side == 0u) ? qa : qb;
+    const unsigned q_other = (side == 0u) ? qb : qa;
+
+    uint16_t* p = perm + size_t(layer) * 4096u;
+    const uint8_t* rows = dist + (size_t(layer) << 24);
+    const bool has_col  = (layer < 3u) && (column_dist != nullptr);
+    const uint8_t* cols = has_col ? (column_dist + (size_t(layer) << 24)) : nullptr;
+    (void)cols;
+
+    const uint64_t qv_own = *reinterpret_cast<const uint64_t*>(p + q_own * 4u);
+    const uint32_t best = wire_eval_quartet<W_K32, W_K16, W_K8, W_K4>(
+        rows, cols, has_col, p, q_other, qv_own, lane, layer == 2u);
+    if (lane == 0u) {
+        s_cost[pair_local][side] = best >> 5;
+        s_pack[pair_local][side] = wire_pack_oriented(qv_own, best & 31u);
+    }
+    __syncthreads();
+    if (side == 0u && lane == 0u) {
+        uint32_t* cache = cost_cache + size_t(layer) * 1024u;
+        const uint32_t ca = s_cost[pair_local][0]; // A at qb
+        const uint32_t cb = s_cost[pair_local][1]; // B at qa
+        const uint32_t keep = cache[qa] + cache[qb];
+        const uint32_t swap = ca + cb;
+        if (swap < keep) {
+            *reinterpret_cast<uint64_t*>(p + qb * 4u) = s_pack[pair_local][0];
+            *reinterpret_cast<uint64_t*>(p + qa * 4u) = s_pack[pair_local][1];
+            cache[qa] = cb;
+            cache[qb] = ca;
         }
     }
 }
