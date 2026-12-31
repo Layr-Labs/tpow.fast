@@ -1,5 +1,15 @@
 # H100 NVL: solver notes
 
+See [opt_20261230.md](opt_20261230.md) for the 2026-12-30 seven-step
+optimization sweep: H100 ABBA protocol (blocked here), ptxas profile,
+Phase 1 toggle branches, BACK_NVL5D, the 4-WG/setmaxnreg C7602 blocker,
+joint-K/Wire4/P0-ring math, setup overlap, and integration candidates.
+See [next_steps_20261231.md](next_steps_20261231.md) for the 2026-12-31
+follow-up: H100 ABBA/smoke/profile scripts, candidate isolation on base
+`5a55383c`, the p5 launch-completion wait fix, and the 384-thread/Y2
+evaluation. The reproducible H100 harness scripts are in
+[abba_h100.md](abba_h100.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.

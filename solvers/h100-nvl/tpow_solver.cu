@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -655,19 +655,19 @@ __device__ __forceinline__ unsigned y1_tail(unsigned rq, unsigned visit, unsigne
 #endif
 #if TPOW_UA_HEAD_RING
 // 8 strips x 48 units x 2048 B = 768 KiB packed into 192 uGPU_A-homed 4 KiB blocks of one 2 MiB page.
-// Free parity-invariant bits {16, 18, 20} hold strip & 7; bits {13, 14, 15, 17, 19} hold blk = rq*6 + (unit12>>1) in 0..23;
+// Free parity-invariant bits {16,14,20} hold strip & 7; bits {13,18,15,17,19} hold blk = rq*6 + (unit12>>1) in 0..23;
 // bit 12 closes the 0x0ab000 parity to uGPU_A; bit 11 holds unit12 & 1; bits 0..10 hold the 2048 B unit.
 __constant__ int8_t* c_head_ring;
 __constant__ unsigned c_head_ring_par;
 __constant__ uint64_t c_head_slot_base[8];
 __constant__ uint32_t c_head_warp_off[48];
 __device__ __forceinline__ unsigned head_ring_blk_byte(unsigned blk) {
-    const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
+    const unsigned off = ((blk & 1u) << 13) | ((blk & 2u) << 17) | ((blk & 4u) << 13) | ((blk & 8u) << 14) | ((blk & 16u) << 15);
     const unsigned par = (unsigned(__popc(off & 0x0aa000u)) ^ c_head_ring_par) & 1u;
     return off | (par << 12);
 }
 __host__ __device__ __forceinline__ unsigned head_ring_slot_byte(unsigned slot) {
-    return ((slot & 1u) << 16) | ((slot & 2u) << 17) | ((slot & 4u) << 18);
+    return ((slot & 1u) << 16) | ((slot & 2u) << 13) | ((slot & 4u) << 18);
 }
 __device__ __forceinline__ uint4* head_ring_vec_ptr(unsigned slot, unsigned rq, unsigned unit12, unsigned f) {
     const unsigned blk = rq * 6u + (unit12 >> 1);
@@ -947,7 +947,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -3095,8 +3095,8 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     uint32_t* dst;
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
     if constexpr (Routed) {
-        // c_head_slot_base[head_slot] is 2 MiB-aligned + slot bits {16,18,20}; head_warp_off holds
-        // bits {11..15,17,19}; lane<<3 holds bits {3..7}. All three are disjoint and < 2 MiB (no 64b carry).
+        // c_head_slot_base[head_slot] is 2 MiB-aligned + slot bits {16,14,20}; head_warp_off holds
+        // bits {11,12,13,18,15,17,19}; lane<<3 holds bits {3..7}. All three are disjoint and < 2 MiB (no 64b carry).
         dst = reinterpret_cast<uint32_t*>(c_head_slot_base[head_slot] + (head_warp_off | (unsigned(lane) << 3)));
     } else
 #endif
@@ -5552,7 +5552,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -10504,9 +10506,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            unsigned* p0 = odd ? a : b;
+            unsigned* p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10545,9 +10551,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        unsigned* p0 = odd ? a : b;
+        unsigned* p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -10943,7 +10953,7 @@ void discover_ugpu_cluster_map() {
                     for (unsigned rq = 0; rq < 4u; ++rq) {
                         for (unsigned w = 0; w < 12u; ++w) {
                             const unsigned blk = rq * 6u + (w >> 1);
-                            const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
+                            const unsigned off = ((blk & 1u) << 13) | ((blk & 2u) << 17) | ((blk & 4u) << 13) | ((blk & 8u) << 14) | ((blk & 16u) << 15);
                             const unsigned par = (unsigned(__builtin_popcount(off & 0x0aa000u)) ^ head_ring_par) & 1u;
                             h_warp_off[rq * 12u + w] = off | (par << 12) | ((w & 1u) << 11);
                         }
@@ -11977,3 +11987,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel14 interleaved sequence marker: candidate second
