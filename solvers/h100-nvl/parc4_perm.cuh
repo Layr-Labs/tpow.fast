@@ -3640,12 +3640,17 @@ refine_wire_4color_kernel(const uint8_t* __restrict__ dist,
                 const unsigned other = (q + ((q & 1u) ? delta : -delta)) & 1023u;
                 const bool valid = internal || ((q >> 5) & 3u) != (((q & 1u) ^ unsigned(reverse)) ? 3u : 0u);
                 const uint64_t qv_same  = *reinterpret_cast<const uint64_t*>(p + same * 4u);
-                const uint64_t qv_other = valid ? *reinterpret_cast<const uint64_t*>(p + other * 4u) : 0ull;
+                const uint64_t qv_other = valid ? *reinterpret_cast<const uint64_t*>(p + other * 4u)
+                                                : *reinterpret_cast<const uint64_t*>(p + lap_seam(q, reverse, true) * 4u);
                 uint32_t d_k32 = 0u;
                 if (lane < 16u) {
                     d_k32 = __ldg(cols + col_off + uint16_t(qv_same >> (16u * i)));
-                } else if (valid) {
+                } else {
                     d_k32 = __ldg(cols + col_off + uint16_t(qv_other >> (16u * i)));
+                    if (!valid) {
+                        const uint64_t qv_down = *reinterpret_cast<const uint64_t*>(p + lap_seam(q, reverse, false) * 4u);
+                        d_k32 = (d_k32 + __ldg(cols + col_off + uint16_t(qv_down >> (16u * i)))) >> 1;
+                    }
                 }
                 const uint32_t d_other = __shfl_xor_sync(0xffffffffu, d_k32, 16);
                 my_link += W_K32 * (d_k32 + d_other);
