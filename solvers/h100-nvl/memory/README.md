@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Assign the upper count and the following phase check to warp seven, 2026-12-31 UTC
+
+[Use warp seven after the first visit for the upper panel and the following phase check in PR 3230](countseven.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
