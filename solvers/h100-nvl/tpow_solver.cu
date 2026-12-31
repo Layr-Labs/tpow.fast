@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -884,7 +884,7 @@ __device__ __forceinline__ void reduce_digest(DeferredDigest& prev, unsigned run
 #define TPOW_LATE_JOIN 1      // 1: defer final VNNI join until L4+head of pre-final bundle starts (+39 ms VNNI runtime, CPUmax <= 1.980)
 #endif
 #ifndef TPOW_PARC4
-#define TPOW_PARC4 2          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
+#define TPOW_PARC4 3          // 0: off; 1: G=2048 Dual-ParC4+Par16D4; 2: G=4096 BMMA128+Dual-ParC4(SYM)+Par32D4; 3: G=4096 FULL
 #endif
 #ifndef TPOW_PAR32_MODE
 #define TPOW_PAR32_MODE 3     // 0: multi-launch Dual-ParC4; 1: persistent Par32-JG668; 2: pooled beam; 3: persistent 1-launch Dual-ParC4 (K8 rank sum <= 10, R11, ref4+7) + Par32-D4 (35,31,34,24,11,3)
@@ -947,7 +947,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -2627,7 +2627,7 @@ __device__ __forceinline__ void load_x_home(const CUtensorMap* map, unsigned lin
 }
 
 #ifndef TPOW_X3_BURST4
-#define TPOW_X3_BURST4 1     // X3 of a strip leaves HBM in four bursts instead of sixteen stages: at stages 0, 4, 8, 12 each 4x4 cluster of layer 3 also fetches its block of one of the next three stages into L2
+#define TPOW_X3_BURST4 1
 #endif
 #if TPOW_X3_BURST4
 // Those blocks lie at the present line xor 0x60, 0x120, 0x140 (clusters 4, 5, 6), in even and in odd strips, as long as the L2 halves follow this map.
@@ -5201,7 +5201,11 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                     x_row_t = rq;
                 }
                 const Tile tile = {x_row_t, col_t, 0u, bank_t, lb_t, rw_t, rx_t, true};
-                const auto tx = transfer<false>(tile, it, t);
+                auto tx = transfer<false>(tile, it, t);
+#if TPOW_X3_BURST4
+                constexpr bool kDemandBurst = kRouted && SwapAB && __CUDACC_VER_MAJOR__ >= 13;
+                if constexpr (kDemandBurst) tx.panel ^= 2u * (1u + (fc >> 2u));
+#endif
                 const unsigned col = col_t * 256u, s = t % kStages, dst = base + kX0At + s * kStageStride, bar = ready + 8 * s;
                 // Regular tiles: form the X line before the wait for the free slot, not between the wait and the loads.
                 unsigned x_line_pre = 0u;
@@ -5267,7 +5271,7 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                                     kRouted ? x_mask_route : uint16_t(kRowMask << r_c), pol_ef);
 #if TPOW_X3_BURST4
                         // The cluster's number comes from fc behind a barrier.
-                        if constexpr (kRouted) { unsigned lc = 4u + (fc >> 2); asm volatile("" : "+r"(lc)); burst_x3(x_pages, t, lc, x_line_pre); }
+                        if constexpr (kRouted && !kDemandBurst) { unsigned lc = 4u + (fc >> 2); asm volatile("" : "+r"(lc)); burst_x3(x_pages, t, lc, x_line_pre); }
 #endif
                     }
                 }
@@ -11977,3 +11981,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel18 interleaved sequence marker: candidate first
