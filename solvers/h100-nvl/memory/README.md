@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Read the two closing matrices in rows of 128 words, 2026-12-31 UTC
+
+[Separate the 1 KiB transfer rows of PR 3297 from the other schedule changes](closingwordcount.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
