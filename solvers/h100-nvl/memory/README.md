@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Bracket both page loads with clock reads in the two setup probes, 2026-12-31 UTC
+
+[Choose the two page pointers before measuring the loads while retaining the PR 3230 projection layout](probeclockorder.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
