@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Send the two lower input slices from warp five at the end of step zero, 2026-12-31 UTC
+
+[Launch both fourth layer transfers from group one on CUDA 13 while keeping the row votes and the observation of the previous phase](lowerrequestendzero.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
