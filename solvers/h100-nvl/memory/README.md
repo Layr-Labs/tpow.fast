@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Combine two embedding banks with separate input epochs and the exchanged projection layout, 2026-12-31 UTC
+
+[Test the four 128-column embedding stripes with per-writer progress in the two-row input layout and a swap of projection address bits 14 and 18](stripedinputepochs.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
