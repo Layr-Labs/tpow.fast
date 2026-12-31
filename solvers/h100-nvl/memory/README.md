@@ -1,5 +1,203 @@
 # H100 NVL: solver notes
 
+## 2026-12-31 — analytic offset, exact octets and complemented L4
+
+Base `dab8f6cf` (unchanged 1326.158 solver). Offline screens only, no
+Yukon trial, no new official TOPS, peak, spread, SM clock, watts or CPU
+telemetry. RTX 5090 / 620.73.04 / CUDA 13.4.92 is not the H100 NVL.
+Commands below use `S=solvers/h100-nvl` in the respective worktrees.
+
+* `exp/math5-a` (`01be6302`): `python3 $S/memory/offset_expectation.py`
+  (NumPy 2 and SciPy). For independent uniform signed bytes, convolve the
+  65536 product outcomes into K32 increments and sum all prefix laws in
+  Fourier space. Low 23 bits repeat over 4194304 start residues. Ignoring
+  nonnegative higher-bit costs gives a lower bound; Bernstein bounds the
+  omitted cost for a specific offset. Baseline 0x2a8000 vs 0x555c66:
+  8.69256308 vs 8.69216496 low-bit transitions per update; even the model's
+  best constant saves at most ~0.00459% of those transitions (numerical
+  FFT, not an interval proof). Independent enumeration on small walks and
+  32 paired random streams passed, including full folded bias words.
+  Paired delta -0.001013 +/- 0.002476 SE. No GEMM, byte or launch savings;
+  do not sweep constants on Yukon.
+* `exp/math5-b` (`aa5d22dc`): reuse the quad auction and ring matching. Pair
+  neighboring quads, holding the outer links fixed. Two colors prevent
+  in-place neighbor races. Exact 40320 layouts per octet, not a globally
+  optimal matching. Two setup launches, 82575360 candidates, 524288
+  requested distance bytes per round; no model MACs removed. A shuffled
+  baseline overstated the gain (~9.25%). Replaying the real four hidden
+  auctions with per-CTA quadpack scratch in global memory on sm_120,
+  round one improved weighted distance by 0.0054/0.0070/0.0108% for
+  random seeds 71/73/79, respectively, at 0.612/0.615/0.613 ms. Checks:
+  layer 0 CPU exhaustive oracle after each color; bijections for all four
+  layers and non-increasing aggregate objective for two rounds. The
+  scratch replay needs 16-byte table alignment for vector loads. No
+  evidence of net speedup. Do not treat proxy deltas as power savings.
+  Both host KATs and sm_90a build passed; octet/L12/L34 registers
+  40/167/168, zero stack/local and no LDL/STL in the Hopper binary.
+  The RTX-only replay of quadpack spilled with global scratch; its runtime
+  is not included in the octet timings.
+
+```bash
+nvcc -std=c++17 -O3 -arch=sm_120 -I$S $S/memory/test_ring_pair8.cu -o /tmp/math5-ring
+for i in 71 73 79; do /tmp/math5-ring "$i"; done
+tools/run-host-test.sh $S tests/vectors/tpow-v1.json 2
+tools/run-host-test.sh $S tests/vectors/tpow-tiny.json 8
+TPOW_BUILD_SANDBOX=off tools/build-solver.sh $S sm_90a /tmp/math5-b.bin
+cuobjdump -res-usage /tmp/math5-b.bin
+cuobjdump -sass /tmp/math5-b.bin
+```
+
+* `exp/math5-c` (`417f3a09`): `g++ -std=c++17 -O2 -Wall -Wextra -Werror
+  $S/memory/verify_l4_complement.cpp -o /tmp/math5-sign && /tmp/math5-sign`;
+  also passed with `-fsanitize=address,undefined`. Complement the entire
+  folded word with -K and complemented folded bias. Negate selected W5
+  columns, subtract their original sum from each output bias. Reject a
+  group if any weight is -128. All 65536 byte pairs checked; 505856 head
+  comparisons including edge cases, zero failures. A two-state chain DP
+  selects flips using only W5 horizontal and vertical Hamming edges.
+  For individual columns, W5 transitions -2.4864%, L4 output -0.0119%;
+  in groups of eight, -0.2159% and +0.0020%. These are logical adjacency
+  metrics, not physical wires. No fewer GEMM operations, up to 4096
+  multiplier selections per row and 512 B for the packed flags per model.
+  Verified offline only; no production sign change or combined submission.
+
+## 2026-12-31 — six independent structural screens, no ranked run
+
+Base `bc45e344` (same solver as `5a55383c`, historical H100 NVL result
+1326.158 TOPS, rejected, not a new measurement). Target 1330.652 requires
+about 23.1 ms off 6831.747 ms. No local Hopper. RTX 5090, driver 620.73.04,
+CUDA 13.4.92. No new official TOPS, peak %, spread, clock, power or CPU
+measurements. All branches below are experimental, **not merged**. Traffic
+counts describe requests or capacity bounds, not measured HBM savings.
+None reduces the required model MAC count.
+
+* `exp/nvl4-y2` 2a1ee33f: reverse packed, raw and supplemental Y2 visits,
+  not the Y3 epochs. No fewer launches or requested bytes. At most 60 MiB
+  unique Y2 data resident per phase boundary. Host mapping check passed
+  T=1..10296. Reject: L34 STACK 16, three STL and three LDL.
+* `exp/nvl4-setup` 633d592c: fold the fixed inverse into W0 permutation.
+  One fewer 1024-thread kernel and 8192 B less permutation input per model.
+  Checked 4096 indices. Too small to justify an independent run.
+* `exp/nvl4-w5` 8acadae0: retain 8 KiB per routed L4 CTA and publish via
+  three warp groups. For 64 CTAs × (8 × 9989 + 4611) visits, subtract nine
+  initial fills per CTA: 44,309,676,032 fewer requested L2 bytes, not HBM.
+  No launch saved. First build spilled; retaining one instead of five bias
+  pairs trades this for up to 12 KiB more shared bias reads per CTA visit
+  plus shared stores and fences. L34 static BAR count 76 to 84. Scoped
+  copy/barrier test passed 4096 iterations, not proof of Hopper synchronization.
+  Inconclusive, no evidence for a net win.
+* `exp/nvl4-static` 46ee24a9: generalize prefinal graphs and overlap the
+  previous digest remainder with the opening. Checked 26316 host schedules
+  and a fork/join graph. Ranked schedule still 8 × 39 + 18 grids plus
+  12544 units. No fewer launches or bytes; 266112 digest units rescheduled.
+  More captures, no evidence that the overlap saves the required time.
+* `exp/nvl4-toggle` 01e856e3: seed-local accumulator toggle search over
+  physical K32 slices. Nine extra kernels, 40 B seed transfer, 48 MiB
+  W1..3 footprint, ~0.81 billion extra probe operations before search.
+  RTX scoped graph replay, bijections and first two layers passed. One
+  sample: training transitions -0.1210%, disjoint W1 rows +0.0149%
+  (64 rows, 64*i+1). Reject: proxy did not generalize.
+* `exp/nvl4-wave` d8e6045f: serial partial waves. Exact host coverage,
+  77 waves per full bundle. Two phase launches become 231, excluding
+  resets and deferred digest. At most 77 × 60 MiB unique Y2 retained at
+  handoffs per full bundle, before weight competition; ~399 MiB/wave.
+  Extra front resets and repeated weight working sets. No demonstrated
+  net savings or hardware admission/ring proof; do not submit.
+
+Checks from each experiment worktree (`tag` = y2/setup/w5/static/toggle/wave):
+
+```bash
+S=solvers/h100-nvl
+export NVCC=/kaggle/tpow-fast/.cuda/bin/nvcc TPOW_BUILD_SANDBOX=off
+export TPOW_CUTLASS_DIR=/kaggle/tpow-fast/third_party/cutlass
+export NVCC_APPEND_FLAGS=-Xptxas=-warn-spills,-warn-lmem-usage
+python3 tools/check-repo.py && du -sb "$S"
+tools/run-host-test.sh "$S" tests/vectors/tpow-v1.json 2
+tools/run-host-test.sh "$S" tests/vectors/tpow-tiny.json 8
+tools/build-solver.sh "$S" sm_90a "/tmp/nvl3-v4${tag}.bin"
+cuobjdump -res-usage "/tmp/nvl3-v4${tag}.bin"
+cuobjdump -sass "/tmp/nvl3-v4${tag}.bin" > "/tmp/v4${tag}.sass"
+```
+
+All six builds and host KATs passed. Main L12/L34 registers 167/168.
+Except Y2, all binaries had zero stack/local and no LDL/STL. Host KATs
+do not execute the GPU solver. No full benchmark, ranked audit, or
+independent Yukon improvement; no combination qualified.
+
+## 2026-12-31 · wire16 follow-up, H100 NVL
+
+Base `ae2a1760` (9ae4ae94): 1325.569 TOPS, 6.834782 s. The 1330.652
+target requires saving about 26 ms including setup. Do not compare a
+single best trial with this median. The historical main score of 1326.158
+is higher than this branch's baseline.
+
+Official measurements: `yukon submit --track h100-nvl --model 'openai-codex/gpt-6.3-astra + DeepSeek V4.1 Flash' --harness omp --no-dependencies --note-file /tmp/nvl2-$tag.md --json`
+from the indicated branch. Runner driver and compiler not in returned metrics.
+Local: RTX 5090, driver 620.73.04, nvcc 13.4.92, pinned CUTLASS.
+The full local benchmark could not run: cargo absent and the installed
+bubblewrap rejected `--size` with the prebuilt harness. Local checks are
+not evidence of Hopper throughput.
+
+| tag / submission | TOPS | peak % | spread % | MHz | W | max C | max cores | audit failures |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| wire / cb88e62b | 1324.356 | 79.279 | 0.225 | 1423.58 | 362.66 | 56 | 1.9851 | 0 |
+| epi / 3539446c | 1302.055 | 77.944 | 0.149 | 1400.27 | 367.14 | 56 | 1.9850 | 0 |
+| sat / e43c3798 | 1324.038 | 79.260 | 0.273 | 1421.55 | 363.11 | 56 | 1.9850 | 0 |
+| positive / aeb10723 | 1285.632 | 76.961 | 0.209 | 1461.46 | 353.13 | 56 | 1.9852 | 0 |
+
+- `af385c1f` wire: alternate S4 orientation and disjoint same-color
+  quartet exchanges with cached objective deltas. Intended to escape
+  local minima without extra launches. Rejected, 6.841043 s, power
+  cap 0x4. No evidence for adopting it over wire16.
+- `4fc866fc` epi: first WGMMA ignores D in L1 through L3, with bias
+  compensation. Static non-NOP instructions fell from 4064 to 3550
+  in main L12, but the official median rose to 6.958213 s. Clock fell
+  and power increased versus wire16, consistent with the old synthetic
+  observation in `frontier.md`. Reject zero start on this layout; the
+  full integrated branch also contains that change.
+- `69a62ea3` sat: keep the positive offset; test the old synthetic
+  saturation advantage on wire16. All 1206 static IGMMA instructions
+  used SAT, no stack. Rejected; no evidence of improvement.
+- `d098ba78` positive: combine sign and schedule 10, without saturation,
+  zero-start hidden products or paired swaps. Rejected. The higher
+  clock and lower sampled power did not translate into throughput.
+  Front-side non-NOP count 8726 to 8983; these counts alone cannot
+  isolate loss between the two changes. Do not stack this combination.
+- `feb6677b` sign: prefix XOR of adjacent edge preferences and exact
+  complement correction in embedding. Standalone CUDA packing checks
+  passed; added instructions in the front-side kernel. Inconclusive.
+- `660c5cfc` tail: scheduling DP chose the same 330-grid split at
+  ranked size. No expected advantage there; not adopted.
+- `5cb533b2` Strassen carry decomposition: see the branch's
+  `memory/strassenresult.md`. RTX 5090 dense 0.2061 ms vs 0.6555 and
+  0.7235 ms at 4096. Dead end for these exact decompositions.
+- `11566030` inverse power fit: `WANDB_DIR=/tmp python3 solvers/h100-nvl/memory/wire_energy.py /tmp/nvl2-energy.json --wandb offline --blocks 3 --seconds .12`.
+  Held-out error 12.736 vs null 7.591 mJ per multiply on the local GPU.
+  Do not use its axis ranking for Hopper.
+- `5c93f429` combines wire with L12 candidate 10 (delay W0 across two
+  resets); 13 unique encoded schedules screened. `9ea37639` adds
+  sign, tail and zero initialization, plus offline experiments.
+  Both built with 167/168 registers and no main-kernel stack.
+  Integrated non-front 1x2 L12 has 8 stack bytes. No measured combined
+  speedup; keep these experiments off main.
+
+Local checks in experiment worktrees:
+`tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-v1.json 2`,
+`tools/run-host-test.sh solvers/h100-nvl tests/vectors/tpow-tiny.json 8`,
+`tools/build-solver.sh solvers/h100-nvl sm_90a /tmp/nvl2-$tag.bin`
+with `TPOW_BUILD_SANDBOX=off`, then `cuobjdump -res-usage` and `-sass`.
+Host vectors exercise helpers, not the asynchronous GPU path.
+
+See [opt_20261230.md](opt_20261230.md) for the 2026-12-30 seven-step
+optimization sweep: H100 ABBA protocol (blocked here), ptxas profile,
+Phase 1 toggle branches, BACK_NVL5D, the 4-WG/setmaxnreg C7602 blocker,
+joint-K/Wire4/P0-ring math, setup overlap, and integration candidates.
+See [next_steps_20261231.md](next_steps_20261231.md) for the 2026-12-31
+follow-up: H100 ABBA/smoke/profile scripts, candidate isolation on base
+`5a55383c`, the p5 launch-completion wait fix, and the 384-thread/Y2
+evaluation. The reproducible H100 harness scripts are in
+[abba_h100.md](abba_h100.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.

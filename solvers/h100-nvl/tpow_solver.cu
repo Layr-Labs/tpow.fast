@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -467,6 +467,9 @@ inline const Api& api() { static const Api a; return a; }
 #endif
 #ifndef TPOW_EMBED_V4
 #define TPOW_EMBED_V4 1       // 1: 128x256x64 embed with resident W0 panels (adapted from e0cda4e7)
+#endif
+#ifndef TPOW_HID_U8S8
+#define TPOW_HID_U8S8 1       // 1: hidden L1..L4 WGMMA U8 activation x S8 weight; W1..W3 outputs unsigned (X1 too), W4 output signed for S8.S8 head
 #endif
 #ifndef TPOW_GRID_GRAPHS
 #define TPOW_GRID_GRAPHS 1    // 1: per-grid CUDA graphs (embed + L1..L4/head), direct-launch fallback (from e0cda4e7)
@@ -947,7 +950,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -1435,6 +1438,29 @@ __device__ __forceinline__ void advance_ss(uint64_t& a, uint64_t& b, int da, int
 
 template<size_t... I>
 __device__ __forceinline__ void mma(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+    using namespace cute::SM90::GMMA;
+    auto scale = add ? ScaleOut::One : ScaleOut::Zero;
+#if TPOW_HID_U8S8
+#if TPOW_USE_SAT
+    MMA_64x256x32_S32U8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x256x32_S32U8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#else
+#if TPOW_USE_SAT
+    MMA_64x256x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x256x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#endif
+#else
+    (void)a; (void)b; (void)c; (void)add;
+#endif
+}
+
+template<size_t... I>
+__device__ __forceinline__ void mma_s8s8(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
 #if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
     using namespace cute::SM90::GMMA;
     auto scale = add ? ScaleOut::One : ScaleOut::Zero;
@@ -2036,8 +2062,8 @@ __global__ void __launch_bounds__(128) embed(const int8_t* __restrict__ x, const
     uint64_t b = a + 4096 / 16;
     uint32_t c[128] = {};
     cute::warpgroup_arrive();
-    mma(a, b, c, false, std::make_index_sequence<128>{});
-    mma(a + 2, b + 2, c, true, std::make_index_sequence<128>{});
+    mma_s8s8(a, b, c, false, std::make_index_sequence<128>{});
+    mma_s8s8(a + 2, b + 2, c, true, std::make_index_sequence<128>{});
     cute::warpgroup_commit_batch();
     cute::warpgroup_wait<0>();
     #pragma unroll
@@ -5552,7 +5578,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -7463,6 +7491,9 @@ chain1024_u8(const uint8_t* __restrict__ dist_u8, uint16_t* __restrict__ perm) {
 #if TPOW_EMBED_V4 && TPOW_EMB_U8S8
 static_assert(TPOW_W0_PERM_ACTIVE == 1, "TPOW_EMB_U8S8 requires TPOW_W0_PERM_ACTIVE == 1 (bias fold in w0_apply_perm_kernel)");
 #endif
+#if TPOW_HID_U8S8
+static_assert(TPOW_EMBED_V4 && TPOW_W0_PERM_ACTIVE, "TPOW_HID_U8S8 requires TPOW_EMBED_V4 and TPOW_W0_PERM_ACTIVE (X1 output shift in w0_apply_perm_kernel)");
+#endif
 
 #if TPOW_W0_PERM_ACTIVE
 // Binary Tensor Core (BMMA.XOR.POPC) 128x128 exact Hamming distance matrix for W0 (512 bits/row = 2 k256 steps).
@@ -7735,7 +7766,9 @@ w0_apply_perm_kernel(const int8_t* __restrict__ raw_w0, const uint32_t* __restri
     uint4* d = reinterpret_cast<uint4*>(dst_w0 + size_t(r) * 64u);
     const uint4 v0 = s[0], v1 = s[1], v2 = s[2], v3 = s[3];
     d[0] = v0; d[1] = v1; d[2] = v2; d[3] = v3;
-#if TPOW_EMBED_V4 && TPOW_EMB_U8S8
+#if TPOW_EMBED_V4 && (TPOW_EMB_U8S8 || TPOW_HID_U8S8)
+    uint32_t b = raw_b0[src];
+#if TPOW_EMB_U8S8
     int rsum = 0;
     rsum = __dp4a(int(v0.x), 0x01010101, rsum); rsum = __dp4a(int(v0.y), 0x01010101, rsum);
     rsum = __dp4a(int(v0.z), 0x01010101, rsum); rsum = __dp4a(int(v0.w), 0x01010101, rsum);
@@ -7745,7 +7778,12 @@ w0_apply_perm_kernel(const int8_t* __restrict__ raw_w0, const uint32_t* __restri
     rsum = __dp4a(int(v2.z), 0x01010101, rsum); rsum = __dp4a(int(v2.w), 0x01010101, rsum);
     rsum = __dp4a(int(v3.x), 0x01010101, rsum); rsum = __dp4a(int(v3.y), 0x01010101, rsum);
     rsum = __dp4a(int(v3.z), 0x01010101, rsum); rsum = __dp4a(int(v3.w), 0x01010101, rsum);
-    dst_b0[r] = raw_b0[src] - uint32_t(rsum * 128) * tpow::Q_MUL;
+    b -= uint32_t(rsum * 128) * tpow::Q_MUL;
+#endif
+#if TPOW_HID_U8S8
+    b += 0x80000000u;   // X1 output is unsigned: top byte ^ 0x80, folded into bias
+#endif
+    dst_b0[r] = b;
 #else
     dst_b0[r] = raw_b0[src];
 #endif
@@ -7765,6 +7803,9 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
                              uint32_t* __restrict__ b1, uint32_t* __restrict__ b2,
                              uint32_t* __restrict__ b3, uint32_t* __restrict__ b4) {
     __shared__ __align__(16) uint8_t s_row[4096];
+#if TPOW_HID_U8S8
+    __shared__ int s_rsum[8];
+#endif
 #if TPOW_REVERSE_REPACK
     // Grid heights 3 and 1 select W4..W2 and W1. Height 4 keeps the unsplit fallback.
     const int layer = (gridDim.y == 1u) ? 0 : (3 - int(blockIdx.y));
@@ -7789,9 +7830,29 @@ repack_hidden_sw128_4_kernel(const int8_t* __restrict__ raw_w_all, const uint32_
                      : "=r"(rv.x), "=r"(rv.y), "=r"(rv.z), "=r"(rv.w)
                      : "l"(reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u) + tid), "l"(ef_pol));
         reinterpret_cast<uint4*>(s_row)[tid] = rv;
+#if TPOW_HID_U8S8
+        int rs = __dp4a(int(rv.x), 0x01010101, 0);
+        rs = __dp4a(int(rv.y), 0x01010101, rs);
+        rs = __dp4a(int(rv.z), 0x01010101, rs);
+        rs = __dp4a(int(rv.w), 0x01010101, rs);
+        rs = int(__reduce_add_sync(0xffffffffu, unsigned(rs)));
+        if ((tid & 31) == 0) s_rsum[tid >> 5] = rs;
+#endif
     }
+#if !TPOW_HID_U8S8
     if (tid == 0) dst_b[TPOW_RF_BANK_SWAP ? (t ^ 1) : t] = raw_b[src_row];
+#endif
     __syncthreads();
+#if TPOW_HID_U8S8
+    if (tid == 0) {
+        int rsum = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) rsum += s_rsum[w];
+        uint32_t b = raw_b[src_row] - uint32_t(rsum * 128) * tpow::Q_MUL;
+        if (layer < 3) b += 0x80000000u;   // W1..W3 outputs unsigned; W4 output signed for head
+        dst_b[TPOW_RF_BANK_SWAP ? (t ^ 1) : t] = b;
+    }
+#endif
 
     const int panel = tid >> 3;        // 0..31
     const int vec = tid & 7;           // 0..7 (16 bytes each)
@@ -7847,6 +7908,9 @@ repack_hidden_core8_kernel(const int8_t* __restrict__ raw_w_all, const uint32_t*
     constexpr int kRowBytes = 4096 + 16;
     __shared__ __align__(16) uint8_t s_rows[8 * kRowBytes];
     __shared__ __align__(16) uint32_t s_perm[2048];
+#if TPOW_HID_U8S8
+    __shared__ int s_rsum[8][8];
+#endif
 #if TPOW_REVERSE_REPACK
     const int layer = (gridDim.y == 1u) ? 0 : (3 - int(blockIdx.y));
 #else
@@ -7870,7 +7934,16 @@ repack_hidden_core8_kernel(const int8_t* __restrict__ raw_w_all, const uint32_t*
         asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(rv[i].x), "=r"(rv[i].y), "=r"(rv[i].z), "=r"(rv[i].w)
                      : "l"(reinterpret_cast<const uint4*>(raw_w + size_t(src_row) * 4096u) + tid), "l"(ef_pol));
+#if TPOW_HID_U8S8
+        int rs = __dp4a(int(rv[i].x), 0x01010101, 0);
+        rs = __dp4a(int(rv[i].y), 0x01010101, rs);
+        rs = __dp4a(int(rv[i].z), 0x01010101, rs);
+        rs = __dp4a(int(rv[i].w), 0x01010101, rs);
+        rs = int(__reduce_add_sync(0xffffffffu, unsigned(rs)));
+        if ((tid & 31) == 0) s_rsum[i][tid >> 5] = rs;
+#else
         if (tid == i) dst_b[TPOW_RF_BANK_SWAP ? ((t0 + i) ^ 1) : (t0 + i)] = raw_b[src_row];
+#endif
     }
     if (P_in != nullptr) {
         const uint4* p4 = reinterpret_cast<const uint4*>(P_in);
@@ -7884,6 +7957,18 @@ repack_hidden_core8_kernel(const int8_t* __restrict__ raw_w_all, const uint32_t*
     #pragma unroll
     for (int i = 0; i < 8; ++i) *reinterpret_cast<uint4*>(s_rows + i * kRowBytes + tid * 16) = rv[i];
     __syncthreads();
+#if TPOW_HID_U8S8
+    if (tid < 8) {
+        int rsum = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) rsum += s_rsum[tid][w];
+        // Index the original permutation: a dynamic index into pw spills it to local memory.
+        const uint32_t src_row = P_out[tid];
+        uint32_t b = raw_b[src_row] - uint32_t(rsum * 128) * tpow::Q_MUL;
+        if (layer < 3) b += 0x80000000u;   // W1..W3 outputs unsigned; W4 output signed for head
+        dst_b[TPOW_RF_BANK_SWAP ? ((t0 + tid) ^ 1) : (t0 + tid)] = b;
+    }
+#endif
     const uint8_t* s_row = s_rows + row * kRowBytes;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -10504,9 +10589,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            unsigned* p0 = odd ? a : b;
+            unsigned* p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10545,9 +10634,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        unsigned* p0 = odd ? a : b;
+        unsigned* p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -11977,3 +12070,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel14 interleaved sequence marker: candidate second
