@@ -26,7 +26,7 @@
 #define TPOW_L4_X1_SPLIT 2         // bit 0: BAR 5 queues WG1 t=0 behind WG0 head; bit 1: split step-1 X request (WG2 Lo slices 0,2 + WG1 Hi slice 3)
 #endif
 #ifndef TPOW_L3_SPARE_REGS
-#define TPOW_L3_SPARE_REGS 0       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
+#define TPOW_L3_SPARE_REGS 1       // 1: Proposal #3 — raise TPOW_KEEP_L3MID 6->11 & TPOW_HOME_SIDE_BP 2->4
 #endif
 #ifndef TPOW_KEEP_L3MID
 #define TPOW_KEEP_L3MID (TPOW_L3_SPARE_REGS ? 11 : 6)
@@ -46,7 +46,7 @@
 #define TPOW_CUT_LAST 6
 #endif
 #ifndef TPOW_BIAS_AHEAD
-#define TPOW_BIAS_AHEAD 0
+#define TPOW_BIAS_AHEAD 1
 #endif
 #ifndef TPOW_LAP_C64_ZVRAM
 #define TPOW_LAP_C64_ZVRAM 1
@@ -203,7 +203,7 @@
 #define TPOW_W5_MCAST 0
 #endif
 #ifndef TPOW_KEEP_L4
-#define TPOW_KEEP_L4 5        // regular layer 4: bias pairs that stay in registers
+#define TPOW_KEEP_L4 3        // regular layer 4: bias pairs that stay in registers
 #endif
 #ifndef TPOW_TURN_LOGIC
 #define TPOW_TURN_LOGIC 1
@@ -488,7 +488,7 @@ inline const Api& api() { static const Api a; return a; }
 #endif
 // Wave #63 Super-Union 1-flag A/B macros:
 #ifndef TPOW_BACK_NVL5D
-#define TPOW_BACK_NVL5D 0     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
+#define TPOW_BACK_NVL5D 1     // 1: extend GH100 NVL 0x0ab000 5D TMA local-uGPU L2 placement to W3 & W4 (S.raw_w[32..64 MiB), both 32K + half 16K); 0: 1D UBLKCP W3/W4
 #endif
 // Use one tensor map for the two adjacent 16 MiB closing matrices.
 #define TPOW_LINEAR_BACK_MAP (!TPOW_BACK_NVL5D && __CUDACC_VER_MAJOR__ >= 13)
@@ -947,7 +947,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #if TPOW_FASTPERM
 #include "fastperm.cuh"
 #ifndef TPOW_FP_CL
-#define TPOW_FP_CL 1      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
+#define TPOW_FP_CL 4      // blocks of a cluster that share the B rows of the distance tiles by multicast: 1, 2 or 4
 #endif
 #ifndef TPOW_FP_NS
 #define TPOW_FP_NS 3      // slices of the distance tiles in shared memory
@@ -999,7 +999,7 @@ static_assert(0 <= TPOW_PERM_OVERLAP && TPOW_PERM_OVERLAP <= 1);
 #define TPOW_WRITER_PROP_NAP 0 // 1: writer-only (!Read) proportional nanosleep (32 ns * min(missing, 16)) in y1/y3_epoch_wait
 #endif
 #ifndef TPOW_L34_BIAS_PAIRS
-#define TPOW_L34_BIAS_PAIRS 10     // Routed L3 only. L4 preloads six pairs.
+#define TPOW_L34_BIAS_PAIRS 9     // Routed L3 only. L4 preloads six pairs.
 #endif
 #ifndef TPOW_L34_ADVANCE_SS
 #define TPOW_L34_ADVANCE_SS 1      // 1: advance_ss descriptor stepping in routed L3/L4 Main (mirrors Front L12)
@@ -5552,7 +5552,9 @@ __device__ __forceinline__ void hidden_pipe_l34_body(
                 if constexpr (TPOW_POL_HOIST) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(epi_pol3));
                 constexpr int kL3TurnBit = kRouted ? 1 : ((M == 4) ? 2 : ((Regular == 1) ? 4 : 0));
                 if constexpr (((TPOW_TURN_L3_MASK & kL3TurnBit) != 0) && kY3Slm && !(TPOW_JIT_ZERO && kRouted)) {
+#if TPOW_TURN_L3_MASK != 0
                     static_assert(TPOW_Y1_HOME == 0, "TPOW_TURN_L3 requires TPOW_Y1_HOME == 0 for linear turn_dst");
+#endif
                     auto no_hook = [](auto) {};
                     turn_epilogue<4, false, kFirstBiasPairsL3, (kPeelL3 ? TPOW_EARLY_L3 : 0), 0>(
                         c, tile_bias, y_base_e, first_bias, next, epi_pol3, rkoff, no_hook);
@@ -8438,6 +8440,9 @@ struct State {
 #endif
 #endif
     int8_t* raw_w = nullptr;         // 4 x 16 MiB scratch for canonical W1..W4
+#if TPOW_BACK_NVL5D
+    int8_t* back_pair = nullptr;     // 32 MiB paired W3/W4 image, outside the ring slab
+#endif
     uint32_t* raw_b = nullptr;       // 4 x 16 KiB scratch for canonical folded b1..b4
     uint8_t* dist = nullptr;         // clipped Hamming distance matrix
     uint16_t* perm = nullptr;        // 4 x 8 KiB P1..P4 permutations
@@ -8972,7 +8977,7 @@ int make_model_back_fast(cudaStream_t st) {
         pair_nvl_weights<true><<<8192, 256, 0, st>>>(
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 4 : 3].w),
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 3 : 4].w),
-            reinterpret_cast<uint4*>(S.raw_w + (32ull << 20)));
+            reinterpret_cast<uint4*>(S.back_pair));
         CK(cudaGetLastError());
 #endif
     }
@@ -9166,7 +9171,7 @@ int make_model_back_perm_direct(cudaStream_t st) {
         pair_nvl_weights<true><<<8192, 256, 0, st>>>(
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 4 : 3].w),
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 3 : 4].w),
-            reinterpret_cast<uint4*>(S.raw_w + (32ull << 20)));
+            reinterpret_cast<uint4*>(S.back_pair));
         CK(cudaGetLastError());
 #endif
     }
@@ -9203,7 +9208,7 @@ int launch_repack_w1_direct(cudaStream_t st) {
         pair_nvl_weights<true><<<8192, 256, 0, st>>>(
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 4 : 3].w),
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 3 : 4].w),
-            reinterpret_cast<uint4*>(S.raw_w + (32ull << 20)));
+            reinterpret_cast<uint4*>(S.back_pair));
         CK(cudaGetLastError());
 #endif
     }
@@ -9318,7 +9323,7 @@ int make_model_back_perm(cudaStream_t st, bool cluster2) {
         pair_nvl_weights<true><<<8192, 256, 0, st>>>(
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 4 : 3].w),
             reinterpret_cast<const uint4*>(S.layers[kSwap ? 3 : 4].w),
-            reinterpret_cast<uint4*>(S.raw_w + (32ull << 20)));
+            reinterpret_cast<uint4*>(S.back_pair));
         CK(cudaGetLastError());
 #endif
     }
@@ -10504,9 +10509,13 @@ sample_act_pages(int8_t* __restrict__ p, unsigned pages, const uint8_t* __restri
             unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
             *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
             __threadfence();
-            unsigned x, y;
-            if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-            else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+            const bool odd = (j & 1u) != 0u;
+            unsigned* p0 = odd ? a : b;
+            unsigned* p1 = odd ? b : a;
+            const unsigned t0 = weight_latency_nvl(p0);
+            const unsigned t1 = weight_latency_nvl(p1);
+            const unsigned x = odd ? t0 : t1;
+            const unsigned y = odd ? t1 : t0;
             if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
         }
         // delta < 0: the parity-0 block is near this SM.
@@ -10545,9 +10554,13 @@ sample_ring_pages_vote(int8_t* __restrict__ p, unsigned pages, const uint8_t* __
         unsigned* b = reinterpret_cast<unsigned*>(page + (blk << 13) + ((par ^ 1u) << 12) + line);
         *reinterpret_cast<volatile unsigned*>(a) = 0x5bu; *reinterpret_cast<volatile unsigned*>(b) = 0x5bu;
         __threadfence();
-        unsigned x, y;
-        if (j & 1u) { x = weight_latency_nvl(a); y = weight_latency_nvl(b); }
-        else        { y = weight_latency_nvl(b); x = weight_latency_nvl(a); }
+        const bool odd = (j & 1u) != 0u;
+        unsigned* p0 = odd ? a : b;
+        unsigned* p1 = odd ? b : a;
+        const unsigned t0 = weight_latency_nvl(p0);
+        const unsigned t1 = weight_latency_nvl(p1);
+        const unsigned x = odd ? t0 : t1;
+        const unsigned y = odd ? t1 : t0;
         if (x && y && x < 1200u && y < 1200u) delta += int(x) - int(y);
     }
     const bool near0 = delta < 0;
@@ -10803,7 +10816,11 @@ void discover_ugpu_cluster_map() {
                 static_assert(sizeof(samples) < (1u << 20));
                 if (((reinterpret_cast<uintptr_t>(S.raw_w) & ((1ull << 21) - 1ull)) != 0ull) ||
                     cudaFuncSetAttribute(sample_weights_nvl, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072) != cudaSuccess ||
-                    cudaMemsetAsync(S.raw_w + slab_w12(), 0x5b, (TPOW_BACK_NVL5D ? 32ull : 16ull) << 21, S.stream) != cudaSuccess) {
+                    cudaMemsetAsync(S.raw_w + slab_w12(), 0x5b, 16ull << 21, S.stream) != cudaSuccess
+#if TPOW_BACK_NVL5D
+                    || cudaMemsetAsync(S.back_pair, 0x5b, 32ull << 20, S.stream) != cudaSuccess
+#endif
+                    ) {
                     (void)cudaGetLastError();
                     return;
                 }
@@ -10828,7 +10845,7 @@ void discover_ugpu_cluster_map() {
 #if TPOW_BACK_NVL5D
                 ugpu_flush_l2_k<<<512, 256, 0, S.stream>>>(d_thrash, kThrashBytes / sizeof(uint4), d_sink);
                 sample_weights_nvl<<<n_probe_sms, 32, 131072, S.stream>>>(
-                    reinterpret_cast<const unsigned*>(S.raw_w + (32ull << 20)), d_sample);
+                    reinterpret_cast<const unsigned*>(S.back_pair), d_sample);
                 if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(S.stream) != cudaSuccess ||
                     cudaMemcpy(samples, d_sample, n_probe_sms * sizeof(WeightProbeNvl), cudaMemcpyDeviceToHost) != cudaSuccess) {
                     (void)cudaGetLastError();
@@ -10885,8 +10902,8 @@ void discover_ugpu_cluster_map() {
                     // Reuse the activation placement measurements only for the
                     // mapping convention. Each X1 page gets a separate bit.
                     static_assert(TPOW_HOME_MASK == 0x0ab000u);
-                    static_assert(TPOW_ONE_SLAB == 1 && !TPOW_BACK_NVL5D && TPOW_Y1_HOME == 1 && TPOW_Y1_ROW == 1 && TPOW_UA_HEAD_RING == 1,
-                                  "the contiguous ring layout requires ONE_SLAB=1, BACK_NVL5D=0, Y1_HOME=1, Y1_ROW=1, UA_HEAD_RING=1");
+                    static_assert(TPOW_ONE_SLAB == 1 && TPOW_Y1_HOME == 1 && TPOW_Y1_ROW == 1 && TPOW_UA_HEAD_RING == 1,
+                                  "the contiguous ring layout requires ONE_SLAB=1, Y1_HOME=1, Y1_ROW=1, UA_HEAD_RING=1");
                     const uintptr_t start = uintptr_t(S.pipe_ring) + kX1Prefix;
                     const uintptr_t aligned = (start + kHomePage - 1u) & ~(kHomePage - 1u);
                     (void)aligned;
@@ -11058,8 +11075,11 @@ extern "C" int tpow_init(const tpow_params_t* params) {
         if (l >= 1 && l <= 4) {
 #if TPOW_ONE_SLAB
             if (l == 1) {
-                CK(cudaMalloc(&S.raw_w, kSlabRing + kRingBytes));
+                CK(cudaMalloc(&S.raw_w, kSlabRing + kRingBytes + (TPOW_BACK_NVL5D ? (32ull << 20) : 0ull)));
                 S.weight_store = S.raw_w + kSlabStore;
+#if TPOW_BACK_NVL5D
+                S.back_pair = S.raw_w + kSlabRing + kRingBytes;
+#endif
             }
 #else
             if (l == 1) CK(cudaMalloc(&S.weight_store, size_t(4) * 4096u * 4096u));
@@ -11281,8 +11301,8 @@ extern "C" int tpow_init(const tpow_params_t* params) {
 #endif
 #endif
 #if TPOW_BACK_NVL5D
-                encode_nvl_weights_5d(&S.back_weights.both, S.raw_w + (32ull << 20), 2u) &&
-                encode_nvl_weights_5d(&S.back_weights.half, S.raw_w + (32ull << 20), 1u) &&
+                encode_nvl_weights_5d(&S.back_weights.both, S.back_pair, 2u) &&
+                encode_nvl_weights_5d(&S.back_weights.half, S.back_pair, 1u) &&
 #elif TPOW_LINEAR_BACK_MAP
                 encode_linear_back(&S.back_map, S.layers[3].w, S.layers[4].w) &&
 #endif
@@ -11977,3 +11997,5 @@ extern "C" int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_
     if (suffix && emit(emit_ctx, amx::suffix(suffix), suffix) != 0) return -1;
     return 0;
 }
+
+// kernel14 interleaved sequence marker: candidate second
