@@ -199,6 +199,29 @@ __device__ __forceinline__ void mma_64x256x32(uint64_t a, uint64_t b, uint32_t* 
 #endif
 }
 
+template <size_t... I>
+__device__ __forceinline__ void mma_64x128x32(uint64_t a, uint64_t b, uint32_t* c, bool add, std::index_sequence<I...>) {
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+    using namespace cute::SM90::GMMA;
+    auto scale = add ? ScaleOut::One : ScaleOut::Zero;
+#if TPOW_EMB_U8S8
+#if TPOW_USE_SAT
+    MMA_64x128x32_S32U8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x128x32_S32U8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#else
+#if TPOW_USE_SAT
+    MMA_64x128x32_S32S8S8_SS_TN_SATURATE::fma(a, b, c[I]..., scale);
+#else
+    MMA_64x128x32_S32S8S8_SS_TN::fma(a, b, c[I]..., scale);
+#endif
+#endif
+#else
+    (void)a; (void)b; (void)c; (void)add;
+#endif
+}
+
 #ifndef TPOW_PRMT_OPT
 #define TPOW_PRMT_OPT 0
 #endif
@@ -440,14 +463,18 @@ embed_panel_v4_body(
                             do {
                                 asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                                              : "=r"(count) : "l"(credit) : "memory");
-                                if (count != 32) asm volatile("nanosleep.u32 256;" ::: "memory");
+                                if (count != 32) {
+                                    if constexpr (__CUDACC_VER_MAJOR__ >= 13 && OnlineChunks == 4 && NearX) {
+                                        asm volatile("nanosleep.u32 64;" ::: "memory");
+                                    } else asm volatile("nanosleep.u32 256;" ::: "memory");
+                                }
                             } while (count != 32);
                         }
                         asm volatile("barrier.sync 5, 256;" ::: "memory");
                     }
                 }
             };
-#if __CUDACC_VER_MAJOR__ < 13
+#if __CUDACC_VER_MAJOR__ < 12
             acquire_output();
 #endif
             const int tile_out=OnlineChunks ? 3*first+lane : first+step*stride;
@@ -458,6 +485,74 @@ embed_panel_v4_body(
             const uint32_t da_lo = __shfl_sync(0xffffffffu, ((base + slot * A + unsigned(wg) * 4096u) >> 4) | (1u << 16), 0);
             uint32_t db_lo = __shfl_sync(0xffffffffu, ((base + W_OFF + wp*B) >> 4) | (1u << 16), 0);
             const uint32_t* b_tile = reinterpret_cast<const uint32_t*>(smem + BIAS_OFF) + wp*BN;
+#if __CUDACC_VER_MAJOR__ >= 13 && TPOW_FRONT_HOME
+            if constexpr (NearX && OnlineChunks == 4 && ACC_OFFSET == 0u) {
+                // Two disjoint accumulator banks. Retire a stripe only after
+                // the following stripe is committed. Never cross a credit boundary.
+                constexpr int stripe = 128, n_groups = stripe/64, per_panel = BN/stripe;
+                constexpr int stripes = (NC/chunks) * per_panel;
+                uint32_t bank[2][stripe/2];
+                auto issue = [&](int i) {
+                    auto& c = bank[i&1];
+                    const uint32_t lo = db_lo + i*(stripe*64/16);
+                    #pragma unroll
+                    for (auto& x : c) asm volatile("" : "=r"(x));
+                    cute::warpgroup_arrive();
+                    mma_64x128x32(kDescHi | da_lo, kDescHi | lo, c, false, std::make_index_sequence<stripe/2>{});
+                    mma_64x128x32(kDescHi | (da_lo+2u), kDescHi | (lo+2u), c, true, std::make_index_sequence<stripe/2>{});
+                    cute::warpgroup_commit_batch();
+                };
+                issue(0);
+                #pragma unroll
+                for (int i=0; i<stripes; ++i) {
+                    if (i+1 < stripes) issue(i+1);
+                    if (i==0) acquire_output();
+                    if (i+1 < stripes) cute::warpgroup_wait<1>();
+                    else cute::warpgroup_wait<0>();
+                    auto& c = bank[i&1];
+                    #pragma unroll
+                    for (auto& v : c) cute::warpgroup_fence_operand(v);
+                    const int p=i/per_panel, start=(i%per_panel)*n_groups;
+                    const unsigned q = x1_base(unsigned(r0) / 192u, 4*chunk + 2*col + p);
+                    dst0 = y_panel + q*4096u + (unsigned(r0)/64u%3u)*24576u
+                         + wire::xvec<64>(unsigned(r0 & 63), unsigned(t));
+                    #pragma unroll
+                    for (int u = 0; u < n_groups; ++u) {
+                        const int g = start + u;
+                        int8_t* base_r0 = dst0 + (g >= 2 ? tpow_schedule::kActStride : 0u) + ((g & 1) ? 4096u : 0u);
+#if TPOW_FRONT_HOME
+                        if constexpr (NearX) base_r0 = dst0 + (g>>1)*1048576u + (g&1)*12288u;
+#endif
+                        uint32_t o0[4], o1[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            uint4 z = reinterpret_cast<const uint4*>(b_tile + p * BN + g * 64)[j * 4 + t];
+                            const uint32_t b0 = z.y, b1 = z.x, b2 = z.w, b3 = z.z;
+                            const int a = u * 32 + j * 8;
+                            o0[j] = pack_top(c[a + 0] * kQMul + b0, c[a + 1] * kQMul + b1,
+                                             c[a + 4] * kQMul + b2, c[a + 5] * kQMul + b3);
+                            o1[j] = pack_top(c[a + 2] * kQMul + b0, c[a + 3] * kQMul + b1,
+                                             c[a + 6] * kQMul + b2, c[a + 7] * kQMul + b3);
+                        }
+#if TPOW_EMB_NA == 2
+                        uint64_t ypol0, ypol1;
+                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol0));
+                        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                                     :: "l"(base_r0),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]), "l"(ypol0) : "memory");
+                        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ypol1));
+                        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                                     :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]), "l"(ypol1) : "memory");
+#else
+                        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                                     :: "l"(base_r0),       "r"(o0[0]), "r"(o0[1]), "r"(o0[2]), "r"(o0[3]) : "memory");
+                        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                                     :: "l"(base_r0 + 512), "r"(o1[0]), "r"(o1[1]), "r"(o1[2]), "r"(o1[3]) : "memory");
+#endif
+                    }
+                }
+            } else
+#endif
+            {
             int p_lim = NC/chunks;
             asm("" : "+r"(p_lim));
             #pragma unroll 1
@@ -499,7 +594,7 @@ embed_panel_v4_body(
                 mma_64x256x32(da0, db0, c, ACC_OFFSET != 0u, std::make_index_sequence<128>{});
                 mma_64x256x32(da2, db2, c, true,             std::make_index_sequence<128>{});
                 cute::warpgroup_commit_batch();
-#if __CUDACC_VER_MAJOR__ >= 13
+#if __CUDACC_VER_MAJOR__ >= 12
                 // The shared input and weight are independent of the old
                 // global output. Join the writers only before the first store.
                 if constexpr (OnlineChunks) {
@@ -544,6 +639,7 @@ embed_panel_v4_body(
                 }
                 b_tile += 256;
                 if constexpr (!NearX) dst0 += (adjacent ? 2u : 4u) * tpow_schedule::kActStride;
+            }
             }
             if (lane==rows-1 || chunk==chunks-1) {
                 asm volatile("barrier.sync 4, 256;" ::: "memory");
