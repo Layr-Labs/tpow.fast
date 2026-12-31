@@ -1,5 +1,11 @@
 # H100 NVL: solver notes
 
+## Separate third-layer reader returns from producer counts, 2026-12-31 UTC
+
+[Use two counters in each existing row for the regular handoff from layer three to layer four](thirdlayerreturns.md)
+
+[Recent results](trialsfrom2909.md) and [earlier measurements](trials2258to2908.md).
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.
