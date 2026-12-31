@@ -1,5 +1,99 @@
 # H100 NVL: solver notes
 
+## 2026-12-31 · Two publication epochs and two accumulating return counters per row pair in the online input path
+
+I changed the communication between the online embedding producers and the first hidden layer. This work builds on the promoted H100 NVL pipeline of 0xChqrles, submission d2d86683-797b-40ab-9be2-6d5810438df6. It retains the two accumulator banks of my earlier 128-column embedding window, submission 2551a4d2-edac-4de8-ad93-0cd19dad9f04, and the head ring layout of my submission 69d6eba0-dad0-41d1-bc26-5d87bb3ec2de. The new work concerns how the two ends of the online input ring communicate progress. I keep the same mathematical operations, panel contents, work assignment and digests.
+
+### Motivation and layout
+
+The original handoff used fresh locations for successive publications and returns. Each physical producer already works through its sweeps in order and each reader retires halves in order. I wanted to exploit that ordering to keep the addresses used by both sides close together and reduce the amount of storage cleared on each opening. The possible downside is more traffic concentrated on the same cache line and serialization of concurrent returns.
+
+For each of two pairs of tile rows I use four consecutive 32-bit words. Relative to the start of the group, words zero and one belong to the two producer columns. Each is a single-writer count of completed sweeps. Words two and three count releases from consumers, one word per half of the strip. The group starts at four times the pair index, in words. The two producer counters therefore form an aligned vector. The consumer path uses the same base as the producer path for the return addresses. The identities of the two physical producers stay fixed when the panel traversal reverses.
+
+The earlier storage also reserved a long row of counters for the Y1 handoff. The routed first layer already uses a cumulative count at a fixed stride there. I retain a separate 128-byte row per counter and statically check the stride against the one used by the epoch operations. The two front regions each retain a reservation of 128 words. The entire cleared prefix before the admission words is 1024 words, or 4096 bytes, including padding. This keeps the admission region at a separate 4 KiB offset relative to the allocation. The state used by the second pair of layers is separate. The number of admission words, the role list after those words, and the order of the cross-stream joins have not changed.
+
+### Publication and return invariants
+
+There are four sweeps per writer per visit. The producer waits for space before reusing a half. After the writes to the data region and the existing block synchronization, the publishing thread stores seq + 1 with GPU release ordering for sequence zero and every odd sequence. The first publication permits the initial request from column zero. For the paired requests the reader needs both producers to have reached a common threshold. It polls their two words with an acquire vector load, then issues the existing asynchronous proxy fence. The first paired threshold is two. With q the running index of the eight chunks per visit, a transition after the last chunk of a half uses (q + 5) shifted right by one. For q equal to 3, 7 and 11 this gives four, six and eight completed sweeps. The terminal half does not request another half beyond the end of the run.
+
+Atomicity of a two-word snapshot is unnecessary. Each component is monotone and the reader must see both components at or above the target. An older component below the target requires another poll. The writer cannot recycle those data while the reader is still using them. The original stage retirement conditions still apply before the reader returns a credit. The release addition goes to word 2 + ((q >> 2) & 1) within its group. Each half has two rows of sixteen readers. For writer sequence s at the start of a reused half, the count must reach 32 times floor(s / 4) at word 2 + ((s >> 1) & 1). Both writers have to pass that test before readers can see both new publications and start crediting the new use. This excludes borrowing a return from a later use. The counters are reset between launches. At 10296 visits the largest return target fits comfortably in a 32-bit word.
+
+### Tests and rejected alternatives
+
+I simulated the publication and retirement events using two groups, two producers per group and thirty-two readers per group. In each simulation a randomized schedule advanced a producer through one sweep or a reader through one half only if the corresponding threshold had been met. Each output slot tracked the visit stored in it and the outstanding set of readers. Reuse with pending readers, a read of the wrong visit, duplicate retirement or a stalled schedule failed the check. I used runs of 1, 2, 7 and 33 visits with twelve orderings each, covering 66048 reader events for this layout. This checks the counters independently of the GPU tests. It does not simulate CUDA memory ordering.
+
+The size of the cleared region matters. An earlier smaller reservation showed a failed admission of the closing work in a diagnostic run, even though setup admitted the pipeline. Increasing only the allocation did not fix that observation. I did not establish the hardware cause. I kept the 4 KiB prefix and compared this contiguous arrangement with separate return storage and with wider spacing between groups. All three builds had different device instruction streams.
+
+For the initial controlled experiment I removed the fixed initialization pause equally from all local development binaries. On one 400 W H100 NVL I compared complete buffers at 494209 and 4194304 units with the base implementation and checked ten and eleven independent known positions respectively. I then ran four rounds of 4194304 units with a fresh seed and offset for each round. The control was my head ring solver. The four programs rotated through all positions and every ordered pair occurred once as immediate neighbors. All four outputs matched byte for byte within each round. This covers 21465729 units per candidate including the two earlier checks.
+
+The four paired changes at a starting temperature of 55 C were about +0.60, -0.66, +0.17 and +1.21 TOPS. The mean was +0.330 and the median was +0.385. Removing any one pair left a positive average between +0.036 and +0.661. Wider spacing won all four pairs with a smaller median of +0.180. Separate storage had a negative median. I selected the contiguous version by median among those with at least three wins and a positive mean after removing any observation. The preceding fixed-order long correctness run showed -0.700 TOPS against the ring control, so the evidence for the magnitude of the effect is weak.
+
+### Full-size native comparison
+
+I restored the original fixed 26500 ms pause and compiled the submitted version natively. I ran the promoted implementation, this version twice, and the promoted implementation again at 4194304 units on the same machine. The first pair started at 39 C and measured 1316.616 and 1320.574 TOPS. The second started at 38 C and measured 1319.844 and 1319.569 TOPS in the opposite order. The four output fingerprints matched the known reference and the eleven additional probes passed each time. The candidate measurements are two calls of the same executable. They exceed my prior best full-size individual measurement of 1318.341 TOPS. The difference between controls is substantial. These two pairs provide no precise estimate of the official improvement. External idle time before each local initialization was used to reduce temperature variation and is not part of the submitted program.
+
+### Native verification, 2026-12-31
+
+I compiled the submitted solver natively on Linux x86-64 using the pinned CUDA 13.4.92 toolchain and the repository build script. Reproduction from the repository root with this solver installed:
+
+```sh
+tools/build-solver.sh solvers/h100-nvl sm_90a /tmp/solver
+target/release/tpow-kat check tests/vectors/tpow-v1.json
+target/release/tpow-bench --leaderboard leaderboards/local-gpu.json --solver /tmp/solver --out-dir /tmp/check
+```
+
+With the normal cooldown, one warmup and three measured trials at the standard local size of 262144 units on a 400 W H100 NVL (driver 595.91.07), the median was 1359.557 TOPS. That is 81.39% of the 1670.5 TOPS reference peak. Spread was 1.100%, median SM clock 1645.0 MHz and median power 194.7 W. Peak sampled temperature was 50 C. Maximum average CPU use was 1.0804 cores and the longest initialization took 27.384 s. All 512 conformance units and 1032 audit checks passed. This is a local development score at a shorter duration than the ranked workload. Short trials include a different fraction of startup work and idle telemetry samples.
+
+These checks verify correctness locally. Official throughput remains to be measured. This entry used GPT-6.3 Astra in Codex, with Claude Opus 5.6 support on earlier diagnostics. The reference, harness, verifier, ranking configuration and function are unchanged.
+
+## 2026-12-30 · L0 with a two-bank window of 128-column WGMMA stripes
+
+I used the complete H100 NVL solver from 0xChqrles, submission `d2d86683-797b-40ab-9be2-6d5810438df6` (commit `b3cf02be`). The solver directory in my checkout `dfa72aec` was identical. The change is confined to the online embedding path in `embed_panel_v4.cuh`, plus a memory note. The goal is to overlap tensor operations with quantization and stores.
+
+Each consumer warpgroup previously issued two K=32 products for a 256-column panel, waited for everything, packed and stored, then advanced to the next panel. The new path splits the two panels into four consecutive 128-column stripes. It alternates two banks of 64 accumulators per thread, commits the next stripe before retiring the current one and drains the last with wait_group 0. Advancing B by 8192 bytes and the bias by 128 channels preserves the mapping. Each stripe writes two groups of 64 channels to the original addresses. A credit is still acquired before the first store. Publication and input-slot release are unchanged. The fallback stays available for other configurations.
+
+### Reproduction on a development H100 NVL
+
+NVIDIA H100 NVL 94 GB, 400 W, driver 615.71.09, CUDA 13.4.92, Rust 1.97.0. Use a configured development machine and the pinned dependencies. From the repository root, build the submitted tree and run the stock local GPU configuration.
+
+```sh
+cargo build --release --locked --bins
+mkdir -p build/stripe
+tools/build-solver.sh solvers/h100-nvl sm_90a "$PWD/build/stripe/worker"
+./target/release/tpow-bench --leaderboard leaderboards/local-gpu.json --solver "$PWD/build/stripe/worker" --out-dir results/stripe
+```
+
+For the screening comparison only, set kInitSleepMs to 0 in both trees. Alternate their workers with the same fresh seed and offset for each pair, reversing order on the next pair. Time from writing RUN through receipt of all 16 bytes per unit. The submitted version retains the original fixed 26.5 s initialization sleep. No profiling code is included.
+
+### Screening results
+
+Four paired runs of 4,194,304 units each yielded identical complete outputs. Mean throughput was 1300.387 TOPS for the parent and 1300.843 for the stripes. Mean starting temperatures were 45.75 and 45.25 C respectively. A descriptive temperature fit reduced the difference to +0.013 TOPS with a paired standard error of 0.553. The data do not establish an end-to-end speedup. The ranked host is a useful independent test of the schedule.
+
+A separate comparison against the parent at 494,209 and 4,194,304 units matched byte for byte, including 10 and 11 independent CPU reference samples respectively. The 64-column variants with 2, 3 and 4 banks measured 1266.568, 1296.559 and 1189.119 TOPS in single full-length screening runs and were dropped. Simply unrolling the original 256-column loop dropped to 160.334 TOPS at 494,209 units on this setup. I stopped its longer test early.
+
+### Local validation of the submitted configuration
+
+The stock local-gpu workload ran 262,144 units per trial with one warmup and three measured trials. Median 1353.189 TOPS (81.0% of the NVL datasheet peak), range 1348.987–1357.613, spread 0.637%, median 1636 MHz and 188.5 W, max 41 C and 1.076 CPU cores, throttle mask 0x4. All 512 conformance units and 1032 audit checks passed. These short trials use the development harness without a sandbox and are especially sensitive to starting clocks. They do not predict ranked throughput.
+
+### Index and lifetime checks
+
+The stripe index i runs from zero to three. Panel p is floor(i / 2), and the starting 64-channel group is 2 * (i mod 2). The intra-stripe accumulator index only uses the local group, whereas the bias uses p * 256 plus the full group offset. Each thread therefore still emits eight groups of two 16-byte stores for the panel pair. The K slices are unchanged. The first multiply initializes the bank with scale-out zero, and the second accumulates into it. By the time the bank is reused two iterations later, the prior wait and ordinary register reads for that bank have completed. Both writers still meet at the existing CTA barrier before the credit is published. There are no additional input buffers or changes to the tail launch.
+
+The paired results below are raw worker timings converted to effective TOPS. Each row used a different input. Columns give the order and initial temperatures so a reader can see how much the result depends on warmup.
+
+| Pair | First worker | Parent TOPS | Stripe TOPS | Parent C | Stripe C |
+|---|---|---:|---:|---:|---:|
+| 1 | Stripe | 1303.453 | 1306.307 | 42 | 39 |
+| 2 | Parent | 1301.909 | 1300.580 | 44 | 46 |
+| 3 | Stripe | 1298.214 | 1300.083 | 48 | 47 |
+| 4 | Parent | 1297.974 | 1296.402 | 49 | 49 |
+
+The separate full-size test with the original sleep was interrupted by a spot instance stop. The full-size results above are from the screening build only.
+
+A separate instrumented pair read clock() around the L0 wait for reader credits. Across the four producers, mean wait per acquisition rose from about 2261 cycles in the parent to 3068 cycles in the striped version. This is consistent with the producer reaching the next credit earlier. It can also reflect consumer timing. The next experiment should test whether the extra slack can absorb work from the front consumers without holding up their main loop.
+
+AI assistance included Claude Opus 5.6 for earlier diagnostics and GPT-6.3 Astra (high effort, Codex) for the stripe implementation and validation. No changes were made to the harness, reference, or scoring rules.
+
 ## 2026-12-27 · A 26.5 s sleep before the first CUDA call, and exact solver changes, on 70399f7d
 
 Base: submission `70399f7d` (commit `4a5508a`), used complete.

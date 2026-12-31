@@ -655,19 +655,19 @@ __device__ __forceinline__ unsigned y1_tail(unsigned rq, unsigned visit, unsigne
 #endif
 #if TPOW_UA_HEAD_RING
 // 8 strips x 48 units x 2048 B = 768 KiB packed into 192 uGPU_A-homed 4 KiB blocks of one 2 MiB page.
-// Free parity-invariant bits {16, 18, 20} hold strip & 7; bits {13, 14, 15, 17, 19} hold blk = rq*6 + (unit12>>1) in 0..23;
+// Free parity-invariant bits {16,14,20} hold strip & 7; bits {13,18,15,17,19} hold blk = rq*6 + (unit12>>1) in 0..23;
 // bit 12 closes the 0x0ab000 parity to uGPU_A; bit 11 holds unit12 & 1; bits 0..10 hold the 2048 B unit.
 __constant__ int8_t* c_head_ring;
 __constant__ unsigned c_head_ring_par;
 __constant__ uint64_t c_head_slot_base[8];
 __constant__ uint32_t c_head_warp_off[48];
 __device__ __forceinline__ unsigned head_ring_blk_byte(unsigned blk) {
-    const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
+    const unsigned off = ((blk & 1u) << 13) | ((blk & 2u) << 17) | ((blk & 4u) << 13) | ((blk & 8u) << 14) | ((blk & 16u) << 15);
     const unsigned par = (unsigned(__popc(off & 0x0aa000u)) ^ c_head_ring_par) & 1u;
     return off | (par << 12);
 }
 __host__ __device__ __forceinline__ unsigned head_ring_slot_byte(unsigned slot) {
-    return ((slot & 1u) << 16) | ((slot & 2u) << 17) | ((slot & 4u) << 18);
+    return ((slot & 1u) << 16) | ((slot & 2u) << 13) | ((slot & 4u) << 18);
 }
 __device__ __forceinline__ uint4* head_ring_vec_ptr(unsigned slot, unsigned rq, unsigned unit12, unsigned f) {
     const unsigned blk = rq * 6u + (unit12 >> 1);
@@ -1160,12 +1160,16 @@ constexpr unsigned kPipeMaxSteps = kLayerK * 264u;
 #if TPOW_LOG_L4_CLUSTERS
 __device__ ulonglong2 g_l4[4][kPipeMaxSteps];
 #endif
-constexpr unsigned kPipeRowStride = (kPipeMaxSteps + 31u) & ~31u; // 128B-aligned disjoint row counters
+// This front uses one persistent epoch per Y1 row. Keep rows on separate lines.
+constexpr unsigned kPipeRowStride = 32u;
 constexpr unsigned kFrontSweeps = __CUDACC_VER_MAJOR__ >= 13 ? 4u : 2u;
 // One publisher per 512 channels on the four-sweep path.
 constexpr unsigned kFrontChunks = __CUDACC_VER_MAJOR__ >= 13 ? 8u : 2u;
 constexpr unsigned kFrontWriters = __CUDACC_VER_MAJOR__ >= 13 ? 1u : 2u;
-constexpr unsigned kFrontWords = 2u * kFrontChunks * (kLayerK * 264u);
+// Four producer words and four return counters. Reserve up to one line per counter.
+constexpr unsigned kFrontWords = 4u * 32u;
+static_assert(4u + 4u <= kFrontWords);
+static_assert(32ull * kPipeMaxSteps < (1ull << 32));
 static_assert(kRows == 264u * 768u && TPOW_EMB_RING > 0);
 constexpr size_t kPipeRingMainBytes = 4ull * 32ull * 384ull * 128ull; // 6,291,456 B (6.0 MiB)
 constexpr size_t kPipeRingSupBytes  = 768ull * 4096ull;
@@ -1213,8 +1217,11 @@ constexpr unsigned x1_start(unsigned j, unsigned near_a) {
 #else
 constexpr size_t kRingBytes = kPipeRingMainBytes + kPipeRingSupBytes;
 #endif
-constexpr size_t kPipeSyncWords =
-    size_t(kPipeRowStride) * 4ull * 2ull + size_t(kFrontWords) * 2ull;
+// Keep the live epochs in their original compact layout. Keep the two
+// admission counters on a separate 4 KiB boundary relative to the allocation.
+// Clearing this prefix also covers the unused padding, as part of one fill.
+constexpr size_t kPipeSyncWords = 4096u / sizeof(uint32_t);
+static_assert(size_t(kPipeRowStride) * 8ull + size_t(kFrontWords) * 2ull <= kPipeSyncWords);
 constexpr unsigned kPipeMovedL34 =
     TPOW_PIPE_SUP_STEAL ? (((kLayerK >= 80u) ? 5u : ((kLayerK >= 64u) ? 4u : 2u)) + TPOW_PIPE_MOVED_ADD) : 0u;
 static_assert(32u > 4u * kPipeMovedL34);
@@ -1318,6 +1325,7 @@ __device__ __forceinline__ unsigned role_by_sm() {
 
 // Only the regular one-visit Y3 dependency admits cumulative epochs.
 constexpr unsigned kY3CounterStride = 32u;
+static_assert(kY3CounterStride == kPipeRowStride);
 constexpr size_t kPipeY3SupWords = (size_t(kLayerK) * 32ull + 31ull) & ~31ull;
 constexpr size_t kPipeY3SyncWords = size_t(kY3CounterStride) * 4ull + 2ull * kPipeY3SupWords;
 static_assert(kY3Overlap && 64ull * kPipeMaxSteps < (1ull << 32));
@@ -3095,8 +3103,8 @@ __device__ __forceinline__ void head_epilogue_wg_opt(uint32_t* c, unsigned tile_
     uint32_t* dst;
 #if TPOW_FRONT_HOME && TPOW_UA_HEAD_RING
     if constexpr (Routed) {
-        // c_head_slot_base[head_slot] is 2 MiB-aligned + slot bits {16,18,20}; head_warp_off holds
-        // bits {11..15,17,19}; lane<<3 holds bits {3..7}. All three are disjoint and < 2 MiB (no 64b carry).
+        // c_head_slot_base[head_slot] is 2 MiB-aligned + slot bits {16,14,20}; head_warp_off holds
+        // bits {11,12,13,18,15,17,19}; lane<<3 holds bits {3..7}. All three are disjoint and < 2 MiB (no 64b carry).
         dst = reinterpret_cast<uint32_t*>(c_head_slot_base[head_slot] + (head_warp_off | (unsigned(lane) << 3)));
     } else
 #endif
@@ -4081,37 +4089,17 @@ __device__ __forceinline__ void gate_open(unsigned wg, unsigned on) {
 #ifndef TPOW_IPC_ROTATE_FEED
 #define TPOW_IPC_ROTATE_FEED 0
 #endif
-#if TPOW_IPC_ROTATE_FEED
-static_assert(TPOW_POLL_L1 == 4 && kFrontChunks == 8u &&
-              kFrontSweeps == 4u && kFrontWriters == 1u);
-#define IPC_FEED4() do { \
-    if (tid < 32u) { \
-        if (iter == 0u && t == 0u) feed_wait(c_pipe.sup_prod_done, pair); \
-        if (t == 2u) feed_wait(c_pipe.sup_prod_done + 2u*(8u*iter + 4u), pair); \
-        if (t == 10u) { \
-            const unsigned last = iter + 1u < my_steps ? 8u : 6u; \
-            feed_wait(c_pipe.sup_prod_done + 2u*(8u*iter + last), pair); \
-        } \
-    } \
-} while (0)
-#else
-#define IPC_FEED4()                         static_assert(chunks == 8u && kFrontSweeps == 4u && kFrontWriters == 1u && (TPOW_POLL_L1 == 2 || TPOW_POLL_L1 == 4)); \
-                        constexpr unsigned ahead = TPOW_POLL_L1 == 2 ? 1u : 3u; \
-                        if ((q & ahead) == ahead && q+1u < my_steps*chunks && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(q + ahead), pair); \
-                        if (iter == 0u && t == 0u && tid < 32u) feed_wait(c_pipe.sup_prod_done + 2u*(ahead - 1u), pair)
-#endif
-// How often L1 looks whether its input is there. Every load of a flag takes 14 cycles from the running multiplies, whatever its ordering.
-// 0 = one load for each eighth of a strip (8 per tile), 2 = one load for both flags of a sweep (4 per tile), 4 = one load per half strip (2 per tile).
-#ifndef TPOW_POLL_L1
-#define TPOW_POLL_L1 4
-#endif
-// Both input columns raise a flag of their own for every sweep: words 2q + pair and 2q + 2 + pair with q even, in one aligned 16-byte vector.
-// The same thread of an input core raises the flags of all its sweeps in order, each behind a barrier of its block, so the flag of a half strip's last sweep covers its first sweep too.
-__device__ __forceinline__ void feed_wait(const uint32_t* sweep, unsigned pair) {
-    uint32_t a, b, c, d;
+// The routed front polls at half-strip boundaries. The physical writers stay
+// fixed even when the channel order reverses. Each word is a monotone count
+// of completed sweeps by one CTA. Slot reuse still requires 32 reader returns.
+static_assert(TPOW_POLL_L1 == 4 && kFrontSweeps == 4u && kFrontChunks == 8u &&
+              kFrontWriters == 1u && !TPOW_IPC_ROTATE_FEED && TPOW_FRONT_HOME);
+__device__ __forceinline__ void feed_epoch(const uint32_t* words, unsigned goal) {
+    uint32_t a, b;
     do {
-        asm volatile("ld.acquire.gpu.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(sweep) : "memory");
-    } while ((pair ? (b & d) : (a & c)) == 0u);
+        asm volatile("ld.acquire.gpu.global.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(a), "=r"(b) : "l"(words) : "memory");
+    } while (a < goal || b < goal);
     asm volatile("fence.proxy.async.global;" ::: "memory");
 }
 
@@ -4278,7 +4266,7 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
         // Acquire the first published strip before issuing its first TMA.
         if constexpr (Front) {
             if (is_L1 && it == 0u && t == 0u)
-                pipe_wait_ge<kFrontWriters, 0u, true>(c_pipe.sup_prod_done + (rq >> 1));
+                pipe_wait_ge<kFrontWriters, 0u, true>(c_pipe.sup_prod_done + 4u * (rq >> 1));
         }
         if (!is_L1 && it == 0u && t == 0u) {
             if (is_sup) {
@@ -4684,13 +4672,13 @@ __device__ __forceinline__ void hidden_pipe_l12_body(unsigned total_steps, unsig
                         if ((!Front || tid >= 32u) && ((t & 7u) == 6u)) { \
                             if (t!=14u) wait_stage(ready+8u,1u); \
                             asm volatile("red.release.gpu.global.add.u32 [%0], 1;" \
-                                :: "l"(c_pipe.sup_cons_done+2u*(q/(chunks/2u))+pair) : "memory"); \
+                                :: "l"(c_pipe.sup_prod_done + 4u * pair + 2u + ((q >> 2) & 1u)) : "memory"); \
                         } \
-                        if constexpr (TPOW_POLL_L1 == 0 || !Front || Role != 1) { \
-                        if (q+1u < my_steps*chunks && (!Front || tid < 32u)) \
-                            pipe_wait_ge<kFrontWriters,0u,true>(c_pipe.sup_prod_done+2u*(q+1u)+pair); \
-                        } else { \
-                        IPC_FEED4(); \
+                        if constexpr (Role == 1) { \
+                            const uint32_t* words = c_pipe.sup_prod_done + 4u * pair; \
+                            if (tid < 32u && (q & 3u) == 3u && q+1u < my_steps*chunks) \
+                                feed_epoch(words, (q + 5u) >> 1); \
+                            if (iter == 0u && t == 0u && tid < 32u) feed_epoch(words, 2u); \
                         } \
                     } \
                 } \
@@ -4934,7 +4922,6 @@ hidden_pipe_front_side(unsigned steps, unsigned grids,
             int(role - 4u), prev);
     }
 }
-#undef IPC_FEED4
 
 #if TPOW_UGPU_PIPE >= 2
 // L3 Main side of the head ring: 48 CTAs x one warpgroup x one load cover one strip of partials.
@@ -9447,6 +9434,7 @@ constexpr unsigned kPreVisits = kPreWhole + kPreExtra;
 #endif
 template<bool Front>
 int launch_pipe_l12(unsigned steps, unsigned n_grids_ring, int buf, bool consume_prev = false) {
+    static_assert(Front, "The compact counter layout requires the online front");
     // Word 1, the admission of the closing before, stays until it is passed on.
     CK(cudaMemsetAsync(S.pipe_sync, 0, (kPipeSyncWords + (TPOW_ONE_GAP && consume_prev ? 1u : kPipeStartWords)) * sizeof(uint32_t), S.stream));
     CK(cudaEventRecord(S.input_ready, S.stream));
@@ -10943,7 +10931,7 @@ void discover_ugpu_cluster_map() {
                     for (unsigned rq = 0; rq < 4u; ++rq) {
                         for (unsigned w = 0; w < 12u; ++w) {
                             const unsigned blk = rq * 6u + (w >> 1);
-                            const unsigned off = ((blk & 7u) << 13) | (((blk >> 3) & 1u) << 17) | ((blk >> 4) << 19);
+                            const unsigned off = ((blk & 1u) << 13) | ((blk & 2u) << 17) | ((blk & 4u) << 13) | ((blk & 8u) << 14) | ((blk & 16u) << 15);
                             const unsigned par = (unsigned(__builtin_popcount(off & 0x0aa000u)) ^ head_ring_par) & 1u;
                             h_warp_off[rq * 12u + w] = off | (par << 12) | ((w & 1u) << 11);
                         }
