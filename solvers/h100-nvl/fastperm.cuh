@@ -71,6 +71,10 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
         }
     };
     if (tid == 0) for (int p = 0; p < NS; ++p) load(p);
+    __shared__ uint16_t popA_acc[192], popB_acc[256];
+    if (tid < 192) popA_acc[tid] = 0;
+    if (tid < 256) popB_acc[tid] = 0;
+    __syncthreads();
     int c[128];
     #pragma unroll
     for (int i = 0; i < 128; ++i) c[i] = 0;
@@ -78,6 +82,22 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
     for (int p = 0; p < 32; ++p) {
         const int s = p % NS;
         mb_wait(full + 8 * s, (p / NS) & 1);
+        {
+            uint32_t* sptr = reinterpret_cast<uint32_t*>(sm + s * kDStage);
+            const int wid = tid >> 5;
+            #pragma unroll 1
+            for (int rw = wid; rw < 448; rw += 12) {
+                const uint32_t v = sptr[rw * 32 + lane] & 0xF0F0F0F0u;
+                sptr[rw * 32 + lane] = v;
+                const uint32_t pc = __reduce_add_sync(~0u, __popc(v));
+                if (lane == 0) {
+                    if (rw < 192) popA_acc[rw] += uint16_t(pc);
+                    else popB_acc[rw - 192] += uint16_t(pc);
+                }
+            }
+        }
+        __syncthreads();
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         const uint32_t a = base + s * kDStage + wg * 8192, b = base + s * kDStage + kDA;
         constexpr uint64_t hi = (1ull << 62) | (64ull << 32) | (1ull << 16);
         const uint64_t da = hi | (a >> 4), db = hi | (b >> 4);
@@ -105,12 +125,12 @@ wgmma_dist_kernel(const __grid_constant__ DistIn in, const uint32_t* __restrict_
     static_assert(kT + 256 * PB + 1024 <= NS * kDStage);
     uint8_t *ta = sm, *tb = sm + kT;
     uint16_t* sp = reinterpret_cast<uint16_t*>(sm + kT + 256 * PB);
-    if (tid < 192) sp[256 + tid] = in.pop[set][layer * 4096 + ((A0 + tid) & 4095)];
-    if (tid < 256) sp[tid] = in.pop[set][layer * 4096 + 256 * J + tid];
+    if (tid < 192) sp[256 + tid] = popA_acc[tid];
+    if (tid < 256) sp[tid] = popB_acc[tid];
     __syncthreads();
     const int r = wg * 64 + wig * 16 + (lane >> 2), t2 = 2 * (lane & 3);
     const int p0 = sp[256 + r], p8 = sp[256 + r + 8];
-    auto q8 = [](int v) -> uint32_t { const int q = (v - 15744) >> 2; return uint32_t(q < 0 ? 0 : (q > 255 ? 255 : q)); };
+    auto q8 = [](int v) -> uint32_t { const int q = ((v - 7738) * 181) >> 9; return uint32_t(q < 0 ? 0 : (q > 255 ? 255 : q)); };
     #pragma unroll
     for (int j = 0; j < 32; ++j) {
         const int col = 8 * j + t2; const int b0 = sp[col], b1 = sp[col + 1];
